@@ -106,9 +106,29 @@ impl AgentState {
 #[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum BrowserTurn {
-    Submitted,
-    Generating,
-    Ready { result_id: String, historical: bool },
+    Submitted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    Generating {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    Ready {
+        result_id: String,
+        historical: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+}
+impl BrowserTurn {
+    fn title(&self) -> Option<&str> {
+        match self {
+            Self::Submitted { title } | Self::Generating { title } | Self::Ready { title, .. } => {
+                title.as_deref()
+            }
+        }
+    }
 }
 #[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -204,6 +224,16 @@ impl Event {
                 "invalid observed span"
             );
         }
+        if let Change::TurnSnapshot(turn) = &self.change
+            && let Some(title) = turn.title()
+        {
+            ensure!(
+                !title.trim().is_empty()
+                    && title.chars().count() <= 120
+                    && !title.chars().any(char::is_control),
+                "invalid browser conversation title"
+            );
+        }
         if let Change::Ready { result_id, .. }
         | Change::TurnSnapshot(BrowserTurn::Ready { result_id, .. }) = &self.change
         {
@@ -289,7 +319,14 @@ impl Session {
         self.title
             .as_deref()
             .or(self.discovered_name.as_deref())
-            .unwrap_or(&self.id)
+            .unwrap_or_else(|| self.browser_site().unwrap_or(&self.id))
+    }
+    pub fn browser_site(&self) -> Option<&str> {
+        let (site, profile) = self.source.split_once(" · ")?;
+        (matches!(site, "ChatGPT" | "Claude" | "Gemini" | "Grok")
+            && profile.len() == 8
+            && profile.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(site)
     }
     pub fn matches_search(&self, lowercase: &str) -> bool {
         [
@@ -393,16 +430,25 @@ impl Session {
             return;
         };
         let recovered = self.last > 0 && !self.connected();
+        if let Some(title) = turn
+            .title()
+            .filter(|_| e.observed_at.timestamp_millis() >= self.last)
+        {
+            self.discovered_name = Some(title.to_owned());
+        }
         self.apply_change(e, &Change::Snapshot);
         let phase = self.runs.get(&e.run_id).map(|run| run.phase);
         match turn {
-            BrowserTurn::Submitted if phase.is_none() => self.apply_change(e, &Change::Submitted),
-            BrowserTurn::Generating if phase != Some(Phase::Generating) => {
+            BrowserTurn::Submitted { .. } if phase.is_none() => {
+                self.apply_change(e, &Change::Submitted)
+            }
+            BrowserTurn::Generating { .. } if phase != Some(Phase::Generating) => {
                 self.apply_change(e, &Change::Generating)
             }
             BrowserTurn::Ready {
                 result_id,
                 historical,
+                ..
             } => {
                 if !self.results.contains_key(result_id) {
                     self.apply_change(
@@ -497,7 +543,10 @@ impl Session {
                 // the same turn. Incremental events still cannot reopen a run.
                 let resumed_browser_turn = r.phase == Phase::Completed
                     && at > r.at
-                    && matches!(e.change, Change::TurnSnapshot(BrowserTurn::Generating));
+                    && matches!(
+                        e.change,
+                        Change::TurnSnapshot(BrowserTurn::Generating { .. })
+                    );
                 if at < r.at
                     || (r.phase.ended()
                         && !(r.phase == Phase::Inactive && matches!(change, Change::Active))

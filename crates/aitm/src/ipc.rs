@@ -24,6 +24,11 @@ pub enum Request {
         source: String,
         session: String,
     },
+    Prompt {
+        source: String,
+        session: String,
+        request: String,
+    },
     Changes {
         after: Option<crate::Cursor>,
     },
@@ -59,6 +64,8 @@ pub struct Envelope {
 pub struct Reply {
     pub error: Option<String>,
     pub snapshot: Option<Snapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<crate::navigation::BrowserPrompt>,
 }
 pub fn dir() -> Result<PathBuf> {
     let path = if let Some(s) = std::env::var_os("AITM_HOME") {

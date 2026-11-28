@@ -15,6 +15,7 @@
   let historical = true;
   let unknownSince = 0;
   let unavailable = false;
+  let previousTitle: string | undefined;
 
   function emit(kind: string, payload?: object) {
     if (!session) return;
@@ -47,12 +48,17 @@
       session = next;
       site = conversation?.site ?? "";
       previous = undefined;
+      previousTitle = undefined;
       historical = true;
       unknownSince = 0;
       unavailable = false;
       emit("observer.snapshot");
     }
     if (!session) return;
+    const label = document.title.replace(/\p{Cc}/gu, " ").trim();
+    const title = label && label.toLowerCase() !== site.toLowerCase()
+      ? [...label].slice(0, 120).join("")
+      : undefined;
     const current =
       site === "ChatGPT"
         ? detector.inspectChatTurn(document)
@@ -70,7 +76,7 @@
       previous?.state !== current.state ||
       previous?.result !== current.result;
     unknownSince = 0;
-    if (!changed && !unavailable && !refresh) return;
+    if (!changed && !unavailable && !refresh && title === previousTitle) return;
 
     // A completed turn discovered on attachment may already be old. A turn
     // following a still-visible predecessor, or observed in flight, is new.
@@ -88,14 +94,16 @@
     }
     unavailable = false;
     previous = current;
+    previousTitle = title;
     const payload =
       current.state === "ready"
         ? {
             state: current.state,
             result_id: current.result || current.request,
             historical,
+            title,
           }
-        : { state: current.state };
+        : { state: current.state, title };
     emit("observer.turn_snapshot", payload);
   }
 
@@ -126,9 +134,16 @@
   window.addEventListener("pageshow", resume);
   attached.aitmRefresh = () => scan(true);
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
-    if (sender.id === chrome.runtime.id && message.type === "aitm.refresh") {
+    if (sender.id !== chrome.runtime.id) return;
+    if (message.type === "aitm.refresh") {
       scan(true);
       respond({ observing: true });
+    } else if (message.type === "aitm.prompt") {
+      const route = identifyConversation(location.href);
+      if (!suspended && route?.site === "ChatGPT" && route.session === message.session &&
+          typeof message.request === "string") {
+        respond(detector.chatPrompt(document, message.request));
+      }
     }
   });
   scan();

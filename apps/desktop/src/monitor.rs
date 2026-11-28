@@ -527,10 +527,11 @@ impl Board {
         };
         let color = tone(phase);
         let phase = phase.label();
+        let source = s.browser_site().unwrap_or(&s.source);
         let label = format!(
             "{} · {} · {} · 컨텍스트 {} · {}",
             display_name,
-            s.source,
+            source,
             phase,
             context(s),
             if s.unread() {
@@ -562,7 +563,7 @@ impl Board {
             .tooltip(tip(format!(
                 "{} · {}\n{}\n세션 속도 {} · 컨텍스트 {}",
                 display_name,
-                s.source,
+                source,
                 observation_time(s),
                 speed(s),
                 context(s)
@@ -580,7 +581,7 @@ impl Board {
             .as_ref()
             .and_then(|d| d.branch.as_deref())
             .map(|b| format!("{}  /  {b}", s.source))
-            .unwrap_or_else(|| s.source.clone());
+            .unwrap_or_else(|| source.to_owned());
         let identity = col()
             .flex_1()
             .min_w_0()
@@ -817,12 +818,13 @@ impl Board {
             let kind = category(s);
             let s = s.clone();
             let id = format!("action-{}-{}", s.source, s.id);
-            if matches!(kind, 0 | 2 | 3) {
-                let browser = Self::original(&s).is_some();
+            let browser = Self::original(&s).is_some();
+            if matches!(kind, 0 | 2 | 3) || browser {
                 let mut unread = s.results.iter().filter(|(_, ack)| !**ack);
                 let first = unread.next().map(|(id, _)| id.clone());
                 let multiple = unread.next().is_some();
                 let label = match kind {
+                    1 | 4 if browser => "크롬 탭",
                     3 if s.observation_lost() => "연결 확인",
                     3 => "실패 확인",
                     0 if browser => "원본 열기",

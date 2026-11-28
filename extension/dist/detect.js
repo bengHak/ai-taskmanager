@@ -1,6 +1,37 @@
 "use strict";
 function createTurnDetector() {
-    // Inspect only UI state and stable message IDs. Never read prompt or response text.
+    // The automatic observer reads UI state and stable message IDs.
+    function turnUserId(user) {
+        return user.dataset.turnId ||
+            user.querySelector("[data-message-id]")?.dataset.messageId;
+    }
+    function chatPrompt(root, request) {
+        if (inspectChatTurn(root)?.request !== request)
+            return;
+        const unit = [...root.querySelectorAll('[data-chatgpt-search-unit-key$=":user"]')].find((u) => u.dataset.chatgptSearchMessageIds?.split(",")[0] === request);
+        const turn = unit ?? [...root.querySelectorAll('[data-testid^="conversation-turn-"],[data-turn-id]')].find((t) => turnUserId(t) === request && (t.dataset.turn === "user" ||
+            t.querySelector('[data-message-author-role="user"]')));
+        const text = turn?.querySelector('[data-user-message-bubble] [data-thread-reading-passage], ' +
+            '[data-user-message-bubble] .whitespace-pre-wrap, ' +
+            '[data-message-author-role="user"] .whitespace-pre-wrap')?.textContent?.replace(/\r\n?/g, "\n").trim();
+        if (!text)
+            return;
+        const clean = [...text].filter((ch) => ch === "\n" || ch === "\t" || !/\p{Cc}/u.test(ch)).join("");
+        const encoder = new TextEncoder();
+        let preview = "";
+        let bytes = 0;
+        let count = 0;
+        for (const { segment } of new Intl.Segmenter().segment(clean)) {
+            const size = encoder.encode(segment).length;
+            if (count >= 512 || bytes + size > 2048)
+                break;
+            preview += segment;
+            bytes += size;
+            count++;
+        }
+        if (preview.trim())
+            return { text: preview, truncated: preview !== clean };
+    }
     function inspectChatTurn(root) {
         const active = !!root.querySelector('[data-testid="stop-button"]');
         const block = [
@@ -26,9 +57,10 @@ function createTurnDetector() {
             .filter((t) => t.dataset.turn === "user" ||
             t.querySelector('[data-message-author-role="user"]'))
             .at(-1);
-        const request = user?.dataset.turnId ||
-            user?.querySelector("[data-message-id]")?.dataset.messageId;
-        if (!user || !request)
+        if (!user)
+            return;
+        const request = turnUserId(user);
+        if (!request)
             return;
         const reply = turns
             .slice(turns.indexOf(user) + 1)
@@ -101,9 +133,7 @@ function createTurnDetector() {
                 ]
                     .filter((t) => t.dataset.turn === "user" ||
                     t.querySelector('[data-message-author-role="user"]'))
-                    .map((t) => t.dataset.turnId ||
-                    t.querySelector("[data-message-id]")?.dataset
-                        .messageId);
+                    .map(turnUserId);
         }
         else {
             const rules = replySelectors[site];
@@ -114,5 +144,5 @@ function createTurnDetector() {
         const index = ids.indexOf(previous);
         return index >= 0 && ids.indexOf(current) > index;
     }
-    return { inspectChatTurn, inspectOtherTurn, precedesCurrentTurn };
+    return { inspectChatTurn, inspectOtherTurn, precedesCurrentTurn, chatPrompt };
 }

@@ -411,6 +411,12 @@
             "state": {
               "type": "string",
               "const": "submitted"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -423,6 +429,12 @@
             "state": {
               "type": "string",
               "const": "generating"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -432,15 +444,21 @@
         {
           "type": "object",
           "properties": {
-            "historical": {
-              "type": "boolean"
+            "state": {
+              "type": "string",
+              "const": "ready"
             },
             "result_id": {
               "type": "string"
             },
-            "state": {
-              "type": "string",
-              "const": "ready"
+            "historical": {
+              "type": "boolean"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [

@@ -1,8 +1,133 @@
 use super::*;
+use aitm::navigation::BrowserPrompt;
+
+type PromptTarget = (Key, String);
+
+pub(super) struct ChromePrompt {
+    target: PromptTarget,
+    result: Option<Result<BrowserPrompt, String>>,
+    _task: Task<()>,
+}
+
 impl Board {
+    fn prompt_target(&self) -> Option<PromptTarget> {
+        let s = self.chosen()?;
+        if !self.detail
+            || self.status.is_some()
+            || !s.connected()
+            || s.browser_site() != Some("ChatGPT")
+        {
+            return None;
+        }
+        let request = &s.current()?.request;
+        (!request.is_empty()).then(|| ((s.source.clone(), s.id.clone()), request.clone()))
+    }
+
+    pub(super) fn update_chrome_prompt(&mut self, c: &mut Context<Self>) {
+        let Some(target) = self.prompt_target() else {
+            self.chrome_prompt = None;
+            return;
+        };
+        if self
+            .chrome_prompt
+            .as_ref()
+            .is_some_and(|p| p.target == target)
+        {
+            return;
+        }
+        let ((source, session), request) = target.clone();
+        let requested = target.clone();
+        let task = c.spawn(async move |this, c| {
+            let result = c
+                .background_executor()
+                .spawn(async move {
+                    send(Request::Prompt {
+                        source,
+                        session,
+                        request,
+                    })
+                    .and_then(|r| {
+                        r.prompt.ok_or_else(|| {
+                            std::io::Error::other("Chrome 확장과 AITM을 업데이트해 주세요.").into()
+                        })
+                    })
+                    .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = this.update(c, |b, c| {
+                if b.prompt_target().as_ref() == Some(&requested)
+                    && let Some(cache) = &mut b.chrome_prompt
+                    && cache.target == requested
+                {
+                    cache.result = Some(result);
+                    c.notify();
+                }
+            });
+        });
+        self.chrome_prompt = Some(ChromePrompt {
+            target,
+            result: None,
+            _task: task,
+        });
+    }
+
+    fn chrome_prompt_section(&self, s: &Session, c: &Context<Self>) -> Div {
+        let mut part =
+            col()
+                .gap(px(4.))
+                .child(section(if s.phase().ended() || s.phase() == Phase::Ready {
+                    "최근 프롬프트"
+                } else {
+                    "현재 프롬프트"
+                }));
+        let target = self.prompt_target();
+        let cache = self
+            .chrome_prompt
+            .as_ref()
+            .filter(|p| Some(&p.target) == target.as_ref());
+        match cache.and_then(|p| p.result.as_ref()) {
+            Some(Ok(p)) => {
+                part = part.child(
+                    txt(p.text.clone(), 13., TEXT)
+                        .w_full()
+                        .whitespace_normal()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(6.))
+                        .bg(rgb(BG)),
+                );
+                if p.truncated {
+                    part = part.child(txt("프롬프트 일부 표시", 11., SUB));
+                }
+            }
+            Some(Err(e)) => {
+                part = part
+                    .child(txt(e.clone(), 12., SUB))
+                    .child(row().child(button(
+                        "retry-prompt",
+                        "다시 확인",
+                        false,
+                        c,
+                        |b, _, _| b.chrome_prompt = None,
+                    )));
+            }
+            None => {
+                part = part.child(txt(
+                    if target.is_some() {
+                        "Chrome 탭에서 확인 중…"
+                    } else {
+                        "Chrome 탭의 프롬프트를 확인할 수 없습니다."
+                    },
+                    12.,
+                    SUB,
+                ))
+            }
+        }
+        part
+    }
+
     pub(super) fn original(s: &Session) -> Option<String> {
-        if s.source.ends_with(" · 예시")
-            || s.id.is_empty()
+        if s.id.is_empty()
             || !s
                 .id
                 .chars()
@@ -10,7 +135,7 @@ impl Board {
         {
             return None;
         }
-        let base = match s.source.split_once(" · ")?.0 {
+        let base = match s.browser_site()? {
             "ChatGPT" => "https://chatgpt.com/c/",
             "Claude" => "https://claude.ai/chat/",
             "Gemini" => "https://gemini.google.com/app/",
@@ -21,7 +146,7 @@ impl Board {
     }
     pub(super) fn open_original(&mut self, key: Key, c: &mut Context<Self>) {
         let probe = key.clone();
-        self.notice = "원본 탭 확인 중".into();
+        self.notice = "크롬 탭 확인 중".into();
         c.spawn(async move |this, c| {
             let result = c
                 .background_executor()
@@ -39,7 +164,7 @@ impl Board {
                     b.fallback = result.is_err();
                     b.notice = result
                         .err()
-                        .unwrap_or_else(|| "원본 탭으로 이동했습니다.".into());
+                        .unwrap_or_else(|| "크롬 탭으로 이동했습니다.".into());
                     c.notify();
                 }
             });
@@ -52,8 +177,8 @@ impl Board {
             let key = (s.source.clone(), s.id.clone());
             r = r.child(button(
                 "open-source",
-                "원본 탭으로 이동 ↗",
-                false,
+                "크롬 탭으로 이동 ↗",
+                true,
                 c,
                 move |b, _, c| {
                     b.open_original(key.clone(), c);
@@ -194,9 +319,11 @@ impl Board {
             .child(line())
             .child(section("세션 성능"))
             .child(local::usage(s))
-            .child(self.rate(s))
-            .child(self.details(s, c))
-            .child(self.events(s));
+            .child(self.rate(s));
+        if s.browser_site() == Some("ChatGPT") {
+            body = body.child(self.chrome_prompt_section(s, c));
+        }
+        body = body.child(self.details(s, c)).child(self.events(s));
         panel()
             .child(
                 row()
@@ -204,7 +331,7 @@ impl Board {
                     .h(px(44.))
                     .flex_none()
                     .child(glyph("panel-right", VIOLET, 16.))
-                    .child(txt(s.source.clone(), 13., SUB).flex_1())
+                    .child(txt(s.browser_site().unwrap_or(&s.source).to_owned(), 13., SUB).flex_1())
                     .child(button("dismiss", "닫기", false, c, |b, _, _| {
                         b.detail = false;
                         b.editing = false;

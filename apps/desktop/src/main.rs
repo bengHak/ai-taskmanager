@@ -85,6 +85,7 @@ struct Board {
     setup: Option<connections::SetupFiles>,
     notice: String,
     fallback: bool,
+    chrome_prompt: Option<detail::ChromePrompt>,
     _watch: Vec<Subscription>,
 }
 impl Board {
@@ -232,6 +233,7 @@ impl Board {
             setup: connections::SetupFiles::locate(),
             notice: String::new(),
             fallback: false,
+            chrome_prompt: None,
             _watch: watches,
         }
     }
@@ -246,6 +248,9 @@ impl Board {
             .find(|s| s.source == k.0 && s.id == k.1)
     }
     fn select(&mut self, key: Key) {
+        if self.selected.as_ref() != Some(&key) {
+            self.chrome_prompt = None;
+        }
         self.selected = Some(key);
         self.detail = true;
         self.editing = false;
@@ -473,6 +478,7 @@ impl Board {
 impl Render for Board {
     fn render(&mut self, w: &mut Window, c: &mut Context<Self>) -> impl IntoElement {
         begin_text_frame();
+        self.update_chrome_prompt(c);
         let compact = f32::from(w.viewport_size().width) < 1020.;
         let mut center = row().items_stretch().gap(px(8.)).flex_1().min_h_0();
         if !compact || !self.detail {

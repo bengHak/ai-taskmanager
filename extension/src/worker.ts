@@ -14,7 +14,7 @@ declare function importScripts(...urls: string[]): void;
 importScripts("sites.js");
 
 let browserPort: chrome.runtime.Port | undefined;
-function listenForFocus(profile: string) {
+function listenForCommands(profile: string) {
   if (browserPort) return;
   const port = chrome.runtime.connectNative("org.aitm.bridge");
   browserPort = port;
@@ -24,7 +24,9 @@ function listenForFocus(profile: string) {
   });
   port.onMessage.addListener(async (command) => {
     let ok = command.kind === "ping";
-    if (command.kind === "focus" && command.expires_at > Date.now()) {
+    let prompt: { text: string; truncated: boolean } | undefined;
+    if ((command.kind === "focus" || command.kind === "prompt") &&
+        command.expires_at > Date.now()) {
       try {
         const allowed =
           chrome.runtime.getManifest().content_scripts?.[0]?.matches;
@@ -46,7 +48,24 @@ function listenForFocus(profile: string) {
             (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0),
         );
         const id = tabs[0]?.id;
-        if (
+        if (command.kind === "prompt") {
+          for (const { id, discarded } of tabs) {
+            if (command.expires_at <= Date.now()) break;
+            if (id === undefined || discarded) continue;
+            const response = await chrome.tabs.sendMessage(id, {
+              type: "aitm.prompt",
+              session: command.session,
+              request: command.request,
+            }).catch(() => undefined);
+            if (!response?.text) continue;
+            const current = await chrome.tabs.get(id).catch(() => undefined);
+            if (current && isTarget(current) && command.expires_at > Date.now()) {
+              prompt = response;
+              ok = true;
+              break;
+            }
+          }
+        } else if (
           id !== undefined &&
           command.expires_at > Date.now() &&
           isTarget(await chrome.tabs.get(id))
@@ -61,7 +80,7 @@ function listenForFocus(profile: string) {
         ok = false;
       }
     }
-    if (port === browserPort) port.postMessage({ ok });
+    if (port === browserPort) port.postMessage({ ok, prompt });
   });
   port.postMessage({ op: "listen", profile });
 }
@@ -119,7 +138,7 @@ chrome.runtime.onMessage.addListener((event: Wire, sender, respond) => {
     await chrome.storage.local.set(
       isCurrent ? { profile, queue, [key]: event } : { profile, queue },
     );
-    listenForFocus(profile);
+    listenForCommands(profile);
     await drain();
   }).then(
     () => respond(true),

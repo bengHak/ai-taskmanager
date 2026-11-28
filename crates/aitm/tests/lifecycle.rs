@@ -223,16 +223,25 @@ fn pausing_keeps_a_gap_and_skips_observations_until_resume() {
 fn turn_snapshots_reconcile_without_inventing_progress() {
     let mut db = memory();
     let sample = |seq, turn| event("s", seq, Change::TurnSnapshot(turn));
-    db.ingest(&sample(0, BrowserTurn::Generating)).unwrap();
+    db.ingest(&sample(
+        0,
+        BrowserTurn::Generating {
+            title: Some("브라우저 테스트".into()),
+        },
+    ))
+    .unwrap();
     let s = db.session("source", "s").unwrap();
-    db.ingest(&sample(1, BrowserTurn::Generating)).unwrap();
+    db.ingest(&sample(1, BrowserTurn::Generating { title: None }))
+        .unwrap();
     let same = db.session("source", "s").unwrap();
     assert_eq!(s.progress, same.progress);
     assert_eq!(s.marks.len(), same.marks.len());
+    assert_eq!(same.name(), "브라우저 테스트");
     db.ingest(&event("s", 2, Change::Lost)).unwrap();
     let ready = BrowserTurn::Ready {
         result_id: "response".into(),
         historical: true,
+        title: None,
     };
     db.ingest(&sample(3, ready.clone())).unwrap();
     let completed = db.session("source", "s").unwrap();
@@ -257,16 +266,18 @@ fn newer_browser_snapshot_can_resume_the_same_turn() {
     let ready = BrowserTurn::Ready {
         result_id: "response".into(),
         historical: true,
+        title: None,
     };
     let sample = |seq, turn| event("s", seq, Change::TurnSnapshot(turn));
     let completion = sample(1, ready.clone());
     db.ingest(&completion).unwrap();
-    let mut stale = sample(2, BrowserTurn::Generating);
+    let mut stale = sample(2, BrowserTurn::Generating { title: None });
     stale.observed_at = completion.observed_at - chrono::Duration::milliseconds(1);
     db.ingest(&stale).unwrap();
     assert_eq!(db.session("source", "s").unwrap().phase(), Phase::Completed);
 
-    db.ingest(&sample(3, BrowserTurn::Generating)).unwrap();
+    db.ingest(&sample(3, BrowserTurn::Generating { title: None }))
+        .unwrap();
     let active = db.session("source", "s").unwrap();
     assert_eq!(active.phase(), Phase::Generating);
     assert_eq!(active.runs.len(), 1);

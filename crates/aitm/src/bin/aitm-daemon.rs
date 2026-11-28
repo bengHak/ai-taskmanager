@@ -76,6 +76,7 @@ fn main() -> Result<()> {
         let key = key.clone();
         let instance = instance.clone();
         thread::spawn(move || {
+            let mut prompt = None;
             let reply = (|| -> Result<Option<Snapshot>> {
                 #[cfg(unix)]
                 stream.set_recv_timeout(Some(Duration::from_secs(3)))?;
@@ -88,25 +89,42 @@ fn main() -> Result<()> {
                     }
                     Request::Focus { source, session } => {
                         let tracked = db.lock().unwrap().session(&source, &session)?;
-                        let profile = tracked
-                            .observers
-                            .keys()
-                            .filter_map(|id| {
-                                let (profile, _) = id.rsplit_once('-')?;
-                                uuid::Uuid::parse_str(profile).ok()?;
-                                Some((tracked.observed.get(id).copied().unwrap_or(0), profile))
-                            })
-                            .max_by_key(|(at, _)| *at)
-                            .context("연결된 Chrome 탭 정보가 없습니다")?
-                            .1;
+                        let profile = browser_profile(&tracked, false)?;
                         browsers.focus(profile, source, session)?;
+                        return Ok(None);
+                    }
+                    Request::Prompt {
+                        source,
+                        session,
+                        request,
+                    } => {
+                        let tracked = db.lock().unwrap().session(&source, &session)?;
+                        ensure!(
+                            prompt_matches(&tracked, &request),
+                            "현재 브라우저 요청을 확인할 수 없습니다"
+                        );
+                        let profile = browser_profile(&tracked, true)?;
+                        let text = browsers.prompt(
+                            profile,
+                            source.clone(),
+                            session.clone(),
+                            request.clone(),
+                        )?;
+                        let current = db.lock().unwrap().session(&source, &session)?;
+                        ensure!(
+                            prompt_matches(&current, &request),
+                            "현재 브라우저 요청이 바뀌었습니다"
+                        );
+                        prompt = Some(text);
                         return Ok(None);
                     }
                     _ => {}
                 }
                 let mut db = db.lock().unwrap();
                 match env.request {
-                    Request::ListenBrowser { .. } | Request::Focus { .. } => unreachable!(),
+                    Request::ListenBrowser { .. }
+                    | Request::Focus { .. }
+                    | Request::Prompt { .. } => unreachable!(),
                     request @ (Request::Snapshot | Request::Changes { .. }) => {
                         let mut s = metrics.lock().unwrap().clone();
                         if let Request::Changes { after } = request {
@@ -165,16 +183,48 @@ fn main() -> Result<()> {
                 Ok(s) => Reply {
                     snapshot: s,
                     error: None,
+                    prompt,
                 },
                 Err(e) => Reply {
                     snapshot: None,
                     error: Some(e.to_string()),
+                    prompt: None,
                 },
             };
             let _ = write_json(&mut stream, &reply);
         });
     }
     Ok(())
+}
+
+fn prompt_matches(session: &Session, request: &str) -> bool {
+    session.browser_site() == Some("ChatGPT")
+        && session.connected()
+        && !request.is_empty()
+        && session.current().is_some_and(|run| run.request == request)
+}
+
+fn browser_profile(session: &Session, require_live: bool) -> Result<&str> {
+    let site = session.browser_site().context("Chrome 대화가 아닙니다")?;
+    session
+        .observers
+        .iter()
+        .filter_map(|(id, live)| {
+            if require_live && !live {
+                return None;
+            }
+            let (profile, tab) = id.rsplit_once('-')?;
+            uuid::Uuid::parse_str(profile).ok()?;
+            tab.parse::<u32>().ok()?;
+            (session.source == format!("{site} · {}", &profile[..8])).then_some((
+                *live,
+                session.observed.get(id).copied().unwrap_or(0),
+                profile,
+            ))
+        })
+        .max()
+        .map(|(_, _, profile)| profile)
+        .context("연결된 Chrome 탭 정보가 없습니다")
 }
 fn sample(out: Arc<Mutex<Snapshot>>, store: Arc<Mutex<Store>>) {
     let discovery = discovery::start(store.clone());

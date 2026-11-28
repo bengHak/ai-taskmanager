@@ -105,7 +105,15 @@ async function test() {
     await stopped;
   }
   const chatTurn = (n, ready) =>
-    `<div data-talvt-turn-state="${ready ? "complete" : "busy"}"><div data-chatgpt-search-unit-key="a:0:user" data-chatgpt-search-message-ids="user-${n}"></div>${ready ? `<div data-chatgpt-search-unit-key="a:2:assistant" data-chatgpt-search-message-ids="answer-${n}"></div>` : '<button data-testid="stop-button">Stop</button>'}</div>`;
+    `<div data-talvt-turn-state="${ready ? "complete" : "busy"}">
+       <div data-chatgpt-search-unit-key="a:0:user" data-chatgpt-search-message-ids="user-${n}">
+         <div data-user-message-bubble><div data-thread-reading-passage>TEST-USER-PROMPT-${n}</div></div>
+         <button>TEST-EDIT-CONTROL</button>
+       </div>
+       ${ready ? `<div data-chatgpt-search-unit-key="a:2:assistant" data-chatgpt-search-message-ids="answer-${n}">TEST-ASSISTANT-REPLY</div>` : '<button data-testid="stop-button">Stop</button>'}
+     </div>`;
+  const conversationTitle = "브라우저 테스트 대화";
+  const conversationHtml = (turn) => `<title>${conversationTitle}</title><body>${turn}</body>`;
   try {
     await startDaemon();
     if (win) {
@@ -163,7 +171,7 @@ async function test() {
     const chatURL = "https://chatgpt.com/c/test-chat";
     let chatBody = chatTurn(1, true);
     await ctx.route(chatURL, (r) =>
-      r.fulfill({ contentType: "text/html", body: chatBody }),
+      r.fulfill({ contentType: "text/html; charset=UTF-8", body: conversationHtml(chatBody) }),
     );
     const page = await ctx.newPage();
     await page.goto(chatURL);
@@ -172,6 +180,7 @@ async function test() {
       () => read("test-chat")?.results["answer-1"] === true,
     );
     const source = read("test-chat").source;
+    assert.equal(read("test-chat").discovered_name, conversationTitle);
     const addTurn = (html) =>
       page.evaluate(
         (html) => document.body.insertAdjacentHTML("beforeend", html),
@@ -233,13 +242,16 @@ async function test() {
         [],
         { env, stdio: "ignore" },
       );
-      desktopAction("wait", "--text", "test-chat");
+      desktopAction("wait", "--text", conversationTitle);
       pressButton("표시 설정");
       desktopAction("wait", "--text", "button 목록");
       pressButton("목록");
-      pressButton("test-chat");
-      pressButton("원본 탭으로 이동");
-      desktopAction("wait", "--text", "원본 탭으로 이동했습니다");
+      pressButton(conversationTitle);
+      desktopAction("wait", "--text", "TEST-USER-PROMPT-1");
+      const detail = desktopAction("get-app-state", "--no-screenshot").snapshot.treeText;
+      assert.ok(!detail.includes("TEST-ASSISTANT-REPLY") && !detail.includes("TEST-EDIT-CONTROL"));
+      pressButton("크롬 탭으로 이동");
+      desktopAction("wait", "--text", "크롬 탭으로 이동했습니다");
     } else {
       cli("focus", source, "test-chat");
     }
@@ -259,6 +271,8 @@ async function test() {
       () => read("test-chat").results["answer-2"] === false,
     );
     if (desktop) {
+      desktopAction("wait", "--text", "TEST-USER-PROMPT-2");
+      assert.ok(!desktopAction("get-app-state", "--no-screenshot").snapshot.treeText.includes("TEST-USER-PROMPT-1"));
       pressButton("결과 확인함");
       await eventually(
         "panel acknowledged new browser result",
@@ -279,6 +293,14 @@ async function test() {
     assert.equal(read("test-chat").progress, baseline.progress);
     assert.equal(read("test-chat").marks.length, baseline.marks.length);
     assert.equal(read("test-chat").results["answer-2"], true);
+    assert.ok(!JSON.stringify(snapshot()).includes("TEST-USER-PROMPT"));
+    assert.ok(await (await worker()).evaluate(async () =>
+      !JSON.stringify(await chrome.storage.local.get(null)).includes("TEST-USER-PROMPT"),
+    ));
+    for (const name of ["events.sqlite3", "events.sqlite3-wal"]) {
+      const file = path.join(env.AITM_HOME, name);
+      if (fs.existsSync(file)) assert.ok(!fs.readFileSync(file).includes("TEST-USER-PROMPT"));
+    }
 
     await addTurn(chatTurn(3, false));
     await eventually(
