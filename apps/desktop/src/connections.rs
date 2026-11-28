@@ -360,7 +360,7 @@ impl Board {
                     } else {
                         MUTED
                     }))
-                    .child(txt(s.name().to_owned(), 12., TEXT).flex_1().truncate())
+                    .child(txt(session_label(s), 12., TEXT).flex_1().truncate())
                     .child(txt(
                         format!(
                             "{} · 관측자 {}개 · {}",

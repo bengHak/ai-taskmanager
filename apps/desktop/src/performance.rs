@@ -445,7 +445,7 @@ impl Board {
                     let rate_color = if live.is_some() { GREEN } else { MUTED };
                     let context = monitor::context(s);
                     let [cpu, ram] = resource_labels(u);
-                    let name = s.name().to_owned();
+                    let name = session_label(s);
                     list = list.child(
                         control(
                             format!("perf-{}-{}", s.source, s.id),

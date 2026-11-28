@@ -55,6 +55,30 @@ pub const BLUE: u32 = 0x47c9ff;
 pub const VIOLET: u32 = 0xa2a8ff;
 pub const AMBER: u32 = 0xf0b24a;
 pub const RED: u32 = 0xef7379;
+
+pub fn session_folder_prefix(s: &Session) -> Option<&str> {
+    let project = s.local.as_ref()?.project.as_deref()?;
+    let folder = std::path::Path::new(project.trim())
+        .file_name()?
+        .to_str()?
+        .trim();
+    if folder.is_empty() || folder.chars().any(char::is_control) {
+        return None;
+    }
+    let already_prefixed = s
+        .name()
+        .strip_prefix(folder)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(" · ") || rest.starts_with(" / "));
+    (!already_prefixed).then_some(folder)
+}
+
+pub fn session_label(s: &Session) -> String {
+    match session_folder_prefix(s) {
+        Some(folder) => format!("{folder} / {}", s.name()),
+        None => s.name().to_owned(),
+    }
+}
+
 pub fn tone(p: Phase) -> u32 {
     match p {
         Phase::Active | Phase::Generating | Phase::Submitted => GREEN,

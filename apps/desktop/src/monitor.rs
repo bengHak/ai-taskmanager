@@ -519,7 +519,7 @@ impl Board {
         let key = (s.source.clone(), s.id.clone());
         let picked = self.selected.as_ref() == Some(&key) && self.detail;
         let k = key.clone();
-        let name = s.name().to_string();
+        let display_name = session_label(s);
         let phase = if s.observation_lost() {
             Phase::Gap
         } else {
@@ -529,7 +529,7 @@ impl Board {
         let phase = phase.label();
         let label = format!(
             "{} · {} · {} · 컨텍스트 {} · {}",
-            name,
+            display_name,
             s.source,
             phase,
             context(s),
@@ -561,7 +561,7 @@ impl Board {
             .pr(px(18.))
             .tooltip(tip(format!(
                 "{} · {}\n{}\n세션 속도 {} · 컨텍스트 {}",
-                s.name(),
+                display_name,
                 s.source,
                 observation_time(s),
                 speed(s),
@@ -586,9 +586,24 @@ impl Board {
             .min_w_0()
             .gap(px(3.))
             .child(
-                txt(name, 14., TEXT)
-                    .font_weight(FontWeight::MEDIUM)
-                    .truncate(),
+                row()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .when_some(session_folder_prefix(s), |r, folder| {
+                        r.child(
+                            txt(folder.to_owned(), 12., SUB)
+                                .max_w(relative(0.48))
+                                .truncate(),
+                        )
+                        .child(txt("/", 12., MUTED))
+                    })
+                    .child(
+                        txt(s.name().to_owned(), 14., TEXT)
+                            .font_weight(FontWeight::MEDIUM)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    ),
             )
             .child(txt(metadata, 11., SUB).truncate());
         let rate = speed(s);

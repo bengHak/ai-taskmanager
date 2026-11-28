@@ -119,7 +119,7 @@ impl Board {
                 );
         } else {
             let name = s.name().to_string();
-            body = body.child(title(name.clone())).child(
+            body = body.child(title(session_label(s))).child(
                 row()
                     .child(button(
                         "rename",
@@ -321,7 +321,7 @@ impl Board {
                 row()
                     .px(px(18.))
                     .pt(px(14.))
-                    .child(title(s.name().to_owned()))
+                    .child(title(session_label(s)).flex_shrink_1().min_w_0().truncate())
                     .child(dot(tone(s.phase())))
                     .child(txt(
                         s.phase().label(),
@@ -511,7 +511,7 @@ impl Board {
                 body = body.child(section(date.clone()));
             }
             let k = (s.source.clone(), s.id.clone());
-            let n = s.name().to_string();
+            let n = session_label(s);
             body = body.child(
                 control(
                     format!("event-{}-{}-{index}", s.source, s.id),

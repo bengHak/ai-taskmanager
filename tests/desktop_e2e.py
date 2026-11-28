@@ -119,6 +119,10 @@ def main():
         def local_journey():
             data = Path(env["AITM_HOME"])
             epoch = int(time.time() * 1000)
+            project = data.parent / "payments-demo"
+            project.mkdir()
+            codex_label = f"{project.name} / Example Codex"
+            antigravity_label = f"{project.name} · Example Antigravity"
 
             def inventory(source, rows):
                 report = dict(source=source, observer="local-discovery", service=source+" · 자동 감지",
@@ -133,19 +137,32 @@ def main():
 
             for source, state in [("Codex", "working"), ("Antigravity", "done"), ("Hermes", "unknown")]:
                 metrics = dict(model="fixture-model", input=12000, output=4200, activity_at=epoch-86400000)
+                label = "Example " + source
                 if source == "Codex":
-                    metrics.update(context=84000, limit=100000, quotas=[dict(minutes=300, used=82, resets_at=None)])
-                inventory(source, [dict(id="fixture-"+source, state=state, label="Example "+source, details=metrics)])
+                    metrics.update(context=84000, limit=100000, project=f"{project}/",
+                                   quotas=[dict(minutes=300, used=82, resets_at=None)])
+                elif source == "Antigravity":
+                    metrics["project"] = str(project)
+                    label = antigravity_label
+                inventory(source, [dict(id="fixture-"+source, state=state, label=label, details=metrics)])
             wait("대기·유휴·기타   2")
+            wait(f"button {codex_label}")
+            assert f"button {project.name} / {antigravity_label}" not in tree()
             button("대기·유휴·기타   2")
-            assert "button Example Codex" not in tree()
+            assert f"button {codex_label}" not in tree()
             button("대기·유휴·기타   2")
-            button("Example Codex")
+            button(codex_label)
             for label in ["세션 성능", "로컬 세션 추적", "fixture-model", "84%", "계정 한도", "마지막 활동"]:
                 wait(label)
+            wait(f"text {codex_label}")
             inspector = tree()
             assert inspector.index("세션 성능") < inspector.index("로컬 세션 추적")
             capture("local-inspector")
+            button("이름 편집")
+            wait("세션 이름")
+            edit = next(line for line in tree().splitlines() if "text field " in line and "세션 이름" in line)
+            assert "Example Codex" in edit and project.name not in edit, edit
+            button("취소")
             button("실행 흐름 열기")
             button("세션 성능 보기")
             wait("세션 출력 증가율")
@@ -155,7 +172,7 @@ def main():
                 button("닫기")
             inventory("Antigravity", [])
             wait("활성 실행 없음")
-            button("Example Antigravity · Antigravity · 활성 실행 없음")
+            button(f"{antigravity_label} · Antigravity · 활성 실행 없음")
             wait("마지막 관측")
             assert "관측 연결 끊김" not in tree()
             assert "관측 공백" not in tree()
