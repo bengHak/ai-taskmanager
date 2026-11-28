@@ -8,6 +8,8 @@ pub(super) enum SettingsSection {
 }
 
 impl SettingsSection {
+    const ALL: [Self; 3] = [Self::General, Self::Connections, Self::Observation];
+
     fn name(self) -> &'static str {
         match self {
             Self::General => "일반",
@@ -23,6 +25,14 @@ impl SettingsSection {
             Self::Observation => "radio-tower",
         }
     }
+
+    fn scroll_id(self) -> &'static str {
+        match self {
+            Self::General => "settings-general",
+            Self::Connections => "settings-connections",
+            Self::Observation => "settings-observation",
+        }
+    }
 }
 
 fn source_guide(source: &str) -> Option<&'static str> {
@@ -33,29 +43,58 @@ fn source_guide(source: &str) -> Option<&'static str> {
     }
 }
 
+fn preference_title(label: &'static str, description: &'static str) -> Div {
+    col()
+        .flex_1()
+        .gap(px(5.))
+        .child(txt(label, 14., TEXT).font_weight(FontWeight::SEMIBOLD))
+        .child(txt(description, 13., SUB))
+}
+
+fn setting_switch(
+    id: &'static str,
+    label: &'static str,
+    on: bool,
+    c: &Context<Board>,
+    update: impl Fn(&mut Board, &mut Window, &mut Context<Board>) + 'static,
+) -> Control {
+    control(id, label, on, c, update)
+        .role(Role::CheckBox)
+        .aria_toggled(if on { Toggled::True } else { Toggled::False })
+        .h(px(32.))
+        .gap(px(7.))
+        .px(px(8.))
+        .child(txt(if on { "켬" } else { "끔" }, 12., SUB))
+        .child(
+            row()
+                .w(px(34.))
+                .h(px(19.))
+                .px(px(3.))
+                .when(on, |r| r.justify_end())
+                .bg(rgb(if on { VIOLET } else { 0x45454f }))
+                .rounded_full()
+                .child(div().size(px(13.)).bg(rgb(TEXT)).rounded_full()),
+        )
+}
+
 impl Board {
     pub(super) fn open_settings(&mut self, section: SettingsSection) {
         self.go(Page::Settings);
         self.settings_section = section;
     }
 
-    pub(super) fn settings(&self, compact: bool, c: &Context<Self>) -> Div {
-        let mut rail = col()
-            .w(px(if compact { 162. } else { 208. }))
-            .flex_none()
-            .p(px(14.))
-            .gap(px(3.))
-            .bg(rgb(BG))
-            .border_r_1()
-            .border_color(rgb(LINE))
-            .child(title("설정").px(px(10.)).py(px(9.)).mb(px(8.)));
-        for section in [
-            SettingsSection::General,
-            SettingsSection::Connections,
-            SettingsSection::Observation,
-        ] {
+    fn settings_navigation(&self, compact: bool, c: &Context<Self>) -> Div {
+        let mut nav = if compact {
+            row().p(px(8.)).gap(px(6.)).border_b_1()
+        } else {
+            col().w(px(182.)).p(px(12.)).gap(px(4.)).border_r_1()
+        }
+        .flex_none()
+        .bg(rgb(BG))
+        .border_color(rgb(LINE));
+        for section in SettingsSection::ALL {
             let selected = self.settings_section == section;
-            rail = rail.child(
+            nav = nav.child(
                 control(
                     format!("settings-{}", section.name()),
                     section.name(),
@@ -69,12 +108,13 @@ impl Board {
                     },
                 )
                 .aria_selected(selected)
+                .when(compact, |tab| tab.flex_1().justify_center())
+                .when(!compact, |tab| tab.w_full())
                 .h(px(38.))
-                .w_full()
-                .px(px(10.))
+                .px(px(11.))
                 .text_size(px(13.))
                 .bg(rgb(if selected { RAISED } else { BG }))
-                .border_color(if selected { rgb(LINE) } else { rgb(BG) })
+                .border_color(rgb(if selected { LINE } else { BG }))
                 .child(glyph(
                     section.icon(),
                     if selected { VIOLET } else { SUB },
@@ -83,161 +123,155 @@ impl Board {
                 .child(section.name()),
             );
         }
+        nav
+    }
 
-        let section = self.settings_section;
-        let mut body = scroll_content()
-            .max_w(px(780.))
-            .mx_auto()
-            .px(px(if compact { 20. } else { 30. }))
-            .pt(px(24.))
-            .pb(px(28.))
-            .gap(px(8.));
-        if let Some(src) = &self.connection_source {
-            let mut route = row()
-                .flex_wrap()
-                .child(button(
-                    "back-monitor",
-                    "‹  모니터",
-                    false,
-                    c,
-                    |b, _, _| {
-                        b.page = Page::Monitor;
-                        b.detail = b.chosen().is_some();
-                        b.connection_source = None;
-                        b.notice.clear();
-                    },
-                ))
-                .child(txt(src.clone(), 13., SUB));
-            if section == SettingsSection::Observation {
+    fn settings_route(&self, c: &Context<Self>) -> Option<Div> {
+        let src = self.connection_source.as_deref()?;
+        if self.settings_section == SettingsSection::General {
+            return None;
+        }
+        let mut route = row().flex_wrap().child(button(
+            "back-monitor",
+            "‹  모니터",
+            false,
+            c,
+            |b, _, _| {
+                b.go(Page::Monitor);
+                b.detail = b.chosen().is_some();
+            },
+        ));
+        if self.settings_section == SettingsSection::Observation {
+            route = route.child(button(
+                "all",
+                "모든 소스 보기",
+                false,
+                c,
+                |b, w, c| {
+                    b.connection_source = None;
+                    b.observation_search
+                        .update(c, |input, c| input.set_value("", w, c));
+                    b.notice.clear();
+                },
+            ));
+            if let Some(guide) = source_guide(src) {
                 route = route.child(button(
-                    "all",
-                    "모든 소스 보기",
+                    "show-connection-guide",
+                    "연결 방법 보기",
                     false,
                     c,
-                    |b, _, _| {
-                        b.connection_source = None;
+                    move |b, _, _| {
+                        b.settings_section = SettingsSection::Connections;
+                        b.expanded.insert(guide.into());
                         b.notice.clear();
                     },
                 ));
-                if let Some(guide) = source_guide(src) {
-                    route = route.child(button(
-                        "show-connection-guide",
-                        "연결 방법 보기",
-                        false,
-                        c,
-                        move |b, _, _| {
-                            b.settings_section = SettingsSection::Connections;
-                            b.expanded.insert(guide.into());
-                            b.notice.clear();
-                        },
-                    ));
-                }
             }
-            body = body.child(route.mb(px(6.)));
         }
-        body = body
-            .child(
-                txt(section.name(), 22., TEXT)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .mb(px(10.)),
-            )
-            .child(line());
-        if !self.notice.is_empty() {
-            body = body.child(
-                txt(self.notice.clone(), 13., AMBER)
-                    .px(px(10.))
-                    .py(px(6.))
-                    .bg(wash(AMBER))
-                    .rounded(px(6.)),
-            );
-        }
-        let (id, body) = match section {
-            SettingsSection::General => ("settings-general", self.general_settings(body, c)),
-            SettingsSection::Connections => {
-                ("settings-connections", self.connection_settings(body, c))
-            }
-            SettingsSection::Observation => {
-                ("settings-observation", self.observation_settings(body, c))
-            }
+        Some(route)
+    }
+
+    pub(super) fn settings(&self, compact: bool, c: &Context<Self>) -> Div {
+        let section = self.settings_section;
+        let padding = px(if compact { 20. } else { 28. });
+        let header = col()
+            .gap(px(8.))
+            .flex_none()
+            .px(padding)
+            .py(px(17.))
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .children(self.settings_route(c))
+            .child(txt(section.name(), 22., TEXT).font_weight(FontWeight::SEMIBOLD))
+            .when(!self.notice.is_empty(), |header| {
+                header.child(
+                    txt(self.notice.clone(), 13., TEXT)
+                        .px(px(10.))
+                        .py(px(7.))
+                        .bg(rgb(RAISED))
+                        .rounded(px(6.)),
+                )
+            });
+        let body = scroll_content()
+            .w_full()
+            .px(padding)
+            .pt(px(18.))
+            .pb(px(24.))
+            .gap(px(12.));
+        let body = match section {
+            SettingsSection::General => self.general_settings(body, c),
+            SettingsSection::Connections => self.connection_settings(body, c),
+            SettingsSection::Observation => self.observation_settings(body, c),
         };
-        panel()
+        let content = col()
             .flex_1()
-            .child(
-                row()
-                    .gap_0()
-                    .items_stretch()
-                    .flex_1()
-                    .min_h_0()
-                    .child(rail)
-                    .child(scroll(id, body)),
-            )
-            .max_w(px(1080.))
-            .mx_auto()
+            .child(header)
+            .child(scroll(section.scroll_id(), body));
+        let layout = if compact {
+            col()
+        } else {
+            row().items_stretch().gap_0()
+        };
+        panel().flex_1().max_w(px(1050.)).mx_auto().child(
+            layout
+                .flex_1()
+                .min_h_0()
+                .child(self.settings_navigation(compact, c))
+                .child(content),
+        )
     }
 
     fn general_settings(&self, body: Div, c: &Context<Self>) -> Div {
-        let on = self.reduced;
-        let body = body
-            .child(
-                row()
-                    .py(px(12.))
-                    .child(
-                        col()
-                            .flex_1()
-                            .gap(px(4.))
-                            .child(txt("움직임 줄이기", 14., TEXT))
-                            .child(txt("시간축과 패널의 전환 효과를 줄입니다.", 12., SUB)),
-                    )
-                    .child(
-                        control("reduced", "움직임 줄이기", on, c, |b, _, _| {
-                            let on = !b.reduced;
-                            let result = aitm::ipc::dir().and_then(|d| {
-                                let path = d.join("reduce-motion");
-                                if on {
-                                    std::fs::create_dir_all(d)?;
-                                    std::fs::write(path, b"1")?;
-                                } else if path.exists() {
-                                    std::fs::remove_file(path)?;
-                                }
-                                Ok(())
-                            });
-                            match result {
-                                Ok(()) => {
-                                    b.reduced = on;
-                                    b.notice.clear();
-                                }
-                                Err(e) => b.notice = e.to_string(),
+        let body = body.child(
+            row()
+                .py(px(9.))
+                .gap(px(20.))
+                .child(preference_title(
+                    "움직임 줄이기",
+                    "시간축의 이동과 패널 전환 효과를 줄입니다.",
+                ))
+                .child(setting_switch(
+                    "reduced",
+                    "움직임 줄이기",
+                    self.reduced,
+                    c,
+                    |b, _, _| {
+                        let on = !b.reduced;
+                        let result = aitm::ipc::dir().and_then(|d| {
+                            let path = d.join("reduce-motion");
+                            if on {
+                                std::fs::create_dir_all(d)?;
+                                std::fs::write(path, b"1")?;
+                            } else if let Err(e) = std::fs::remove_file(path)
+                                && e.kind() != std::io::ErrorKind::NotFound
+                            {
+                                return Err(e.into());
                             }
-                        })
-                        .role(Role::CheckBox)
-                        .aria_toggled(if on { Toggled::True } else { Toggled::False })
-                        .px(px(7.))
-                        .bg(rgb(SURFACE))
-                        .child(txt(if on { "켬" } else { "끔" }, 12., SUB))
-                        .child(
-                            row()
-                                .w(px(34.))
-                                .h(px(19.))
-                                .px(px(3.))
-                                .when(on, |r| r.justify_end())
-                                .bg(rgb(if on { VIOLET } else { 0x45454f }))
-                                .rounded_full()
-                                .child(div().size(px(13.)).bg(rgb(TEXT)).rounded_full()),
-                        ),
-                    ),
-            )
-            .child(line());
+                            Ok(())
+                        });
+                        match result {
+                            Ok(()) => {
+                                b.reduced = on;
+                                b.notice.clear();
+                            }
+                            Err(e) => b.notice = format!("움직임 설정을 저장하지 못했습니다. {e}"),
+                        }
+                    },
+                )),
+        );
         #[cfg(target_os = "macos")]
-        let body = self.top_bar_settings(body, c);
+        let body = self.top_bar_settings(body.child(line()), c);
         body
     }
 
     #[cfg(target_os = "macos")]
     fn top_bar_settings(&self, body: Div, c: &Context<Self>) -> Div {
+        use top_bar::Mode;
+
         let selected = top_bar::mode();
         let hover = top_bar::hover_enabled();
-        let mut choices = row().flex_wrap().gap(px(5.));
-        for mode in top_bar::Mode::ALL {
+        let mut choices = row().flex_wrap().gap(px(6.));
+        for mode in Mode::ALL {
             choices = choices.child(
                 button(
                     format!("top-bar-{mode:?}"),
@@ -247,36 +281,57 @@ impl Board {
                     move |b, _, c| {
                         b.notice = top_bar::set_mode(mode, c)
                             .err()
-                            .map(|e| e.to_string())
-                            .unwrap_or_default();
+                            .map_or_else(String::new, |e| {
+                                format!("표시 방식을 저장하지 못했습니다. {e}")
+                            });
                     },
                 )
+                .h(px(34.))
                 .aria_selected(selected == mode),
             );
         }
+        let description = match selected {
+            Mode::Off => "모니터 창에서 작업 상태를 확인합니다.",
+            Mode::Auto => "노치가 있는 화면에서는 노치 양옆에, 그 외에는 메뉴 막대에 표시합니다.",
+            Mode::Capsule => "주 화면 상단에 플로팅 캡슐을 표시합니다.",
+            Mode::Menu => "메뉴 막대 아이콘을 눌러 작업 상태를 엽니다.",
+        };
         body.child(
             col()
-                .py(px(12.))
-                .gap(px(7.))
-                .child(txt("화면 상단 작업 상태", 14., TEXT))
-                .child(txt(
-                    "자동은 내장 화면의 노치 양옆에 표시합니다. 플로팅 캡슐은 주 화면에 따로 표시합니다.",
-                    12.,
-                    SUB,
+                .py(px(7.))
+                .gap(px(9.))
+                .child(preference_title(
+                    "화면 상단 작업 상태",
+                    "모니터 창을 닫아도 확인할 수 있는 표시 방식을 선택합니다.",
                 ))
                 .child(choices)
-                .when(selected == top_bar::Mode::Auto, |body| {
+                .child(txt(description, 13., SUB))
+                .when(selected == Mode::Auto, |body| {
                     body.child(
-                        button("top-bar-hover", "호버로 펼치기", hover, c, |b, _, c| {
-                            b.notice = top_bar::set_hover(!top_bar::hover_enabled(), c)
-                                .err()
-                                .map(|e| e.to_string())
-                                .unwrap_or_default();
-                        })
-                        .aria_selected(hover),
+                        row()
+                            .mt(px(3.))
+                            .py(px(10.))
+                            .border_t_1()
+                            .border_color(rgb(LINE))
+                            .child(preference_title(
+                                "마우스를 올려 펼치기",
+                                "노치 양옆의 작업 상태가 표시될 때 적용합니다.",
+                            ))
+                            .child(setting_switch(
+                                "top-bar-hover",
+                                "마우스를 올려 펼치기",
+                                hover,
+                                c,
+                                |b, _, c| {
+                                    b.notice = top_bar::set_hover(!top_bar::hover_enabled(), c)
+                                        .err()
+                                        .map_or_else(String::new, |e| {
+                                            format!("펼치기 설정을 저장하지 못했습니다. {e}")
+                                        });
+                                },
+                            )),
                     )
                 }),
         )
-        .child(line())
     }
 }

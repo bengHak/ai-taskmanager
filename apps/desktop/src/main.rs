@@ -94,6 +94,7 @@ struct Board {
     expanded: BTreeSet<String>,
     resource: Option<String>,
     settings_section: SettingsSection,
+    observation_search: Entity<InputState>,
     connection_source: Option<String>,
     setup: Option<connections::SetupFiles>,
     notice: String,
@@ -113,6 +114,7 @@ impl Board {
         let rename = c.new(|c| InputState::new(w, c).placeholder("세션 이름"));
         let usage_search = c.new(|c| InputState::new(w, c).placeholder("클라이언트 검색"));
         let extension = c.new(|c| InputState::new(w, c).placeholder("Chrome 확장 ID (32자)"));
+        let observation_search = c.new(|c| InputState::new(w, c).placeholder("소스 검색"));
         let watches = vec![
             c.observe_in(feed, w, |b, feed, _, c| {
                 let feed = feed.read(c);
@@ -143,6 +145,7 @@ impl Board {
                 }
             }),
             c.subscribe(&extension, |_, _, _: &InputEvent, c| c.notify()),
+            c.subscribe(&observation_search, |_, _, _: &InputEvent, c| c.notify()),
         ];
         let root = c.focus_handle();
         root.focus(w, c);
@@ -184,6 +187,7 @@ impl Board {
             expanded: BTreeSet::new(),
             resource: None,
             settings_section: SettingsSection::General,
+            observation_search,
             connection_source: None,
             setup: connections::SetupFiles::locate(),
             notice: String::new(),
@@ -342,11 +346,15 @@ impl Board {
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, c: &mut Context<Self>) {
         let k = &e.keystroke;
         let key = k.key.as_str();
+        let source_search = self.page == Page::Settings
+            && self.settings_section == SettingsSection::Observation
+            && self.connection_source.is_none()
+            && self.observation_search.focus_handle(c).is_focused(w);
         let search = self.active_search().focus_handle(c).is_focused(w);
         if (k.modifiers.platform || k.modifiers.control) && key == "k" {
             self.focus_search(w, c);
         } else if key == "escape" {
-            if search {
+            if search || source_search {
                 self.root.focus(w, c);
             } else {
                 self.leave();
@@ -430,18 +438,20 @@ impl Board {
             );
         }
         bar.child(div().flex_1())
-            .child(
-                div().w(px(if compact { 148. } else { 225. })).child(
-                    Input::new(self.active_search())
-                        .small()
-                        .aria_label(if self.page == Page::Usage {
-                            "사용량 검색"
-                        } else {
-                            "세션 검색"
-                        })
-                        .cleanable(true),
-                ),
-            )
+            .when(self.page != Page::Settings, |bar| {
+                bar.child(
+                    div().w(px(if compact { 148. } else { 225. })).child(
+                        Input::new(self.active_search())
+                            .small()
+                            .aria_label(if self.page == Page::Usage {
+                                "사용량 검색"
+                            } else {
+                                "세션 검색"
+                            })
+                            .cleanable(true),
+                    ),
+                )
+            })
             .child(
                 row()
                     .ml(px(8.))
@@ -494,7 +504,9 @@ impl Render for Board {
             .track_focus(&self.root)
             .capture_key_down(c.listener(|b, e, w, c| b.key(e, w, c)))
             .child(self.top(compact, c));
-        if let Some(e) = &self.status {
+        if let Some(e) = &self.status
+            && self.page != Page::Settings
+        {
             root = root.child(txt(e.clone(), 12., AMBER).px(px(18.)));
         }
         root.child(center.mx(px(12.))).child(
@@ -594,7 +606,17 @@ fn open_board(c: &mut App, route: Option<Route>) {
 
 fn open_new_board(c: &mut App, route: Option<Route>) {
     let feed = c.global::<Desktop>().feed.clone();
-    let bounds = Bounds::centered(None, size(px(1440.), px(900.)), c);
+    let dimensions = size(px(1440.), px(900.));
+    #[cfg(all(target_os = "macos", feature = "visual-tests"))]
+    let dimensions = if std::env::var_os("AITM_QA_CAPTURE").is_some()
+        && std::env::var("AITM_AUTO_DISCOVERY").as_deref() == Ok("0")
+        && std::env::var("AITM_QA_WINDOW").as_deref() == Ok("compact")
+    {
+        size(px(820.), px(540.))
+    } else {
+        dimensions
+    };
+    let bounds = Bounds::centered(None, dimensions, c);
     let board = gpui::open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
