@@ -141,8 +141,10 @@ def main():
             assert "button Example Codex" not in tree()
             button("대기·유휴·기타   2")
             button("Example Codex")
-            for label in ["로컬 세션 추적", "fixture-model", "84%", "계정 한도", "마지막 활동"]:
+            for label in ["세션 성능", "로컬 세션 추적", "fixture-model", "84%", "계정 한도", "마지막 활동"]:
                 wait(label)
+            inspector = tree()
+            assert inspector.index("세션 성능") < inspector.index("로컬 세션 추적")
             capture("local-inspector")
             button("실행 흐름 열기")
             button("세션 성능 보기")

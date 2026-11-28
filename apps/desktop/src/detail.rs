@@ -192,10 +192,10 @@ impl Board {
         }
         body = body
             .child(line())
-            .child(self.details(s, c))
             .child(section("세션 성능"))
             .child(local::usage(s))
             .child(self.rate(s))
+            .child(self.details(s, c))
             .child(self.events(s));
         panel()
             .child(

@@ -9,7 +9,14 @@ pub fn rate_chart(values: &[(i64, f64)], color: u32) -> Div {
     chart(values, color, "tok/s", Plot::Bars)
 }
 
-fn paint_bars(values: &[(i64, f64)], bounds: Bounds<Pixels>, max: f64, color: u32, w: &mut Window) {
+fn paint_bars(
+    values: &[(i64, f64)],
+    (start, end): (i64, i64),
+    bounds: Bounds<Pixels>,
+    max: f64,
+    color: u32,
+    w: &mut Window,
+) {
     let width = f32::from(bounds.size.width);
     if width <= 0. || max <= 0. {
         return;
@@ -17,8 +24,7 @@ fn paint_bars(values: &[(i64, f64)], bounds: Bounds<Pixels>, max: f64, color: u3
     let columns = ((width / 5.).floor() as usize).clamp(1, 256);
     let column_width = width / columns as f32;
     let bar_width = px((column_width - 1.5).max(column_width * 0.7));
-    let start = values[0].0;
-    let span = values[values.len() - 1].0 - start;
+    let span = end - start;
     // Where several samples share a column, preserve the peak. Unobserved
     // columns stay empty, so missing data does not look like activity.
     let mut peaks = vec![0.; columns];
@@ -62,7 +68,7 @@ fn chart(values: &[(i64, f64)], color: u32, unit: &str, plot: Plot) -> Div {
                 w.paint_path(p, rgb(LINE));
             }
             let Plot::Line { gap_ms } = plot else {
-                paint_bars(&values, bounds, max, color, w);
+                paint_bars(&values, (start, end), bounds, max, color, w);
                 return;
             };
             let xy = |t: i64, v: f64| {
@@ -155,6 +161,105 @@ pub fn resource_charts(r: &Resource) -> Div {
             Plot::Line { gap_ms: 5000 },
         ))
 }
+
+fn metric_label(value: impl Into<SharedString>, color: u32) -> Div {
+    txt(value, 12., color).w_full().text_right().truncate()
+}
+
+fn metric_cell(width: Pixels, value: String, color: u32, chart: Option<Div>) -> Div {
+    col()
+        .w(width)
+        .flex_none()
+        .gap(px(2.))
+        .child(metric_label(value, color))
+        .child(div().w_full().h(px(19.)).children(chart))
+}
+
+fn trend(values: impl Iterator<Item = (i64, f64)>, end: i64, color: u32) -> Option<Div> {
+    let start = end - 300_000;
+    let values: Vec<_> = values
+        .filter(|(at, v)| (start..=end).contains(at) && v.is_finite() && *v >= 0.)
+        .collect();
+    if values.is_empty() {
+        return None;
+    }
+    let max = values.iter().map(|(_, v)| *v).fold(0., f64::max);
+    Some(
+        div().size_full().child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, w, _| {
+                    let y = bounds.bottom() - px(2.);
+                    w.paint_quad(fill(
+                        Bounds::new(point(bounds.left(), y), size(bounds.size.width, px(1.))),
+                        rgb(0x38383f),
+                    ));
+                    paint_bars(&values, (start, end), bounds, max, color, w);
+                },
+            )
+            .size_full(),
+        ),
+    )
+}
+
+fn resource_labels(usage: Option<&Resource>) -> [String; 2] {
+    [
+        usage
+            .and_then(|r| r.cpu)
+            .map_or("—".into(), |v| format!("{v:.1}%")),
+        usage.map_or("—".into(), |r| format!("{} MiB", r.memory / 1048576)),
+    ]
+}
+
+fn resource_cells(
+    usage: Option<&Resource>,
+    [cpu, ram]: [String; 2],
+    column: Pixels,
+    at: i64,
+) -> [Div; 2] {
+    let history = usage.into_iter().flat_map(|r| &r.history);
+    [
+        metric_cell(
+            column,
+            cpu,
+            SUB,
+            trend(
+                history.clone().map(|&(t, cpu, _)| (t, f64::from(cpu))),
+                at,
+                GREEN,
+            ),
+        ),
+        metric_cell(
+            column,
+            ram,
+            SUB,
+            trend(history.map(|&(t, _, ram)| (t, ram as f64)), at, VIOLET),
+        ),
+    ]
+}
+
+fn context_cell(column: Pixels, value: String, percent: Option<f64>) -> Div {
+    let warning = percent.is_some_and(|v| v >= 80.);
+    let chart = percent.map(|v| {
+        col().h_full().justify_center().child(
+            div()
+                .h(px(4.))
+                .w_full()
+                .rounded_full()
+                .overflow_hidden()
+                .bg(rgb(0x34343c))
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative((v / 100.).clamp(0., 1.) as f32))
+                        .bg(rgb(if warning { AMBER } else { VIOLET })),
+                ),
+        )
+    });
+    let value = if warning { format!("! {value}") } else { value };
+    metric_cell(column, value, if warning { AMBER } else { SUB }, chart)
+}
+
 impl Board {
     pub(super) fn performance(&self, compact: bool, c: &Context<Self>) -> Div {
         let mut p = panel()
@@ -207,15 +312,22 @@ impl Board {
                     AMBER,
                 )),
         );
-        let numeric =
-            |value: String, color| txt(value, 12., color).w(px(85.)).text_right().flex_none();
+        let at = now();
+        let column = px(if compact || self.detail || res.is_some() {
+            100.
+        } else {
+            132.
+        });
         list = list.child(
             row()
                 .px(px(8.))
                 .h(px(30.))
                 .flex_none()
                 .child(txt("소스 / 세션", 12., MUTED).flex_1())
-                .children(["CPU", "RAM", "세션 TPS", "컨텍스트"].map(|s| numeric(s.into(), MUTED))),
+                .children(
+                    ["CPU", "RAM", "세션 TPS", "컨텍스트"]
+                        .map(|s| metric_label(s, MUTED).w(column).flex_none()),
+                ),
         );
         for src in sources {
             let ss: Vec<_> = self
@@ -230,9 +342,9 @@ impl Board {
             let toggle = src.clone();
             let show = src.clone();
             let mut r = row()
-                .h(px(40.))
+                .h(px(50.))
                 .flex_none()
-                .px(px(6.))
+                .px(px(8.))
                 .rounded(px(7.))
                 .bg(rgb(RAISED));
             if ss.is_empty() {
@@ -273,6 +385,8 @@ impl Board {
                     move |b, _, _| {
                         if b.data.resources.iter().any(|r| r.name == show) {
                             b.resource = Some(show.clone());
+                            b.detail = false;
+                            b.editing = false;
                         } else if !b.expanded.remove(&show) {
                             b.expanded.insert(show.clone());
                         }
@@ -291,80 +405,82 @@ impl Board {
                 .filter(|s| s.connected() && !s.phase().ended())
                 .filter_map(|s| monitor::percent(s))
                 .reduce(f64::max);
+            let peak = ss
+                .iter()
+                .filter_map(|s| monitor::live_speed(s, at))
+                .max_by(|a, b| a.0.total_cmp(&b.0));
             list = list.child(
-                r.child(numeric(
-                    usage
-                        .and_then(|r| r.cpu)
-                        .map_or("—".into(), |v| format!("{v:.1}%")),
-                    SUB,
-                ))
-                .child(numeric(
-                    usage.map_or("—".into(), |r| format!("{} MiB", r.memory / 1048576)),
-                    SUB,
-                ))
-                .child(numeric("—".into(), MUTED))
-                .child(numeric(
-                    max.map_or("—".into(), |v| {
-                        format!("{} {v:.0}%", if v >= 80. { "!" } else { "최대" })
-                    }),
-                    if max.is_some_and(|v| v >= 80.) {
-                        AMBER
-                    } else {
-                        SUB
-                    },
-                )),
+                r.children(resource_cells(usage, resource_labels(usage), column, at))
+                    .child(metric_cell(
+                        column,
+                        peak.map_or("—".into(), |rate| {
+                            format!("최대 {}", monitor::format_speed(rate))
+                        }),
+                        if peak.is_some() { GREEN } else { MUTED },
+                        trend(
+                            ss.iter().flat_map(|s| s.speeds.iter().copied()),
+                            at,
+                            if peak.is_some() { GREEN } else { MUTED },
+                        ),
+                    ))
+                    .child(context_cell(
+                        column,
+                        max.map_or("—".into(), |v| format!("최대 {v:.0}%")),
+                        max,
+                    )),
             );
             if expanded {
                 for s in ss {
                     let k = (s.source.clone(), s.id.clone());
                     let u = self.data.dedicated(s);
+                    let live = monitor::live_speed(s, at);
+                    let rate = live.map_or_else(
+                        || {
+                            s.speeds
+                                .last()
+                                .map_or("—".into(), |(_, v)| format!("{v:.1} · 이전"))
+                        },
+                        monitor::format_speed,
+                    );
+                    let rate_color = if live.is_some() { GREEN } else { MUTED };
+                    let context = monitor::context(s);
+                    let [cpu, ram] = resource_labels(u);
+                    let name = s.name().to_owned();
                     list = list.child(
                         control(
                             format!("perf-{}-{}", s.source, s.id),
-                            s.name().to_owned(),
+                            format!(
+                                "{name} · CPU {cpu} · RAM {ram} · 세션 TPS {rate} · 컨텍스트 {context}",
+                            ),
                             false,
                             c,
-                            move |b, _, _| b.select(k.clone()),
+                            move |b, _, _| {
+                                b.resource = None;
+                                b.select(k.clone());
+                            },
                         )
                         .rounded_none()
                         .border_0()
                         .border_b_1()
-                        .h(px(36.))
+                        .h(px(46.))
                         .px(px(8.))
                         .child(
-                            txt(s.name().to_owned(), 13., TEXT)
+                            txt(name, 13., TEXT)
                                 .pl(px(23.))
                                 .flex_1()
                                 .truncate(),
                         )
-                        .child(numeric(
-                            u.and_then(|r| r.cpu)
-                                .map_or("—".into(), |v| format!("{v:.1}%")),
-                            SUB,
+                        .children(resource_cells(u, [cpu, ram], column, at))
+                        .child(metric_cell(
+                            column,
+                            rate,
+                            rate_color,
+                            trend(s.speeds.iter().copied(), at, rate_color),
                         ))
-                        .child(numeric(
-                            u.map_or("—".into(), |r| format!("{} MiB", r.memory / 1048576)),
-                            SUB,
-                        ))
-                        .child(numeric(
-                            monitor::speed(s),
-                            if monitor::speed(s) == "—" || !s.connected() {
-                                MUTED
-                            } else {
-                                GREEN
-                            },
-                        ))
-                        .child(numeric(
-                            if monitor::percent(s).is_some_and(|n| n >= 80.) {
-                                format!("! {}", monitor::context(s))
-                            } else {
-                                monitor::context(s)
-                            },
-                            if monitor::percent(s).is_some_and(|n| n >= 80.) {
-                                AMBER
-                            } else {
-                                SUB
-                            },
+                        .child(context_cell(
+                            column,
+                            context,
+                            monitor::percent(s),
                         )),
                     );
                 }
@@ -376,7 +492,7 @@ impl Board {
                 "resource-list",
                 list.child(
                     txt(
-                        "TPS는 세션별 측정 · 공유 프로세스는 소스에서 한 번 집계",
+                        "최근 5분 · 소스 TPS는 세션 최고값 · 공유 프로세스는 소스에서 한 번 집계",
                         12.,
                         MUTED,
                     )

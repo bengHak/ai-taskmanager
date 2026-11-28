@@ -36,13 +36,14 @@ pub fn speed(s: &Session) -> String {
             .last()
             .map_or("—".into(), |(_, v)| format!("{v:.1}"));
     }
-    s.tps(chrono::Utc::now().timestamp_millis()).map_or_else(
-        || {
-            local_rate(s, chrono::Utc::now().timestamp_millis())
-                .map_or("—".into(), |(rate, _)| format!("≈{rate:.1}"))
-        },
-        |(n, e)| format!("{}{n:.1}", if e { "≈" } else { "" }),
-    )
+    live_speed(s, now()).map_or("—".into(), format_speed)
+}
+pub fn live_speed(s: &Session, at: i64) -> Option<(f64, bool)> {
+    s.tps(at)
+        .or_else(|| local_rate(s, at).map(|(rate, _)| (rate, true)))
+}
+pub fn format_speed((rate, estimated): (f64, bool)) -> String {
+    format!("{}{rate:.1}", if estimated { "≈" } else { "" })
 }
 pub fn observation_time(s: &Session) -> String {
     if let Some(t) = s
