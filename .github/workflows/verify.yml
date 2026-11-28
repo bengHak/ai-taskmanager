@@ -1,0 +1,44 @@
+name: Verify
+on: [push, pull_request]
+jobs:
+  app:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+        working-directory: extension
+      - run: npm run build
+        working-directory: extension
+      - run: git diff --exit-code -- extension/dist
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --workspace
+      - run: python tests/integration.py
+      - run: npx --no-install playwright-core install chromium
+        working-directory: extension
+      - run: node test/native.cjs
+        working-directory: extension
+      - run: cargo build --locked --release --workspace
+      - name: Build the pinned abtop metadata helper
+        run: cargo install --locked --git https://github.com/graykode/abtop --rev 4b96568666c1f3b887202d14b0a1c6171315e520 --root target/helper abtop
+      - if: runner.os == 'macOS'
+        run: python scripts/package_macos.py --abtop target/helper/bin/abtop
+      - if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: AITM-macos
+          path: target/AITM-macos-*.zip
+      - if: runner.os == 'Windows'
+        run: python scripts/package_windows.py --bin-dir target/release --abtop target/helper/bin/abtop.exe
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: AITM-windows-x64
+          path: target/AITM-windows-x64.zip

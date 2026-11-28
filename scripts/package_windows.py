@@ -1,0 +1,44 @@
+"""Assemble a portable Windows x64 build and a ready-to-load Chrome extension."""
+import argparse
+from pathlib import Path
+from zipfile import ZipFile, ZIP_DEFLATED
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--bin-dir", required=True, type=Path)
+    p.add_argument("--abtop", type=Path, help="Bundle a Windows x64 abtop JSON collector")
+    p.add_argument("--llvm-mingw", type=Path, help="Toolchain root for GNU LLVM builds")
+    p.add_argument("--output", type=Path, default=ROOT / "target/AITM-windows-x64.zip")
+    a=p.parse_args()
+    a.output.parent.mkdir(parents=True, exist_ok=True)
+    with ZipFile(a.output, "w", ZIP_DEFLATED) as z:
+        for name in ("aitm", "aitm-daemon", "aitm-desktop"):
+            z.write(a.bin_dir / (name+".exe"), name+".exe")
+        if a.abtop:
+            z.write(a.abtop,"abtop.exe")
+            z.write(ROOT/"adapters/abtop-LICENSE","licenses/abtop.txt")
+        for name in ("__init__.py","plugin.yaml"):
+            z.write(ROOT/"adapters/hermes/aitm-observer"/name,"adapters/hermes/aitm-observer/"+name)
+        if a.llvm_mingw:
+            z.write(a.llvm_mingw/"x86_64-w64-mingw32/bin/libunwind.dll","libunwind.dll")
+            z.write(a.llvm_mingw/"LICENSE.TXT","licenses/llvm-mingw.txt")
+        for f in [ROOT/"extension/manifest.json",*(ROOT/"extension/dist").glob("*.js")]:
+            z.write(f, f.relative_to(ROOT))
+        z.write(ROOT/"LICENSE","licenses/AITM.txt")
+        z.write(ROOT/"apps/desktop/assets/Lucide-LICENSE","licenses/Lucide.txt")
+        z.write(ROOT/"scripts/configure.py","configure.py")
+        z.writestr("Start AITM.cmd",'@echo off\r\ncd /d "%~dp0"\r\nstart "" aitm-desktop.exe\r\n')
+        z.writestr("README.txt", "Unzip the entire folder and run Start AITM.cmd. The collector stays running after the desktop closes.\r\n"
+                   "Chrome: load extension/ unpacked at chrome://extensions. Register its ID with Python 3:\r\n"
+                   "py configure.py chrome --binary aitm.exe --extension-id YOUR_ID --register\r\n"
+                   "Remove registration: py configure.py chrome --unregister\r\n"
+                   "Claude Code: py configure.py claude --binary aitm.exe --output aitm-hooks.json\r\n"
+                   "Then start Claude Code with --settings and the full path to aitm-hooks.json.\r\n")
+    print(a.output.resolve())
+
+
+if __name__=="__main__":
+    main()
