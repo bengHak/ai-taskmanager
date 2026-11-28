@@ -1,5 +1,5 @@
 //! Allowlisted local metadata. No prompt, transcript text, tool arguments or command lines enter the projection.
-use crate::ProcessKey;
+use crate::{Outcome, ProcessKey};
 use anyhow::{Result, ensure};
 use prost::Message;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -34,10 +34,19 @@ pub struct LocalDetails {
     pub limit: Option<u64>,
     pub last_operation: Option<String>,
     pub activity_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_home: Option<PathBuf>,
+    #[serde(skip)]
+    pub codex_turn_end: Option<CodexTurnEnd>,
     pub quotas: Vec<Quota>,
     pub children: Vec<Child>,
     pub child_count: usize,
     pub ports: Option<Vec<u16>>,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CodexTurnEnd {
+    pub at: i64,
+    pub outcome: Outcome,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Child {
@@ -179,8 +188,21 @@ fn codex_line(line: &[u8], d: &mut LocalDetails) {
     };
     if env.kind == "event_msg" {
         match p.kind.as_deref() {
-            Some("task_started") => d.state = Some(crate::AgentState::Working),
-            Some("task_complete" | "turn_aborted") => d.state = Some(crate::AgentState::Done),
+            Some("task_started") => {
+                d.state = Some(crate::AgentState::Working);
+                d.codex_turn_end = None;
+            }
+            Some(kind @ ("task_complete" | "turn_aborted")) => {
+                d.state = Some(crate::AgentState::Done);
+                d.codex_turn_end = env.timestamp.map(|t| CodexTurnEnd {
+                    at: t.timestamp_millis(),
+                    outcome: if kind == "task_complete" {
+                        Outcome::Completed
+                    } else {
+                        Outcome::Interrupted
+                    },
+                });
+            }
             _ => {}
         }
     }
@@ -233,10 +255,12 @@ impl Cache {
             model,
             branch,
             total,
+            codex_home: Some(home.to_path_buf()),
             ..Default::default()
         };
         let path = PathBuf::from(path);
-        if !path.starts_with(home.join("sessions"))
+        if !(path.starts_with(home.join("sessions"))
+            || path.starts_with(home.join("archived_sessions")))
             || path.extension().and_then(|s| s.to_str()) != Some("jsonl")
         {
             return Ok(d);
@@ -282,6 +306,9 @@ impl Cache {
             entry.updated = modified;
         }
         let mut recorded = entry.details.clone();
+        if entry.offset < len {
+            recorded.codex_turn_end = None;
+        }
         recorded.project = d.project;
         recorded.branch = d.branch;
         recorded.model = recorded.model.or(d.model);

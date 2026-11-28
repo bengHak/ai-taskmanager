@@ -155,15 +155,64 @@ fn ack_survives_reopen_and_undo() {
         },
     );
     db.ingest(&e).unwrap();
+    let newer = event(
+        "s",
+        1,
+        Change::Ready {
+            result_id: "next".into(),
+            historical: false,
+        },
+    );
+    db.ingest(&newer).unwrap();
     db.ack("source", "s", "out", true).unwrap();
     drop(db);
     let mut db = Store::open(&path).unwrap();
     assert!(!db.ingest(&e).unwrap());
-    assert!(!db.session("source", "s").unwrap().unread());
+    let session = db.session("source", "s").unwrap();
+    assert!(session.results["out"]);
+    assert!(!session.results["next"]);
+    assert_eq!(
+        session.result_observations["out"].at,
+        e.observed_at.timestamp_millis()
+    );
+    assert_eq!(
+        session.result_observations["next"].at,
+        newer.observed_at.timestamp_millis()
+    );
     db.ack("source", "s", "out", false).unwrap();
-    assert!(db.session("source", "s").unwrap().unread());
+    assert!(!db.session("source", "s").unwrap().results["out"]);
     drop(db);
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn pending_input_reason_survives_lost_observation() {
+    let mut db = memory();
+    let waiting = event(
+        "s",
+        0,
+        Change::Waiting {
+            reason: "approval".into(),
+        },
+    );
+    db.ingest(&waiting).unwrap();
+    db.ingest(&event("s", 1, Change::Lost)).unwrap();
+    let session = db.session("source", "s").unwrap();
+    assert!(session.observation_lost());
+    assert_eq!(session.phase(), Phase::Waiting);
+    assert_eq!(
+        session.current().unwrap().waiting_reason.as_deref(),
+        Some("approval")
+    );
+    db.ingest(&event("s", 2, Change::Generating)).unwrap();
+    assert!(
+        db.session("source", "s")
+            .unwrap()
+            .current()
+            .unwrap()
+            .waiting_reason
+            .is_none()
+    );
 }
 #[test]
 fn stale_generation_does_not_reopen_observer() {
@@ -491,17 +540,21 @@ fn automatic_discovery_distinguishes_idle_departure_from_lost_work() {
         evidence: "fixture".into(),
         complete: true,
         rows: Some(
-            [("idle", AgentState::Done), ("busy", AgentState::Working)]
-                .into_iter()
-                .map(|(id, state)| InventoryRow {
-                    id: id.into(),
-                    state: Some(state),
-                    orca_id: None,
-                    label: None,
-                    details: None,
-                    active_runs: None,
-                })
-                .collect(),
+            [
+                ("idle", AgentState::Done),
+                ("unknown", AgentState::Unknown),
+                ("busy", AgentState::Working),
+            ]
+            .into_iter()
+            .map(|(id, state)| InventoryRow {
+                id: id.into(),
+                state: Some(state),
+                orca_id: None,
+                label: None,
+                details: None,
+                active_runs: None,
+            })
+            .collect(),
         ),
     };
     db.inventory(&report).unwrap();
@@ -523,4 +576,7 @@ fn automatic_discovery_distinguishes_idle_departure_from_lost_work() {
         Phase::Inactive
     );
     assert_eq!(idle.marks.last().unwrap().phase, Phase::Gap);
+    let unknown = db.session("Codex", "unknown").unwrap();
+    assert!(!unknown.connected() && !unknown.observation_lost());
+    assert_eq!(unknown.marks.last().unwrap().phase, Phase::Discovered);
 }

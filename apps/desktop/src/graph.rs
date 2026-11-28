@@ -161,7 +161,8 @@ impl Board {
                 .absolute()
                 .size_full(),
             );
-        let sampled = now();
+        let live = self.status.is_none() && s.connected();
+        let sampled = if live { now() } else { s.last.min(now()) };
         let longest = nodes
             .iter()
             .filter_map(|n| n.end.map(|end| (end - n.start, n)))
@@ -226,11 +227,7 @@ impl Board {
                                 .truncate(),
                         ),
                 )
-                .child(txt(
-                    elapsed(n.end.unwrap_or_else(now) - n.start),
-                    11.,
-                    color,
-                ))
+                .child(txt(elapsed(n.end.unwrap_or(sampled) - n.start), 11., color))
                 .child(
                     div().w_full().h(px(2.)).bg(rgb(LINE)).child(
                         div()
@@ -287,8 +284,15 @@ impl Board {
                         format!(
                             "시작 {}  ·  종료 {}  ·  경과 {}",
                             clock(n.start),
-                            n.end.map_or("진행 중".into(), clock),
-                            elapsed(n.end.unwrap_or_else(now) - n.start)
+                            n.end.map_or_else(
+                                || if live {
+                                    "진행 중".into()
+                                } else {
+                                    "관측 종료".into()
+                                },
+                                clock
+                            ),
+                            elapsed(n.end.unwrap_or(sampled) - n.start)
                         ),
                         12.,
                         SUB,

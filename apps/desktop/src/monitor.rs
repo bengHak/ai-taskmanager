@@ -60,6 +60,21 @@ pub fn observation_time(s: &Session) -> String {
         format!("관측 {}", clock(s.last))
     }
 }
+
+pub(super) fn waiting_reason(s: &Session) -> Option<&str> {
+    let reason = s.current()?.waiting_reason.as_deref()?.trim();
+    match (s.phase(), reason) {
+        (Phase::Waiting, "approval") => Some("승인 필요"),
+        (Phase::Waiting, "user_input") => Some("사용자 입력 필요"),
+        (Phase::Waiting, reason) if !reason.is_empty() => Some(reason),
+        _ => None,
+    }
+}
+
+pub(super) fn last_signal(s: &Session, at: i64) -> Option<String> {
+    (s.last > 0).then(|| format!("{} 전", elapsed(at - s.last)))
+}
+
 pub(super) fn category(s: &Session) -> usize {
     if s.observation_lost() || s.phase() == Phase::Failed {
         3
@@ -92,6 +107,8 @@ const GROUPS: [(&str, &str, u32); 5] = [
     ("관측 문제", "unplug", RED),
     ("대기·유휴·기타", "moon", SUB),
 ];
+const GROUP_ORDER: [usize; 5] = [0, 2, 3, 1, 4];
+const ACTION_WIDTH: f32 = 94.;
 fn rail_line(at: f32) -> Div {
     div()
         .absolute()
@@ -113,6 +130,20 @@ fn segment(x: f32, w: f32, color: u32) -> Div {
         .bg(wash(color))
 }
 impl Board {
+    pub(super) fn observation_lost(&self, s: &Session) -> bool {
+        (self.status.is_some() || !s.connected()) && s.has_unsettled_work()
+    }
+
+    pub(super) fn observation_issue(&self, s: &Session) -> &'static str {
+        if self.data.paused.contains(&s.source) {
+            "관측 일시 정지"
+        } else if self.status.is_some() {
+            "수집기 연결 끊김"
+        } else {
+            "관측 연결 끊김"
+        }
+    }
+
     fn groups_of(&self, c: &App) -> [Vec<&Session>; 5] {
         let query = self.query(c);
         let mut groups: [Vec<&Session>; 5] = Default::default();
@@ -123,7 +154,12 @@ impl Board {
                 .is_none_or(|source| *source == s.source)
                 && s.matches_search(&query)
             {
-                groups[category(s)].push(s);
+                let group = if self.observation_lost(s) {
+                    3
+                } else {
+                    category(s)
+                };
+                groups[group].push(s);
             }
         }
         for group in &mut groups {
@@ -135,16 +171,18 @@ impl Board {
         !self.groups.contains(&true) || self.groups[i]
     }
     pub(super) fn visible_keys(&self, c: &App) -> Vec<Key> {
-        self.groups_of(c)
+        let groups = self.groups_of(c);
+        GROUP_ORDER
             .into_iter()
-            .enumerate()
-            .filter(|(i, _)| self.enabled(*i) && !self.collapsed.contains(i))
-            .flat_map(|(_, ss)| ss.into_iter().map(|s| (s.source.clone(), s.id.clone())))
+            .filter(|i| self.enabled(*i) && !self.collapsed.contains(i))
+            .flat_map(|i| groups[i].iter().map(|s| (s.source.clone(), s.id.clone())))
             .collect()
     }
     pub(super) fn row_index(&self, key: &Key, c: &App) -> usize {
         let mut n = 0;
-        for (i, ss) in self.groups_of(c).into_iter().enumerate() {
+        let groups = self.groups_of(c);
+        for i in GROUP_ORDER {
+            let ss = &groups[i];
             if ss.is_empty() || !self.enabled(i) {
                 continue;
             }
@@ -183,7 +221,8 @@ impl Board {
             .gap(px(5.))
             .px(px(12.))
             .py(px(9.));
-        for (i, &(label, icon, color)) in GROUPS.iter().enumerate() {
+        for i in GROUP_ORDER {
+            let (label, icon, color) = GROUPS[i];
             let n = groups[i].len();
             if i == 4 && n == 0 && !self.groups[i] {
                 continue;
@@ -272,7 +311,7 @@ impl Board {
             - 26.
             - if self.detail && !compact { 354. } else { 0. };
         let gutter = (width * 0.34).clamp(236., 400.);
-        let right = (width - gutter - 32.).max(150.);
+        let right = (width - gutter - 28. - ACTION_WIDTH).max(0.);
         let now = now();
         let dt = self.frame.elapsed().as_secs_f32();
         self.frame = Instant::now();
@@ -282,8 +321,6 @@ impl Board {
         if moving {
             w.request_animation_frame();
         }
-        let actions = !self.detail && (!self.timeline || right > 575.);
-        let action_space = if actions { 78. } else { 0. };
         let start = end - span;
         let fraction = ((now - start) as f64 / span as f64) as f32;
         let mut axis = div()
@@ -356,7 +393,7 @@ impl Board {
                         .pr(px(14.)),
                 )
                 .child(axis)
-                .when(actions, |r| r.child(div().w(px(action_space)).flex_none())),
+                .child(div().w(px(ACTION_WIDTH)).flex_none()),
         );
         let mut list = col()
             .id("board-rows")
@@ -382,7 +419,7 @@ impl Board {
                     }))
                     .child(txt(
                         if empty {
-                            "Codex · Antigravity · Hermes에서 열린 세션을 찾습니다."
+                            "연결된 에이전트와 열린 로컬 세션을 찾습니다."
                         } else {
                             "검색어나 상태 필터를 조정하세요."
                         },
@@ -404,7 +441,8 @@ impl Board {
                     }),
             );
         }
-        for (i, ss) in groups.iter().enumerate() {
+        for i in GROUP_ORDER {
+            let ss = &groups[i];
             if ss.is_empty() || !self.enabled(i) {
                 continue;
             }
@@ -478,7 +516,7 @@ impl Board {
                 div()
                     .absolute()
                     .left(px(14. + gutter))
-                    .right(px(14. + action_space))
+                    .right(px(14. + ACTION_WIDTH))
                     .top_0()
                     .bottom_0()
                     .child(rail_line(fraction)),
@@ -524,19 +562,32 @@ impl Board {
         let picked = self.selected.as_ref() == Some(&key) && self.detail;
         let k = key.clone();
         let display_name = session_label(s);
-        let phase = if s.observation_lost() {
-            Phase::Gap
+        let lost = self.observation_lost(s);
+        let phase = s.phase();
+        let issue = lost.then(|| self.observation_issue(s));
+        let color = if self.data.paused.contains(&s.source) && lost {
+            AMBER
         } else {
-            s.phase()
+            tone(if lost { Phase::Gap } else { phase })
         };
-        let color = tone(phase);
-        let phase = phase.label();
+        let reason = waiting_reason(s);
+        let last = last_signal(s, at);
+        let mut observation = match issue {
+            Some(issue) => format!("{issue} · 마지막 확인 {}", phase.label()),
+            None => phase.label().into(),
+        };
+        if lost && let Some(last) = &last {
+            observation.push_str(&format!(" · 마지막 수신 {last}"));
+        }
+        if let Some(reason) = reason {
+            observation.push_str(&format!(" · {reason}"));
+        }
         let source = s.browser_site().unwrap_or(&s.source);
         let label = format!(
             "{} · {} · {} · 컨텍스트 {} · {}",
             display_name,
             source,
-            phase,
+            observation,
             context(s),
             if s.unread() {
                 "미확인 결과"
@@ -565,12 +616,20 @@ impl Board {
             .w(px(gutter))
             .pr(px(18.))
             .tooltip(tip(format!(
-                "{} · {}\n{}\n세션 속도 {} · 컨텍스트 {}",
+                "{} · {}\n{}\n{}",
                 display_name,
                 source,
-                observation_time(s),
-                speed(s),
-                context(s)
+                observation,
+                if lost {
+                    format!("마지막 수신 {}", clock(s.last))
+                } else {
+                    format!(
+                        "{} · 세션 속도 {} · 컨텍스트 {}",
+                        observation_time(s),
+                        speed(s),
+                        context(s)
+                    )
+                }
             )))
             .bg(rgb(if picked { 0x19191f } else { SURFACE }))
             .cursor_pointer()
@@ -611,30 +670,38 @@ impl Board {
                     ),
             )
             .child(txt(metadata, 11., SUB).truncate());
-        let rate = speed(s);
-        let context = context(s);
-        let mut metrics = Vec::new();
-        if rate != "—" {
-            metrics.push(format!(
-                "{rate} tok/s{}",
-                if s.connected() { "" } else { " · 이전" }
-            ));
-        }
-        if context != "—" {
-            metrics.push(format!(
-                "{}{}",
-                if percent(s).is_some_and(|n| n >= 80.) {
-                    "! "
-                } else {
-                    ""
-                },
-                context
-            ));
-        }
-        let metrics = if metrics.is_empty() {
-            "—".into()
+        let warning = percent(s).is_some_and(|n| n >= 80.);
+        let (status, secondary, secondary_color) = if let Some(issue) = issue {
+            let headline = if let Some(last) = last {
+                format!("{issue} · {last}")
+            } else {
+                issue.into()
+            };
+            (headline, format!("마지막 확인 · {}", phase.label()), SUB)
+        } else if let Some(reason) = reason {
+            (phase.label().into(), reason.into(), SUB)
         } else {
-            metrics.join("  ·  ")
+            let rate = speed(s);
+            let context = context(s);
+            let mut metrics = Vec::new();
+            if rate != "—" {
+                metrics.push(format!(
+                    "{rate} tok/s{}",
+                    if s.connected() { "" } else { " · 이전" }
+                ));
+            }
+            if context != "—" {
+                metrics.push(format!("{}{context}", if warning { "! " } else { "" }));
+            }
+            (
+                phase.label().into(),
+                if metrics.is_empty() {
+                    "—".into()
+                } else {
+                    metrics.join("  ·  ")
+                },
+                if warning { AMBER } else { MUTED },
+            )
         };
         let mut r = row()
             .id(format!("row-{}-{}", s.source, s.id))
@@ -653,16 +720,12 @@ impl Board {
                         col()
                             .flex_none()
                             .items_end()
-                            .child(txt(phase, 11., color))
-                            .child(txt(
-                                metrics,
-                                11.,
-                                if percent(s).is_some_and(|n| n >= 80.) {
-                                    AMBER
-                                } else {
-                                    MUTED
-                                },
-                            )),
+                            .child(txt(status, 11., color))
+                            .child(
+                                txt(secondary, 11., secondary_color)
+                                    .max_w(px(gutter * 0.52))
+                                    .truncate(),
+                            ),
                     ),
             );
         if self.timeline {
@@ -779,16 +842,10 @@ impl Board {
                         .size_full(),
                     );
                 }
-                let available = right
-                    - if !self.detail && right > 575. {
-                        78.
-                    } else {
-                        0.
-                    };
-                if !ended && frac * available > 48. {
+                if !ended && frac * right > 48. {
                     pill = pill.child(
                         txt(
-                            if frac * available >= 115. {
+                            if frac * right >= 115. {
                                 format!("{label} · {}", elapsed(until - m.at))
                             } else {
                                 label.to_owned()
@@ -818,51 +875,38 @@ impl Board {
         } else {
             r = r.child(txt(observation_time(s), 12., SUB).flex_1());
         }
-        if !self.detail && (!self.timeline || right > 575.) {
-            let kind = category(s);
-            let s = s.clone();
+        let kind = category(s);
+        let browser = Self::original(s).is_some();
+        let action = if lost {
+            Some("연결 확인")
+        } else if kind == 2 {
+            Some("결과 보기")
+        } else if kind == 0 && browser {
+            Some("원본 열기 ↗")
+        } else if kind == 0 {
+            Some("대기 확인")
+        } else if kind == 3 {
+            Some("실패 확인")
+        } else if browser && !self.detail {
+            Some("원본 열기 ↗")
+        } else {
+            None
+        };
+        let mut actions = row().justify_end().w(px(ACTION_WIDTH)).flex_none();
+        if let Some(label) = action {
             let id = format!("action-{}-{}", s.source, s.id);
-            let browser = Self::original(&s).is_some();
-            if matches!(kind, 0 | 2 | 3) || browser {
-                let mut unread = s.results.iter().filter(|(_, ack)| !**ack);
-                let first = unread.next().map(|(id, _)| id.clone());
-                let multiple = unread.next().is_some();
-                let label = match kind {
-                    1 | 4 if browser => "크롬 탭",
-                    3 if s.observation_lost() => "연결 확인",
-                    3 => "실패 확인",
-                    0 if browser => "원본 열기",
-                    0 => "대기 확인",
-                    _ if multiple => "결과 선택",
-                    _ if browser => "결과 열기",
-                    _ => "결과 확인",
-                };
-                r = r.child(row().justify_end().w(px(78.)).flex_none().child(button(
-                    id,
-                    label,
-                    false,
-                    c,
-                    move |b, _, c| {
-                        let key = (s.source.clone(), s.id.clone());
-                        b.select(key.clone());
-                        if kind == 3 {
-                            if s.observation_lost() {
-                                b.recovery(&s);
-                            }
-                        } else if kind == 2 && multiple {
-                        } else if browser {
-                            b.open_original(key, c);
-                        } else if kind == 2
-                            && let Some(id) = &first
-                        {
-                            b.ack(&s, id.clone(), true, c);
-                        }
-                    },
-                )));
-            } else {
-                r = r.child(div().w(px(78.)).flex_none());
-            }
+            actions = actions.child(
+                button(id, label, false, c, move |b, _, c| {
+                    b.select(key.clone());
+                    if lost {
+                        b.recovery(key.0.clone());
+                    } else if browser && matches!(kind, 0 | 1 | 4) {
+                        b.open_original(key.clone(), c);
+                    }
+                })
+                .aria_label(format!("{label} · {display_name}")),
+            );
         }
-        r
+        r.child(actions)
     }
 }

@@ -21,6 +21,8 @@ jobs:
       - run: cargo test --locked --workspace
       - run: cargo build --locked --workspace
       - run: python tests/integration.py
+      - run: python scripts/install_tokscale.py target/debug
+      - run: python tests/tokscale.py
       - run: npx --no-install playwright-core install chromium
         working-directory: extension
       - run: node test/native.cjs

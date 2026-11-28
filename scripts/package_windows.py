@@ -1,7 +1,10 @@
 """Assemble a portable Windows x64 build and a ready-to-load Chrome extension."""
 import argparse
 from pathlib import Path
+import tempfile
 from zipfile import ZipFile, ZIP_DEFLATED
+
+from install_tokscale import install
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -14,7 +17,9 @@ def main():
     p.add_argument("--output", type=Path, default=ROOT / "target/AITM-windows-x64.zip")
     a=p.parse_args()
     a.output.parent.mkdir(parents=True, exist_ok=True)
-    with ZipFile(a.output, "w", ZIP_DEFLATED) as z:
+    with tempfile.TemporaryDirectory() as helpers, ZipFile(a.output, "w", ZIP_DEFLATED) as z:
+        z.write(install(Path(helpers), "win32-x64-msvc"), "tokscale.exe")
+        z.write(ROOT/"adapters/tokscale/LICENSE", "licenses/tokscale.txt")
         for name in ("aitm", "aitm-daemon", "aitm-desktop"):
             z.write(a.bin_dir / (name+".exe"), name+".exe")
         if a.abtop:
@@ -32,6 +37,7 @@ def main():
         z.write(ROOT/"scripts/configure.py","configure.py")
         z.writestr("Start AITM.cmd",'@echo off\r\ncd /d "%~dp0"\r\nstart "" aitm-desktop.exe\r\n')
         z.writestr("README.txt", "Unzip the entire folder and run Start AITM.cmd. The collector stays running after the desktop closes.\r\n"
+                   "The Usage tab reads local token and cost data using the bundled Tokscale helper.\r\n"
                    "Chrome: load extension/ unpacked at chrome://extensions. Register its ID with Python 3:\r\n"
                    "py configure.py chrome --binary aitm.exe --extension-id YOUR_ID --register\r\n"
                    "Remove registration: py configure.py chrome --unregister\r\n"

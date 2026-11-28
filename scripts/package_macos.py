@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from install_tokscale import install, macos_platform
+
 ROOT = Path(__file__).resolve().parents[1]
 IDENTIFIER = "org.aitm.desktop"
 DEMO = """#!/bin/zsh
@@ -52,6 +54,15 @@ def main():
         binaries.mkdir(parents=True)
         for name in ("aitm", "aitm-daemon", "aitm-desktop"):
             shutil.copy2(args.bin_dir / name, binaries / name)
+        archs = subprocess.check_output(["lipo", "-archs", binaries / "aitm-desktop"], text=True).split()
+        architecture = "universal" if len(archs) > 1 else archs[0]
+        if len(archs) > 1:
+            with tempfile.TemporaryDirectory(dir=tmp) as helper_dir:
+                slices = [install(Path(helper_dir) / arch, macos_platform(arch)) for arch in archs]
+                subprocess.run(["lipo", "-create", *slices, "-output", binaries / "tokscale"], check=True)
+        else:
+            install(binaries, macos_platform(architecture))
+        shutil.copy2(ROOT / "adapters/tokscale/LICENSE", folder / "tokscale-LICENSE")
         if args.abtop:
             shutil.copy2(args.abtop, binaries / "abtop")
             subprocess.run(["codesign", "--force", "--sign", "-", binaries / "abtop"], check=True)
@@ -64,7 +75,7 @@ def main():
                     LSMinimumSystemVersion=minimum_os, NSHighResolutionCapable=True)
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))
         # Sign helpers individually before sealing the outer bundle.
-        for name in ("aitm", "aitm-daemon"):
+        for name in ("aitm", "aitm-daemon", "tokscale"):
             subprocess.run(["codesign", "--force", "--sign", "-", binaries / name], check=True)
         subprocess.run(["codesign", "--force", "--sign", "-", app], check=True)
         subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
@@ -81,14 +92,13 @@ def main():
         demo.chmod(0o755)
         (folder / "README.txt").write_text(
             "AITM.app을 열면 Codex, Antigravity, Hermes의 로컬 세션을 자동 감지합니다. 창을 닫아도 수집은 계속됩니다.\n"
+            "사용량 탭에서 번들된 Tokscale이 읽은 클라이언트별 로컬 토큰 사용량과 비용을 확인할 수 있습니다.\n"
             "설정 → 일반 → 화면 상단 작업 상태에서 노치 패널과 메뉴 막대 표시를 켤 수 있습니다.\n"
             "AITM Demo.command를 열면 임시 데이터로 노치 패널과 화면을 볼 수 있습니다. 메뉴 막대 AITM 아이콘을 우클릭해 AITM 종료를 선택하면 데모가 정리됩니다.\n"
             "Hermes 상세 hook은 adapters/hermes/aitm-observer 폴더를 사용자 plugins에 설치한 뒤 hermes plugins enable aitm-observer로 활성화하세요. AITM_BIN은 AITM.app/Contents/MacOS/aitm의 절대 경로입니다.\n"
             "Chrome 확장은 extension 폴더를 압축해제된 확장으로 로드하세요. 다음 명령에서 EXTENSION_ID를 교체하세요.\n"
             "python3 configure.py chrome --register --binary AITM.app/Contents/MacOS/aitm --extension-id EXTENSION_ID\n"
             "연결 제거: python3 configure.py chrome --unregister\n", encoding="utf-8")
-        archs = subprocess.check_output(["lipo", "-archs", binaries / "aitm-desktop"], text=True).split()
-        architecture = "universal" if len(archs) > 1 else archs[0]
         artifact = f"AITM-macos-{architecture}.zip"
         archive = Path(tmp) / artifact
         subprocess.run(["ditto", "-c", "-k", "--keepParent", folder, archive], check=True)

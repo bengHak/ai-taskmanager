@@ -3,6 +3,26 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
+fn visible_session(s: &Session) -> bool {
+    !(s.source == "Hermes"
+        && s.runs.is_empty()
+        && s.results.is_empty()
+        && s.observers.len() == 1
+        && s.observers.contains_key("local-discovery")
+        && s.local
+            .as_ref()
+            .and_then(|d| d.project.as_deref())
+            .is_some_and(discovery::hermes_model_probe))
+}
+
+fn pending_codex_recovery(s: &Session) -> bool {
+    s.source == "Codex"
+        && s.runs.is_empty()
+        && s.observers.len() == 1
+        && s.observers.get("local-discovery") == Some(&false)
+        && s.observation_lost()
+}
+
 pub struct Store(Connection);
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -26,7 +46,10 @@ impl Store {
             .0
             .prepare("SELECT body FROM sessions ORDER BY source,id")?;
         let rows = q.query_map([], |r| r.get::<_, String>(0))?;
-        rows.map(|s| Ok(serde_json::from_str(&s?)?)).collect()
+        let sessions: Vec<Session> = rows
+            .map(|s| Ok(serde_json::from_str(&s?)?))
+            .collect::<Result<_>>()?;
+        Ok(sessions.into_iter().filter(visible_session).collect())
     }
     pub fn session(&self, source: &str, id: &str) -> Result<Session> {
         load(&self.0, source, id)
@@ -135,6 +158,72 @@ fn save(db: &Connection, s: &Session) -> Result<()> {
     Ok(())
 }
 impl Store {
+    pub(crate) fn codex_recovery_candidates(&self) -> Result<Vec<Session>> {
+        let mut q = self.0.prepare(
+            "SELECT body FROM sessions WHERE source='Codex'
+            AND json_extract(body,'$.observers.local-discovery')=0
+            AND json_extract(body,'$.agent_state') IN ('working','blocked')
+            AND NOT EXISTS (SELECT 1 FROM observation_settings WHERE source='Codex' AND enabled=0)",
+        )?;
+        let rows = q.query_map([], |r| r.get::<_, String>(0))?;
+        let sessions: Vec<Session> = rows
+            .map(|s| Ok(serde_json::from_str(&s?)?))
+            .collect::<Result<_>>()?;
+        Ok(sessions
+            .into_iter()
+            .filter(pending_codex_recovery)
+            .collect())
+    }
+
+    pub(crate) fn recover_codex_turn(
+        &mut self,
+        id: &str,
+        end: telemetry::CodexTurnEnd,
+    ) -> Result<bool> {
+        let tx = self.0.transaction()?;
+        let mut session = load(&tx, "Codex", id)?;
+        let settings: Option<(bool, i64)> = tx
+            .query_row(
+                "SELECT enabled,since FROM observation_settings WHERE source='Codex'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if !pending_codex_recovery(&session)
+            || settings.is_some_and(|(enabled, since)| !enabled || end.at < since)
+            || end.at <= session.agent_state_at
+            || end.at > chrono::Utc::now().timestamp_millis()
+            || session
+                .local
+                .as_ref()
+                .and_then(|d| d.activity_at)
+                .is_some_and(|at| end.at < at)
+        {
+            return Ok(false);
+        }
+        // Recover the terminal state from the provider's log without reopening the observer.
+        session.agent_state = Some(AgentState::Done);
+        session.agent_state_at = end.at;
+        session.recovered_outcome = Some(end.outcome);
+        session.progress = session.progress.max(end.at);
+        let phase = Phase::from_outcome(end.outcome);
+        let local = session.local.get_or_insert_with(Default::default);
+        local.state = Some(AgentState::Done);
+        local.activity_at = Some(end.at);
+        local.last_operation = Some(format!("턴 {}", phase.label()));
+        session.marks.push(Mark {
+            at: end.at,
+            phase,
+            run: String::new(),
+            call: String::new(),
+            evidence: format!("Codex 로컬 기록에서 턴 {} 확인", phase.label()),
+        });
+        session.marks.sort_by_key(|mark| mark.at);
+        save(&tx, &session)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn next_seq(&self, source: &str, observer: &str, epoch: i64) -> Result<i64> {
         Ok(self.0.query_row(
             "SELECT coalesce(max(seq),0)+1 FROM events WHERE source=? AND observer=? AND epoch=?",
@@ -372,6 +461,16 @@ impl Store {
                     raw_ids.insert(&row.id),
                     "duplicate session in source inventory"
                 );
+                if report.source == "Hermes"
+                    && report.observer == "local-discovery"
+                    && row
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.project.as_deref())
+                        .is_some_and(discovery::hermes_model_probe)
+                {
+                    continue;
+                }
                 let mut item = row.clone();
                 if report.observer == "local-discovery" {
                     item.id = discovery_id(&tx, &report.source, row)?;
@@ -571,8 +670,13 @@ impl Store {
             let mut q=tx.prepare("SELECT r.source,r.id,s.body FROM session_revisions r LEFT JOIN sessions s ON s.id=r.id AND s.source=r.source WHERE revision>? ORDER BY r.source,r.id")?;
             let mut rows = q.query([after.map_or(0, |c| c.revision)])?;
             while let Some(row) = rows.next()? {
-                match row.get::<_, Option<String>>(2)? {
-                    Some(data) => snapshot.sessions.push(serde_json::from_str(&data)?),
+                let session = row
+                    .get::<_, Option<String>>(2)?
+                    .map(|data| serde_json::from_str::<Session>(&data))
+                    .transpose()?
+                    .filter(visible_session);
+                match session {
+                    Some(s) => snapshot.sessions.push(s),
                     None if after.is_some() => removed.push((row.get(0)?, row.get(1)?)),
                     None => {}
                 }
@@ -588,5 +692,43 @@ impl Store {
         });
         tx.commit()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_hermes_probe_is_removed_from_snapshots_but_retained_in_storage() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let mut session = Session {
+            source: "Hermes".into(),
+            id: "local-test".into(),
+            observers: [("local-discovery".into(), false)].into(),
+            local: Some(Default::default()),
+            ..Default::default()
+        };
+        save(&store.0, &session).unwrap();
+        let mut initial = Snapshot::default();
+        store.session_changes("test", None, &mut initial).unwrap();
+        assert_eq!(initial.sessions.len(), 1);
+        let path = std::env::temp_dir().join("orca/acp-listing-sessions/hermes/run-test");
+        session.local.as_mut().unwrap().project = Some(path.to_string_lossy().into_owned());
+        save(&store.0, &session).unwrap();
+        let mut delta = Snapshot::default();
+        store
+            .session_changes("test", Some(&initial.sync.unwrap().cursor), &mut delta)
+            .unwrap();
+        assert!(delta.sessions.is_empty());
+        assert_eq!(
+            delta.sync.unwrap().removed,
+            [(session.source.clone(), session.id.clone())]
+        );
+        assert!(store.sessions().unwrap().is_empty());
+        assert_eq!(
+            store.session("Hermes", "local-test").unwrap().local,
+            session.local
+        );
     }
 }

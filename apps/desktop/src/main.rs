@@ -15,6 +15,7 @@ mod settings;
 mod style;
 #[cfg(target_os = "macos")]
 mod top_bar;
+mod usage;
 
 use aitm::{
     Phase, Resource, Run, Session, Snapshot,
@@ -41,6 +42,7 @@ enum Page {
     Monitor,
     Flow,
     Performance,
+    Usage,
     Settings,
     History,
 }
@@ -50,6 +52,7 @@ impl Page {
             Self::Monitor => "모니터",
             Self::Flow => "실행 흐름",
             Self::Performance => "성능",
+            Self::Usage => "사용량",
             Self::Settings => "설정",
             Self::History => "기록",
         }
@@ -64,12 +67,16 @@ struct Board {
     selected: Option<Key>,
     detail: bool,
     search: Entity<InputState>,
+    usage_search: Entity<InputState>,
+    usage: usage::View,
     rename: Entity<InputState>,
     extension: Entity<InputState>,
     editing: bool,
     root: FocusHandle,
     row_focus: BTreeMap<Key, FocusHandle>,
     board_scroll: ScrollHandle,
+    inspector_scroll: ScrollHandle,
+    flow_scroll: ScrollHandle,
     groups: [bool; 5],
     collapsed: BTreeSet<usize>,
     source: Option<String>,
@@ -81,6 +88,7 @@ struct Board {
     frame: Instant,
     reduced: bool,
     tab: usize,
+    event_limit: usize,
     pinned: Option<(String, String)>,
     hovered: Option<(String, String)>,
     expanded: BTreeSet<String>,
@@ -103,6 +111,7 @@ impl Board {
             })
         });
         let rename = c.new(|c| InputState::new(w, c).placeholder("세션 이름"));
+        let usage_search = c.new(|c| InputState::new(w, c).placeholder("클라이언트 검색"));
         let extension = c.new(|c| InputState::new(w, c).placeholder("Chrome 확장 ID (32자)"));
         let watches = vec![
             c.observe_in(feed, w, |b, feed, _, c| {
@@ -119,6 +128,12 @@ impl Board {
                         b.page = Page::Monitor;
                     }
                     b.board_scroll.scroll_to_top_of_item(0);
+                    c.notify();
+                }
+            }),
+            c.subscribe(&usage_search, |b, _, e: &InputEvent, c| {
+                if matches!(e, InputEvent::Change) {
+                    b.usage.page = 0;
                     c.notify();
                 }
             }),
@@ -141,12 +156,16 @@ impl Board {
             selected: None,
             detail: false,
             search,
+            usage_search,
+            usage: usage::View::default(),
             rename,
             extension,
             editing: false,
             root,
             row_focus: BTreeMap::new(),
             board_scroll: ScrollHandle::new(),
+            inspector_scroll: ScrollHandle::new(),
+            flow_scroll: ScrollHandle::new(),
             groups: [false; 5],
             collapsed: BTreeSet::new(),
             source: None,
@@ -159,6 +178,7 @@ impl Board {
             reduced: std::env::var_os("AITM_REDUCED_MOTION").is_some()
                 || aitm::ipc::dir().is_ok_and(|d| d.join("reduce-motion").is_file()),
             tab: 1,
+            event_limit: detail::EVENT_PAGE_SIZE,
             pinned: None,
             hovered: None,
             expanded: BTreeSet::new(),
@@ -188,6 +208,7 @@ impl Board {
         }
         self.selected = Some(key);
         self.detail = true;
+        self.inspector_scroll.set_offset(Point::default());
         self.editing = false;
         self.notice.clear();
         self.fallback = false;
@@ -207,11 +228,12 @@ impl Board {
         self.back = (self.page, self.detail);
         self.page = Page::Flow;
         self.detail = false;
-        self.tab = if self.chosen().is_some_and(|s| s.runs.is_empty()) {
+        let tab = if self.chosen().is_some_and(|s| s.runs.is_empty()) {
             0
         } else {
             1
         };
+        self.open_flow_tab(tab);
         self.pinned = None;
         self.hovered = None;
     }
@@ -254,11 +276,11 @@ impl Board {
         top_bar::refresh(feed.read(c));
     }
 
-    fn ack(&mut self, s: &Session, id: String, value: bool, c: &mut Context<Self>) {
+    fn ack(&mut self, key: &Key, id: String, value: bool, c: &mut Context<Self>) {
         if self.cmd(
             Request::Ack {
-                source: s.source.clone(),
-                session: s.id.clone(),
+                source: key.0.clone(),
+                session: key.1.clone(),
                 result: id.clone(),
                 value,
             },
@@ -272,7 +294,7 @@ impl Board {
                 if let Some(s) = data
                     .sessions
                     .iter_mut()
-                    .find(|a| a.id == s.id && a.source == s.source)
+                    .find(|s| s.source == key.0 && s.id == key.1)
                 {
                     s.results.insert(id, value);
                 }
@@ -302,18 +324,25 @@ impl Board {
         self.search.update(c, |s, c| s.set_value("", w, c));
     }
     fn focus_search(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        if !matches!(self.page, Page::Monitor | Page::History) {
+        if !matches!(self.page, Page::Monitor | Page::History | Page::Usage) {
             self.go(Page::Monitor);
         }
         if f32::from(w.viewport_size().width) < 1020. {
             self.detail = false;
         }
-        self.search.update(c, |s, c| s.focus(w, c));
+        self.active_search().update(c, |s, c| s.focus(w, c));
+    }
+    fn active_search(&self) -> &Entity<InputState> {
+        if self.page == Page::Usage {
+            &self.usage_search
+        } else {
+            &self.search
+        }
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, c: &mut Context<Self>) {
         let k = &e.keystroke;
         let key = k.key.as_str();
-        let search = self.search.focus_handle(c).is_focused(w);
+        let search = self.active_search().focus_handle(c).is_focused(w);
         if (k.modifiers.platform || k.modifiers.control) && key == "k" {
             self.focus_search(w, c);
         } else if key == "escape" {
@@ -386,6 +415,7 @@ impl Board {
         for (page, name) in [
             (Page::Monitor, "panels-top-left"),
             (Page::Performance, "chart-no-axes-combined"),
+            (Page::Usage, "database"),
             (Page::History, "clock-3"),
             (Page::Settings, "settings"),
         ] {
@@ -402,9 +432,13 @@ impl Board {
         bar.child(div().flex_1())
             .child(
                 div().w(px(if compact { 148. } else { 225. })).child(
-                    Input::new(&self.search)
+                    Input::new(self.active_search())
                         .small()
-                        .aria_label("세션 검색")
+                        .aria_label(if self.page == Page::Usage {
+                            "사용량 검색"
+                        } else {
+                            "세션 검색"
+                        })
                         .cleanable(true),
                 ),
             )
@@ -436,6 +470,7 @@ impl Render for Board {
                 Page::Flow => self.flow_page(c),
                 Page::History => self.history(c),
                 Page::Performance => self.performance(compact, c),
+                Page::Usage => self.usage_page(c),
                 Page::Settings => self.settings(compact, c),
             };
             center = center.child(content);

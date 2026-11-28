@@ -1,6 +1,7 @@
 pub mod hooks;
 pub mod ipc;
 pub mod model;
+pub mod monitor_clients;
 pub mod store;
 pub use model::*;
 pub mod discovery;
@@ -9,3 +10,4 @@ pub mod navigation;
 pub mod process;
 pub mod streams;
 pub mod telemetry;
+pub mod usage;

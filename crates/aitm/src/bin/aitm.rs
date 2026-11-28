@@ -39,15 +39,64 @@ fn main() -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&send(Request::Snapshot)?.snapshot)?
         ),
+        Some("usage") => {
+            let mut query = usage::Query::default();
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--client" => query.client = Some(args.next().context("missing client ID")?),
+                    "--search" => query.search = args.next().context("missing search text")?,
+                    "--page" => {
+                        let page: usize = args.next().context("missing page number")?.parse()?;
+                        query.page = page.checked_sub(1).context("page numbers start at 1")?;
+                    }
+                    "--refresh" => query.refresh = true,
+                    _ => anyhow::bail!("unknown usage option {arg}"),
+                }
+            }
+            let page = send(Request::Usage { query })?
+                .usage
+                .context("missing usage report")?;
+            println!("{}", serde_json::to_string_pretty(&page)?);
+        }
         Some("replay") => {
+            let source = match args.next().as_deref() {
+                None => None,
+                Some("--client") => {
+                    let id = args.next().context("missing client ID")?;
+                    Some(
+                        monitor_clients::source(&id)
+                            .with_context(|| format!("unknown monitor client: {id}"))?,
+                    )
+                }
+                _ => anyhow::bail!("usage: aitm replay [--client ID] < events.jsonl"),
+            };
+            ensure!(args.next().is_none(), "unexpected replay argument");
             for line in io::stdin().lock().lines() {
                 let line = line?;
                 if !line.trim().is_empty() {
-                    send(Request::Ingest {
-                        event: serde_json::from_str(&line)?,
-                    })?;
+                    let event = match source {
+                        Some(source) => {
+                            let mut value: serde_json::Value = serde_json::from_str(&line)?;
+                            value
+                                .as_object_mut()
+                                .context("expected a session event object")?
+                                .insert("source_id".into(), source.into());
+                            serde_json::from_value(value)?
+                        }
+                        None => serde_json::from_str(&line)?,
+                    };
+                    send(Request::Ingest { event })?;
                 }
             }
+        }
+        Some("monitor-clients") => {
+            ensure!(args.next().is_none(), "unexpected monitor-clients argument");
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &monitor_clients::sources().collect::<std::collections::BTreeMap<_, _>>()
+                )?
+            );
         }
         Some("hook") => {
             let mut hook: aitm::hooks::Hook =
@@ -78,7 +127,7 @@ fn main() -> Result<()> {
         None => native()?,
         Some(origin) if origin.starts_with("chrome-extension://") => native()?,
         _ => anyhow::bail!(
-            "usage: aitm snapshot | replay < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT"
+            "usage: aitm snapshot | monitor-clients | usage [--client ID] [--search TEXT] [--page N] [--refresh] | replay [--client ID] < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT"
         ),
     }
     Ok(())

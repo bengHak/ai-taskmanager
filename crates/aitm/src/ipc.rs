@@ -12,6 +12,9 @@ use std::{
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Snapshot,
+    Usage {
+        query: crate::usage::Query,
+    },
     ListenBrowser {
         profile: String,
     },
@@ -64,6 +67,8 @@ pub struct Envelope {
 pub struct Reply {
     pub error: Option<String>,
     pub snapshot: Option<Snapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::usage::Page>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<crate::navigation::BrowserPrompt>,
 }

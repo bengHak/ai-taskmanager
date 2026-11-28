@@ -165,6 +165,7 @@ pub(super) fn refresh(feed: &Feed) {
 
 // Keep the monitor's classification and sort order. Compact display uses a different
 // presentation order so an action or a broken connection surfaces before routine work.
+const ROW_LIMIT: usize = 4;
 const GROUPS: [(usize, &str, &str, &str); 4] = [
     (0, "waiting", "확인 필요", "exclamationmark.bubble"),
     (3, "lost", "관측 문제", "bolt.slash"),
@@ -172,7 +173,42 @@ const GROUPS: [(usize, &str, &str, &str); 4] = [
     (1, "running", "실행 중", "waveform"),
 ];
 
+fn row_metric(s: &Session, at: i64) -> (Option<String>, bool) {
+    let context = monitor::percent(s);
+    if let Some(value) = context.filter(|value| *value >= 80.) {
+        return (Some(format!("! {value:.0}%")), true);
+    }
+    if monitor::category(s) == 1
+        && let Some(rate) = monitor::live_speed(s, at)
+    {
+        return (
+            Some(format!("{} tok/s", monitor::format_speed(rate))),
+            false,
+        );
+    }
+    if let Some(value) = context {
+        return (Some(format!("{value:.0}%")), false);
+    }
+    let activity = s
+        .local
+        .as_ref()
+        .and_then(|local| local.activity_at)
+        .unwrap_or(s.progress);
+    (
+        (activity > 0 && activity <= at).then(|| {
+            let age = at - activity;
+            if age < 60_000 {
+                "방금".into()
+            } else {
+                format!("{} 전", elapsed(age))
+            }
+        }),
+        false,
+    )
+}
+
 fn summarize(feed: &Feed) -> Value {
+    let at = now();
     let mut groups: [Vec<&Session>; 5] = Default::default();
     if feed.status.is_none() {
         for s in &feed.data.sessions {
@@ -187,27 +223,42 @@ fn summarize(feed: &Feed) -> Value {
             json!({"kind": kind, "label": label, "icon": icon, "count": groups[*index].len()})
         })
         .collect();
-    let mut rows = Vec::with_capacity(12);
+    let mut rows = Vec::with_capacity(GROUPS.len() * ROW_LIMIT);
     for (index, kind, label, icon) in GROUPS {
         let group = &mut groups[index];
         monitor::sort_sessions(group);
-        for s in group.iter().take(3) {
+        for s in group.iter().take(ROW_LIMIT) {
+            let source = s.source.split(" · ").next().unwrap_or(&s.source);
+            let mut meta = source.to_owned();
+            if let Some(local) = &s.local {
+                for detail in [local.branch.as_deref(), local.model.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|detail| !detail.trim().is_empty())
+                {
+                    meta.push_str(" · ");
+                    meta.push_str(detail);
+                }
+            }
+            let (metric, warn) = row_metric(s, at);
             rows.push(json!({
                 "kind": kind,
                 "icon": icon,
-                "title": s.name().chars().take(120).collect::<String>(),
-                "sourceLabel": s.source.split(" · ").next().unwrap_or(&s.source),
+                "title": session_label(s),
+                "meta": meta,
                 "source": s.source,
                 "session": s.id,
-                "status": if s.observation_lost() || index == 2 { label } else { s.phase().label() },
+                "status": if s.observation_lost() { "관측 끊김" } else if index == 2 { label } else { s.phase().label() },
+                "metric": metric,
+                "warn": warn,
             }));
         }
     }
     let lead = if feed.status.is_some() {
         if feed.received.is_none() {
-            json!({"kind": "idle", "label": "수집기 연결 중", "compactLabel": "연결 중", "icon": "waveform", "count": 0})
+            json!({"kind": "idle", "label": "수집기 연결 중", "icon": "waveform", "count": 0})
         } else {
-            json!({"kind": "lost", "label": "수집기 연결 끊김", "compactLabel": "연결 끊김", "icon": "bolt.slash", "count": 0})
+            json!({"kind": "lost", "label": "수집기 연결 끊김", "icon": "bolt.slash", "count": 0})
         }
     } else if let Some(group) = groups_info
         .iter()
@@ -215,17 +266,18 @@ fn summarize(feed: &Feed) -> Value {
     {
         group.clone()
     } else if !feed.data.paused.is_empty()
-        && feed
-            .data
-            .services
-            .iter()
-            .all(|service| feed.data.paused.contains(&service.name))
+        && feed.data.services.iter().all(|service| {
+            feed.data
+                .paused
+                .iter()
+                .any(|source| source == service.source_name())
+        })
     {
-        json!({"kind": "idle", "label": "관측 일시 정지", "compactLabel": "일시 정지", "icon": "pause.circle", "count": 0})
+        json!({"kind": "idle", "label": "관측 일시 정지", "icon": "pause.circle", "count": 0})
     } else {
-        json!({"kind": "idle", "label": "진행 중인 작업 없음", "compactLabel": "작업 없음", "icon": "waveform", "count": 0, "empty": true})
+        json!({"kind": "idle", "label": "진행 중인 작업 없음", "icon": "waveform", "count": 0, "empty": true})
     };
-    json!({"lead": lead, "groups": groups_info, "rows": rows, "hover": hover_enabled(),
+    json!({"lead": lead, "groups": groups_info, "rows": rows, "rowLimit": ROW_LIMIT, "hover": hover_enabled(),
         "reduced": std::env::var_os("AITM_REDUCED_MOTION").is_some()
             || aitm::ipc::dir().is_ok_and(|path| path.join("reduce-motion").is_file())})
 }
@@ -295,5 +347,86 @@ mod tests {
         assert_eq!(data["lead"]["kind"], "lost");
         assert_eq!(data["lead"]["label"], "수집기 연결 끊김");
         assert_eq!(data["rows"], json!([]));
+    }
+
+    #[test]
+    fn summarizes_context_and_keeps_overflow_in_group_totals() {
+        let sessions = (0..6)
+            .map(|index| {
+                let mut s = session(&format!("Codex · {index}"), AgentState::Working, true);
+                s.title = Some(format!("세션 {index}"));
+                s.local = Some(aitm::telemetry::LocalDetails {
+                    project: Some("/workspace/project".into()),
+                    branch: Some("main".into()),
+                    context: Some(84),
+                    limit: Some(100),
+                    ..Default::default()
+                });
+                s
+            })
+            .collect();
+        let feed = Feed {
+            data: Rc::new(Snapshot {
+                sessions,
+                ..Snapshot::default()
+            }),
+            status: None,
+            received: Some(1),
+        };
+        let data = summarize(&feed);
+        assert_eq!(data["groups"][3]["count"], 6);
+        let rows = data["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["title"], "project / 세션 0");
+        assert_eq!(rows[0]["meta"], "Codex · main");
+        assert_eq!(rows[0]["metric"], "! 84%");
+        assert_eq!(rows[0]["warn"], true);
+    }
+
+    #[test]
+    fn paused_uses_the_service_source() {
+        let feed = Feed {
+            data: Rc::new(Snapshot {
+                services: vec![aitm::Service {
+                    source: None,
+                    name: "Codex · 자동 감지".into(),
+                    connected: false,
+                    sessions: 0,
+                    at: 0,
+                }],
+                paused: vec!["Codex".into()],
+                ..Snapshot::default()
+            }),
+            status: None,
+            received: Some(1),
+        };
+        assert_eq!(summarize(&feed)["lead"]["label"], "관측 일시 정지");
+    }
+
+    #[test]
+    fn passes_full_title_branch_and_model_to_the_notch() {
+        let title = format!("{} 마지막 제목", "긴 세션 제목 ".repeat(25));
+        let branch = "feature/".to_owned() + &"long-token".repeat(18);
+        let mut s = session("Codex", AgentState::Working, true);
+        s.title = Some(title.clone());
+        s.local = Some(aitm::telemetry::LocalDetails {
+            branch: Some(branch.clone()),
+            model: Some("gpt-6.2".into()),
+            ..Default::default()
+        });
+        let feed = Feed {
+            data: Rc::new(Snapshot {
+                sessions: vec![s],
+                ..Snapshot::default()
+            }),
+            status: None,
+            received: Some(1),
+        };
+        let data = summarize(&feed);
+        assert_eq!(data["rows"][0]["title"], title);
+        assert_eq!(
+            data["rows"][0]["meta"],
+            format!("Codex · {branch} · gpt-6.2")
+        );
     }
 }

@@ -43,7 +43,7 @@ impl Board {
     pub(super) fn connection_settings(&self, mut body: Div, c: &Context<Self>) -> Div {
         body = body.child(
             txt(
-                "Codex · Antigravity · Hermes의 로컬 세션을 자동으로 감지합니다.",
+                "연결된 에이전트와 지원하는 로컬 세션을 자동으로 감지합니다.",
                 13.,
                 SUB,
             )
@@ -198,6 +198,10 @@ impl Board {
 
     pub(super) fn observation_settings(&self, mut body: Div, c: &Context<Self>) -> Div {
         let accept = |src: &str| self.connection_source.as_ref().is_none_or(|s| s == src);
+        let offline = self.status.is_some();
+        if offline {
+            body = body.child(txt("수집기 연결 끊김 · 마지막 수신 기록", 13., AMBER));
+        }
         for svc in self
             .data
             .services
@@ -207,6 +211,8 @@ impl Board {
             let paused = self.data.paused.iter().any(|s| s == svc.source_name());
             let (color, status) = if paused {
                 (AMBER, "일시 정지")
+            } else if offline {
+                (AMBER, "현재 연결 미확인")
             } else if svc.connected {
                 (GREEN, "연결됨")
             } else {
@@ -225,7 +231,7 @@ impl Board {
                             .child(txt(
                                 format!(
                                     "{} · 마지막 관측 {}",
-                                    if paused || !svc.connected {
+                                    if offline || paused || !svc.connected {
                                         format!("마지막 연결 시 세션 {}개", svc.sessions)
                                     } else if svc.sessions == 0
                                         && svc.name.ends_with(" · 자동 감지")
@@ -255,7 +261,7 @@ impl Board {
             body = body
                 .child(section("아직 감지된 소스가 없습니다"))
                 .child(txt(
-                    "Codex · Antigravity · Hermes의 로컬 세션은 실행되면 자동으로 표시됩니다.",
+                    "클라이언트에서 세션을 관측하면 모니터에 표시됩니다.",
                     13.,
                     SUB,
                 ))
@@ -285,6 +291,8 @@ impl Board {
                     .child(txt(
                         if paused {
                             "일시 정지됨"
+                        } else if offline {
+                            "현재 연결 미확인"
                         } else {
                             "관측 중"
                         },
@@ -340,13 +348,21 @@ impl Board {
             .filter(|s| accept(&s.source))
             .collect();
         if !ss.is_empty() {
-            body = body.child(section("연결된 관측자와 마지막 신호"));
+            body = body.child(section("관측자와 마지막 수신"));
         }
         for s in ss {
             let observers = s
                 .observers
                 .iter()
-                .map(|(id, on)| format!("{id} · {}", if *on { "연결" } else { "연결 없음" }))
+                .map(|(id, on)| {
+                    let status = match (offline, on) {
+                        (true, true) => "마지막 기록: 연결",
+                        (true, false) => "마지막 기록: 연결 없음",
+                        (false, true) => "연결",
+                        (false, false) => "연결 없음",
+                    };
+                    format!("{id} · {status}")
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             body = body.child(
@@ -355,7 +371,7 @@ impl Board {
                     .py(px(2.))
                     .id(format!("observer-{}-{}", s.source, s.id))
                     .tooltip(tip(observers))
-                    .child(dot(if self.data.paused.contains(&s.source) {
+                    .child(dot(if offline || self.data.paused.contains(&s.source) {
                         AMBER
                     } else if s.connected() {
                         GREEN

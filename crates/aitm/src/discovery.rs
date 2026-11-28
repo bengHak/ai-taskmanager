@@ -1,6 +1,7 @@
 //! Local session discovery. Process presence identifies an application; only a
 //! provider session ID, an open session file, or an Orca row identifies a session.
 use crate::ProcessKey;
+use crate::monitor_clients::provider;
 use crate::telemetry::{Cache, Child};
 use crate::{
     AgentState,
@@ -26,8 +27,11 @@ use uuid::Uuid;
 
 #[path = "discovery_abtop.rs"]
 mod abtop;
+#[path = "discovery_files.rs"]
+mod files;
 const SOURCES: [&str; 5] = ["Codex", "Antigravity", "Hermes", "Claude Code", "OpenCode"];
 type Rows = BTreeMap<String, InventoryRow>;
+type OrcaSessions = BTreeSet<(&'static str, String)>;
 
 pub fn application(p: &Process) -> Option<&'static str> {
     let name = p
@@ -63,7 +67,7 @@ pub fn application(p: &Process) -> Option<&'static str> {
         {
             Some("Hermes")
         }
-        _ => None,
+        _ => files::client(p, &name),
     }
 }
 fn gateway_args(p: &Process) -> bool {
@@ -85,11 +89,28 @@ fn base_home() -> Option<PathBuf> {
     BaseDirs::new().map(|b| b.home_dir().to_owned())
 }
 
+pub(crate) fn hermes_model_probe(project: &str) -> bool {
+    let path = Path::new(project);
+    if !path.is_absolute() {
+        return false;
+    }
+    let parts: Vec<_> = path.components().map(|part| part.as_os_str()).collect();
+    parts.windows(4).any(|p| {
+        p[0].eq_ignore_ascii_case("orca")
+            && p[1] == "acp-listing-sessions"
+            && p[2].eq_ignore_ascii_case("hermes")
+            && p[3]
+                .to_str()
+                .is_some_and(|name| name.starts_with("run-") && name.len() > 4)
+    })
+}
+
 pub struct Candidate {
     source: &'static str,
     pid: u32,
     managed: Option<String>,
     home: Option<PathBuf>,
+    session_roots: Vec<PathBuf>,
     start: u64,
     children: Vec<Child>,
     cwd: Option<String>,
@@ -100,6 +121,10 @@ impl Candidate {
     pub fn new(p: &Process, source: &'static str) -> Self {
         let managed = env_path(p, "ORCA_AGENT_SESSION_ID=")
             .and_then(|s| uuid(s.trim_start_matches("orca_session_id:")));
+        let account_home = env_path(p, "HOME=")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(base_home);
         let home = match source {
             "Hermes" => env_path(p, "HERMES_HOME=")
                 .map(PathBuf::from)
@@ -107,10 +132,11 @@ impl Candidate {
             "Codex" => env_path(p, "CODEX_HOME=")
                 .map(PathBuf::from)
                 .or_else(|| base_home().map(|h| h.join(".codex"))),
-            _ => env_path(p, "GEMINI_CLI_HOME=")
+            "Antigravity" => env_path(p, "GEMINI_CLI_HOME=")
                 .map(PathBuf::from)
                 .or_else(|| base_home().map(|h| h.join(".gemini")))
                 .map(|h| h.join("antigravity-cli")),
+            _ => None,
         };
         let session = if source == "Hermes" {
             env_path(p, "HERMES_SESSION_ID=").filter(|s| valid_id(s))
@@ -125,6 +151,7 @@ impl Candidate {
             cwd: p.cwd().map(|s| s.display().to_string()),
             managed,
             home,
+            session_roots: files::roots(p, source, account_home.as_deref()),
             gateway: source == "Hermes" && gateway_args(p),
             session,
         }
@@ -216,8 +243,23 @@ fn orca_list(path: &Path) -> Result<Listing> {
         output(Command::new(path).args(["agent", "list", "--environment", "local", "--json"]))?;
     Ok(serde_json::from_slice::<Reply>(&buf)?.result)
 }
-fn provider(name: &str) -> Option<&'static str> {
-    SOURCES.into_iter().find(|s| s.eq_ignore_ascii_case(name))
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn file_identity(candidate: &Candidate, path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    let parent = path.parent()?.file_name()?.to_str()?;
+    match (candidate.source, parent, path.extension()?.to_str()?) {
+        ("Codex", "thread-writer-locks", "lock") => uuid(stem),
+        ("Codex", _, "jsonl")
+            if stem.starts_with("rollout-")
+                && path
+                    .ancestors()
+                    .any(|p| p.file_name() == Some(OsStr::new("sessions"))) =>
+        {
+            stem.get(stem.len().saturating_sub(36)..).and_then(uuid)
+        }
+        ("Antigravity", "presence", "lock") | ("Antigravity", "conversations", "db") => uuid(stem),
+        _ => files::session(candidate, path),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -225,7 +267,7 @@ fn open_sessions(candidates: &[Candidate]) -> Result<BTreeMap<u32, BTreeSet<Stri
     let eligible: BTreeMap<_, _> = candidates
         .iter()
         .filter(|p| p.source != "Hermes")
-        .map(|p| (p.pid, p.source))
+        .map(|p| (p.pid, p))
         .collect();
     if eligible.is_empty() {
         return Ok(BTreeMap::new());
@@ -250,16 +292,12 @@ fn open_sessions(candidates: &[Candidate]) -> Result<BTreeMap<u32, BTreeSet<Stri
         let Some(path) = line.strip_prefix('n').map(Path::new) else {
             continue;
         };
-        let Some(stem) = path.file_stem().and_then(OsStr::to_str) else {
+        let Some(candidate) = eligible.get(&pid) else {
             continue;
         };
-        let parent = path
-            .parent()
-            .and_then(Path::file_name)
-            .and_then(OsStr::to_str);
-        if eligible.get(&pid) == Some(&"Antigravity")
-            && parent == Some("brain")
-            && let Some(id) = uuid(stem)
+        if candidate.source == "Antigravity"
+            && path.parent().and_then(Path::file_name) == Some(OsStr::new("brain"))
+            && let Some(id) = path.file_name().and_then(OsStr::to_str).and_then(uuid)
             && path.parent().and_then(Path::parent).is_some_and(|home| {
                 home.join("conversations")
                     .join(format!("{id}.db"))
@@ -268,25 +306,7 @@ fn open_sessions(candidates: &[Candidate]) -> Result<BTreeMap<u32, BTreeSet<Stri
         {
             workspaces.entry(pid).or_default().insert(id);
         }
-        let id = match (
-            eligible.get(&pid).copied(),
-            parent,
-            path.extension().and_then(OsStr::to_str),
-        ) {
-            (Some("Codex"), Some("thread-writer-locks"), Some("lock")) => uuid(stem),
-            (Some("Codex"), _, Some("jsonl"))
-                if stem.starts_with("rollout-")
-                    && path
-                        .ancestors()
-                        .any(|p| p.file_name() == Some(OsStr::new("sessions"))) =>
-            {
-                stem.get(stem.len().saturating_sub(36)..).and_then(uuid)
-            }
-            (Some("Antigravity"), Some("presence"), Some("lock"))
-            | (Some("Antigravity"), Some("conversations"), Some("db")) => uuid(stem),
-            _ => None,
-        };
-        if let Some(id) = id {
+        if let Some(id) = file_identity(candidate, path) {
             sets.entry(pid).or_default().insert(id);
         }
     }
@@ -297,7 +317,27 @@ fn open_sessions(candidates: &[Candidate]) -> Result<BTreeMap<u32, BTreeSet<Stri
     }
     Ok(sets)
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn open_sessions(candidates: &[Candidate]) -> Result<BTreeMap<u32, BTreeSet<String>>> {
+    let mut sessions = BTreeMap::new();
+    for candidate in candidates.iter().filter(|p| p.source != "Hermes") {
+        let descriptors = match std::fs::read_dir(format!("/proc/{}/fd", candidate.pid)) {
+            Ok(descriptors) => descriptors,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let ids: BTreeSet<_> = descriptors
+            .flatten()
+            .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+            .filter_map(|path| file_identity(candidate, &path))
+            .collect();
+        if !ids.is_empty() {
+            sessions.insert(candidate.pid, ids);
+        }
+    }
+    Ok(sessions)
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn open_sessions(_: &[Candidate]) -> Result<BTreeMap<u32, BTreeSet<String>>> {
     Ok(BTreeMap::new())
 }
@@ -414,25 +454,35 @@ fn collect(
     files: &Result<BTreeMap<u32, BTreeSet<String>>>,
     cache: &mut Cache,
     ports: Option<&BTreeMap<u32, BTreeSet<u16>>>,
+    orca_seen: &mut OrcaSessions,
 ) -> BTreeMap<&'static str, ProviderRows> {
     let mut out = BTreeMap::new();
     let mut managed = BTreeSet::new();
+    let mut orca_sources = BTreeSet::new();
     let listed = orca.and_then(|r| r.as_ref().ok());
     let mut homes = BTreeSet::new();
     for p in candidates {
-        let group = out.entry(p.source).or_insert_with(ProviderRows::default);
-        group.present = true;
-        let orca_id = p.managed.as_deref();
-        if let Some(id) = orca_id {
-            managed.insert((p.source, id));
+        if p.source == "Hermes" && p.cwd.as_deref().is_some_and(hermes_model_probe) {
+            continue;
         }
+        let group = out.entry(p.source).or_insert_with(ProviderRows::default);
+        group.present |= SOURCES.contains(&p.source);
         let meta = listed.and_then(|l| {
             l.agents.iter().find(|r| {
-                r.orca_session_id.as_deref() == orca_id
-                    && orca_id.is_some()
+                p.managed.is_some()
+                    && r.orca_session_id.as_deref().and_then(uuid) == p.managed
                     && r.agent.as_deref().and_then(provider) == Some(p.source)
             })
         });
+        // Tools started inside an Orca terminal inherit its environment. Use the ID
+        // for a new client only when Orca confirms that the session belongs to it.
+        let orca_id = p
+            .managed
+            .as_deref()
+            .filter(|_| meta.is_some() || SOURCES.contains(&p.source));
+        if meta.is_some() {
+            orca_sources.insert(p.source);
+        }
         let mut ids = files
             .as_ref()
             .ok()
@@ -447,10 +497,14 @@ fn collect(
         {
             ids.insert(id.to_owned());
         }
+        group.present |= !ids.is_empty();
         if files.is_err() && p.source != "Hermes" {
             group.partial = true;
         }
         let single = ids.len() == 1;
+        if let Some(id) = orca_id.filter(|_| single) {
+            managed.insert((p.source, id));
+        }
         for id in ids {
             let state = if single {
                 meta.and_then(|r| r.state)
@@ -465,6 +519,9 @@ fn collect(
                 _ => None,
             }
             .unwrap_or_default();
+            if p.source == "Codex" {
+                details.codex_home.clone_from(&p.home);
+            }
             if p.source == "Antigravity"
                 && let Some(home) = &p.home
                 && let Ok(db) = crate::telemetry::read_db(&home.join("conversation_summaries.db"))
@@ -524,12 +581,12 @@ fn collect(
                     .or(details.project.as_deref()),
                 &id,
             );
-            let mut entry = row(
-                id.clone(),
-                Some(state.or(details.state).unwrap_or(AgentState::Unknown)),
-                title,
-            );
-            entry.orca_id = if single { p.managed.clone() } else { None };
+            let state = state.or(details.state).or_else(|| {
+                (SOURCES.contains(&p.source) && !(p.managed.is_some() && orca_partial(orca)))
+                    .then_some(AgentState::Unknown)
+            });
+            let mut entry = row(id.clone(), state, title);
+            entry.orca_id = orca_id.filter(|_| single).map(str::to_owned);
             entry.details = Some(details);
             group.rows.insert(id, entry);
         }
@@ -547,19 +604,27 @@ fn collect(
         }
     }
     if let Some(list) = listed {
+        let mut seen = OrcaSessions::new();
         for r in &list.agents {
             let Some(source) = r.agent.as_deref().and_then(provider) else {
                 continue;
             };
+            if source == "Hermes" && r.workspace.as_deref().is_some_and(hermes_model_probe) {
+                continue;
+            }
             let Some(id) = r.orca_session_id.as_deref().and_then(uuid) else {
                 continue;
             };
-            if managed.contains(&(source, id.as_str()))
-                || !matches!(
-                    r.state,
-                    Some(AgentState::Working | AgentState::Waiting | AgentState::Blocked)
-                )
+            let key = (source, id.clone());
+            if !matches!(
+                r.state,
+                Some(AgentState::Working | AgentState::Waiting | AgentState::Blocked)
+            ) && !(r.state == Some(AgentState::Done) && orca_seen.contains(&key))
             {
+                continue;
+            }
+            seen.insert(key);
+            if managed.contains(&(source, id.as_str())) {
                 continue;
             }
             let group = out.entry(source).or_insert_with(ProviderRows::default);
@@ -569,13 +634,34 @@ fn collect(
             entry.orca_id = Some(id.clone());
             group.rows.insert(id, entry);
         }
+        if list.truncated {
+            orca_seen.extend(seen);
+        } else {
+            *orca_seen = seen;
+        }
     }
-    if listed.is_some_and(|l| l.truncated) || orca.is_some_and(Result::is_err) {
-        for source in SOURCES {
-            out.entry(source).or_default().partial = true;
+    for (source, sessions) in files::recent_sessions(candidates, &orca_sources) {
+        let group = out.entry(source).or_default();
+        group.present = true;
+        for (id, at) in sessions {
+            let entry = group
+                .rows
+                .entry(id.clone())
+                .or_insert_with(|| row(id.clone(), None, label(None, &id)));
+            let details = entry.details.get_or_insert_with(Default::default);
+            details.activity_at = Some(details.activity_at.map_or(at, |prior| prior.max(at)));
+        }
+    }
+    if orca_partial(orca) {
+        for group in out.values_mut() {
+            group.partial = true;
         }
     }
     out
+}
+
+fn orca_partial(orca: Option<&Result<Listing>>) -> bool {
+    orca.is_some_and(|result| result.as_ref().map_or(true, |listing| listing.truncated))
 }
 
 pub struct Probe {
@@ -652,15 +738,53 @@ fn listeners(_: &[Candidate]) -> Option<BTreeMap<u32, BTreeSet<u16>>> {
     None
 }
 
+fn recover_codex(db: &Mutex<Store>, cache: &mut Cache, homes: &[PathBuf]) -> Result<()> {
+    let pending = db.lock().unwrap().codex_recovery_candidates()?;
+    cache.retain_live(&pending.iter().map(|s| s.id.clone()).collect());
+    for s in pending {
+        let recorded_home = s.local.as_ref().and_then(|d| d.codex_home.as_ref());
+        let sources = recorded_home.map_or(homes, std::slice::from_ref);
+        // Inspect only sessions formerly tracked by this collector, outside the writer lock.
+        let details = sources
+            .iter()
+            .find_map(|home| cache.codex(home, &s.id).ok());
+        if let Some(end) = details.and_then(|d| d.codex_turn_end) {
+            db.lock().unwrap().recover_codex_turn(&s.id, end)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn start(db: Arc<Mutex<Store>>) -> Option<mpsc::SyncSender<Probe>> {
     if std::env::var_os("AITM_AUTO_DISCOVERY").as_deref() == Some(OsStr::new("0")) {
         return None;
     }
     let (tx, rx) = mpsc::sync_channel::<Probe>(1);
+    let (recover_tx, recover_rx) = mpsc::sync_channel::<Vec<PathBuf>>(1);
+    let recovery_db = db.clone();
+    thread::spawn(move || {
+        let mut cache = Cache::default();
+        for homes in recover_rx {
+            if let Err(e) = recover_codex(&recovery_db, &mut cache, &homes) {
+                eprintln!("Codex recovery: {e}");
+            }
+        }
+    });
     thread::spawn(move || {
         let epoch = chrono::Utc::now().timestamp_millis();
         let mut known = BTreeSet::new();
+        let mut orca_seen = OrcaSessions::new();
         let mut cache = Cache::default();
+        let mut next_recovery = Instant::now();
+        let mut codex_homes: Vec<_> = std::env::var_os("CODEX_HOME")
+            .map(PathBuf::from)
+            .into_iter()
+            .collect();
+        if let Some(home) = base_home().map(|home| home.join(".codex"))
+            && !codex_homes.contains(&home)
+        {
+            codex_homes.push(home);
+        }
         for Probe {
             candidates,
             orca_running,
@@ -678,6 +802,7 @@ pub fn start(db: Arc<Mutex<Store>>) -> Option<mpsc::SyncSender<Probe>> {
                 &files,
                 &mut cache,
                 ports.as_ref(),
+                &mut orca_seen,
             );
             if let Err(e) = abtop::supplement(&candidates, &mut found) {
                 for name in ["Claude Code", "OpenCode"] {
@@ -694,9 +819,13 @@ pub fn start(db: Arc<Mutex<Store>>) -> Option<mpsc::SyncSender<Probe>> {
                     .flat_map(|g| g.rows.keys().cloned())
                     .collect(),
             );
-            for source in SOURCES {
-                let group = found.remove(source).unwrap_or_default();
-                if !group.present && !known.contains(source) {
+            for source in &known {
+                found.entry(*source).or_default();
+            }
+            for (source, group) in found {
+                if !group.present
+                    && (!known.contains(source) || group.partial || orca_partial(orca.as_ref()))
+                {
                     continue;
                 }
                 known.insert(source);
@@ -724,6 +853,21 @@ pub fn start(db: Arc<Mutex<Store>>) -> Option<mpsc::SyncSender<Probe>> {
                     eprintln!("{source} discovery: {e}");
                 }
             }
+            if Instant::now() >= next_recovery {
+                let mut homes = codex_homes.clone();
+                for home in candidates
+                    .iter()
+                    .filter(|p| p.source == "Codex")
+                    .filter_map(|p| p.home.as_ref())
+                {
+                    if !homes.contains(home) {
+                        homes.push(home.clone());
+                    }
+                }
+                // A slow provider log should not delay live discovery or its lease renewals.
+                let _ = recover_tx.try_send(homes);
+                next_recovery = Instant::now() + Duration::from_secs(30);
+            }
         }
     });
     Some(tx)
@@ -732,6 +876,135 @@ pub fn start(db: Arc<Mutex<Store>>) -> Option<mpsc::SyncSender<Probe>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Change, Event, Phase};
+    use chrono::{Duration, Utc};
+
+    #[test]
+    fn codex_recovery_uses_a_newer_terminal_record_without_reconnecting() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(dir.join("sessions")).unwrap();
+        let rollout = dir.join("sessions/rollout.jsonl");
+        let native = Connection::open(dir.join("state_5.sqlite")).unwrap();
+        native.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, model TEXT, git_branch TEXT, tokens_used INTEGER)").unwrap();
+        let id = "01a2228c-e6df-7c11-a505-d43547f5dae5";
+        native
+            .execute(
+                "INSERT INTO threads VALUES (?1,?2,'/project',NULL,NULL,NULL)",
+                rusqlite::params![id, rollout.to_str().unwrap()],
+            )
+            .unwrap();
+        let now = Utc::now();
+        let started = now - Duration::seconds(30);
+        let finished = now - Duration::seconds(10);
+        let event = |seq, at, state| Event {
+            schema_version: 1,
+            event_id: format!("codex-{seq}"),
+            source_id: "Codex".into(),
+            session_id: id.into(),
+            observer_id: "local-discovery".into(),
+            epoch: 1,
+            seq,
+            observed_at: at,
+            request_id: String::new(),
+            run_id: String::new(),
+            call_id: String::new(),
+            evidence: "fixture".into(),
+            change: Change::AgentState { state },
+        };
+        let line = |at, kind| {
+            serde_json::json!({"timestamp":at,"type":"event_msg","payload":{"type":kind}})
+                .to_string()
+                + "\n"
+        };
+        let db = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
+        {
+            let mut db = db.lock().unwrap();
+            db.ingest(&event(1, started, AgentState::Working)).unwrap();
+            let active = db.session("Codex", id).unwrap();
+            db.disconnect(&active, "local-discovery", "수집기 재시작")
+                .unwrap();
+        }
+        let homes = [dir.clone()];
+        let mut cache = Cache::default();
+        std::fs::write(
+            &rollout,
+            line(started - Duration::seconds(10), "task_complete") + &line(started, "task_started"),
+        )
+        .unwrap();
+        recover_codex(&db, &mut cache, &homes).unwrap();
+        assert!(
+            db.lock()
+                .unwrap()
+                .session("Codex", id)
+                .unwrap()
+                .observation_lost()
+        );
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&rollout)
+            .unwrap()
+            .write_all(line(finished, "task_complete").as_bytes())
+            .unwrap();
+        recover_codex(&db, &mut cache, &homes).unwrap();
+        recover_codex(&db, &mut cache, &homes).unwrap();
+        let session = db.lock().unwrap().session("Codex", id).unwrap();
+        assert_eq!(session.phase(), Phase::Completed);
+        assert_eq!(session.last, started.timestamp_millis());
+        assert!(!session.connected() && !session.observation_lost() && !session.unread());
+        assert_eq!(
+            session
+                .activity_marks()
+                .map(|(_, m)| m.phase)
+                .collect::<Vec<_>>(),
+            [Phase::Active, Phase::Gap, Phase::Completed]
+        );
+        assert_eq!(
+            session.marks.last().unwrap().at,
+            finished.timestamp_millis()
+        );
+        db.lock()
+            .unwrap()
+            .ingest(&event(2, now, AgentState::Working))
+            .unwrap();
+        let restarted = db.lock().unwrap().session("Codex", id).unwrap();
+        assert!(restarted.connected());
+        assert_eq!(restarted.phase(), Phase::Active);
+        drop(native);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hermes_model_listing_process_is_ignored() {
+        let project = std::env::temp_dir().join("orca/acp-listing-sessions/hermes/run-example");
+        let candidate = Candidate {
+            source: "Hermes",
+            pid: 43,
+            start: 17,
+            managed: None,
+            home: None,
+            session_roots: vec![],
+            gateway: false,
+            session: Some("local-example".into()),
+            cwd: Some(project.to_string_lossy().into_owned()),
+            children: vec![],
+        };
+        let groups = collect(
+            &[candidate],
+            None,
+            &Ok(BTreeMap::new()),
+            &mut Cache::default(),
+            None,
+            &mut OrcaSessions::new(),
+        );
+        assert!(!groups.contains_key("Hermes"));
+        assert!(!hermes_model_probe(
+            &std::env::temp_dir()
+                .join("projects/acp-listing-sessions/hermes/run-example")
+                .to_string_lossy()
+        ));
+    }
+
     #[test]
     fn history_and_idle_processes_do_not_create_running_sessions() {
         let id = "d2cb4ef1-bb45-4cdd-ac11-e989759fc067";
@@ -741,6 +1014,7 @@ mod tests {
             start: 17,
             managed: None,
             home: None,
+            session_roots: vec![],
             gateway: false,
             session: None,
             cwd: None,
@@ -761,8 +1035,96 @@ mod tests {
             &Ok(BTreeMap::new()),
             &mut Cache::default(),
             None,
+            &mut OrcaSessions::new(),
         );
         assert!(groups["Codex"].rows.is_empty());
+    }
+
+    #[test]
+    fn orca_client_catalog_tracks_active_sessions_and_observed_exits() {
+        let agents = |state| {
+            crate::monitor_clients::sources()
+                .enumerate()
+                .map(|(index, (id, _))| OrcaRow {
+                    orca_session_id: Some(Uuid::from_u128(index as u128 + 1).to_string()),
+                    agent: Some(id.into()),
+                    state: Some(state),
+                    workspace: None,
+                })
+                .collect()
+        };
+        let mut tracked = OrcaSessions::new();
+        for state in [AgentState::Done, AgentState::Working, AgentState::Done] {
+            let listing = Ok(Listing {
+                agents: agents(state),
+                truncated: false,
+            });
+            let before = tracked.len();
+            let groups = collect(
+                &[],
+                Some(&listing),
+                &Ok(BTreeMap::new()),
+                &mut Cache::default(),
+                None,
+                &mut tracked,
+            );
+            if state == AgentState::Done && before == 0 {
+                assert!(groups.is_empty());
+                continue;
+            }
+            assert_eq!(groups.len(), 64);
+            for (_, source) in crate::monitor_clients::sources() {
+                let group = &groups[source];
+                assert_eq!(group.rows.len(), 1);
+                assert_eq!(group.rows.values().next().unwrap().state, Some(state));
+            }
+        }
+    }
+
+    #[test]
+    fn recent_client_file_is_visible_without_inventing_work() {
+        let root = std::env::temp_dir().join(format!("aitm-discovery-{}", Uuid::new_v4()));
+        let current = root.join("new/events.jsonl");
+        let historical = root.join("old/events.jsonl");
+        for file in [&current, &historical] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "{\"type\":\"session.start\"}\n").unwrap();
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(&historical)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1),
+            ))
+            .unwrap();
+        let candidates = [Candidate {
+            source: "Copilot CLI",
+            pid: 43,
+            start: 17,
+            managed: Some(Uuid::new_v4().to_string()),
+            home: None,
+            session_roots: vec![root.clone()],
+            gateway: false,
+            session: None,
+            cwd: None,
+            children: vec![],
+        }];
+        let groups = collect(
+            &candidates,
+            None,
+            &Ok(BTreeMap::new()),
+            &mut Cache::default(),
+            None,
+            &mut OrcaSessions::new(),
+        );
+        let mut rows = groups["Copilot CLI"].rows.values();
+        let session = rows.next().unwrap();
+        assert_eq!(session.id, "new");
+        assert_eq!(session.state, None);
+        assert!(session.details.as_ref().unwrap().activity_at.is_some());
+        assert!(rows.next().is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn routed_hermes_session_requires_a_fresh_lease_for_working() {

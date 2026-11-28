@@ -158,6 +158,24 @@ pub enum Phase {
     Gap,
 }
 impl Phase {
+    pub(crate) fn from_outcome(outcome: Outcome) -> Self {
+        match outcome {
+            Outcome::Completed => Self::Completed,
+            Outcome::Failed => Self::Failed,
+            Outcome::Interrupted => Self::Interrupted,
+        }
+    }
+    fn work_in_progress(self) -> bool {
+        matches!(
+            self,
+            Self::Active
+                | Self::Submitted
+                | Self::Generating
+                | Self::Tool
+                | Self::Waiting
+                | Self::Blocked
+        )
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Active => "실행 중",
@@ -255,6 +273,8 @@ pub struct Span {
 pub struct Run {
     #[serde(default)]
     pub spans: BTreeMap<String, Span>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_reason: Option<String>,
     pub request: String,
     pub phase: Phase,
     pub at: i64,
@@ -286,6 +306,11 @@ pub struct Mark {
     pub call: String,
     pub evidence: String,
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResultObservation {
+    pub at: i64,
+    pub evidence: String,
+}
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -298,12 +323,16 @@ pub struct Session {
     pub agent_state: Option<AgentState>,
     #[serde(default)]
     pub agent_state_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_outcome: Option<Outcome>,
     #[serde(default)]
     pub process: Option<ProcessKey>,
     pub source: String,
     pub id: String,
     pub runs: BTreeMap<String, Run>,
     pub results: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub result_observations: BTreeMap<String, ResultObservation>,
     pub observers: BTreeMap<String, bool>,
     #[serde(default)]
     pub observed: BTreeMap<String, i64>,
@@ -345,12 +374,14 @@ impl Session {
         self.observers.values().any(|v| *v)
     }
     pub fn observation_lost(&self) -> bool {
-        !self.connected()
-            && (!self.phase().settled() || self.runs.values().any(|r| !r.phase.settled()))
+        !self.connected() && self.has_unsettled_work()
+    }
+    pub fn has_unsettled_work(&self) -> bool {
+        self.phase().work_in_progress() || self.runs.values().any(|r| r.phase.work_in_progress())
     }
     pub fn activity_marks(&self) -> impl DoubleEndedIterator<Item = (usize, &Mark)> {
-        // Older collectors recorded gaps even after an automatic-only session
-        // was known to be idle. Keep the stored events and omit those gaps.
+        // Hide legacy automatic gaps that followed no known active work.
+        // Keep the stored events for historical inspection.
         let automatic_only = self.runs.is_empty()
             && self.observers.len() == 1
             && self.observers.contains_key("local-discovery");
@@ -358,7 +389,7 @@ impl Session {
             !(automatic_only
                 && mark.phase == Phase::Gap
                 && *i > 0
-                && self.marks[*i - 1].phase.settled())
+                && !self.marks[*i - 1].phase.work_in_progress())
         })
     }
     pub fn current(&self) -> Option<&Run> {
@@ -378,7 +409,10 @@ impl Session {
             }
             return run.phase;
         }
-        self.agent_state.map(AgentState::phase).unwrap_or_default()
+        self.recovered_outcome
+            .map(Phase::from_outcome)
+            .or_else(|| self.agent_state.map(AgentState::phase))
+            .unwrap_or_default()
     }
     pub fn unread(&self) -> bool {
         self.results.values().any(|ack| !*ack)
@@ -502,10 +536,14 @@ impl Session {
                 }
                 self.agent_state = Some(*state);
                 self.agent_state_at = at;
+                if *state != AgentState::Done {
+                    self.recovered_outcome = None;
+                }
                 if changed {
                     self.progress = self.progress.max(at);
                 }
-                state.phase()
+                self.recovered_outcome
+                    .map_or_else(|| state.phase(), Phase::from_outcome)
             }
 
             Change::Lost if connected && self.observation_lost() => Phase::Gap,
@@ -529,6 +567,12 @@ impl Session {
                     self.results
                         .entry(result_id.clone())
                         .or_insert(discovered_completed);
+                    self.result_observations
+                        .entry(result_id.clone())
+                        .or_insert_with(|| ResultObservation {
+                            at,
+                            evidence: e.evidence.clone(),
+                        });
                 }
                 if let Change::Span(span) = change {
                     if r.spans
@@ -562,19 +606,16 @@ impl Session {
                     Change::Submitted => r.phase = Phase::Submitted,
                     Change::Generating => r.phase = Phase::Generating,
                     Change::Tool => r.phase = Phase::Tool,
-                    Change::Waiting { .. } => r.phase = Phase::Waiting,
+                    Change::Waiting { reason } => {
+                        r.phase = Phase::Waiting;
+                        r.waiting_reason = Some(reason.clone());
+                    }
                     Change::Ready { .. } => {
                         if r.phase != Phase::Tool {
                             r.phase = Phase::Ready
                         }
                     }
-                    Change::Ended { outcome } => {
-                        r.phase = match outcome {
-                            Outcome::Completed => Phase::Completed,
-                            Outcome::Failed => Phase::Failed,
-                            Outcome::Interrupted => Phase::Interrupted,
-                        }
-                    }
+                    Change::Ended { outcome } => r.phase = Phase::from_outcome(*outcome),
                     Change::Metrics {
                         tokens,
                         estimated,
@@ -627,6 +668,9 @@ impl Session {
                         return;
                     }
                     _ => unreachable!(),
+                }
+                if r.phase != Phase::Waiting {
+                    r.waiting_reason = None;
                 }
                 if !e.call_id.is_empty() {
                     r.calls.insert(e.call_id.clone(), r.phase);

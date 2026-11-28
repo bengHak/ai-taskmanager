@@ -26,18 +26,32 @@ python3 scripts/start.py
 
 평상시 실행은 사용자 앱 데이터 디렉터리에 저장한다. Windows에서는 위 명령의 `python3` 대신 `py`를 쓸 수 있다. 수집기와 데스크톱을 별도 터미널에서 실행하려면 각각 `cargo run --bin aitm-daemon`, `cargo run --bin aitm-desktop`을 사용한다. `AITM_HOME`을 지정하면 같은 경로를 사용하는 프로세스끼리 연결된다.
 
-Windows 배포본은 ZIP 전체를 한 폴더에 풀고 `Start AITM.cmd`를 실행한다. 패키지에는 AITM, abtop 추적기, Chrome 확장, Hermes 플러그인, 연결 설정 도구가 들어 있다. Windows 빌드에서 직접 패키징하려면 `cargo build --release --workspace` 다음에 `py scripts/package_windows.py --bin-dir target/release --abtop target/helper/bin/abtop.exe`를 실행한다.
+Windows 배포본은 ZIP 전체를 한 폴더에 풀고 `Start AITM.cmd`를 실행한다. 패키지에는 AITM, Tokscale, abtop 추적기, Chrome 확장, Hermes 플러그인, 연결 설정 도구가 들어 있다. Windows 빌드에서 직접 패키징하려면 `cargo build --release --workspace` 다음에 `py scripts/package_windows.py --bin-dir target/release --abtop target/helper/bin/abtop.exe`를 실행한다.
+
+### 토큰 사용량
+
+**사용량** 탭에서 전체 기간의 클라이언트별 입력·출력·캐시·추론 토큰과 USD 비용을 확인한다. 클라이언트를 선택하면 세션과 모델별 집계를 보고 검색할 수 있다. 비용에는 Tokscale이 계산한 추정치가 포함된다. **새로 수집**을 누르면 로컬 기록을 다시 읽는다.
+
+macOS와 Windows x64 배포본에 번들된 Tokscale v4.23.1은 64개 클라이언트 필터를 지원한다. 사용량은 각 앱의 로컬 로그와 기존 캐시에서 오프라인으로 읽는다. Cursor·Warp·Hindsight·Capy처럼 별도 계정 동기화가 필요한 소스는 Tokscale의 로컬 캐시가 있어야 표시된다. Warp는 집계된 요청 수를 표시하며, 비용은 Tokscale 보고서에 있는 경우 표시한다. 실시간 작업 상태와 노치 알림은 아래 표의 관측 연결을 사용한다. [Tokscale 지원 클라이언트](https://github.com/junhoyeo/tokscale/tree/v4.23.1#overview)
+
+소스 빌드에서는 `python3 scripts/install_tokscale.py target/debug`로 고정 버전 바이너리를 내려받을 수 있다. 이미 설치한 같은 버전을 사용하려면 수집기를 시작할 때 `AITM_TOKSCALE_BIN`에 실행 파일의 절대 경로를 지정한다. `AITM_TOKSCALE=0`으로 사용량 수집을 끌 수 있다.
 
 ## 이미 실행 중인 세션 보기
 
-Mac에서 **AITM.app → 모니터**를 열면 수집기가 이미 실행 중인 Codex·Antigravity CLI·Hermes Gateway를 찾는다. 행을 선택하고 **로컬 세션 추적**에서 프로젝트, 모델, 마지막 동작 및 토큰을 확인한다. 프로젝트 이름·모델·Git 브랜치로 검색할 수 있다. `⌘K`로 검색한 뒤 `↓`를 누르면 첫 세션으로 이동한다. `Enter`는 상세, `Shift+Enter`는 실행 흐름을 연다. 공급자가 제공하는 항목만 표시한다.
+**AITM → 모니터**를 열면 수집기가 로컬 세션과 Orca에서 관측한 세션을 표시한다. 행을 선택하고 **로컬 세션 추적**에서 클라이언트가 제공한 프로젝트, 모델, 마지막 동작 또는 토큰을 확인한다. 프로젝트 이름·모델·Git 브랜치로 검색할 수 있다. `⌘K`로 검색한 뒤 `↓`를 누르면 첫 세션으로 이동한다. `Enter`는 상세, `Shift+Enter`는 실행 흐름을 연다.
 
 - **Codex**는 열린 rollout과 스레드 ID를 대조해 컨텍스트 사용률, 입력·출력·캐시 토큰, 계정 한도와 초기화 시각을 표시한다.
 - **Antigravity**는 열린 대화 DB의 응답별 사용량을 집계한다. 동일 응답의 중복 기록을 제외한다.
 - **Hermes**는 현재 Gateway 연결에 등록된 세션을 표시한다. 활성 턴을 확인할 수 있으면 작업 중으로 표시한다. 그 외에는 마지막 활동 시각과 상태 확인 여부를 보여 준다.
+- **Copilot CLI·Gemini CLI·Cursor IDE·Droid·Pi·Qwen CLI·Grok Build 등**은 해당 클라이언트 프로세스와 함께 확인된 세션 파일에서 감지한다. 파일이 잠깐만 열리는 클라이언트는 프로세스가 시작된 뒤 최근 2분 안에 갱신된 세션 파일을 확인한다. 파일로 세션만 확인되면 `관측됨`으로 표시한다.
+- **Orca**가 클라이언트의 세션과 작업 상태를 제공하면 해당 클라이언트 이름으로 모니터에 표시한다. 실행과 대기를 구분하고, 이미 관측한 세션의 종료 신호도 반영한다.
 - 프로세스 하나를 세션 하나에 귀속할 수 있으면 PID, 자식 프로세스와 수신 중인 TCP 포트를 확인할 수 있다. 공유 프로세스의 자원은 성능 화면에서 소스 단위로 본다.
 
 수집기는 약 8초마다 다시 확인한다. 로컬 카운터 기반 tok/s는 두 관측 사이 실제 출력 증가량이다. 세밀한 도구·승인 이벤트가 필요하면 아래 hook 또는 스트림을 함께 사용한다. 데모는 별도 DB에서 예시 세션만 보여 준다.
+
+### 외부 클라이언트의 세션 상태 연결
+
+모니터의 클라이언트 목록은 Tokscale v4.23.1에 맞췄다. `aitm monitor-clients`에서 64개 ID와 모니터에 표시되는 이름을 확인할 수 있다. 자체 관측기나 로컬 hook이 있는 클라이언트는 [`aitm schema`](protocol/event-v1.schema.json)의 세션 이벤트를 `aitm replay --client CLIENT_ID < events.jsonl`로 전달한다. `--client`로 지정하면 `source_id`는 생략할 수 있다. 사용량 집계만 제공하는 소스는 모니터에 표시하려면 별도의 세션 이벤트가 필요하다.
 
 ## 실제 소스 연결
 
@@ -84,7 +98,7 @@ claude --settings ./aitm-hooks.json
 
 ## 개발 및 검증
 
-배포본은 abtop의 고정 버전을 함께 빌드한다. 소스에서 같은 구성으로 macOS 패키지를 만들려면 다음 명령을 사용한다. 사용자 에이전트에 플러그인을 설치하는 단계는 없다.
+배포본은 고정 버전의 abtop을 빌드하고 무결성을 확인한 Tokscale을 번들한다. 소스에서 같은 구성으로 macOS 패키지를 만들려면 다음 명령을 사용한다.
 
 ```sh
 cargo install --locked --git https://github.com/graykode/abtop --rev 4b96568666c1f3b887202d14b0a1c6171315e520 --root target/helper abtop

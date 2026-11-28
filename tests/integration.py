@@ -71,6 +71,19 @@ def exercise(home):
         assert run["context"] == 91 and run["limit"] is None
         cli("codex", stdin=b'{"type":"thread.started","thread_id":"test-codex"}\n{"type":"turn.started"}\n{"type":"turn.failed"}\n')
         assert next(iter(find("test-codex")["runs"].values()))["phase"] == "Failed"
+        clients = json.loads(cli("monitor-clients").stdout)
+        assert set(clients) == set(json.loads((ROOT / "adapters/tokscale/clients.json").read_text()))
+        assert len(set(clients.values())) == len(clients) == 64
+        assert cli("replay", "--client", "invalid-client", stdin=b"", check=False).returncode != 0
+        for client in clients:
+            event = dict(schema_version=1, event_id=f"client-{client}", session_id=f"client-{client}",
+                         observer_id="fixture", epoch=1, seq=1, observed_at=e["observed_at"],
+                         request_id="job", run_id="job", kind="run.active", evidence="client signal")
+            cli("replay", "--client", client, stdin=json.dumps(event).encode())
+        monitored = {s["id"]: s for s in snap() if s["id"].startswith("client-")}
+        for client, label in clients.items():
+            session = monitored[f"client-{client}"]
+            assert session["source"] == label and session["runs"]["job"]["phase"] == "Active"
         assert not native({**e, "schema_version":99})
         with sqlite3.connect(Path(home)/"events.sqlite3") as db:
             assert all("NEVER_PERSIST_TEST_TEXT" not in row[0] for row in db.execute("select body from events"))

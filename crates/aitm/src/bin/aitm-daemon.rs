@@ -68,6 +68,7 @@ fn main() -> Result<()> {
     thread::spawn(move || sample(output, bindings));
     eprintln!("AITM collecting in {}", path.display());
     let browsers = Arc::new(navigation::Browsers::default());
+    let usage = Arc::new(usage::Collector::new());
     for stream in listener.incoming() {
         let browsers = browsers.clone();
         let Ok(mut stream) = stream else { continue };
@@ -75,14 +76,20 @@ fn main() -> Result<()> {
         let metrics = metrics.clone();
         let key = key.clone();
         let instance = instance.clone();
+        let usage = usage.clone();
         thread::spawn(move || {
             let mut prompt = None;
+            let mut usage_page = None;
             let reply = (|| -> Result<Option<Snapshot>> {
                 #[cfg(unix)]
                 stream.set_recv_timeout(Some(Duration::from_secs(3)))?;
                 let env: Envelope = read_json(&mut stream, 262144)?;
                 ensure!(env.key == key, "invalid client");
                 match env.request {
+                    Request::Usage { query } => {
+                        usage_page = Some(usage.page(query));
+                        return Ok(None);
+                    }
                     Request::ListenBrowser { profile } => {
                         browsers.listen(profile, &mut stream)?;
                         return Ok(None);
@@ -124,7 +131,8 @@ fn main() -> Result<()> {
                 match env.request {
                     Request::ListenBrowser { .. }
                     | Request::Focus { .. }
-                    | Request::Prompt { .. } => unreachable!(),
+                    | Request::Prompt { .. }
+                    | Request::Usage { .. } => unreachable!(),
                     request @ (Request::Snapshot | Request::Changes { .. }) => {
                         let mut s = metrics.lock().unwrap().clone();
                         if let Request::Changes { after } = request {
@@ -182,11 +190,13 @@ fn main() -> Result<()> {
             let reply = match reply {
                 Ok(s) => Reply {
                     snapshot: s,
+                    usage: usage_page,
                     error: None,
                     prompt,
                 },
                 Err(e) => Reply {
                     snapshot: None,
+                    usage: None,
                     error: Some(e.to_string()),
                     prompt: None,
                 },

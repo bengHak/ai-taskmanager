@@ -113,7 +113,7 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
     }
     p
 }
-pub fn usage(s: &Session) -> Div {
+pub fn usage(s: &Session) -> Option<Div> {
     let mut p = col().gap(px(2.));
     let d = s.local.as_ref();
     let sum = |input: bool| {
@@ -128,7 +128,8 @@ pub fn usage(s: &Session) -> Div {
         ("캐시 읽기", d.and_then(|d| d.cached)),
         ("합계", d.and_then(|d| d.total)),
     ];
-    if counters.iter().any(|(_, n)| n.is_some()) {
+    let mut measured = counters.iter().any(|(_, n)| n.is_some());
+    if measured {
         p = p.child(section("누적 토큰"));
         for (label, n) in counters {
             if let Some(n) = n {
@@ -143,6 +144,7 @@ pub fn usage(s: &Session) -> Div {
     let used = s.current().and_then(|r| r.context).or_else(|| d?.context);
     let limit = s.current().and_then(|r| r.limit).or_else(|| d?.limit);
     if let Some(n) = used {
+        measured = true;
         p = p.child(pair(
             "최근 컨텍스트",
             limit.map_or_else(
@@ -168,16 +170,15 @@ pub fn usage(s: &Session) -> Div {
                 ),
             );
         }
-    } else if d.is_some() {
+    } else if d.is_some() && measured {
         p = p.child(txt("이 소스는 컨텍스트 한도 미제공", 12., MUTED));
-    } else if counters.iter().all(|(_, v)| v.is_none()) {
-        p = p.child(txt("토큰·컨텍스트 정보 미제공", 12., MUTED));
     }
     if let Some(d) = d {
         for q in &d.quotas {
             if q.minutes == 0 || q.resets_at.is_some_and(|t| t <= now() / 1000) {
                 continue;
             }
+            measured = true;
             let span = if q.minutes.is_multiple_of(1440) {
                 format!("{}일", q.minutes / 1440)
             } else if q.minutes.is_multiple_of(60) {
@@ -201,5 +202,5 @@ pub fn usage(s: &Session) -> Div {
             ));
         }
     }
-    p
+    measured.then_some(p)
 }
