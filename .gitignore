@@ -1,0 +1,4 @@
+.DS_Store
+/target/
+extension/node_modules/
+__pycache__/

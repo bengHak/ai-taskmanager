@@ -1,0 +1,142 @@
+use crate::{Event, Snapshot, hooks::Hook};
+use anyhow::{Context, Result, ensure};
+use directories::ProjectDirs;
+use interprocess::local_socket::{Name, Stream, prelude::*};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    path::PathBuf,
+};
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    Snapshot,
+    ListenBrowser {
+        profile: String,
+    },
+    Rename {
+        source: String,
+        session: String,
+        title: String,
+    },
+    Focus {
+        source: String,
+        session: String,
+    },
+    Changes {
+        after: Option<crate::Cursor>,
+    },
+    Inventory {
+        report: Box<crate::inventory::Inventory>,
+    },
+    Observe {
+        source: String,
+        enabled: bool,
+    },
+    Service {
+        status: crate::Service,
+    },
+    Ingest {
+        event: Box<Event>,
+    },
+    Hook {
+        hook: Hook,
+    },
+    Ack {
+        source: String,
+        session: String,
+        result: String,
+        value: bool,
+    },
+}
+#[derive(Serialize, Deserialize)]
+pub struct Envelope {
+    pub key: String,
+    pub request: Request,
+}
+#[derive(Serialize, Deserialize)]
+pub struct Reply {
+    pub error: Option<String>,
+    pub snapshot: Option<Snapshot>,
+}
+pub fn dir() -> Result<PathBuf> {
+    let path = if let Some(s) = std::env::var_os("AITM_HOME") {
+        PathBuf::from(s)
+    } else {
+        ProjectDirs::from("org", "AITM", "AITM")
+            .context("missing app data directory")?
+            .data_local_dir()
+            .into()
+    };
+    Ok(path)
+}
+pub fn name() -> Result<Name<'static>> {
+    #[cfg(unix)]
+    {
+        use interprocess::local_socket::GenericFilePath;
+        use std::os::unix::{
+            ffi::OsStrExt,
+            fs::{DirBuilderExt, MetadataExt},
+        };
+        let data = dir()?;
+        let mut socket = data.join("aitm.sock");
+        if socket.as_os_str().as_bytes().len() > 100 {
+            // Darwin sockaddr_un has only 104 bytes for the pathname. Keep
+            // the database in the selected directory and shorten just the IPC path.
+            let data_meta = fs::metadata(&data)?;
+            let runtime = PathBuf::from("/tmp").join(format!("aitm-{}", data_meta.uid()));
+            match fs::DirBuilder::new().mode(0o700).create(&runtime) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+            let meta = fs::symlink_metadata(&runtime)?;
+            ensure!(
+                meta.is_dir() && meta.uid() == data_meta.uid() && meta.mode() & 0o077 == 0,
+                "insecure IPC directory"
+            );
+            socket = runtime.join(format!("{:x}-{:x}.sock", data_meta.dev(), data_meta.ino()));
+        }
+        Ok(socket.to_fs_name::<GenericFilePath>()?)
+    }
+    #[cfg(windows)]
+    {
+        use interprocess::local_socket::GenericNamespaced;
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        dir()?.hash(&mut hash);
+        Ok(format!("aitm-{:016x}", hash.finish()).to_ns_name::<GenericNamespaced>()?)
+    }
+}
+pub fn read_json<T: DeserializeOwned>(rd: impl Read, limit: u64) -> Result<T> {
+    let mut buf = Vec::new();
+    BufReader::new(rd.take(limit + 1)).read_until(b'\n', &mut buf)?;
+    ensure!(
+        buf.len() as u64 <= limit && buf.last() == Some(&b'\n'),
+        "invalid frame"
+    );
+    Ok(serde_json::from_slice(&buf)?)
+}
+pub fn write_json(w: &mut impl Write, v: &impl Serialize) -> Result<()> {
+    serde_json::to_writer(&mut *w, v)?;
+    w.write_all(b"\n")?;
+    w.flush()?;
+    Ok(())
+}
+pub fn connect(request: Request) -> Result<Stream> {
+    let key = fs::read_to_string(dir()?.join("ipc.key")).context("start aitm-daemon first")?;
+    let mut stream = Stream::connect(name()?).context("collector offline")?;
+    #[cfg(unix)]
+    stream.set_recv_timeout(Some(std::time::Duration::from_secs(4)))?;
+    write_json(&mut stream, &Envelope { key, request })?;
+    Ok(stream)
+}
+pub fn send(request: Request) -> Result<Reply> {
+    let stream = connect(request)?;
+    let reply: Reply = read_json(stream, 64 * 1024 * 1024)?;
+    if let Some(s) = reply.error {
+        anyhow::bail!("{s}")
+    }
+    Ok(reply)
+}

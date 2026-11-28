@@ -1,0 +1,372 @@
+use aitm::{ipc::*, *};
+use anyhow::{Context, Result, ensure};
+use std::io::{self, BufRead, Read, Write};
+
+fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some(kind @ ("codex" | "ollama")) => {
+            let id = args
+                .next()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            aitm::streams::ingest_stream(
+                if kind == "codex" { "Codex" } else { "Ollama" },
+                id,
+                io::stdin().lock(),
+            )?;
+        }
+        Some("openclaw") => aitm::inventory::openclaw()?,
+        Some("orca") => {
+            let worktree = match args.next().as_deref() {
+                None => None,
+                Some("--worktree") => Some(args.next().context("missing Orca worktree selector")?),
+                Some(_) => anyhow::bail!("usage: aitm orca [--worktree SELECTOR]"),
+            };
+            ensure!(args.next().is_none(), "unexpected Orca argument");
+            aitm::inventory::orca(worktree)?;
+        }
+        Some("focus") => {
+            send(Request::Focus {
+                source: args.next().context("missing source")?,
+                session: args.next().context("missing session")?,
+            })?;
+        }
+        Some("schema") => println!(
+            "{}",
+            serde_json::to_string_pretty(&schemars::schema_for!(Event))?
+        ),
+        Some("snapshot") => println!(
+            "{}",
+            serde_json::to_string_pretty(&send(Request::Snapshot)?.snapshot)?
+        ),
+        Some("replay") => {
+            for line in io::stdin().lock().lines() {
+                let line = line?;
+                if !line.trim().is_empty() {
+                    send(Request::Ingest {
+                        event: serde_json::from_str(&line)?,
+                    })?;
+                }
+            }
+        }
+        Some("hook") => {
+            let mut hook: aitm::hooks::Hook =
+                serde_json::from_reader(io::stdin().take(4 * 1024 * 1024))?;
+            hook.process = aitm::process::claude_ancestor();
+            send(Request::Hook { hook })?;
+        }
+        Some("demo") => demo(args.next().as_deref() == Some("--live"))?,
+        Some(mode @ ("observe" | "unobserve")) => {
+            let source = args.next().context("missing source")?;
+            send(Request::Observe {
+                source,
+                enabled: mode == "observe",
+            })?;
+        }
+        Some(mode @ ("ack" | "undo")) => {
+            let value = mode == "ack";
+            let source = args.next().context("missing source")?;
+            let session = args.next().context("missing session")?;
+            let result = args.next().context("missing result")?;
+            send(Request::Ack {
+                source,
+                session,
+                result,
+                value,
+            })?;
+        }
+        None => native()?,
+        Some(origin) if origin.starts_with("chrome-extension://") => native()?,
+        _ => anyhow::bail!(
+            "usage: aitm snapshot | replay < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT"
+        ),
+    }
+    Ok(())
+}
+fn read_native(reader: &mut impl Read) -> Result<Option<Vec<u8>>> {
+    let mut header = [0; 4];
+    if reader.read(&mut header[..1])? == 0 {
+        return Ok(None);
+    }
+    reader.read_exact(&mut header[1..])?;
+    let n = u32::from_ne_bytes(header) as usize;
+    ensure!(n <= 262144, "frame too large");
+    let mut data = vec![0; n];
+    reader.read_exact(&mut data)?;
+    Ok(Some(data))
+}
+fn write_native(output: &mut impl Write, value: &impl serde::Serialize) -> Result<()> {
+    let data = serde_json::to_vec(value)?;
+    output.write_all(&(data.len() as u32).to_ne_bytes())?;
+    output.write_all(&data)?;
+    output.flush()?;
+    Ok(())
+}
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum NativeInput {
+    Event(Box<Event>),
+    Control(NativeControl),
+}
+#[derive(serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum NativeControl {
+    Listen { profile: String },
+}
+fn native() -> Result<()> {
+    #[cfg(unix)]
+    use interprocess::local_socket::prelude::*;
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    while let Some(data) = read_native(&mut input)? {
+        let result = match serde_json::from_slice::<NativeInput>(&data) {
+            Ok(NativeInput::Event(event)) => send(Request::Ingest { event }).map(|_| ()),
+            Ok(NativeInput::Control(NativeControl::Listen { profile })) => {
+                let mut stream = connect(Request::ListenBrowser { profile })?;
+                #[cfg(unix)]
+                stream.set_recv_timeout(Some(std::time::Duration::from_secs(20)))?;
+                loop {
+                    let command: navigation::BrowserCommand = read_json(&mut stream, 8192)?;
+                    write_native(&mut output, &command)?;
+                    let Some(data) = read_native(&mut input)? else {
+                        return Ok(());
+                    };
+                    write_json(
+                        &mut stream,
+                        &serde_json::from_slice::<navigation::BrowserAck>(&data)?,
+                    )?;
+                }
+            }
+            Err(e) => Err(e.into()),
+        };
+        write_native(
+            &mut output,
+            &serde_json::json!({"ok":result.is_ok(),"error":result.err().map(|e|e.to_string())}),
+        )?;
+    }
+    Ok(())
+}
+fn demo(live: bool) -> Result<()> {
+    let mut streams = Vec::new();
+    let now = chrono::Utc::now();
+    let epoch = now.timestamp_millis();
+    for (source, session, phase, ctx) in [
+        ("Claude Code", "로그인 오류 수정", Phase::Waiting, 71),
+        ("OpenClaw", "뉴스 요약 봇", Phase::Waiting, 0),
+        ("Codex", "테스트 보강", Phase::Generating, 75),
+        ("Codex", "마이그레이션 검토", Phase::Generating, 50),
+        ("Hermes", "자료 수집", Phase::Tool, 84),
+        ("ChatGPT", "시장 조사", Phase::Generating, 0),
+        ("Gemini", "문서 초안", Phase::Ready, 0),
+        ("Claude", "코드 리뷰", Phase::Ready, 0),
+        ("Grok", "경쟁 제품 조사", Phase::Gap, 0),
+    ] {
+        let source = format!("{source} · 예시");
+        let run = format!("demo-{epoch}");
+        let observer = format!("demo-{session}");
+        let mut steps = vec![
+            (650, Change::Submitted),
+            (480, Change::Tool),
+            (235, Change::Generating),
+        ];
+        if ctx > 0 {
+            steps.push((
+                230,
+                Change::Metrics {
+                    tokens: 0,
+                    estimated: false,
+                    context: Some(ctx * 1280),
+                    limit: Some(128000),
+                    input_total: Some(640000),
+                    output_total: Some(28000),
+                    engine_tps: None,
+                    response_tps: None,
+                },
+            ));
+        }
+        match phase {
+            Phase::Waiting => steps.push((
+                105,
+                Change::Waiting {
+                    reason: "approval".into(),
+                },
+            )),
+            Phase::Tool => steps.push((160, Change::Tool)),
+            Phase::Ready => {
+                steps.push((
+                    45,
+                    Change::Ready {
+                        result_id: "result".into(),
+                        historical: false,
+                    },
+                ));
+                steps.push((
+                    45,
+                    Change::Ended {
+                        outcome: Outcome::Completed,
+                    },
+                ));
+            }
+            Phase::Gap => steps.push((180, Change::Lost)),
+            Phase::Generating if source.starts_with("Codex") => {
+                let tenths = if ctx == 75 { 426 } else { 183 };
+                for tick in 0..60 {
+                    steps.push((59 - tick, demo_metric(tick, tenths)));
+                }
+                streams.push((
+                    session.to_owned(),
+                    observer.clone(),
+                    run.clone(),
+                    tenths,
+                    steps.len() as i64,
+                ));
+            }
+            _ => {}
+        }
+        for (i, (ago, change)) in steps.into_iter().enumerate() {
+            send(Request::Ingest {
+                event: Box::new(Event {
+                    schema_version: 1,
+                    event_id: format!("{observer}-{epoch}-{i}"),
+                    source_id: source.clone(),
+                    session_id: session.into(),
+                    observer_id: observer.clone(),
+                    epoch,
+                    seq: i as i64,
+                    observed_at: now - chrono::Duration::seconds(ago),
+                    request_id: run.clone(),
+                    run_id: run.clone(),
+                    call_id: String::new(),
+                    evidence: "예시 데이터".into(),
+                    change,
+                }),
+            })?;
+        }
+        if session == "테스트 보강" {
+            for (call, label, parents, begin, finish, phase) in [
+                (
+                    "request",
+                    "요청 수신",
+                    vec![],
+                    650,
+                    Some(636),
+                    Phase::Submitted,
+                ),
+                (
+                    "scan",
+                    "파일 탐색",
+                    vec!["request"],
+                    636,
+                    Some(510),
+                    Phase::Tool,
+                ),
+                (
+                    "tests",
+                    "기존 테스트 조회",
+                    vec!["scan"],
+                    510,
+                    Some(470),
+                    Phase::Tool,
+                ),
+                (
+                    "docs",
+                    "문서 조회",
+                    vec!["scan"],
+                    510,
+                    Some(482),
+                    Phase::Tool,
+                ),
+                (
+                    "patch",
+                    "수정 적용",
+                    vec!["tests", "docs"],
+                    469,
+                    Some(335),
+                    Phase::Tool,
+                ),
+                (
+                    "test",
+                    "테스트 실행",
+                    vec!["patch"],
+                    335,
+                    Some(235),
+                    Phase::Tool,
+                ),
+                (
+                    "model",
+                    "응답 생성",
+                    vec!["test"],
+                    235,
+                    None,
+                    Phase::Generating,
+                ),
+            ] {
+                let event = Event {
+                    schema_version: 1,
+                    event_id: format!("{observer}-{epoch}-{call}"),
+                    source_id: source.clone(),
+                    session_id: session.into(),
+                    observer_id: format!("graph-{observer}-{call}"),
+                    epoch,
+                    seq: 1,
+                    observed_at: now,
+                    request_id: run.clone(),
+                    run_id: run.clone(),
+                    call_id: call.into(),
+                    evidence: "예시 데이터".into(),
+                    change: Change::Span(Span {
+                        name: label.into(),
+                        parents: parents.into_iter().map(str::to_owned).collect(),
+                        start: epoch - begin * 1000,
+                        end: finish.map(|x| epoch - x * 1000),
+                        phase,
+                    }),
+                };
+                send(Request::Ingest {
+                    event: Box::new(event),
+                })?;
+            }
+        }
+    }
+    if live {
+        let mut tick = 60;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            for (session, observer, run, tenths, seq) in &mut streams {
+                send(Request::Ingest {
+                    event: Box::new(Event {
+                        schema_version: 1,
+                        event_id: format!("{observer}-{epoch}-{seq}"),
+                        source_id: "Codex · 예시".into(),
+                        session_id: session.clone(),
+                        observer_id: observer.clone(),
+                        epoch,
+                        seq: *seq,
+                        observed_at: chrono::Utc::now(),
+                        request_id: run.clone(),
+                        run_id: run.clone(),
+                        call_id: "model".into(),
+                        evidence: "예시 데이터".into(),
+                        change: demo_metric(tick, *tenths),
+                    }),
+                })?;
+                *seq += 1;
+            }
+            tick += 1;
+        }
+    }
+    Ok(())
+}
+
+fn demo_metric(tick: i64, tenths: i64) -> Change {
+    Change::Metrics {
+        tokens: (((tick + 1) * tenths / 10) - (tick * tenths / 10)) as u32,
+        estimated: true,
+        context: None,
+        limit: None,
+        input_total: None,
+        output_total: None,
+        engine_tps: None,
+        response_tps: None,
+    }
+}

@@ -1,0 +1,299 @@
+use aitm::{ipc::*, store::Store, *};
+use anyhow::{Context, Result, ensure};
+use interprocess::local_socket::{ListenerOptions, prelude::*};
+use std::{
+    collections::BTreeMap,
+    fs,
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
+use sysinfo::System;
+
+fn main() -> Result<()> {
+    let path = dir()?;
+    fs::create_dir_all(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    }
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.join("collector.lock"))?;
+    lock.try_lock()?;
+    let options = ListenerOptions::new().name(name()?).try_overwrite(true);
+    #[cfg(windows)]
+    let options = {
+        use interprocess::os::windows::{
+            local_socket::ListenerOptionsExt, security_descriptor::SecurityDescriptor,
+        };
+        options.security_descriptor(SecurityDescriptor::deserialize(widestring::u16cstr!(
+            "D:P(A;;GA;;;OW)"
+        ))?)
+    };
+    let listener = options.create_sync()?;
+    let instance = uuid::Uuid::new_v4().to_string();
+    let key = uuid::Uuid::new_v4().to_string();
+    fs::write(path.join("ipc.key"), &key)?;
+    let mut db = Store::open(&path.join("events.sqlite3"))?;
+    // End intervals at the last successful observation when restarting.
+    for s in db.sessions()? {
+        for (id, live) in &s.observers {
+            if *live {
+                db.disconnect(&s, id, "수집기 재시작")?;
+            }
+        }
+    }
+    let db = Arc::new(Mutex::new(db));
+    let metrics = Arc::new(Mutex::new(Snapshot::default()));
+    let watchdog = db.clone();
+    thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_secs(15));
+            let mut store = watchdog.lock().unwrap();
+            let now = chrono::Utc::now().timestamp_millis();
+            if let Err(e) = store
+                .expire_web(now)
+                .and_then(|_| store.expire_inventories(now))
+            {
+                eprintln!("observer timeout: {e}");
+            }
+        }
+    });
+    let output = metrics.clone();
+    let bindings = db.clone();
+    thread::spawn(move || sample(output, bindings));
+    eprintln!("AITM collecting in {}", path.display());
+    let browsers = Arc::new(navigation::Browsers::default());
+    for stream in listener.incoming() {
+        let browsers = browsers.clone();
+        let Ok(mut stream) = stream else { continue };
+        let db = db.clone();
+        let metrics = metrics.clone();
+        let key = key.clone();
+        let instance = instance.clone();
+        thread::spawn(move || {
+            let reply = (|| -> Result<Option<Snapshot>> {
+                #[cfg(unix)]
+                stream.set_recv_timeout(Some(Duration::from_secs(3)))?;
+                let env: Envelope = read_json(&mut stream, 262144)?;
+                ensure!(env.key == key, "invalid client");
+                match env.request {
+                    Request::ListenBrowser { profile } => {
+                        browsers.listen(profile, &mut stream)?;
+                        return Ok(None);
+                    }
+                    Request::Focus { source, session } => {
+                        let tracked = db.lock().unwrap().session(&source, &session)?;
+                        let profile = tracked
+                            .observers
+                            .keys()
+                            .filter_map(|id| {
+                                let (profile, _) = id.rsplit_once('-')?;
+                                uuid::Uuid::parse_str(profile).ok()?;
+                                Some((tracked.observed.get(id).copied().unwrap_or(0), profile))
+                            })
+                            .max_by_key(|(at, _)| *at)
+                            .context("연결된 Chrome 탭 정보가 없습니다")?
+                            .1;
+                        browsers.focus(profile, source, session)?;
+                        return Ok(None);
+                    }
+                    _ => {}
+                }
+                let mut db = db.lock().unwrap();
+                match env.request {
+                    Request::ListenBrowser { .. } | Request::Focus { .. } => unreachable!(),
+                    request @ (Request::Snapshot | Request::Changes { .. }) => {
+                        let mut s = metrics.lock().unwrap().clone();
+                        if let Request::Changes { after } = request {
+                            db.session_changes(&instance, after.as_ref(), &mut s)?;
+                        } else {
+                            s.sessions = db.sessions()?;
+                        }
+                        s.services = db.services()?;
+                        s.paused = db.paused()?;
+                        Ok(Some(s))
+                    }
+                    Request::Ingest { event } => {
+                        db.ingest(&event)?;
+                        Ok(None)
+                    }
+                    Request::Hook { hook } => {
+                        let s = db.session("Claude Code", &hook.session_id)?;
+                        for mut e in hooks::normalize(hook, &s)? {
+                            e.seq = db.next_seq(&e.source_id, &e.observer_id, e.epoch)?;
+                            db.ingest(&e)?;
+                        }
+                        Ok(None)
+                    }
+                    Request::Rename {
+                        source,
+                        session,
+                        title,
+                    } => {
+                        db.rename(&source, &session, &title)?;
+                        Ok(None)
+                    }
+                    Request::Observe { source, enabled } => {
+                        db.observe(&source, enabled)?;
+                        Ok(None)
+                    }
+                    Request::Inventory { report } => {
+                        db.inventory(&report)?;
+                        Ok(None)
+                    }
+                    Request::Service { status } => {
+                        db.service(status)?;
+                        Ok(None)
+                    }
+                    Request::Ack {
+                        source,
+                        session,
+                        result,
+                        value,
+                    } => {
+                        db.ack(&source, &session, &result, value)?;
+                        Ok(None)
+                    }
+                }
+            })();
+            let reply = match reply {
+                Ok(s) => Reply {
+                    snapshot: s,
+                    error: None,
+                },
+                Err(e) => Reply {
+                    snapshot: None,
+                    error: Some(e.to_string()),
+                },
+            };
+            let _ = write_json(&mut stream, &reply);
+        });
+    }
+    Ok(())
+}
+fn sample(out: Arc<Mutex<Snapshot>>, store: Arc<Mutex<Store>>) {
+    let discovery = discovery::start(store.clone());
+    let mut sys = System::new();
+    let mut previous = false;
+    let mut next_probe = std::time::Instant::now();
+    loop {
+        sys.refresh_all();
+        let mut groups = BTreeMap::new();
+        let due = discovery.is_some() && std::time::Instant::now() >= next_probe;
+        let mut candidates = Vec::new();
+        for p in sys.processes().values() {
+            let n = p.name().to_string_lossy().to_lowercase();
+            let name = if let Some(source) = discovery::application(p) {
+                if due {
+                    candidates.push(discovery::Candidate::new(p, source));
+                }
+                source
+            } else if n.contains("google chrome") || n == "chrome" || n == "chrome.exe" {
+                "Chrome 전체"
+            } else {
+                match n.trim_end_matches(".exe") {
+                    "claude" => "Claude Code",
+                    "ollama" => "Ollama",
+                    "openclaw" => "OpenClaw",
+                    "orca" => "Orca",
+                    _ => continue,
+                }
+            };
+            let r = groups.entry(name).or_insert_with(|| Resource {
+                name: name.into(),
+                cpu: previous.then_some(0.),
+                memory: 0,
+                count: 0,
+                history: vec![],
+            });
+            if let Some(cpu) = &mut r.cpu {
+                *cpu += p.cpu_usage();
+            }
+            r.memory += p.memory();
+            r.count += 1;
+        }
+        if due && let Some(tx) = &discovery {
+            let _ = tx.try_send(discovery::Probe::new(
+                candidates,
+                &sys,
+                groups.contains_key("Orca"),
+            ));
+            next_probe = std::time::Instant::now() + Duration::from_secs(8);
+        }
+        let sessions = store.lock().unwrap().bound_sessions().unwrap_or_default();
+        let mut owners: BTreeMap<ProcessKey, Vec<(String, String)>> = BTreeMap::new();
+        for (source, id, key) in sessions {
+            owners.entry(key).or_default().push((source, id));
+        }
+        let mut processes = vec![];
+        for (key, owners) in owners {
+            if owners.len() != 1 {
+                continue;
+            }
+            let Some(p) = sys
+                .process(sysinfo::Pid::from_u32(key.pid))
+                .filter(|p| p.start_time() == key.start)
+            else {
+                continue;
+            };
+            let (source, session) = owners.into_iter().next().unwrap();
+            processes.push(Dedicated {
+                source,
+                session,
+                usage: Resource {
+                    name: format!("PID {}", key.pid),
+                    cpu: previous.then(|| p.cpu_usage()),
+                    memory: p.memory(),
+                    count: 1,
+                    history: vec![],
+                },
+            });
+        }
+        {
+            let mut previous_snapshot = out.lock().unwrap();
+            let at = chrono::Utc::now().timestamp_millis();
+            for item in &mut processes {
+                if let Some(old) = previous_snapshot.processes.iter_mut().find(|old| {
+                    old.session == item.session
+                        && old.source == item.source
+                        && old.usage.name == item.usage.name
+                }) {
+                    item.usage.history = std::mem::take(&mut old.usage.history);
+                }
+                item.usage.history.retain(|(t, _, _)| *t >= at - 300_000);
+                if let Some(v) = item.usage.cpu {
+                    item.usage.history.push((at, v, item.usage.memory));
+                }
+            }
+            for old in previous_snapshot.resources.drain(..) {
+                if let Some(r) = groups.get_mut(old.name.as_str()) {
+                    r.history = old.history;
+                }
+            }
+            for r in groups.values_mut() {
+                r.history.retain(|(t, _, _)| *t >= at - 300_000);
+                if let Some(cpu) = r.cpu {
+                    r.history.push((at, cpu, r.memory));
+                }
+            }
+            *previous_snapshot = Snapshot {
+                sessions: vec![],
+                sync: None,
+                paused: vec![],
+                processes,
+                services: vec![],
+                resources: groups.into_values().collect(),
+                cpu: sys.global_cpu_usage(),
+                memory: sys.used_memory(),
+                total: sys.total_memory(),
+            };
+        }
+        previous = true;
+        thread::sleep(Duration::from_secs(2));
+    }
+}

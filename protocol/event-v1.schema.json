@@ -1,0 +1,535 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Event",
+  "type": "object",
+  "properties": {
+    "call_id": {
+      "type": "string",
+      "default": ""
+    },
+    "epoch": {
+      "type": "integer",
+      "format": "int64",
+      "minimum": 0
+    },
+    "event_id": {
+      "type": "string",
+      "maxLength": 256,
+      "minLength": 1
+    },
+    "evidence": {
+      "type": "string",
+      "maxLength": 256,
+      "minLength": 1
+    },
+    "observed_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "observer_id": {
+      "type": "string",
+      "maxLength": 256,
+      "minLength": 1
+    },
+    "request_id": {
+      "type": "string",
+      "default": ""
+    },
+    "run_id": {
+      "type": "string",
+      "default": ""
+    },
+    "schema_version": {
+      "type": "integer",
+      "format": "uint8",
+      "maximum": 1,
+      "minimum": 1
+    },
+    "seq": {
+      "type": "integer",
+      "format": "int64",
+      "minimum": 0
+    },
+    "session_id": {
+      "type": "string",
+      "maxLength": 256,
+      "minLength": 1
+    },
+    "source_id": {
+      "type": "string",
+      "maxLength": 256,
+      "minLength": 1
+    }
+  },
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "process.bound"
+        },
+        "payload": {
+          "$ref": "#/$defs/ProcessKey"
+        }
+      },
+      "required": [
+        "kind",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "span.observed"
+        },
+        "payload": {
+          "$ref": "#/$defs/Span"
+        }
+      },
+      "required": [
+        "kind",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "run.active"
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "run.inactive"
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "request.submitted"
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "generation.started"
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "tool.started"
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "input.required"
+        },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "reason"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "response.ready"
+        },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "historical": {
+              "type": "boolean",
+              "default": false
+            },
+            "result_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "result_id"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "run.ended"
+        },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "$ref": "#/$defs/Outcome"
+            }
+          },
+          "required": [
+            "outcome"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "observer.snapshot"
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "agent.state"
+        },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "state": {
+              "$ref": "#/$defs/AgentState"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "observer.turn_snapshot"
+        },
+        "payload": {
+          "$ref": "#/$defs/BrowserTurn"
+        }
+      },
+      "required": [
+        "kind",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "observer.heartbeat"
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "observer.lost"
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "metrics.received"
+        },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "context": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "engine_tps": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "estimated": {
+              "type": "boolean",
+              "default": false
+            },
+            "input_total": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "limit": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "output_total": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "response_tps": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "tokens": {
+              "type": "integer",
+              "format": "uint32",
+              "default": 0,
+              "minimum": 0
+            }
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "payload"
+      ]
+    }
+  ],
+  "required": [
+    "schema_version",
+    "event_id",
+    "source_id",
+    "session_id",
+    "observer_id",
+    "epoch",
+    "seq",
+    "observed_at",
+    "evidence"
+  ],
+  "$defs": {
+    "AgentState": {
+      "type": "string",
+      "enum": [
+        "working",
+        "blocked",
+        "waiting",
+        "done",
+        "unknown"
+      ]
+    },
+    "BrowserTurn": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "submitted"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "generating"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "historical": {
+              "type": "boolean"
+            },
+            "result_id": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string",
+              "const": "ready"
+            }
+          },
+          "required": [
+            "state",
+            "result_id",
+            "historical"
+          ]
+        }
+      ]
+    },
+    "Outcome": {
+      "type": "string",
+      "enum": [
+        "completed",
+        "failed",
+        "interrupted"
+      ]
+    },
+    "Phase": {
+      "type": "string",
+      "enum": [
+        "Discovered",
+        "AgentWaiting",
+        "Blocked",
+        "Active",
+        "Inactive",
+        "Submitted",
+        "Generating",
+        "Tool",
+        "Waiting",
+        "Ready",
+        "Completed",
+        "Failed",
+        "Interrupted",
+        "Gap"
+      ]
+    },
+    "ProcessKey": {
+      "type": "object",
+      "properties": {
+        "pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "start": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "pid",
+        "start"
+      ]
+    },
+    "Span": {
+      "type": "object",
+      "properties": {
+        "end": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "name": {
+          "type": "string"
+        },
+        "parents": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "phase": {
+          "$ref": "#/$defs/Phase"
+        },
+        "start": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "required": [
+        "name",
+        "start",
+        "phase"
+      ]
+    }
+  }
+}
