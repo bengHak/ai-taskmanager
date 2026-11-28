@@ -8,6 +8,8 @@ typedef void (*AITMAction)(uint8_t, const char *, const char *);
 static const CGFloat CapsuleHeight = 38;
 static const CGFloat PanelWidth = 428;
 static const CGFloat ScreenMargin = 8;
+static const CGFloat NotchStatusWidth = 104;
+static const CGFloat NotchControlWidth = 50;
 
 static NSColor *Color(uint32_t rgb) {
     return [NSColor colorWithSRGBRed:((rgb >> 16) & 255) / 255.0
@@ -82,7 +84,7 @@ static AITMView *Surface(NSRect frame, CGFloat radius, NSColor *background, NSCo
     return view;
 }
 
-static void Gradient(NSView *view, NSRect frame, NSArray *colors, BOOL radial) {
+static CAGradientLayer *Gradient(NSView *view, NSRect frame, NSArray *colors, BOOL radial) {
     CAGradientLayer *gradient = [CAGradientLayer layer];
     gradient.frame = frame;
     gradient.colors = colors;
@@ -96,6 +98,7 @@ static void Gradient(NSView *view, NSRect frame, NSArray *colors, BOOL radial) {
         gradient.cornerRadius = frame.size.height / 2;
     }
     [view.layer addSublayer:gradient];
+    return gradient;
 }
 
 static void Ribbon(NSView *view, CGFloat width, CGFloat y) {
@@ -184,6 +187,9 @@ static AITMButton *Button(NSView *parent, NSString *title, NSRect frame, id targ
 @property(nonatomic, weak) AITMTopBar *controller;
 @end
 
+@interface AITMNotchWing : AITMPanel
+@end
+
 @interface AITMTrackedView : AITMView
 @property(nonatomic, weak) AITMTopBar *controller;
 @property(nonatomic) NSTrackingArea *tracking;
@@ -194,6 +200,8 @@ static AITMButton *Button(NSView *parent, NSString *title, NSRect frame, id targ
 @property(nonatomic) AITMAction action;
 @property(nonatomic) NSDictionary *data;
 @property(nonatomic) AITMPanel *panel;
+@property(nonatomic) AITMNotchWing *leftWing;
+@property(nonatomic) AITMNotchWing *rightWing;
 @property(nonatomic) NSStatusItem *item;
 @property(nonatomic) NSPopover *popover;
 @property(nonatomic) id localMonitor;
@@ -204,13 +212,21 @@ static AITMButton *Button(NSView *parent, NSString *title, NSRect frame, id targ
 @property(nonatomic) NSUInteger hoverGeneration;
 @property(nonatomic) NSRect anchor;
 @property(nonatomic) CGFloat anchorX;
-@property(nonatomic) CGFloat notchWidth;
+@property(nonatomic) NSRect notch;
 - (void)collapse;
 - (void)hoverEntered;
 - (void)hoverExited;
 - (void)refreshPlacement:(NSNotification *)notification;
 - (void)update:(NSDictionary *)data mode:(uint8_t)mode;
 - (void)stop;
+@end
+
+@implementation AITMNotchWing
+- (BOOL)canBecomeKeyWindow { return NO; }
+- (NSRect)constrainFrameRect:(NSRect)frame toScreen:(NSScreen *)screen {
+    // The controller positions each wing in the camera's auxiliary top area.
+    return frame;
+}
 @end
 
 @implementation AITMPanel
@@ -260,7 +276,7 @@ static NSRect NotchGuide(NSScreen *screen) {
         NSRect right = screen.auxiliaryTopRightArea;
         CGFloat gap = NSMinX(right) - NSMaxX(left);
         CGFloat top = NSMaxY(screen.frame);
-        if (NSIsEmptyRect(left) || NSIsEmptyRect(right) || gap <= 0 ||
+        if (NSWidth(left) < NotchStatusWidth || NSWidth(right) < NotchControlWidth || gap <= 0 ||
             fabs(NSMaxY(left) - top) > 1 || fabs(NSMaxY(right) - top) > 1) return NSZeroRect;
         return NSMakeRect(NSMaxX(left), top - screen.safeAreaInsets.top, gap, screen.safeAreaInsets.top);
     }
@@ -309,6 +325,22 @@ static CGFloat FloatingTop(NSScreen *screen) {
     self.panel = panel;
 }
 
+- (AITMNotchWing *)newWingWithTitle:(NSString *)title {
+    AITMNotchWing *wing = [[AITMNotchWing alloc] initWithContentRect:NSMakeRect(0, 0, 1, 1)
+        styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+        backing:NSBackingStoreBuffered defer:NO];
+    wing.title = title;
+    wing.opaque = NO;
+    wing.backgroundColor = NSColor.clearColor;
+    wing.hasShadow = NO;
+    wing.level = NSStatusWindowLevel;
+    wing.hidesOnDeactivate = NO;
+    wing.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace |
+        NSWindowCollectionBehaviorTransient | NSWindowCollectionBehaviorFullScreenNone |
+        NSWindowCollectionBehaviorIgnoresCycle;
+    return wing;
+}
+
 - (void)prepareMenu {
     if (self.item) return;
     self.item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
@@ -321,9 +353,72 @@ static CGFloat FloatingTop(NSScreen *screen) {
     [button setAccessibilityLabel:@"AITM 작업 상태"];
 }
 
+- (NSView *)notchWing:(NSSize)size leading:(BOOL)leading {
+    NSDictionary *lead = self.data[@"lead"];
+    NSNumber *count = lead[@"count"];
+    NSColor *tone = Accent(lead[@"kind"]);
+    CGFloat middle = size.height / 2;
+    AITMTrackedView *view = [[AITMTrackedView alloc] initWithFrame:NSMakeRect(0, 0, size.width, size.height)];
+    view.controller = self;
+    view.wantsLayer = YES;
+    view.layer.backgroundColor = Color(0x12101b).CGColor;
+    view.layer.cornerRadius = 10;
+    view.layer.maskedCorners = leading ? kCALayerMinXMinYCorner | kCALayerMinXMaxYCorner
+                                      : kCALayerMaxXMinYCorner | kCALayerMaxXMaxYCorner;
+    view.layer.masksToBounds = YES;
+    // Fade to black where the material touches the hardware camera housing.
+    NSColor *nearNotch = Color(0x08080a);
+    NSColor *outer = Color(0x252036);
+    NSArray *colors = leading ? @[(__bridge id)outer.CGColor, (__bridge id)nearNotch.CGColor]
+                             : @[(__bridge id)nearNotch.CGColor, (__bridge id)outer.CGColor];
+    Gradient(view, view.bounds, colors, NO).cornerRadius = 0;
+    if (leading) {
+        Icon(view, lead[@"icon"], NSMakeRect(9, middle - 9, 16, 18), 12, tone);
+        Text(view, lead[@"compactLabel"] ?: lead[@"label"],
+             NSMakeRect(29, middle - 8, size.width - 34, 17), 11,
+             NSFontWeightSemibold, Color(0xf8f5ff), NO);
+    } else {
+        if (count.integerValue > 0) {
+            NSString *displayCount = count.integerValue > 99 ? @"99+" : count.stringValue;
+            NSTextField *number = Text(view, displayCount, NSMakeRect(4, middle - 8, 24, 17), 11,
+                                       NSFontWeightBold, tone, YES);
+            number.alignment = NSTextAlignmentCenter;
+        }
+        CGFloat chevronX = count.integerValue > 0 ? 29 : (size.width - 15) / 2;
+        Icon(view, self.expanded ? @"chevron.up" : @"chevron.down",
+             NSMakeRect(chevronX, middle - 8, 15, 16), 9, Color(0xc6b9e0));
+    }
+    AITMButton *hit = Button(view, @"", view.bounds, self, @selector(toggleNotch:));
+    hit.bordered = NO;
+    NSString *action = self.expanded ? @"접기" : @"펼치기";
+    [hit setAccessibilityLabel:count.integerValue > 0
+        ? [NSString stringWithFormat:@"%@ %@ · %@", lead[@"label"], count, action]
+        : [NSString stringWithFormat:@"%@ · %@", lead[@"label"], action]];
+    return view;
+}
+
+- (void)renderNotchWings:(BOOL)visible {
+    if (!visible) {
+        [self.leftWing orderOut:nil];
+        [self.rightWing orderOut:nil];
+        return;
+    }
+    if (!self.leftWing) self.leftWing = [self newWingWithTitle:@"AITM 노치 왼쪽"];
+    if (!self.rightWing) self.rightWing = [self newWingWithTitle:@"AITM 노치 오른쪽"];
+    NSRect left = NSMakeRect(floor(NSMinX(self.notch)) - NotchStatusWidth, NSMinY(self.notch),
+                             NotchStatusWidth, NSHeight(self.notch));
+    NSRect right = NSMakeRect(ceil(NSMaxX(self.notch)), NSMinY(self.notch),
+                              NotchControlWidth, NSHeight(self.notch));
+    self.leftWing.contentView = [self notchWing:left.size leading:YES];
+    self.rightWing.contentView = [self notchWing:right.size leading:NO];
+    [self.leftWing setFrame:left display:YES];
+    [self.rightWing setFrame:right display:YES];
+    if (!self.leftWing.isVisible) [self.leftWing orderFrontRegardless];
+    if (!self.rightWing.isVisible) [self.rightWing orderFrontRegardless];
+}
+
 - (NSView *)compactPanel:(CGFloat)width {
     NSDictionary *lead = self.data[@"lead"];
-    BOOL attached = self.notchWidth > 0;
     NSColor *tone = Accent(lead[@"kind"]);
     NSColor *white = Color(0xf8f5ff);
     CGFloat count = [lead[@"count"] integerValue];
@@ -331,18 +426,13 @@ static CGFloat FloatingTop(NSScreen *screen) {
     view.controller = self;
     view.wantsLayer = YES;
     view.layer.backgroundColor = Color(0x13101f).CGColor;
+    view.layer.cornerRadius = CapsuleHeight / 2;
+    view.layer.borderColor = Color(0x60537f).CGColor;
+    view.layer.borderWidth = 1;
     view.layer.masksToBounds = YES;
     Gradient(view, view.bounds, @[(__bridge id)Color(0x392463).CGColor,
                                   (__bridge id)Color(0x13101f).CGColor], YES);
-    if (attached) {
-        AttachToNotch(view, self.notchWidth, 11, 14);
-        Ribbon(view, width, CapsuleHeight - 3);
-    } else {
-        view.layer.cornerRadius = CapsuleHeight / 2;
-        view.layer.borderColor = Color(0x60537f).CGColor;
-        view.layer.borderWidth = 1;
-        Ribbon(view, width, 1);
-    }
+    Ribbon(view, width, 1);
     Icon(view, lead[@"icon"], NSMakeRect(12, 8, 23, 22), 14, tone);
     Text(view, lead[@"label"], NSMakeRect(41, 10, width - (count > 0 ? 105 : 72), 20), 13,
          NSFontWeightSemibold, white, NO);
@@ -373,7 +463,7 @@ static CGFloat FloatingTop(NSScreen *screen) {
     }
     BOOL empty = rows.count == 0;
     CGFloat height = 145 + (empty ? 52 : 45 * rows.count) + 39;
-    BOOL attached = !detached && self.notchWidth > 0;
+    BOOL attached = !detached && !NSIsEmptyRect(self.notch);
     CGFloat inset = attached ? 15 : 0;
     NSColor *white = Color(0xf7f3ff);
     NSColor *secondary = Color(0xc5badb);
@@ -389,7 +479,7 @@ static CGFloat FloatingTop(NSScreen *screen) {
                (__bridge id)Color(0x151122).CGColor], YES);
     AITMView *view = shell;
     if (attached) {
-        AttachToNotch(shell, self.notchWidth, 25, 22);
+        AttachToNotch(shell, NSWidth(self.notch), 25, 22);
         Ribbon(shell, width, NSHeight(shell.bounds) - 7);
         view = [[AITMView alloc] initWithFrame:NSMakeRect(0, inset, width, height)];
         [shell addSubview:view];
@@ -475,15 +565,18 @@ static CGFloat FloatingTop(NSScreen *screen) {
 }
 
 - (void)renderPanel:(BOOL)animate {
-    if (NSIsEmptyRect(self.anchor) ||
-        (self.mode == 1 && !self.expanded && [self.data[@"lead"][@"empty"] boolValue])) {
+    BOOL attached = !NSIsEmptyRect(self.notch);
+    BOOL hidden = NSIsEmptyRect(self.anchor) ||
+        (self.mode == 1 && !self.expanded && [self.data[@"lead"][@"empty"] boolValue]);
+    [self renderNotchWings:attached && !hidden];
+    if (hidden || (attached && !self.expanded)) {
         [self.panel orderOut:nil];
         return;
     }
     [self preparePanel];
     CGFloat available = NSWidth(self.anchor) - 2 * ScreenMargin;
     CGFloat preferred = self.expanded ? PanelWidth : 228;
-    CGFloat width = MIN(available, MAX(preferred, self.notchWidth + 32));
+    CGFloat width = MIN(available, MAX(preferred, NSWidth(self.notch) + 32));
     CGFloat x = MAX(NSMinX(self.anchor) + ScreenMargin, MIN(self.anchorX - width / 2,
                     NSMaxX(self.anchor) - ScreenMargin - width));
     NSView *content = self.expanded ? [self dashboard:width detached:NO] : [self compactPanel:width];
@@ -517,8 +610,9 @@ static CGFloat FloatingTop(NSScreen *screen) {
     [self removeMonitors];
     [self.popover close];
     [self.panel orderOut:nil];
+    [self renderNotchWings:NO];
     self.anchor = NSZeroRect;
-    self.notchWidth = 0;
+    self.notch = NSZeroRect;
     if (self.mode == 1 && HasLegacyNotch()) {
         for (NSScreen *screen in NSScreen.screens) {
             NSRect notch = NotchGuide(screen);
@@ -527,7 +621,7 @@ static CGFloat FloatingTop(NSScreen *screen) {
             visible.size.height = MIN(NSMaxY(visible), NSMinY(notch)) - NSMinY(visible);
             self.anchor = visible;
             self.anchorX = NSMidX(notch);
-            self.notchWidth = NSWidth(notch);
+            self.notch = notch;
             break;
         }
     } else if (self.mode == 2) {
@@ -579,7 +673,8 @@ static CGFloat FloatingTop(NSScreen *screen) {
                 [bar collapse];
                 return nil;
             }
-        } else if (event.window != bar.panel) {
+        } else if (!event.window || (event.window != bar.panel &&
+                    event.window != bar.leftWing && event.window != bar.rightWing)) {
             [bar collapse];
         }
         return event;
@@ -609,6 +704,18 @@ static CGFloat FloatingTop(NSScreen *screen) {
     }
 }
 
+- (void)toggleNotch:(id)sender {
+    if (!self.expanded) {
+        [self expand:sender];
+    } else if (self.hoverExpanded) {
+        self.hoverExpanded = NO;
+        [self.panel makeKeyWindow];
+        [self restoreFocus:@"monitor" inView:self.panel.contentView];
+    } else {
+        [self collapse];
+    }
+}
+
 - (void)collapse {
     if (!self.expanded) return;
     self.expanded = NO;
@@ -622,14 +729,21 @@ static CGFloat FloatingTop(NSScreen *screen) {
 
 - (void)collapseButton:(id)sender { [self collapse]; }
 
+- (BOOL)pointerOverTopBar {
+    NSPoint point = NSEvent.mouseLocation;
+    return (self.panel.isVisible && NSPointInRect(point, self.panel.frame)) ||
+           (self.leftWing.isVisible && NSPointInRect(point, self.leftWing.frame)) ||
+           (self.rightWing.isVisible && NSPointInRect(point, self.rightWing.frame));
+}
+
 - (void)hoverEntered {
     if (self.expanded || ![self.data[@"hover"] boolValue]) return;
     NSUInteger generation = ++self.hoverGeneration;
     __weak AITMTopBar *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 240 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         AITMTopBar *bar = weakSelf;
-        if (bar && bar.hoverGeneration == generation && [bar.data[@"hover"] boolValue] && bar.panel.isVisible &&
-            NSPointInRect(NSEvent.mouseLocation, bar.panel.frame)) [bar expand:nil];
+        if (bar && bar.hoverGeneration == generation && [bar.data[@"hover"] boolValue] &&
+            [bar pointerOverTopBar]) [bar expand:nil];
     });
 }
 
@@ -640,7 +754,7 @@ static CGFloat FloatingTop(NSScreen *screen) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         AITMTopBar *bar = weakSelf;
         if (bar && bar.hoverGeneration == generation && bar.hoverExpanded &&
-            !NSPointInRect(NSEvent.mouseLocation, bar.panel.frame)) [bar collapse];
+            ![bar pointerOverTopBar]) [bar collapse];
     });
 }
 
@@ -704,6 +818,7 @@ static CGFloat FloatingTop(NSScreen *screen) {
     [self removeMonitors];
     [self.popover close];
     [self.panel orderOut:nil];
+    [self renderNotchWings:NO];
     if (self.item) [[NSStatusBar systemStatusBar] removeStatusItem:self.item];
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];

@@ -6,7 +6,7 @@ AITM의 화면 상단 작업 상태는 확인할 세션과 새 결과를 표시�
 
 | 설정 | 배치와 동작 |
 | --- | --- |
-| **자동** | 내장 화면의 물리 노치 하단에 폭을 맞춘 패널을 붙인다. 배치를 확인할 수 없으면 메뉴 막대를 사용한다. 관측 중인 작업이 없을 때는 메뉴 아이콘을 유지한다. |
+| **자동** | 내장 화면의 물리 노치와 같은 높이에서 왼쪽에는 상태, 오른쪽에는 건수와 펼침 표시를 배치한다. 어느 쪽을 눌러도 노치 아래에 상세가 열린다. 배치를 확인할 수 없으면 메뉴 막대를 사용한다. 관측 중인 작업이 없을 때는 메뉴 아이콘을 유지한다. |
 | **플로팅 캡슐** | 주 화면의 안전 영역 아래에 독립된 타원형 캡슐을 표시한다. 외장 화면이나 시스템 Dynamic Island가 있는 모델에서도 선택할 수 있다. |
 | **메뉴 막대** | AITM 아이콘을 눌러 같은 작업 패널을 연다. 아이콘에 최우선 상태의 건수를 표시한다. |
 | **끔** | 기본값이다. 상단 작업 상태를 닫는다. |
@@ -15,7 +15,7 @@ AITM의 화면 상단 작업 상태는 확인할 세션과 새 결과를 표시�
 
 ## 시각과 상호작용
 
-물리 노치 패널의 윗변은 접거나 펼쳐도 카메라 하단 폭에 맞는다. 양옆 윤곽은 노치 하단에서 곡선으로 넓어지고, 오로라 띠는 아래쪽을 따라 그린다. 확인 필요는 호박색, 관측 문제는 분홍색, 새 결과는 하늘색, 실행 중은 민트색을 사용한다. 각 색에는 고유한 아이콘과 상태 이름을 함께 표시한다. 패널 제목 아래의 네 상태 카드를 누르면 행 목록이 갱신되고, 선택된 카드를 다시 누르면 전체 작업의 우선순위로 돌아간다.
+접힌 상태에서는 물리 노치 양옆의 두 영역만 표시한다. 카메라 쪽 가장자리를 검게 마감해 노치와 이어지도록 하고 바깥쪽 모서리만 둥글게 그린다. 펼치면 좌우 영역을 유지하고 노치 아래에 상세 패널을 연다. 확인 필요는 호박색, 관측 문제는 분홍색, 새 결과는 하늘색, 실행 중은 민트색을 사용한다. 각 색에는 고유한 아이콘과 상태 이름을 함께 표시한다. 패널 제목 아래의 네 상태 카드를 누르면 행 목록이 갱신되고, 선택된 카드를 다시 누르면 전체 작업의 우선순위로 돌아간다.
 
 참고한 조작은 Atoll의 압축된 상태 표시, AloeNotch의 호버 유예와 크기 전환, NotchDrop과 Boring Notch의 펼침 패널, Nosy Notch의 에이전트 상태 우선순위다. 디자인과 AppKit 구현은 AITM의 관측 분류와 세션 액션을 사용한다. [Atoll](https://github.com/Ebullioscopic/Atoll) · [AloeNotch](https://github.com/xnucade/AloeNotch) · [NotchDrop](https://github.com/Lakr233/NotchDrop) · [Boring Notch](https://github.com/TheBoredTeam/boring.notch) · [Nosy Notch](https://github.com/ddkbs/nosynotch)
 
@@ -30,7 +30,7 @@ aitm-daemon → collector::subscribe → 앱 수준 Feed
 
 모니터와 패널은 세션 분류, 정렬, 수집기 연결 상태를 공유한다. 패널의 우선순위는 **확인 필요 → 관측 문제 → 새 결과 → 실행 중**이다. 패널 집계는 현재 데이터에서 구하며 모니터의 검색어와 과거 시간축을 적용하지 않는다. 수집기와 연결이 끊기면 연결 오류를 표시한다. 상단 데이터는 상태, 건수, 화면에 필요한 세션 제목과 출처에 한정한다. 결과 열기는 기존 세션 상세로 이어지며 읽음 처리는 상세에서 한다. [앱의 수집 구독](../apps/desktop/src/feed.rs) · [상단 요약과 경로](../apps/desktop/src/top_bar.rs)
 
-AppKit 패널의 위치는 전역 포인트 좌표에서 계산한다. 카메라 좌우의 안전 영역 사이에서 노치의 중심과 하단을 구한다. 가용 영역의 윗변과 노치 하단 중 화면 안쪽에 있는 값을 패널의 윗변으로 사용한다. macOS 27의 `자동` 모드에서는 공식 모델 식별자와 실제 내장 화면의 안전 영역을 함께 확인한다. 화면 구성과 Space가 바뀌거나 절전에서 돌아오면 표시 위치를 다시 계산한다. [AppKit의 안전 영역](https://developer.apple.com/documentation/appkit/nsscreen/safeareainsets) · [Apple 모델 식별자](https://support.apple.com/en-us/108052) · [AppKit 패널 코드](../apps/desktop/src/macos/top_bar.m)
+AppKit 패널의 위치는 전역 포인트 좌표에서 계산한다. `auxiliaryTopLeftArea`와 `auxiliaryTopRightArea`의 안쪽 경계에 각각 붙이고 두 패널의 높이를 카메라 영역에 맞춘다. 펼친 상세는 가용 영역의 윗변과 노치 하단 중 화면 안쪽에 있는 위치에서 시작한다. macOS 27의 `자동` 모드에서는 공식 모델 식별자와 실제 내장 화면의 안전 영역을 함께 확인한다. 화면 구성과 Space가 바뀌거나 절전에서 돌아오면 표시 위치를 다시 계산한다. [AppKit의 안전 영역](https://developer.apple.com/documentation/appkit/nsscreen/safeareainsets) · [Apple 모델 식별자](https://support.apple.com/en-us/108052) · [AppKit 패널 코드](../apps/desktop/src/macos/top_bar.m)
 
 ## 시스템 Dynamic Island
 

@@ -205,9 +205,9 @@ fn summarize(feed: &Feed) -> Value {
     }
     let lead = if feed.status.is_some() {
         if feed.received.is_none() {
-            json!({"kind": "idle", "label": "수집기 연결 중", "icon": "waveform", "count": 0})
+            json!({"kind": "idle", "label": "수집기 연결 중", "compactLabel": "연결 중", "icon": "waveform", "count": 0})
         } else {
-            json!({"kind": "lost", "label": "수집기 연결 끊김", "icon": "bolt.slash", "count": 0})
+            json!({"kind": "lost", "label": "수집기 연결 끊김", "compactLabel": "연결 끊김", "icon": "bolt.slash", "count": 0})
         }
     } else if let Some(group) = groups_info
         .iter()
@@ -221,9 +221,9 @@ fn summarize(feed: &Feed) -> Value {
             .iter()
             .all(|service| feed.data.paused.contains(&service.name))
     {
-        json!({"kind": "idle", "label": "관측 일시 정지", "icon": "pause.circle", "count": 0})
+        json!({"kind": "idle", "label": "관측 일시 정지", "compactLabel": "일시 정지", "icon": "pause.circle", "count": 0})
     } else {
-        json!({"kind": "idle", "label": "진행 중인 작업 없음", "icon": "waveform", "count": 0, "empty": true})
+        json!({"kind": "idle", "label": "진행 중인 작업 없음", "compactLabel": "작업 없음", "icon": "waveform", "count": 0, "empty": true})
     };
     json!({"lead": lead, "groups": groups_info, "rows": rows, "hover": hover_enabled(),
         "reduced": std::env::var_os("AITM_REDUCED_MOTION").is_some()
