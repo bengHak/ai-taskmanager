@@ -1,0 +1,1 @@
+{"name":"aitm-chrome","version":"0.1.0","private":true,"scripts":{"build":"tsc -p ."},"devDependencies":{"@types/chrome":"^0.1.0","playwright-core":"^1.65.1","typescript":"^5.9.0"}}

@@ -1,0 +1,193 @@
+interface Wire {
+  event_id: string;
+  source_id: string;
+  observer_id: string;
+  seq: number;
+  epoch: number;
+  kind: string;
+  session_id: string;
+  observed_at: string;
+  payload?: object;
+}
+
+declare function importScripts(...urls: string[]): void;
+importScripts("sites.js");
+
+let browserPort: chrome.runtime.Port | undefined;
+function listenForFocus(profile: string) {
+  if (browserPort) return;
+  const port = chrome.runtime.connectNative("org.aitm.bridge");
+  browserPort = port;
+  port.onDisconnect.addListener(() => {
+    void chrome.runtime.lastError;
+    if (browserPort === port) browserPort = undefined;
+  });
+  port.onMessage.addListener(async (command) => {
+    let ok = command.kind === "ping";
+    if (command.kind === "focus" && command.expires_at > Date.now()) {
+      try {
+        const allowed =
+          chrome.runtime.getManifest().content_scripts?.[0]?.matches;
+        if (!allowed) throw Error("missing sites");
+        const isTarget = (tab: chrome.tabs.Tab) => {
+          const route = tab.url && identifyConversation(tab.url);
+          return (
+            !!route &&
+            route.session === command.session &&
+            route.site + " · " + profile.slice(0, 8) === command.source
+          );
+        };
+        const tabs = (await chrome.tabs.query({ url: allowed })).filter(
+          isTarget,
+        );
+        tabs.sort(
+          (a, b) =>
+            Number(b.active) - Number(a.active) ||
+            (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0),
+        );
+        const id = tabs[0]?.id;
+        if (
+          id !== undefined &&
+          command.expires_at > Date.now() &&
+          isTarget(await chrome.tabs.get(id))
+        ) {
+          const tab = await chrome.tabs.update(id, { active: true });
+          if (!tab) throw Error("closed tab");
+          await chrome.windows.update(tab.windowId, { focused: true });
+          const current = await chrome.tabs.get(id);
+          ok = current.active && isTarget(current);
+        }
+      } catch {
+        ok = false;
+      }
+    }
+    if (port === browserPort) port.postMessage({ ok });
+  });
+  port.postMessage({ op: "listen", profile });
+}
+
+let serial: Promise<unknown> = Promise.resolve();
+function enqueue(fn: () => Promise<void>) {
+  const result = serial.then(fn);
+  serial = result.catch(() => {});
+  return result;
+}
+
+async function drain() {
+  const { queue = [] } = (await chrome.storage.local.get("queue")) as {
+    queue?: Wire[];
+  };
+  while (queue.length) {
+    const reply = await chrome.runtime.sendNativeMessage(
+      "org.aitm.bridge",
+      queue[0],
+    );
+    if (!reply?.ok) throw Error(reply?.error || "Collector unavailable");
+    queue.shift();
+    await chrome.storage.local.set({ queue });
+  }
+}
+
+chrome.runtime.onMessage.addListener((event: Wire, sender, respond) => {
+  if (!sender.url || sender.tab?.id === undefined || !event.event_id) return;
+  // pagehide can refer to the previous conversation during SPA navigation.
+  const site = event.source_id;
+  const allowedOrigin: Record<string, string> = {
+    ChatGPT: "https://chatgpt.com",
+    Claude: "https://claude.ai",
+    Gemini: "https://gemini.google.com",
+    Grok: "https://grok.com",
+  };
+  if (new URL(sender.url).origin !== allowedOrigin[site]) return;
+  const tab = sender.tab.id;
+  const key = "tab" + tab;
+  void enqueue(async () => {
+    const stored = await chrome.storage.local.get(["profile", "queue", key]);
+    const profile =
+      (stored.profile as string | undefined) ?? crypto.randomUUID();
+    const queue = (stored.queue as Wire[] | undefined) ?? [];
+    const last = stored[key] as Wire | undefined;
+    event.source_id = site + " · " + profile.slice(0, 8);
+    event.observer_id = profile + "-" + tab;
+    queue.push(event);
+    // Navigation can deliver the previous document's pagehide after the new
+    // document's snapshot. Keep the current document as the tab-close target.
+    const isCurrent =
+      !last ||
+      event.epoch > last.epoch ||
+      (event.epoch === last.epoch && event.seq > last.seq);
+    await chrome.storage.local.set(
+      isCurrent ? { profile, queue, [key]: event } : { profile, queue },
+    );
+    listenForFocus(profile);
+    await drain();
+  }).then(
+    () => respond(true),
+    () => respond(false),
+  );
+  return true;
+});
+
+chrome.tabs.onRemoved.addListener((tab) => {
+  void enqueue(async () => {
+    const key = "tab" + tab;
+    const stored = await chrome.storage.local.get([key, "queue"]);
+    const last = stored[key] as Wire | undefined;
+    if (last && last.kind !== "observer.lost") {
+      const queue = (stored.queue as Wire[] | undefined) ?? [];
+      // Closing the tab ends its document epoch. A late pagehide retains
+      // the old epoch and cannot conflict with or supersede this event.
+      queue.push({
+        ...last,
+        event_id: crypto.randomUUID(),
+        epoch: last.epoch + 1,
+        seq: 0,
+        kind: "observer.lost",
+        observed_at: new Date().toISOString(),
+        payload: undefined,
+      });
+      await chrome.storage.local.set({ queue });
+    }
+    await chrome.storage.local.remove(key);
+    const allowed = chrome.runtime.getManifest().content_scripts?.[0]?.matches;
+    if (allowed && !(await chrome.tabs.query({ url: allowed })).length) {
+      browserPort?.disconnect();
+      browserPort = undefined;
+    }
+    await drain();
+  }).catch(() => {});
+});
+
+chrome.alarms.create("deliver", { periodInMinutes: 1 });
+chrome.alarms.onAlarm.addListener(() => {
+  void enqueue(drain).catch(() => {});
+});
+
+async function attachExistingTabs() {
+  const scripts = chrome.runtime.getManifest().content_scripts?.[0];
+  if (!scripts?.matches || !scripts.js) return;
+  const files = scripts.js;
+  const tabs = await chrome.tabs.query({ url: scripts.matches });
+  await Promise.allSettled(
+    tabs.map(async (tab) => {
+      if (tab.id === undefined || tab.discarded) return;
+      const response = await chrome.tabs
+        .sendMessage(tab.id, { type: "aitm.refresh" })
+        .catch(() => undefined);
+      if (!response?.observing) {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files,
+        });
+      }
+    }),
+  );
+}
+// Register lifecycle listeners synchronously so an installation or update wakes
+// the service worker even when no content script is connected yet.
+chrome.runtime.onInstalled.addListener(
+  () => void attachExistingTabs().catch(() => {}),
+);
+chrome.runtime.onStartup.addListener(
+  () => void attachExistingTabs().catch(() => {}),
+);

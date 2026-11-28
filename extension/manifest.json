@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "AITM \u00b7 AI session observer",
+  "version": "0.1.0",
+  "permissions": [
+    "nativeMessaging",
+    "storage",
+    "alarms",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://chatgpt.com/*",
+    "https://gemini.google.com/*",
+    "https://claude.ai/*",
+    "https://grok.com/*"
+  ],
+  "background": {
+    "service_worker": "dist/worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://gemini.google.com/*",
+        "https://claude.ai/*",
+        "https://grok.com/*"
+      ],
+      "js": [
+        "dist/sites.js",
+        "dist/detect.js",
+        "dist/observe.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}
