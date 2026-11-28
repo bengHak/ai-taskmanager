@@ -17,6 +17,8 @@ Windows 작업관리자에서 프로세스를 찾듯이, 사용자가 맡겨 둔
 
 활성 세션의 사용자 입력을 보여주는 후속 기능은 [현재 요청 미리보기 설계](current-request.md)를 따른다.
 
+macOS의 화면 상단 상태 표시와 창을 닫은 뒤의 동작은 [Dynamic Island와 노치 패널 설계](macos-top-bar.md)를 따른다.
+
 ## 실행 구조와 Cargo workspace
 
 ```text

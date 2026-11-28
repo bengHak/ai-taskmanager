@@ -14,6 +14,7 @@ set -eu
 bin="${0:A:h}/AITM.app/Contents/MacOS"
 export AITM_AUTO_DISCOVERY=0
 export AITM_HOME="$(mktemp -d "${TMPDIR:-/tmp}/aitm-demo.XXXXXXXX")"
+printf 'auto\n' > "$AITM_HOME/top-bar"
 daemon=""
 feed=""
 cleanup() {
@@ -80,7 +81,8 @@ def main():
         demo.chmod(0o755)
         (folder / "README.txt").write_text(
             "AITM.app을 열면 Codex, Antigravity, Hermes의 로컬 세션을 자동 감지합니다. 창을 닫아도 수집은 계속됩니다.\n"
-            "AITM Demo.command를 열면 임시 데이터로 모션과 화면을 볼 수 있습니다. 데모 창을 닫으면 정리됩니다.\n"
+            "설정 → 일반 → 화면 상단 작업 상태에서 노치 패널과 메뉴 막대 표시를 켤 수 있습니다.\n"
+            "AITM Demo.command를 열면 임시 데이터로 노치 패널과 화면을 볼 수 있습니다. 메뉴 막대 AITM 아이콘을 우클릭해 AITM 종료를 선택하면 데모가 정리됩니다.\n"
             "Hermes 상세 hook은 adapters/hermes/aitm-observer 폴더를 사용자 plugins에 설치한 뒤 hermes plugins enable aitm-observer로 활성화하세요. AITM_BIN은 AITM.app/Contents/MacOS/aitm의 절대 경로입니다.\n"
             "Chrome 확장은 extension 폴더를 압축해제된 확장으로 로드하세요. 다음 명령에서 EXTENSION_ID를 교체하세요.\n"
             "python3 configure.py chrome --register --binary AITM.app/Contents/MacOS/aitm --extension-id EXTENSION_ID\n"

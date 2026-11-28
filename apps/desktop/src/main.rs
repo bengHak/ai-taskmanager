@@ -5,6 +5,7 @@ use gpui_macos as _;
 mod collector;
 mod connections;
 mod detail;
+mod feed;
 mod graph;
 mod local;
 mod monitor;
@@ -12,11 +13,14 @@ mod motion;
 mod performance;
 mod settings;
 mod style;
+#[cfg(target_os = "macos")]
+mod top_bar;
 
 use aitm::{
     Phase, Resource, Run, Session, Snapshot,
     ipc::{Request, send},
 };
+use feed::Feed;
 use gpui::component::{
     Sizable, Theme, ThemeMode,
     input::{Input, InputEvent, InputState},
@@ -25,6 +29,7 @@ use gpui::{prelude::*, *};
 use settings::SettingsSection;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    rc::Rc,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -51,7 +56,7 @@ impl Page {
     }
 }
 struct Board {
-    data: Snapshot,
+    data: Rc<Snapshot>,
     status: Option<String>,
     received: Option<i64>,
     page: Page,
@@ -89,7 +94,7 @@ struct Board {
     _watch: Vec<Subscription>,
 }
 impl Board {
-    fn new(w: &mut Window, c: &mut Context<Self>) -> Self {
+    fn new(w: &mut Window, c: &mut Context<Self>, feed: &Entity<Feed>) -> Self {
         let search = c.new(|c| {
             InputState::new(w, c).placeholder(if cfg!(target_os = "macos") {
                 "세션 검색    ⌘K"
@@ -100,6 +105,13 @@ impl Board {
         let rename = c.new(|c| InputState::new(w, c).placeholder("세션 이름"));
         let extension = c.new(|c| InputState::new(w, c).placeholder("Chrome 확장 ID (32자)"));
         let watches = vec![
+            c.observe_in(feed, w, |b, feed, _, c| {
+                let feed = feed.read(c);
+                b.data = feed.data.clone();
+                b.status = feed.status.clone();
+                b.received = feed.received;
+                c.notify();
+            }),
             c.subscribe(&search, |b, _, e: &InputEvent, c| {
                 if matches!(e, InputEvent::Change) {
                     b.detail = false;
@@ -117,90 +129,13 @@ impl Board {
             }),
             c.subscribe(&extension, |_, _, _: &InputEvent, c| c.notify()),
         ];
-        let window = w.window_handle();
-        #[cfg(all(target_os = "macos", feature = "visual-tests"))]
-        let capture_dir = std::env::var_os("AITM_QA_CAPTURE")
-            .filter(|_| {
-                std::env::var_os("AITM_AUTO_DISCOVERY").as_deref()
-                    == Some(std::ffi::OsStr::new("0"))
-            })
-            .and_then(|_| std::env::var_os("AITM_HOME"))
-            .map(std::path::PathBuf::from);
-        let rx = collector::subscribe();
-        c.spawn(async move |this, c| {
-            loop {
-                c.background_executor()
-                    .timer(Duration::from_millis(150))
-                    .await;
-                let Ok(update) = rx.try_recv() else {
-                    if this.upgrade().is_none() {
-                        break;
-                    }
-                    continue;
-                };
-                let mut attention = false;
-                if this
-                    .update(c, |b, c| {
-                        match update {
-                            Ok(data) => {
-                                attention = b.status.is_none()
-                                    && data.sessions.iter().any(|next| {
-                                        let previous =
-                                            b.data.sessions.iter().find(|s| {
-                                                s.source == next.source && s.id == next.id
-                                            });
-                                        next.results.iter().any(|(id, ack)| {
-                                            !*ack
-                                                && previous
-                                                    .is_none_or(|s| !s.results.contains_key(id))
-                                        })
-                                    });
-                                b.data.merge(data);
-                                b.received = Some(now());
-                                b.status = None;
-                            }
-                            Err(e) => b.status = Some(e),
-                        }
-                        c.notify();
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-                // AppKit suspends the display link when another window covers the
-                // board. Keep the accessibility tree current for background clients.
-                let _ = window.update(c, |_, w, c| {
-                    if attention {
-                        w.request_attention();
-                    }
-                    #[cfg(all(target_os = "macos", feature = "visual-tests"))]
-                    if let Some(dir) = &capture_dir
-                        && std::fs::remove_file(dir.join("capture.request")).is_ok()
-                    {
-                        w.refresh();
-                        w.draw(c).clear(c);
-                        if let Ok(img) = w.render_to_image() {
-                            let tmp = dir.join("capture.tmp.png");
-                            if img.save(&tmp).is_ok() {
-                                let _ = std::fs::rename(tmp, dir.join("capture.png"));
-                            }
-                        }
-                        return;
-                    }
-                    if !w.is_visible() && w.is_a11y_active() {
-                        w.refresh();
-                        w.draw(c).clear(c);
-                    }
-                });
-            }
-        })
-        .detach();
         let root = c.focus_handle();
         root.focus(w, c);
+        let feed = feed.read(c);
         Self {
-            data: Snapshot::default(),
-            status: Some("수집기 연결 중".into()),
-            received: None,
+            data: feed.data.clone(),
+            status: feed.status.clone(),
+            received: feed.received,
             page: Page::Monitor,
             back: (Page::Monitor, false),
             selected: None,
@@ -308,7 +243,18 @@ impl Board {
             }
         }
     }
-    fn ack(&mut self, s: &Session, id: String, value: bool) {
+    fn edit_feed(&mut self, c: &mut Context<Self>, edit: impl FnOnce(&mut Snapshot)) {
+        let feed = c.global::<Desktop>().feed.clone();
+        feed.update(c, |feed, c| {
+            edit(Rc::make_mut(&mut feed.data));
+            self.data = feed.data.clone();
+            c.notify();
+        });
+        #[cfg(target_os = "macos")]
+        top_bar::refresh(feed.read(c));
+    }
+
+    fn ack(&mut self, s: &Session, id: String, value: bool, c: &mut Context<Self>) {
         if self.cmd(
             Request::Ack {
                 source: s.source.clone(),
@@ -321,13 +267,16 @@ impl Board {
             } else {
                 "미확인으로 되돌렸습니다."
             },
-        ) && let Some(s) = self
-            .data
-            .sessions
-            .iter_mut()
-            .find(|a| a.id == s.id && a.source == s.source)
-        {
-            s.results.insert(id, value);
+        ) {
+            self.edit_feed(c, |data| {
+                if let Some(s) = data
+                    .sessions
+                    .iter_mut()
+                    .find(|a| a.id == s.id && a.source == s.source)
+                {
+                    s.results.insert(id, value);
+                }
+            });
         }
     }
     fn save_title(&mut self, w: &mut Window, c: &mut Context<Self>) {
@@ -545,34 +494,130 @@ fn panel() -> Div {
         .rounded(px(14.))
         .overflow_hidden()
 }
-fn main() {
-    gpui::application()
-        .with_assets(gpui::assets::AllAssets)
-        .run(|c| {
-            gpui::init(c);
-            Theme::change(ThemeMode::Dark, None, c);
-            c.set_window_appearance(Some(WindowAppearance::Dark));
-            c.on_window_closed(|c, _| {
-                if c.windows().is_empty() {
-                    c.quit();
+struct Desktop {
+    feed: Entity<Feed>,
+    board: Option<(AnyWindowHandle, Entity<Board>)>,
+}
+
+impl Global for Desktop {}
+
+enum Route {
+    Monitor,
+    #[cfg(target_os = "macos")]
+    Settings,
+    #[cfg(target_os = "macos")]
+    Session(Key),
+}
+
+impl Route {
+    fn apply(self, board: &mut Board) {
+        board.go(Page::Monitor);
+        match self {
+            Self::Monitor => {}
+            #[cfg(target_os = "macos")]
+            Self::Settings => board.open_settings(SettingsSection::General),
+            #[cfg(target_os = "macos")]
+            Self::Session(key) => {
+                if board
+                    .data
+                    .sessions
+                    .iter()
+                    .any(|s| s.source == key.0 && s.id == key.1)
+                {
+                    board.select(key);
+                } else {
+                    board.notice = "세션을 더 이상 관측할 수 없습니다.".into();
                 }
-            })
-            .detach();
-            let bounds = Bounds::centered(None, size(px(1440.), px(900.)), c);
-            gpui::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(820.), px(540.))),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("AITM".into()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                c,
-                |w, c| c.new(|c| Board::new(w, c)),
-            )
-            .expect("AITM window");
-            c.activate(true);
+            }
+        }
+    }
+}
+
+fn open_board(c: &mut App, route: Option<Route>) {
+    let desktop = c.global::<Desktop>();
+    if let Some((window, board)) = desktop.board.clone() {
+        let mut route = route;
+        let opened = window.update(c, |_, w, c| {
+            if let Some(route) = route.take() {
+                board.update(c, |board, c| {
+                    route.apply(board);
+                    board.root.focus(w, c);
+                    c.notify();
+                });
+            }
+            w.activate_window();
         });
+        if opened.is_ok() {
+            c.activate(true);
+            return;
+        }
+        open_new_board(c, route);
+    } else {
+        open_new_board(c, route);
+    }
+}
+
+fn open_new_board(c: &mut App, route: Option<Route>) {
+    let feed = c.global::<Desktop>().feed.clone();
+    let bounds = Bounds::centered(None, size(px(1440.), px(900.)), c);
+    let board = gpui::open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(820.), px(540.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("AITM".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        c,
+        |w, c| {
+            c.new(|c| {
+                let mut board = Board::new(w, c, &feed);
+                if let Some(route) = route {
+                    route.apply(&mut board);
+                }
+                board
+            })
+        },
+    )
+    .expect("AITM window");
+    c.global_mut::<Desktop>().board = Some(board);
+    c.activate(true);
+}
+
+fn main() {
+    let application = gpui::application().with_assets(gpui::assets::AllAssets);
+    application.on_reopen(|c| {
+        if c.has_global::<Desktop>() {
+            open_board(c, None);
+        }
+    });
+    application.run(|c| {
+        gpui::init(c);
+        Theme::change(ThemeMode::Dark, None, c);
+        c.set_window_appearance(Some(WindowAppearance::Dark));
+        let feed = c.new(|_| Feed::new());
+        c.set_global(Desktop {
+            feed: feed.clone(),
+            board: None,
+        });
+        #[cfg(target_os = "macos")]
+        top_bar::refresh(feed.read(c));
+        #[cfg(target_os = "macos")]
+        c.on_app_quit(|_| async { top_bar::stop() }).detach();
+        c.on_window_closed(|c, _| {
+            if c.windows().is_empty() {
+                c.global_mut::<Desktop>().board = None;
+                #[cfg(target_os = "macos")]
+                if top_bar::mode().enabled() {
+                    return;
+                }
+                c.quit();
+            }
+        })
+        .detach();
+        feed::subscribe(c, feed);
+        open_board(c, Some(Route::Monitor));
+    });
 }

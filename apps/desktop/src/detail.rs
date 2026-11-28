@@ -309,7 +309,7 @@ impl Board {
                 },
                 false,
                 c,
-                move |b, _, _| b.ack(&s, id.clone(), value),
+                move |b, _, c| b.ack(&s, id.clone(), value, c),
             ));
         }
         if !self.notice.is_empty() {
@@ -539,7 +539,7 @@ impl Board {
                         },
                         false,
                         c,
-                        move |b, _, _| b.ack(&session, id.clone(), value),
+                        move |b, _, c| b.ack(&session, id.clone(), value, c),
                     ));
                 }
                 for (id, r) in &s.runs {

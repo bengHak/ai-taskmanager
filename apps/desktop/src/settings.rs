@@ -177,53 +177,105 @@ impl Board {
 
     fn general_settings(&self, body: Div, c: &Context<Self>) -> Div {
         let on = self.reduced;
-        body.child(
-            row()
-                .py(px(12.))
-                .child(
-                    col()
-                        .flex_1()
-                        .gap(px(4.))
-                        .child(txt("움직임 줄이기", 14., TEXT))
-                        .child(txt("시간축과 실행 흐름의 전환 효과를 줄입니다.", 12., SUB)),
-                )
-                .child(
-                    control("reduced", "움직임 줄이기", on, c, |b, _, _| {
-                        let on = !b.reduced;
-                        let result = aitm::ipc::dir().and_then(|d| {
-                            let path = d.join("reduce-motion");
-                            if on {
-                                std::fs::create_dir_all(d)?;
-                                std::fs::write(path, b"1")?;
-                            } else if path.exists() {
-                                std::fs::remove_file(path)?;
-                            }
-                            Ok(())
-                        });
-                        match result {
-                            Ok(()) => {
-                                b.reduced = on;
-                                b.notice.clear();
-                            }
-                            Err(e) => b.notice = e.to_string(),
-                        }
-                    })
-                    .role(Role::CheckBox)
-                    .aria_toggled(if on { Toggled::True } else { Toggled::False })
-                    .px(px(7.))
-                    .bg(rgb(SURFACE))
-                    .child(txt(if on { "켬" } else { "끔" }, 12., SUB))
+        let body = body
+            .child(
+                row()
+                    .py(px(12.))
                     .child(
-                        row()
-                            .w(px(34.))
-                            .h(px(19.))
-                            .px(px(3.))
-                            .when(on, |r| r.justify_end())
-                            .bg(rgb(if on { VIOLET } else { 0x45454f }))
-                            .rounded_full()
-                            .child(div().size(px(13.)).bg(rgb(TEXT)).rounded_full()),
+                        col()
+                            .flex_1()
+                            .gap(px(4.))
+                            .child(txt("움직임 줄이기", 14., TEXT))
+                            .child(txt("시간축과 패널의 전환 효과를 줄입니다.", 12., SUB)),
+                    )
+                    .child(
+                        control("reduced", "움직임 줄이기", on, c, |b, _, _| {
+                            let on = !b.reduced;
+                            let result = aitm::ipc::dir().and_then(|d| {
+                                let path = d.join("reduce-motion");
+                                if on {
+                                    std::fs::create_dir_all(d)?;
+                                    std::fs::write(path, b"1")?;
+                                } else if path.exists() {
+                                    std::fs::remove_file(path)?;
+                                }
+                                Ok(())
+                            });
+                            match result {
+                                Ok(()) => {
+                                    b.reduced = on;
+                                    b.notice.clear();
+                                }
+                                Err(e) => b.notice = e.to_string(),
+                            }
+                        })
+                        .role(Role::CheckBox)
+                        .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                        .px(px(7.))
+                        .bg(rgb(SURFACE))
+                        .child(txt(if on { "켬" } else { "끔" }, 12., SUB))
+                        .child(
+                            row()
+                                .w(px(34.))
+                                .h(px(19.))
+                                .px(px(3.))
+                                .when(on, |r| r.justify_end())
+                                .bg(rgb(if on { VIOLET } else { 0x45454f }))
+                                .rounded_full()
+                                .child(div().size(px(13.)).bg(rgb(TEXT)).rounded_full()),
+                        ),
                     ),
-                ),
+            )
+            .child(line());
+        #[cfg(target_os = "macos")]
+        let body = self.top_bar_settings(body, c);
+        body
+    }
+
+    #[cfg(target_os = "macos")]
+    fn top_bar_settings(&self, body: Div, c: &Context<Self>) -> Div {
+        let selected = top_bar::mode();
+        let hover = top_bar::hover_enabled();
+        let mut choices = row().flex_wrap().gap(px(5.));
+        for mode in top_bar::Mode::ALL {
+            choices = choices.child(
+                button(
+                    format!("top-bar-{mode:?}"),
+                    mode.label(),
+                    selected == mode,
+                    c,
+                    move |b, _, c| {
+                        b.notice = top_bar::set_mode(mode, c)
+                            .err()
+                            .map(|e| e.to_string())
+                            .unwrap_or_default();
+                    },
+                )
+                .aria_selected(selected == mode),
+            );
+        }
+        body.child(
+            col()
+                .py(px(12.))
+                .gap(px(7.))
+                .child(txt("화면 상단 작업 상태", 14., TEXT))
+                .child(txt(
+                    "자동은 내장 화면의 물리 노치에 붙여 표시합니다. 플로팅 캡슐은 주 화면에 따로 표시합니다.",
+                    12.,
+                    SUB,
+                ))
+                .child(choices)
+                .when(selected == top_bar::Mode::Auto, |body| {
+                    body.child(
+                        button("top-bar-hover", "호버로 펼치기", hover, c, |b, _, c| {
+                            b.notice = top_bar::set_hover(!top_bar::hover_enabled(), c)
+                                .err()
+                                .map(|e| e.to_string())
+                                .unwrap_or_default();
+                        })
+                        .aria_selected(hover),
+                    )
+                }),
         )
         .child(line())
     }

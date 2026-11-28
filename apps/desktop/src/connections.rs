@@ -301,7 +301,7 @@ impl Board {
                             },
                             paused,
                             c,
-                            move |b, _, _| {
+                            move |b, _, c| {
                                 if b.cmd(
                                     Request::Observe {
                                         source: src2.clone(),
@@ -313,10 +313,12 @@ impl Board {
                                         "관측을 일시 정지했습니다."
                                     },
                                 ) {
-                                    b.data.paused.retain(|s| s != &src2);
-                                    if !paused {
-                                        b.data.paused.push(src2.clone());
-                                    }
+                                    b.edit_feed(c, |data| {
+                                        data.paused.retain(|s| s != &src2);
+                                        if !paused {
+                                            data.paused.push(src2.clone());
+                                        }
+                                    });
                                     b.notice = format!("{src2} · {}", b.notice);
                                 }
                             },

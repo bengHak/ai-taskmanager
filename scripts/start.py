@@ -4,6 +4,7 @@ import contextlib
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -28,6 +29,8 @@ def main():
         if args.demo:
             env["AITM_AUTO_DISCOVERY"]="0"
             env["AITM_HOME"] = stack.enter_context(tempfile.TemporaryDirectory(prefix="aitm-"))
+            if sys.platform == "darwin":
+                (Path(env["AITM_HOME"]) / "top-bar").write_text("auto", encoding="utf-8")
         if not probe():
             daemon = subprocess.Popen([binary("aitm-daemon")], env=env, stdin=subprocess.DEVNULL,
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

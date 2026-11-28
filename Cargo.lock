@@ -157,10 +157,12 @@ name = "aitm-desktop"
 version = "0.1.0"
 dependencies = [
  "aitm",
+ "cc",
  "chrono",
  "gpui-kit",
  "gpui-pre-macos",
  "open",
+ "serde_json",
 ]
 
 [[package]]

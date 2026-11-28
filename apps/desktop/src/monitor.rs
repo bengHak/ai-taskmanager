@@ -60,7 +60,7 @@ pub fn observation_time(s: &Session) -> String {
         format!("관측 {}", clock(s.last))
     }
 }
-fn category(s: &Session) -> usize {
+pub(super) fn category(s: &Session) -> usize {
     if s.observation_lost() || s.phase() == Phase::Failed {
         3
     } else if matches!(s.phase(), Phase::Waiting | Phase::Blocked) {
@@ -75,6 +75,15 @@ fn category(s: &Session) -> usize {
     } else {
         4
     }
+}
+
+pub(super) fn sort_sessions(sessions: &mut [&Session]) {
+    sessions.sort_by(|a, b| {
+        b.progress
+            .cmp(&a.progress)
+            .then_with(|| a.name().cmp(b.name()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 const GROUPS: [(&str, &str, u32); 5] = [
     ("확인 필요", "circle-alert", AMBER),
@@ -118,12 +127,7 @@ impl Board {
             }
         }
         for group in &mut groups {
-            group.sort_by(|a, b| {
-                b.progress
-                    .cmp(&a.progress)
-                    .then_with(|| a.name().cmp(b.name()))
-                    .then_with(|| a.id.cmp(&b.id))
-            });
+            sort_sessions(group);
         }
         groups
     }
@@ -851,7 +855,7 @@ impl Board {
                         } else if kind == 2
                             && let Some(id) = &first
                         {
-                            b.ack(&s, id.clone(), true);
+                            b.ack(&s, id.clone(), true, c);
                         }
                     },
                 )));

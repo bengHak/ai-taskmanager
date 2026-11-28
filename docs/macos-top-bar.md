@@ -1,0 +1,39 @@
+# macOS Dynamic Island와 노치 패널
+
+AITM의 화면 상단 작업 상태는 확인할 세션과 새 결과를 표시한다. 접힌 패널은 최우선 상태의 아이콘과 건수를 보여주고, 펼친 패널은 네 상태의 건수와 최대 세 개의 세션을 보여준다. 상태 카드를 선택하면 해당 그룹만 표시된다. 세션을 선택하면 모니터에서 바로 열린다.
+
+## 현재 표시 방식
+
+| 설정 | 배치와 동작 |
+| --- | --- |
+| **자동** | 내장 화면의 물리 노치 하단에 폭을 맞춘 패널을 붙인다. 배치를 확인할 수 없으면 메뉴 막대를 사용한다. 관측 중인 작업이 없을 때는 메뉴 아이콘을 유지한다. |
+| **플로팅 캡슐** | 주 화면의 안전 영역 아래에 독립된 타원형 캡슐을 표시한다. 외장 화면이나 시스템 Dynamic Island가 있는 모델에서도 선택할 수 있다. |
+| **메뉴 막대** | AITM 아이콘을 눌러 같은 작업 패널을 연다. 아이콘에 최우선 상태의 건수를 표시한다. |
+| **끔** | 기본값이다. 상단 작업 상태를 닫는다. |
+
+**설정 → 일반 → 화면 상단 작업 상태**에서 모드를 바꾼다. 클릭으로 펼치며 클릭 밖이나 `Esc`로 닫을 수 있다. `자동`에서는 240ms 호버로 펼치기를 선택할 수 있다. 시스템이나 AITM에서 움직임 줄이기를 켜면 창 크기를 즉시 전환한다. 메인 창을 닫아도 패널은 갱신된다. 메뉴 막대 아이콘을 우클릭하면 모니터, 설정, AITM 종료를 선택할 수 있다.
+
+## 시각과 상호작용
+
+물리 노치 패널의 윗변은 접거나 펼쳐도 카메라 하단 폭에 맞는다. 양옆 윤곽은 노치 하단에서 곡선으로 넓어지고, 오로라 띠는 아래쪽을 따라 그린다. 확인 필요는 호박색, 관측 문제는 분홍색, 새 결과는 하늘색, 실행 중은 민트색을 사용한다. 각 색에는 고유한 아이콘과 상태 이름을 함께 표시한다. 패널 제목 아래의 네 상태 카드를 누르면 행 목록이 갱신되고, 선택된 카드를 다시 누르면 전체 작업의 우선순위로 돌아간다.
+
+참고한 조작은 Atoll의 압축된 상태 표시, AloeNotch의 호버 유예와 크기 전환, NotchDrop과 Boring Notch의 펼침 패널, Nosy Notch의 에이전트 상태 우선순위다. 디자인과 AppKit 구현은 AITM의 관측 분류와 세션 액션을 사용한다. [Atoll](https://github.com/Ebullioscopic/Atoll) · [AloeNotch](https://github.com/xnucade/AloeNotch) · [NotchDrop](https://github.com/Lakr233/NotchDrop) · [Boring Notch](https://github.com/TheBoredTeam/boring.notch) · [Nosy Notch](https://github.com/ddkbs/nosynotch)
+
+## 데이터와 디스플레이 배치
+
+```text
+aitm-daemon → collector::subscribe → 앱 수준 Feed
+                                        ├─ GPUI Board
+                                        └─ 요약 → AppKit NSPanel / NSStatusItem
+상단 패널의 세션 선택 → 확인된 (source, session) → GPUI 상세
+```
+
+모니터와 패널은 세션 분류, 정렬, 수집기 연결 상태를 공유한다. 패널의 우선순위는 **확인 필요 → 관측 문제 → 새 결과 → 실행 중**이다. 패널 집계는 현재 데이터에서 구하며 모니터의 검색어와 과거 시간축을 적용하지 않는다. 수집기와 연결이 끊기면 연결 오류를 표시한다. 상단 데이터는 상태, 건수, 화면에 필요한 세션 제목과 출처에 한정한다. 결과 열기는 기존 세션 상세로 이어지며 읽음 처리는 상세에서 한다. [앱의 수집 구독](../apps/desktop/src/feed.rs) · [상단 요약과 경로](../apps/desktop/src/top_bar.rs)
+
+AppKit 패널의 위치는 전역 포인트 좌표에서 계산한다. 카메라 좌우의 안전 영역 사이에서 노치의 중심과 하단을 구한다. 가용 영역의 윗변과 노치 하단 중 화면 안쪽에 있는 값을 패널의 윗변으로 사용한다. macOS 27의 `자동` 모드에서는 공식 모델 식별자와 실제 내장 화면의 안전 영역을 함께 확인한다. 화면 구성과 Space가 바뀌거나 절전에서 돌아오면 표시 위치를 다시 계산한다. [AppKit의 안전 영역](https://developer.apple.com/documentation/appkit/nsscreen/safeareainsets) · [Apple 모델 식별자](https://support.apple.com/en-us/108052) · [AppKit 패널 코드](../apps/desktop/src/macos/top_bar.m)
+
+## 시스템 Dynamic Island
+
+Apple은 PROLED XDR MacBook Pro의 시스템 Dynamic Island에 Live Activities를 배치한다. 같은 시기에 발표된 14형 M6 MacBook Pro에는 물리 노치가 있다. Mac 앱이 ActivityKit으로 자체 Live Activity를 만드는 기능은 macOS 27.3 이상에서 제공된다. 현재 앱의 `플로팅 캡슐`은 시스템 안전 영역 아래에 표시되는 AppKit 창이다. [PROLED XDR 발표](https://www.apple.com/newsroom/2026/10/apple-unveils-groundbreaking-macbook-pro-with-proled-xdr-display/) · [M6 제품 자료](https://images.apple.com/mideast/environment/pdf/products/notebooks/MacBook_Pro_14-inch_M6_PER_Oct2026.pdf) · [WidgetKit 플랫폼 지원](https://developer.apple.com/documentation/widgetkit/developing-a-widgetkit-strategy)
+
+시스템 통합에서는 현재 요약에서 상태별 건수만 ActivityKit에 전달하고, WidgetKit 확장이 최소·접힘·펼침 화면을 그린다. 앱에 하나의 Activity만 유지하고 `모니터 열기`를 기존 창 경로에 연결한다. 기능 가용 여부, 사용자 허용, 시스템 해제, 백그라운드 최초 시작 및 확장 서명을 27.3 SDK와 PROLED XDR 실기기에서 검증한다. [ActivityKit 생명주기와 표시](https://developer.apple.com/documentation/activitykit/displaying-live-data-with-live-activities)
