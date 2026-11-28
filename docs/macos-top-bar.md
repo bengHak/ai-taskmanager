@@ -15,7 +15,7 @@ AITM의 화면 상단 작업 상태는 확인할 세션과 새 결과를 표시�
 
 ## 시각과 상호작용
 
-접힌 상태에서는 물리 노치 양옆의 두 영역만 표시한다. 카메라 쪽 가장자리를 검게 마감해 노치와 이어지도록 하고 바깥쪽 모서리만 둥글게 그린다. 펼치면 좌우 영역을 유지하고 노치 아래에 상세 패널을 연다. 확인 필요는 호박색, 관측 문제는 분홍색, 새 결과는 하늘색, 실행 중은 민트색을 사용한다. 각 색에는 고유한 아이콘과 상태 이름을 함께 표시한다. 패널 제목 아래의 네 상태 카드를 누르면 행 목록이 갱신되고, 선택된 카드를 다시 누르면 전체 작업의 우선순위로 돌아간다.
+접힌 상태에서는 물리 노치 양옆의 두 영역만 표시한다. 좌우 영역과 상세 패널에는 노치와 이어지는 검은 단색 배경을 사용하고 좌우 영역의 바깥쪽 모서리만 둥글게 그린다. 펼치면 좌우 영역을 유지하고 노치 아래에 상세 패널을 연다. 확인 필요는 호박색, 관측 문제는 분홍색, 새 결과는 하늘색, 실행 중은 민트색을 사용한다. 각 색에는 고유한 아이콘과 상태 이름을 함께 표시한다. 패널 제목 아래의 네 상태 카드를 누르면 행 목록이 갱신되고, 선택된 카드를 다시 누르면 전체 작업의 우선순위로 돌아간다.
 
 참고한 조작은 Atoll의 압축된 상태 표시, AloeNotch의 호버 유예와 크기 전환, NotchDrop과 Boring Notch의 펼침 패널, Nosy Notch의 에이전트 상태 우선순위다. 디자인과 AppKit 구현은 AITM의 관측 분류와 세션 액션을 사용한다. [Atoll](https://github.com/Ebullioscopic/Atoll) · [AloeNotch](https://github.com/xnucade/AloeNotch) · [NotchDrop](https://github.com/Lakr233/NotchDrop) · [Boring Notch](https://github.com/TheBoredTeam/boring.notch) · [Nosy Notch](https://github.com/ddkbs/nosynotch)
 

@@ -84,29 +84,6 @@ static AITMView *Surface(NSRect frame, CGFloat radius, NSColor *background, NSCo
     return view;
 }
 
-static CAGradientLayer *Gradient(NSView *view, NSRect frame, NSArray *colors, BOOL radial) {
-    CAGradientLayer *gradient = [CAGradientLayer layer];
-    gradient.frame = frame;
-    gradient.colors = colors;
-    if (radial) {
-        gradient.type = kCAGradientLayerRadial;
-        gradient.startPoint = CGPointMake(0.11, 0.0);
-        gradient.endPoint = CGPointMake(0.76, 0.85);
-    } else {
-        gradient.startPoint = CGPointMake(0, .5);
-        gradient.endPoint = CGPointMake(1, .5);
-        gradient.cornerRadius = frame.size.height / 2;
-    }
-    [view.layer addSublayer:gradient];
-    return gradient;
-}
-
-static void Ribbon(NSView *view, CGFloat width, CGFloat y) {
-    Gradient(view, NSMakeRect(16, y, width - 32, 1.5),
-             @[(__bridge id)Color(0x7059fb).CGColor, (__bridge id)Color(0xd797ff).CGColor,
-               (__bridge id)Color(0xffbc91).CGColor, (__bridge id)Color(0x71e5cf).CGColor], NO);
-}
-
 static void AttachToNotch(NSView *view, CGFloat notchWidth, CGFloat shoulder, CGFloat radius) {
     NSRect bounds = view.bounds;
     CGFloat width = NSWidth(bounds);
@@ -141,14 +118,6 @@ static void AttachToNotch(NSView *view, CGFloat notchWidth, CGFloat shoulder, CG
     edge.lineWidth = 1.5;
     [view.layer addSublayer:edge];
     CGPathRelease(outline);
-
-    CAGradientLayer *seam = [CAGradientLayer layer];
-    seam.frame = NSMakeRect(0, 0, width, shoulder);
-    seam.colors = @[(__bridge id)NSColor.blackColor.CGColor,
-                    (__bridge id)[NSColor.blackColor colorWithAlphaComponent:0].CGColor];
-    seam.startPoint = CGPointMake(.5, 0);
-    seam.endPoint = CGPointMake(.5, 1);
-    [view.layer addSublayer:seam];
 }
 
 static NSTextField *Text(NSView *parent, NSString *text, NSRect frame, CGFloat size,
@@ -361,17 +330,11 @@ static CGFloat FloatingTop(NSScreen *screen) {
     AITMTrackedView *view = [[AITMTrackedView alloc] initWithFrame:NSMakeRect(0, 0, size.width, size.height)];
     view.controller = self;
     view.wantsLayer = YES;
-    view.layer.backgroundColor = Color(0x12101b).CGColor;
+    view.layer.backgroundColor = Color(0x08080a).CGColor;
     view.layer.cornerRadius = 10;
     view.layer.maskedCorners = leading ? kCALayerMinXMinYCorner | kCALayerMinXMaxYCorner
                                       : kCALayerMaxXMinYCorner | kCALayerMaxXMaxYCorner;
     view.layer.masksToBounds = YES;
-    // Fade to black where the material touches the hardware camera housing.
-    NSColor *nearNotch = Color(0x08080a);
-    NSColor *outer = Color(0x252036);
-    NSArray *colors = leading ? @[(__bridge id)outer.CGColor, (__bridge id)nearNotch.CGColor]
-                             : @[(__bridge id)nearNotch.CGColor, (__bridge id)outer.CGColor];
-    Gradient(view, view.bounds, colors, NO).cornerRadius = 0;
     if (leading) {
         Icon(view, lead[@"icon"], NSMakeRect(9, middle - 9, 16, 18), 12, tone);
         Text(view, lead[@"compactLabel"] ?: lead[@"label"],
@@ -430,9 +393,6 @@ static CGFloat FloatingTop(NSScreen *screen) {
     view.layer.borderColor = Color(0x60537f).CGColor;
     view.layer.borderWidth = 1;
     view.layer.masksToBounds = YES;
-    Gradient(view, view.bounds, @[(__bridge id)Color(0x392463).CGColor,
-                                  (__bridge id)Color(0x13101f).CGColor], YES);
-    Ribbon(view, width, 1);
     Icon(view, lead[@"icon"], NSMakeRect(12, 8, 23, 22), 14, tone);
     Text(view, lead[@"label"], NSMakeRect(41, 10, width - (count > 0 ? 105 : 72), 20), 13,
          NSFontWeightSemibold, white, NO);
@@ -471,20 +431,14 @@ static CGFloat FloatingTop(NSScreen *screen) {
     AITMTrackedView *tracked = [[AITMTrackedView alloc] initWithFrame:NSMakeRect(0, 0, width, height + inset)];
     if (!detached) tracked.controller = self;
     tracked.wantsLayer = YES;
-    AITMView *shell = Surface(tracked.bounds, attached ? 0 : 22, Color(0x151122),
+    AITMView *shell = Surface(tracked.bounds, attached ? 0 : 22, Color(attached ? 0x08080a : 0x151122),
                               attached ? nil : Color(0x63537c));
     [tracked addSubview:shell];
-    Gradient(shell, shell.bounds,
-             @[(__bridge id)Color(0x392561).CGColor, (__bridge id)Color(0x191329).CGColor,
-               (__bridge id)Color(0x151122).CGColor], YES);
     AITMView *view = shell;
     if (attached) {
         AttachToNotch(shell, NSWidth(self.notch), 25, 22);
-        Ribbon(shell, width, NSHeight(shell.bounds) - 7);
         view = [[AITMView alloc] initWithFrame:NSMakeRect(0, inset, width, height)];
         [shell addSubview:view];
-    } else {
-        Ribbon(shell, width, 1);
     }
     AITMView *badge = Surface(NSMakeRect(17, 17, 39, 39), 13, [tone colorWithAlphaComponent:.17],
                               [tone colorWithAlphaComponent:.35]);
