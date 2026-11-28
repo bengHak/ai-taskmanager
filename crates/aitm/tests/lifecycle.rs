@@ -252,6 +252,33 @@ fn turn_snapshots_reconcile_without_inventing_progress() {
 }
 
 #[test]
+fn newer_browser_snapshot_can_resume_the_same_turn() {
+    let mut db = memory();
+    let ready = BrowserTurn::Ready {
+        result_id: "response".into(),
+        historical: true,
+    };
+    let sample = |seq, turn| event("s", seq, Change::TurnSnapshot(turn));
+    let completion = sample(1, ready.clone());
+    db.ingest(&completion).unwrap();
+    let mut stale = sample(2, BrowserTurn::Generating);
+    stale.observed_at = completion.observed_at - chrono::Duration::milliseconds(1);
+    db.ingest(&stale).unwrap();
+    assert_eq!(db.session("source", "s").unwrap().phase(), Phase::Completed);
+
+    db.ingest(&sample(3, BrowserTurn::Generating)).unwrap();
+    let active = db.session("source", "s").unwrap();
+    assert_eq!(active.phase(), Phase::Generating);
+    assert_eq!(active.runs.len(), 1);
+
+    db.ingest(&sample(4, ready)).unwrap();
+    let finished = db.session("source", "s").unwrap();
+    assert_eq!(finished.phase(), Phase::Completed);
+    assert_eq!(finished.results.len(), 1);
+    assert!(finished.results["response"]);
+}
+
+#[test]
 fn inventories_reconcile_across_restarts_and_incomplete_pages() {
     use aitm::inventory::{Inventory, InventoryRow};
     let mut db = memory();

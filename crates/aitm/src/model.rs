@@ -493,9 +493,15 @@ impl Session {
                     }
                     return;
                 }
+                // A newer browser snapshot can correct an earlier completion of
+                // the same turn. Incremental events still cannot reopen a run.
+                let resumed_browser_turn = r.phase == Phase::Completed
+                    && at > r.at
+                    && matches!(e.change, Change::TurnSnapshot(BrowserTurn::Generating));
                 if at < r.at
                     || (r.phase.ended()
-                        && !(r.phase == Phase::Inactive && matches!(change, Change::Active)))
+                        && !(r.phase == Phase::Inactive && matches!(change, Change::Active))
+                        && !resumed_browser_turn)
                 {
                     return;
                 }

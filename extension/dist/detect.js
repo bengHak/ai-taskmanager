@@ -15,7 +15,7 @@ function createTurnDetector() {
             const state = block.dataset.talvtTurnState;
             if (state === "complete" && result)
                 return { request, result, state: "ready" };
-            if (active)
+            if (state === "in_progress" || active)
                 return { request, result, state: "generating" };
             return;
         }

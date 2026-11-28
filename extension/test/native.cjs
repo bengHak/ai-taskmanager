@@ -310,9 +310,14 @@ async function test() {
     assert.equal(read("test-chat").results["answer-3"], false);
     assert(read("test-chat").marks.some((m) => m.phase === "Gap"));
 
-    await addTurn(chatTurn(4, false));
+    // The current ChatGPT view exposes the turn state without a stop-button test ID.
+    await addTurn(`<div data-talvt-turn-state="in_progress">
+      <div data-chatgpt-search-unit-key="a:0:user" data-chatgpt-search-message-ids="user-4"></div>
+      <div data-chatgpt-search-unit-key="a:2:assistant" data-chatgpt-search-message-ids="answer-4"></div>
+      <button aria-label="중지"></button>
+    </div>`);
     await eventually(
-      "turn before crash",
+      "ChatGPT in-progress turn without a stop-button test ID",
       () => read("test-chat").runs["user-4"]?.phase === "Generating",
     );
     // Drive the Page Lifecycle event handlers inside this isolated fixture.
