@@ -1,0 +1,340 @@
+"""Exercise the native macOS window with Orca Computer Use and a private collector."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import time
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/debug")
+    parser.add_argument("--local-only", action="store_true", help="Exercise local discovery using synthetic metadata")
+    parser.add_argument("--captures", type=Path, help="Save screenshots of the native window")
+    args = parser.parse_args()
+    binaries = args.bin_dir.resolve()
+    if args.captures:
+        args.captures.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="aitm-ux-") as directory:
+        env = dict(os.environ, AITM_AUTO_DISCOVERY="0", AITM_HOME=str(Path(directory) / "data"))
+        children = []
+
+        def start(name):
+            proc = subprocess.Popen([binaries / name], env=env, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL)
+            children.append(proc)
+            return proc
+
+        def ui(action, *options):
+            command = [os.environ.get("ORCA_CLI_COMMAND") or "orca", "computer", action,
+                       "--app", f"pid:{desktop.pid}", *options, "--json"]
+            deadline = time.monotonic()+30
+            while True:
+                result = subprocess.run(command, stdout=subprocess.PIPE, check=False, timeout=25)
+                data = json.loads(result.stdout)
+                if data.get("ok"):
+                    return data["result"]
+                error = data.get("error", {})
+                if (action not in {"wait", "get-app-state"} or desktop.poll() is not None
+                        or error.get("code") not in {"app_not_found", "action_timeout", "wait_timeout"}
+                        or time.monotonic()>=deadline):
+                    raise RuntimeError(error)
+                time.sleep(.2)
+
+        def tree():
+            return ui("get-app-state", "--no-screenshot")["snapshot"]["treeText"]
+
+        def wait(label):
+            ui("wait", "--text", label)
+
+        def absent(label):
+            deadline = time.monotonic()+5
+            while label in tree():
+                if time.monotonic()>=deadline:
+                    raise AssertionError(f"{label!r} remained visible")
+                time.sleep(.1)
+
+        def click(pattern):
+            current = tree()
+            match = re.search(r"^\s*(\d+) " + pattern, current, re.M)
+            if not match:
+                # An occluded GPUI window publishes the next AX tree with its next sample.
+                deadline = time.monotonic() + 3
+                while not match and time.monotonic() < deadline:
+                    time.sleep(.1)
+                    current = tree()
+                    match = re.search(r"^\s*(\d+) " + pattern, current, re.M)
+            assert match, f"Control {pattern!r} missing\n{current}"
+            ui("click", "--element-index", match[1], "--no-screenshot")
+
+        def button(label):
+            click("button " + re.escape(label))
+
+        def key(value):
+            ui("press-key", "--key", value, "--no-screenshot")
+
+        def hotkey(value):
+            ui("hotkey", "--key", value, "--no-screenshot")
+
+        def type_text(value):
+            # Target the native input directly so insertion also works when the
+            # test window is covered by the user's foreground application.
+            field = "세션 이름" if "button 이름 저장" in tree() else "세션 검색"
+            wait(field)
+            current = tree()
+            match = re.search(r"^\s*(\d+) text field [^\n]*"+field, current, re.M)
+            assert match, field
+            ui("set-value", "--element-index", match[1], "--value", value, "--no-screenshot")
+
+        def focus_session():
+            hotkey("cmd+k")
+            key("Down")
+
+        def capture(name):
+            if args.captures:
+                if env.get("AITM_QA_CAPTURE"):
+                    data = Path(env["AITM_HOME"])
+                    shot = data/"capture.png"
+                    shot.unlink(missing_ok=True)
+                    (data/"capture.request").touch()
+                    deadline = time.monotonic()+12
+                    while not shot.exists() and time.monotonic()<deadline:
+                        time.sleep(.1)
+                    assert shot.exists(), "Build aitm-desktop with --features visual-tests for Metal captures"
+                else:
+                    shot = ui("get-app-state", "--screenshot-scale", "1")["screenshot"]["path"]
+                shutil.copy2(shot, args.captures / (name + ".png"))
+
+        def cli(*cmd):
+            return subprocess.check_output([binaries / "aitm", *cmd], env=env, text=True)
+
+        def local_journey():
+            data = Path(env["AITM_HOME"])
+            epoch = int(time.time() * 1000)
+
+            def inventory(source, rows):
+                report = dict(source=source, observer="local-discovery", service=source+" · 자동 감지",
+                              evidence="E2E fixture", epoch=epoch, complete=True, rows=rows)
+                message = dict(key=(data/"ipc.key").read_text(), request=dict(op="inventory", report=report))
+                with socket.socket(socket.AF_UNIX) as sock:
+                    sock.settimeout(5)
+                    sock.connect(str(data/"aitm.sock"))
+                    sock.sendall(json.dumps(message).encode()+b"\n")
+                    reply = json.loads(sock.makefile("rb").readline())
+                    assert not reply.get("error"), reply.get("error")
+
+            for source, state in [("Codex", "working"), ("Antigravity", "done"), ("Hermes", "unknown")]:
+                metrics = dict(model="fixture-model", input=12000, output=4200, activity_at=epoch-86400000)
+                if source == "Codex":
+                    metrics.update(context=84000, limit=100000, quotas=[dict(minutes=300, used=82, resets_at=None)])
+                inventory(source, [dict(id="fixture-"+source, state=state, label="Example "+source, details=metrics)])
+            wait("대기·유휴·기타   2")
+            button("대기·유휴·기타   2")
+            assert "button Example Codex" not in tree()
+            button("대기·유휴·기타   2")
+            button("Example Codex")
+            for label in ["로컬 세션 추적", "fixture-model", "84%", "계정 한도", "마지막 활동"]:
+                wait(label)
+            capture("local-inspector")
+            button("실행 흐름 열기")
+            button("세션 성능 보기")
+            wait("세션 출력 증가율")
+            assert "자식 프로세스 보기" not in tree()
+            button("‹  모니터")
+            if "button 닫기" in tree():
+                button("닫기")
+            inventory("Antigravity", [])
+            wait("활성 실행 없음")
+            button("Example Antigravity · Antigravity · 활성 실행 없음")
+            wait("마지막 관측")
+            assert "관측 연결 끊김" not in tree()
+            assert "관측 공백" not in tree()
+            button("닫기")
+            button("Example Hermes")
+            wait("현재 작업 상태는 아직 확인되지 않았습니다")
+            inventory("Hermes", None)
+            wait("관측 연결 끊김")
+            button("연결 확인")
+            wait("Hermes · 자동 감지")
+            assert "Chrome 연결 방법" not in tree()
+            click(r"checkbox .*Hermes")
+            wait("관측을 일시 정지했습니다")
+            assert "○ 관측 끊김" not in tree()
+            capture("local-paused")
+            print("Passed native local discovery filters, metrics, unknown state, and paused service diagnostics.")
+
+        try:
+            start("aitm-daemon")
+            desktop = start("aitm-desktop")
+            wait("로컬 연결 정상")
+            wait("관측된 세션이 없습니다")
+            if args.local_only:
+                local_journey()
+                return
+            button("연결 상태 보기")
+            button("Chrome 연결 방법")
+            wait("등록 명령 복사")
+            assert "button 등록 명령 복사" not in tree()
+            field = re.search(r"^\s*(\d+) text field .*Chrome 확장 ID", tree(), re.M)[1]
+            ui("set-value", "--element-index", field, "--value", "invalid", "--no-screenshot")
+            wait("소문자 32자")
+            field = re.search(r"^\s*(\d+) text field .*Chrome 확장 ID", tree(), re.M)[1]
+            ui("set-value", "--element-index", field, "--value", "a" * 32, "--no-screenshot")
+            wait("button 등록 명령 복사")
+            capture("01-connect")
+
+            button("기록")
+            wait("아직 기록된 이벤트가 없습니다")
+            capture("02-empty-history")
+            cli("demo")
+            button("모니터")
+            wait("9개 세션")
+            for label in ["확인 필요   2","실행 중   4","새 결과   2","관측 문제   1"]: wait(label)
+            button("확인 필요   2")
+            button("관측 문제   1")
+            wait("경쟁 제품 조사 ·")
+            assert "button 시장 조사 ·" not in tree() and "로그인 오류 수정 ·" in tree()
+            button("확인 필요   2")
+            button("관측 문제   1")
+            button("표시 설정")
+            button("목록")
+            wait("마지막 활동 / 관측")
+            assert "button 지금" not in tree()
+            button("타임라인")
+            button("‹")
+            button("›")
+            wait("button 지금")
+            button("+")
+            wait("7분 30초")
+            button("−")
+            capture("03-monitor")
+            rows = re.findall(r"^\s*\d+ button (.+?) · [^\n]+ · 컨텍스트 ", tree(), re.M)
+            assert len(rows) >= 2
+            hotkey("cmd+k")
+            key("Tab")
+            key("Return")
+            wait("확인 필요 그룹")
+            absent("button 문서 초안 ·")
+            button("확인 필요   2")
+            focus_session()
+            capture("13-keyboard")
+            key("Down")
+            key("Return")
+            wait("이름 편집")
+            assert re.search(r"^\s*\d+ text "+re.escape(rows[1])+r"$", tree(), re.M)
+            button("닫기")
+            focus_session()
+            key("Down")
+            key("Up")
+            key("Return")
+            wait("이름 편집")
+            assert re.search(r"^\s*\d+ text "+re.escape(rows[0])+r"$", tree(), re.M)
+            button("닫기")
+            focus_session()
+            hotkey("shift+return")
+            wait("관측된 실행 흐름")
+            button("‹  모니터")
+            # The row action must acknowledge its own result and offer undo.
+            button("결과 확인")
+            wait("확인 되돌리기")
+            button("확인 되돌리기")
+            button("닫기")
+
+            button("성능")
+            hotkey("cmd+k")
+            type_text("NoSuchSession")
+            wait("일치하는 세션이 없습니다")
+            button("필터 해제")
+            wait("문서 초안")
+            button("표시 설정")
+            button("목록")
+            button("문서 초안")
+            button("이름 편집")
+            hotkey("cmd+a")
+            type_text("Draft E2E")
+            key("Return")
+            wait("이름을 저장했습니다")
+            wait("Draft E2E")
+            button("결과 확인함")
+            wait("확인 되돌리기")
+            button("확인 되돌리기")
+            wait("결과 확인함")
+            capture("04-result")
+            hotkey("cmd+k")
+            key("Escape")
+            wait("button 이름 편집")
+            hotkey("cmd+k")
+            type_text("Draft E2E")
+            wait("Draft E2E · Gemini")
+            assert "button 테스트 보강 ·" not in tree()
+            assert "button 이름 편집" not in tree()
+            hotkey("cmd+k")
+            hotkey("cmd+a")
+            type_text("")
+
+            button("성능")
+            button("Codex · 예시 펼치기")
+            button("테스트 보강")
+            button("실행 흐름 열기")
+            wait("기존 테스트 조회")
+            button("기존 테스트 조회")
+            capture("05-flow")
+            key("Escape")
+            wait("관측된 실행 흐름")
+            button("‹  성능")
+            wait("소스와 세션 성능")
+            wait("실행 흐름 열기")
+            button("닫기")
+            capture("06-performance")
+
+            button("기록")
+            capture("09-history")
+            hotkey("cmd+k")
+            type_text("NoSuchEvent")
+            wait("검색과 일치하는 이벤트가 없습니다")
+            capture("10-no-results")
+            button("전체 기록 보기")
+            button("Draft E2E")
+            button("실행 흐름 열기")
+            button("‹  기록")
+            wait("실행 흐름 열기")
+            button("닫기")
+
+            button("모니터")
+            button("경쟁 제품 조사")
+            wait("관측 연결 끊김")
+            capture("11-loss-inspector")
+            button("연결 확인")
+            click(r"checkbox .*Grok · 예시")
+            wait("관측을 일시 정지했습니다")
+            capture("12-paused")
+            assert any("Grok" in s for s in json.loads(cli("snapshot"))["paused"])
+            click(r"checkbox .*Grok · 예시")
+            wait("관측을 재개했습니다")
+            click(r"checkbox .*움직임 줄이기")
+            capture("07-recovery")
+            desktop.terminate()
+            desktop.wait(timeout=10)
+            desktop = start("aitm-desktop")
+            wait("9개 세션")
+            button("연결")
+            assert re.search(r"움직임 줄이기, Value: 1", tree())
+            assert any(s.get("title") == "Draft E2E" for s in json.loads(cli("snapshot"))["sessions"])
+            print("Passed native GUI journeys including setup, search, rename, result undo, navigation, observation pause and restart.")
+        finally:
+            for proc in reversed(children):
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    main()

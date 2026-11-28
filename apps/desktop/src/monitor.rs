@@ -1,0 +1,846 @@
+use super::*;
+pub fn percent(s: &Session) -> Option<f64> {
+    let current = s.current().and_then(|r| Some((r.context?, r.limit?)));
+    let (n, limit) = current.or_else(|| {
+        let d = s.local.as_ref()?;
+        Some((d.context?, d.limit?))
+    })?;
+    (limit > 0).then(|| n as f64 * 100. / limit as f64)
+}
+pub fn context(s: &Session) -> String {
+    percent(s)
+        .map(|n| format!("{n:.0}%"))
+        .or_else(|| {
+            s.current()
+                .and_then(|r| r.context)
+                .or_else(|| s.local.as_ref()?.context)
+                .map(|n| format!("{} tok", tokens(n)))
+        })
+        .unwrap_or_else(|| "—".into())
+}
+pub fn local_rate(s: &Session, now: i64) -> Option<(f64, i64)> {
+    if s.phase().ended() {
+        return None;
+    }
+    let last = *s.observed.get("local-discovery")?;
+    if s.observers.get("local-discovery") != Some(&true) || now - last > 20000 {
+        return None;
+    }
+    let d = s.local.as_ref()?;
+    Some((d.output_rate?, d.interval_ms?))
+}
+pub fn speed(s: &Session) -> String {
+    if !s.connected() {
+        return s
+            .speeds
+            .last()
+            .map_or("—".into(), |(_, v)| format!("{v:.1}"));
+    }
+    s.tps(chrono::Utc::now().timestamp_millis()).map_or_else(
+        || {
+            local_rate(s, chrono::Utc::now().timestamp_millis())
+                .map_or("—".into(), |(rate, _)| format!("≈{rate:.1}"))
+        },
+        |(n, e)| format!("{}{n:.1}", if e { "≈" } else { "" }),
+    )
+}
+pub fn observation_time(s: &Session) -> String {
+    if let Some(t) = s
+        .local
+        .as_ref()
+        .and_then(|d| d.activity_at)
+        .and_then(chrono::DateTime::from_timestamp_millis)
+    {
+        format!(
+            "마지막 활동 {}",
+            t.with_timezone(&chrono::Local).format("%m-%d %H:%M")
+        )
+    } else {
+        format!("관측 {}", clock(s.last))
+    }
+}
+fn category(s: &Session) -> usize {
+    if s.observation_lost() || s.phase() == Phase::Failed {
+        3
+    } else if matches!(s.phase(), Phase::Waiting | Phase::Blocked) {
+        0
+    } else if s.unread() {
+        2
+    } else if matches!(
+        s.phase(),
+        Phase::Active | Phase::Submitted | Phase::Generating | Phase::Tool
+    ) {
+        1
+    } else {
+        4
+    }
+}
+const GROUPS: [(&str, &str, u32); 5] = [
+    ("확인 필요", "circle-alert", AMBER),
+    ("실행 중", "activity", GREEN),
+    ("새 결과", "inbox", BLUE),
+    ("관측 문제", "unplug", RED),
+    ("대기·유휴·기타", "moon", SUB),
+];
+fn rail_line(at: f32) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(relative(at))
+        .w(px(1.))
+        .bg(rgb(0x64646c))
+}
+fn segment(x: f32, w: f32, color: u32) -> Div {
+    div()
+        .absolute()
+        .flex()
+        .items_center()
+        .left(relative(x))
+        .w(relative(w))
+        .min_w(px(2.))
+        .rounded(px(5.))
+        .bg(wash(color))
+}
+impl Board {
+    fn groups_of(&self, c: &App) -> [Vec<&Session>; 5] {
+        let query = self.query(c);
+        let mut groups: [Vec<&Session>; 5] = Default::default();
+        for s in &self.data.sessions {
+            if self
+                .source
+                .as_ref()
+                .is_none_or(|source| *source == s.source)
+                && s.matches_search(&query)
+            {
+                groups[category(s)].push(s);
+            }
+        }
+        for group in &mut groups {
+            group.sort_by(|a, b| {
+                b.progress
+                    .cmp(&a.progress)
+                    .then_with(|| a.name().cmp(b.name()))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
+        groups
+    }
+    fn enabled(&self, i: usize) -> bool {
+        !self.groups.contains(&true) || self.groups[i]
+    }
+    pub(super) fn visible_keys(&self, c: &App) -> Vec<Key> {
+        self.groups_of(c)
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| self.enabled(*i) && !self.collapsed.contains(i))
+            .flat_map(|(_, ss)| ss.into_iter().map(|s| (s.source.clone(), s.id.clone())))
+            .collect()
+    }
+    pub(super) fn row_index(&self, key: &Key, c: &App) -> usize {
+        let mut n = 0;
+        for (i, ss) in self.groups_of(c).into_iter().enumerate() {
+            if ss.is_empty() || !self.enabled(i) {
+                continue;
+            }
+            n += 1;
+            if self.collapsed.contains(&i) {
+                continue;
+            }
+            for s in ss {
+                if key.0 == s.source && key.1 == s.id {
+                    return n;
+                }
+                n += 1;
+            }
+        }
+        0
+    }
+    pub(super) fn monitor(&mut self, compact: bool, w: &mut Window, c: &mut Context<Self>) -> Div {
+        let groups = self
+            .groups_of(c)
+            .map(|ss| ss.iter().map(|s| (*s).clone()).collect::<Vec<_>>());
+        let present: BTreeSet<_> = self
+            .data
+            .sessions
+            .iter()
+            .map(|s| (s.source.clone(), s.id.clone()))
+            .collect();
+        self.row_focus.retain(|k, _| present.contains(k));
+        for k in present {
+            self.row_focus
+                .entry(k)
+                .or_insert_with(|| c.focus_handle().tab_stop(true));
+        }
+        let mut top = row()
+            .flex_wrap()
+            .flex_none()
+            .gap(px(5.))
+            .px(px(12.))
+            .py(px(9.));
+        for (i, &(label, icon, color)) in GROUPS.iter().enumerate() {
+            let n = groups[i].len();
+            if i == 4 && n == 0 && !self.groups[i] {
+                continue;
+            }
+            top = top.child(
+                control(
+                    format!("filter-{i}"),
+                    format!("{label}   {n}"),
+                    self.groups[i],
+                    c,
+                    move |b, _, _| b.groups[i] = !b.groups[i],
+                )
+                .aria_selected(self.groups[i])
+                .px(px(8.))
+                .gap(px(5.))
+                .child(glyph(icon, color, 13.))
+                .child(txt(n.to_string(), 14., color).font_weight(FontWeight::BOLD))
+                .child(label),
+            );
+        }
+        top = top.child(div().flex_1()).child(button(
+            "display",
+            if self.source.is_some() || !self.timeline {
+                "표시 설정 · 적용 중"
+            } else {
+                "표시 설정"
+            },
+            self.display,
+            c,
+            |b, _, _| b.display = !b.display,
+        ));
+        if self.timeline {
+            top = top
+                .child(button("zoom-out", "−", false, c, |b, _, _| b.zoom(false)))
+                .child(button("zoom-in", "+", false, c, |b, _, _| b.zoom(true)))
+                .child(button(
+                    "present",
+                    "지금",
+                    self.end.is_none(),
+                    c,
+                    |b, _, _| b.end = None,
+                ));
+        }
+        let mut board = panel().flex_1().child(top);
+        if self.display {
+            let mut display = row()
+                .flex_wrap()
+                .px(px(14.))
+                .pb(px(9.))
+                .child(button(
+                    "timeline",
+                    "타임라인",
+                    self.timeline,
+                    c,
+                    |b, _, _| b.timeline = true,
+                ))
+                .child(button("list", "목록", !self.timeline, c, |b, _, _| {
+                    b.timeline = false
+                }))
+                .child(button(
+                    "all-sources",
+                    "모든 소스",
+                    self.source.is_none(),
+                    c,
+                    |b, _, _| b.source = None,
+                ));
+            for src in self
+                .data
+                .sessions
+                .iter()
+                .map(|s| s.source.clone())
+                .collect::<BTreeSet<_>>()
+            {
+                let v = src.clone();
+                display = display.child(button(
+                    format!("src-{src}"),
+                    src.clone(),
+                    self.source.as_ref() == Some(&src),
+                    c,
+                    move |b, _, _| b.source = Some(v.clone()),
+                ));
+            }
+            board = board.child(display);
+        }
+        let width = f32::from(w.viewport_size().width)
+            - 26.
+            - if self.detail && !compact { 354. } else { 0. };
+        let gutter = (width * 0.34).clamp(236., 400.);
+        let right = (width - gutter - 32.).max(150.);
+        let now = now();
+        let dt = self.frame.elapsed().as_secs_f32();
+        self.frame = Instant::now();
+        let (end, span, moving) =
+            self.camera
+                .frame(self.end.unwrap_or(now), self.span, dt, self.reduced);
+        if moving {
+            w.request_animation_frame();
+        }
+        let actions = !self.detail && (!self.timeline || right > 575.);
+        let action_space = if actions { 78. } else { 0. };
+        let start = end - span;
+        let fraction = ((now - start) as f64 / span as f64) as f32;
+        let mut axis = div()
+            .relative()
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden();
+        if self.timeline {
+            let step = match span {
+                ..=240000 => 30000,
+                240001..=600000 => 60000,
+                600001..=1200000 => 180000,
+                1200001..=2400000 => 300000,
+                _ => 600000,
+            };
+            for t in ((start.div_euclid(step) + 1) * step..end).step_by(step as usize) {
+                let x = (t - start) as f32 / span as f32;
+                if ((x - fraction) * right).abs() > 53. && x < 0.94 {
+                    axis = axis.child(
+                        txt(clock(t)[..5].to_string(), 11., MUTED)
+                            .absolute()
+                            .left(relative(x))
+                            .top(px(15.)),
+                    );
+                }
+            }
+            if (0.0..1.).contains(&fraction) {
+                axis = axis.child(
+                    div()
+                        .absolute()
+                        .left(relative(fraction))
+                        .ml(px(-21.))
+                        .top(px(9.))
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(6.))
+                        .bg(rgb(TEXT))
+                        .text_color(rgb(BG))
+                        .text_size(px(12.))
+                        .child(clock(now)[..5].to_string()),
+                );
+            }
+        } else {
+            axis = axis.child(txt("마지막 활동 / 관측", 12., MUTED).mt(px(13.)));
+        }
+        let pan = row()
+            .gap(px(3.))
+            .child(button("pan-left", "‹", false, c, |b, _, _| {
+                b.end = Some(b.end.unwrap_or_else(style::now) - b.span / 2)
+            }))
+            .child(txt(elapsed(self.span), 12., SUB))
+            .child(button("pan-right", "›", false, c, |b, _, _| {
+                if let Some(t) = b.end {
+                    let next = t + b.span / 2;
+                    b.end = (next < style::now()).then_some(next);
+                }
+            }));
+        board = board.child(line()).child(
+            row()
+                .flex_none()
+                .h(px(41.))
+                .px(px(14.))
+                .gap_0()
+                .child(
+                    row()
+                        .w(px(gutter))
+                        .child(txt("세션", 12., SUB).flex_1())
+                        .when(self.timeline, |r| r.child(pan))
+                        .pr(px(14.)),
+                )
+                .child(axis)
+                .when(actions, |r| r.child(div().w(px(action_space)).flex_none())),
+        );
+        let mut list = col()
+            .id("board-rows")
+            .flex_1()
+            .overflow_y_scroll()
+            .track_scroll(&self.board_scroll);
+        if !groups
+            .iter()
+            .enumerate()
+            .any(|(i, ss)| self.enabled(i) && !ss.is_empty())
+        {
+            let empty = self.data.sessions.is_empty();
+            list = list.child(
+                col()
+                    .items_center()
+                    .mt(px(92.))
+                    .gap(px(13.))
+                    .child(glyph("radio-tower", MUTED, 28.))
+                    .child(title(if empty {
+                        "관측된 세션이 없습니다"
+                    } else {
+                        "일치하는 세션이 없습니다"
+                    }))
+                    .child(txt(
+                        if empty {
+                            "Codex · Antigravity · Hermes에서 열린 세션을 찾습니다."
+                        } else {
+                            "검색어나 상태 필터를 조정하세요."
+                        },
+                        13.,
+                        SUB,
+                    ))
+                    .child(if empty {
+                        button(
+                            "connect-first",
+                            "연결 상태 보기",
+                            false,
+                            c,
+                            |b, _, _| b.go(Page::Connections),
+                        )
+                    } else {
+                        button("clear-filter", "필터 해제", false, c, |b, w, c| {
+                            b.clear(w, c)
+                        })
+                    }),
+            );
+        }
+        for (i, ss) in groups.iter().enumerate() {
+            if ss.is_empty() || !self.enabled(i) {
+                continue;
+            }
+            let (name, icon, color) = GROUPS[i];
+            let closed = self.collapsed.contains(&i);
+            let heading = control(
+                format!("group-{i}"),
+                format!("{name} 그룹 · {}개", ss.len()),
+                false,
+                c,
+                move |b, _, _| {
+                    if !b.collapsed.remove(&i) {
+                        b.collapsed.insert(i);
+                    }
+                },
+            )
+            .aria_expanded(!closed)
+            .rounded_none()
+            .border_0()
+            .h(px(44.))
+            .w_full()
+            .px(px(15.))
+            .gap(px(9.))
+            .child(
+                row()
+                    .size(px(24.))
+                    .rounded(px(7.))
+                    .justify_center()
+                    .bg(wash(color))
+                    .child(glyph(icon, color, 14.)),
+            )
+            .child(txt(name, 14., TEXT).font_weight(FontWeight::SEMIBOLD))
+            .child(txt(ss.len().to_string(), 12., MUTED))
+            .child(glyph(
+                if closed {
+                    "chevron-right"
+                } else {
+                    "chevron-down"
+                },
+                MUTED,
+                13.,
+            ));
+            list = list.child(heading);
+            if closed {
+                continue;
+            }
+            for s in ss {
+                list = list.child(self.session_row(s, gutter, right, start, end, now, c));
+            }
+        }
+        if self.timeline {
+            list = list.on_scroll(c.listener(|b, e: &ScrollEvent, _, c| {
+                let d = e.delta.pixel_delta(px(24.));
+                if e.modifiers.platform || e.modifiers.control {
+                    b.zoom(d.y > px(0.));
+                } else if d.x.abs() > d.y.abs() || e.modifiers.shift {
+                    let dx = if e.modifiers.shift { d.y } else { d.x };
+                    let t = b.end.unwrap_or_else(style::now)
+                        + (f32::from(dx) * b.span as f32 / 800.) as i64;
+                    b.end = (t < style::now()).then_some(t);
+                } else {
+                    return;
+                }
+                c.stop_propagation();
+                c.notify();
+            }));
+        }
+        let mut viewport = col().relative().flex_1().overflow_hidden().child(list);
+        if self.timeline && (0.0..=1.0).contains(&fraction) {
+            viewport = viewport.child(
+                div()
+                    .absolute()
+                    .left(px(14. + gutter))
+                    .right(px(14. + action_space))
+                    .top_0()
+                    .bottom_0()
+                    .child(rail_line(fraction)),
+            );
+        }
+        board.child(viewport).child(line()).child(
+            row()
+                .flex_none()
+                .h(px(31.))
+                .px(px(15.))
+                .gap(px(13.))
+                .children(
+                    [
+                        ("실행", GREEN),
+                        ("도구", VIOLET),
+                        ("대기", AMBER),
+                        ("결과", BLUE),
+                        ("공백", RED),
+                    ]
+                    .map(|(v, col)| row().gap(px(4.)).child(dot(col)).child(txt(v, 11., SUB))),
+                )
+                .when(!compact, |r| {
+                    r.child(div().flex_1()).child(txt(
+                        "TPS · 수신 5초 / 로컬 출력 증가율 · ≈ 추정",
+                        11.,
+                        MUTED,
+                    ))
+                }),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn session_row(
+        &self,
+        s: &Session,
+        gutter: f32,
+        right: f32,
+        start: i64,
+        end: i64,
+        at: i64,
+        c: &Context<Self>,
+    ) -> Stateful<Div> {
+        let key = (s.source.clone(), s.id.clone());
+        let picked = self.selected.as_ref() == Some(&key) && self.detail;
+        let k = key.clone();
+        let name = s.name().to_string();
+        let phase = if s.observation_lost() {
+            Phase::Gap
+        } else {
+            s.phase()
+        };
+        let color = tone(phase);
+        let phase = phase.label();
+        let label = format!(
+            "{} · {} · {} · 컨텍스트 {} · {}",
+            name,
+            s.source,
+            phase,
+            context(s),
+            if s.unread() {
+                "미확인 결과"
+            } else {
+                "새 결과 없음"
+            }
+        );
+        let ax_key = key.clone();
+        let entity = c.weak_entity();
+        let primary = row()
+            .id(format!("session-{}-{}", s.source, s.id))
+            .role(Role::Button)
+            .aria_label(label)
+            .on_a11y_action(AccessibleAction::Click, move |_, w, c| {
+                let _ = entity.update(c, |b, c| {
+                    b.row_focus[&ax_key].focus(w, c);
+                    b.select(ax_key.clone());
+                    c.notify();
+                });
+            })
+            .aria_selected(picked)
+            .track_focus(&self.row_focus[&key])
+            .tab_stop(true)
+            .h_full()
+            .flex_none()
+            .w(px(gutter))
+            .pr(px(18.))
+            .tooltip(tip(format!(
+                "{} · {}\n{}\n세션 속도 {} · 컨텍스트 {}",
+                s.name(),
+                s.source,
+                observation_time(s),
+                speed(s),
+                context(s)
+            )))
+            .bg(rgb(if picked { 0x19191f } else { SURFACE }))
+            .cursor_pointer()
+            .focus_visible(|s| s.border_1().border_color(rgb(VIOLET)))
+            .hover(|s| s.bg(rgb(0x19191e)))
+            .on_click(c.listener(move |b, _, _, c| {
+                b.select(k.clone());
+                c.notify();
+            }));
+        let metadata = s
+            .local
+            .as_ref()
+            .and_then(|d| d.branch.as_deref())
+            .map(|b| format!("{}  /  {b}", s.source))
+            .unwrap_or_else(|| s.source.clone());
+        let identity = col()
+            .flex_1()
+            .min_w_0()
+            .gap(px(3.))
+            .child(
+                txt(name, 14., TEXT)
+                    .font_weight(FontWeight::MEDIUM)
+                    .truncate(),
+            )
+            .child(txt(metadata, 11., SUB).truncate());
+        let rate = speed(s);
+        let context = context(s);
+        let mut metrics = Vec::new();
+        if rate != "—" {
+            metrics.push(format!(
+                "{rate} tok/s{}",
+                if s.connected() { "" } else { " · 이전" }
+            ));
+        }
+        if context != "—" {
+            metrics.push(format!(
+                "{}{}",
+                if percent(s).is_some_and(|n| n >= 80.) {
+                    "! "
+                } else {
+                    ""
+                },
+                context
+            ));
+        }
+        let metrics = if metrics.is_empty() {
+            "—".into()
+        } else {
+            metrics.join("  ·  ")
+        };
+        let mut r = row()
+            .id(format!("row-{}-{}", s.source, s.id))
+            .px(px(14.))
+            .h(px(52.))
+            .w_full()
+            .flex_none()
+            .gap_0()
+            .bg(rgb(if picked { 0x19191f } else { SURFACE }))
+            .hover(|r| r.bg(rgb(0x141418)))
+            .child(
+                primary
+                    .child(glyph("git-branch", color, 16.))
+                    .child(identity)
+                    .child(
+                        col()
+                            .flex_none()
+                            .items_end()
+                            .child(txt(phase, 11., color))
+                            .child(txt(
+                                metrics,
+                                11.,
+                                if percent(s).is_some_and(|n| n >= 80.) {
+                                    AMBER
+                                } else {
+                                    MUTED
+                                },
+                            )),
+                    ),
+            );
+        if self.timeline {
+            let mut track = div()
+                .relative()
+                .h_full()
+                .min_w_0()
+                .flex_1()
+                .overflow_hidden();
+            let span = (end - start).max(1);
+            let x = |t: i64| ((t - start) as f64 / span as f64).clamp(0., 1.) as f32;
+            let mut marks = s.activity_marks().peekable();
+            let begin = marks.peek().map_or(s.since, |(_, m)| m.at);
+            let horizon = if self.status.is_some() {
+                self.received.unwrap_or(s.last).min(at)
+            } else {
+                at
+            };
+            let last = s
+                .activity_marks()
+                .next_back()
+                .filter(|(_, m)| m.phase.settled())
+                .map_or(horizon, |(_, m)| m.at);
+            if begin < end && last >= start {
+                track = track.child(
+                    div()
+                        .absolute()
+                        .left(relative(x(begin)))
+                        .w(relative((x(last) - x(begin)).max(0.)))
+                        .top(px(17.))
+                        .h(px(16.))
+                        .rounded(px(6.))
+                        .bg(rgb(0x1e1e25)),
+                );
+            }
+            while let Some((n, m)) = marks.next() {
+                let ended = m.phase.settled();
+                let until = if ended {
+                    m.at
+                } else {
+                    marks.peek().map_or(horizon, |(_, v)| v.at).min(horizon)
+                };
+                if m.at >= end || until < start || (!ended && until <= m.at) {
+                    continue;
+                }
+                let left = x(m.at);
+                let frac = x(until) - left;
+                let color = tone(m.phase);
+                let k = key.clone();
+                let label = m.phase.label();
+                let mut pill = segment(left, frac, color)
+                    .top(px(17.))
+                    .h(px(16.))
+                    .overflow_hidden()
+                    .id(format!("bar-{}-{}-{n}", s.source, s.id))
+                    .role(Role::Button)
+                    .aria_label(format!("{label} · {}", elapsed(until - m.at)))
+                    .cursor_pointer()
+                    .hover(move |s| s.border_1().border_color(rgb(color)))
+                    .tooltip(tip(if ended {
+                        format!("{} · {label}\n{}", clock(m.at), m.evidence)
+                    } else {
+                        format!(
+                            "{} – {} · {}\n{label} · {}",
+                            clock(m.at),
+                            clock(until),
+                            elapsed(until - m.at),
+                            m.evidence
+                        )
+                    }))
+                    .on_click(c.listener(move |b, _, _, c| {
+                        c.stop_propagation();
+                        let restore = b.detail;
+                        b.select(k.clone());
+                        b.detail = restore;
+                        b.flow();
+                        c.notify();
+                    }));
+                if ended {
+                    pill = pill
+                        .w(px(6.))
+                        .h(px(10.))
+                        .top(px(20.))
+                        .rounded_full()
+                        .bg(rgb(color))
+                        .aria_label(format!("{label} · {}", clock(m.at)));
+                }
+                if m.phase == Phase::Gap {
+                    pill = pill.child(
+                        canvas(
+                            |_, _, _| (),
+                            |bounds, _, w, _| {
+                                let mut path = PathBuilder::stroke(px(1.));
+                                let width = f32::from(bounds.size.width);
+                                let height = f32::from(bounds.size.height);
+                                let mut x = 0.;
+                                while x < width + height {
+                                    path.move_to(point(
+                                        bounds.left() + px((x - height).max(0.)),
+                                        bounds.top() + px((height - x).max(0.)),
+                                    ));
+                                    path.line_to(point(
+                                        bounds.left() + px(x.min(width)),
+                                        bounds.top() + px((height - (x - width).max(0.)).max(0.)),
+                                    ));
+                                    x += 9.;
+                                }
+                                if let Ok(path) = path.build() {
+                                    w.paint_path(path, rgba(0xef737935));
+                                }
+                            },
+                        )
+                        .absolute()
+                        .size_full(),
+                    );
+                }
+                let available = right
+                    - if !self.detail && right > 575. {
+                        78.
+                    } else {
+                        0.
+                    };
+                if !ended && frac * available > 48. {
+                    pill = pill.child(
+                        txt(
+                            if frac * available >= 115. {
+                                format!("{label} · {}", elapsed(until - m.at))
+                            } else {
+                                label.to_owned()
+                            },
+                            10.,
+                            color,
+                        )
+                        .px(px(6.))
+                        .truncate(),
+                    );
+                }
+                track = track.child(pill);
+                if matches!(m.phase, Phase::Active | Phase::Tool | Phase::Generating) {
+                    track = track.child(
+                        div()
+                            .absolute()
+                            .left(relative(left))
+                            .top(px(36.))
+                            .h(px(2.))
+                            .w(relative(frac))
+                            .bg(rgb(color))
+                            .rounded_full(),
+                    );
+                }
+            }
+            r = r.child(track);
+        } else {
+            r = r.child(txt(observation_time(s), 12., SUB).flex_1());
+        }
+        if !self.detail && (!self.timeline || right > 575.) {
+            let kind = category(s);
+            let s = s.clone();
+            let id = format!("action-{}-{}", s.source, s.id);
+            if matches!(kind, 0 | 2 | 3) {
+                let browser = Self::original(&s).is_some();
+                let mut unread = s.results.iter().filter(|(_, ack)| !**ack);
+                let first = unread.next().map(|(id, _)| id.clone());
+                let multiple = unread.next().is_some();
+                let label = match kind {
+                    3 if s.observation_lost() => "연결 확인",
+                    3 => "실패 확인",
+                    0 if browser => "원본 열기",
+                    0 => "대기 확인",
+                    _ if multiple => "결과 선택",
+                    _ if browser => "결과 열기",
+                    _ => "결과 확인",
+                };
+                r = r.child(row().justify_end().w(px(78.)).flex_none().child(button(
+                    id,
+                    label,
+                    false,
+                    c,
+                    move |b, _, c| {
+                        let key = (s.source.clone(), s.id.clone());
+                        b.select(key.clone());
+                        if kind == 3 {
+                            if s.observation_lost() {
+                                b.recovery(&s);
+                            }
+                        } else if kind == 2 && multiple {
+                        } else if browser {
+                            b.open_original(key, c);
+                        } else if kind == 2
+                            && let Some(id) = &first
+                        {
+                            b.ack(&s, id.clone(), true);
+                        }
+                    },
+                )));
+            } else {
+                r = r.child(div().w(px(78.)).flex_none());
+            }
+        }
+        r
+    }
+}

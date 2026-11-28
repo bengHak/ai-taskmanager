@@ -1,0 +1,17 @@
+[package]
+name = "aitm-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+aitm = { path = "../../crates/aitm" }
+gpui-kit = "=0.11.0"
+chrono = "0.4"
+open = "5"
+
+[features]
+visual-tests = ["dep:gpui-pre-macos"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui-pre-macos = { version = "=0.3.14", features = ["test-support"], optional = true }
