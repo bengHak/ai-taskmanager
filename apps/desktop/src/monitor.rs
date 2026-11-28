@@ -391,7 +391,7 @@ impl Board {
                             "연결 상태 보기",
                             false,
                             c,
-                            |b, _, _| b.go(Page::Connections),
+                            |b, _, _| b.open_settings(SettingsSection::Connections),
                         )
                     } else {
                         button("clear-filter", "필터 해제", false, c, |b, w, c| {

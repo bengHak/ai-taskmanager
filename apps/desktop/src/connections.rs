@@ -40,40 +40,163 @@ fn quote(path: &Path) -> String {
 }
 
 impl Board {
-    pub(super) fn connections(&self, c: &Context<Self>) -> Div {
-        let mut body = scroll_content();
-        if let Some(src) = &self.connection_source {
+    pub(super) fn connection_settings(&self, mut body: Div, c: &Context<Self>) -> Div {
+        body = body.child(
+            txt(
+                "Codex · Antigravity · Hermes의 로컬 세션을 자동으로 감지합니다.",
+                13.,
+                SUB,
+            )
+            .mb(px(12.)),
+        );
+        for (id, name) in [
+            ("chrome", "Chrome 연결 방법"),
+            ("cli", "Claude Code / CLI · 봇 연결 방법"),
+        ] {
+            let open = self.expanded.contains(id);
             body = body.child(
-                row()
-                    .child(button(
-                        "back-monitor",
-                        "‹  모니터",
-                        false,
-                        c,
-                        |b, _, _| {
-                            b.page = Page::Monitor;
-                            b.detail = b.chosen().is_some();
-                            b.connection_source = None;
-                        },
-                    ))
-                    .child(txt(src.clone(), 14., TEXT))
-                    .child(button(
-                        "all",
-                        "모든 소스 보기",
-                        false,
-                        c,
-                        |b, _, _| b.connection_source = None,
-                    )),
+                control(id, name, open, c, move |b, _, _| {
+                    if !b.expanded.remove(id) {
+                        b.expanded.insert(id.into());
+                    }
+                })
+                .aria_expanded(open)
+                .h(px(42.))
+                .px(px(12.))
+                .text_size(px(13.))
+                .child(glyph(
+                    if open {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    },
+                    SUB,
+                    14.,
+                ))
+                .child(name)
+                .mb(px(2.)),
             );
+            if !open {
+                continue;
+            }
+            let Some(files) = &self.setup else {
+                body = body.child(txt(
+                    "배포 ZIP을 한 폴더에 풀고 README.txt의 연결 절차를 확인하세요.",
+                    13.,
+                    SUB,
+                ));
+                continue;
+            };
+            let py = if cfg!(windows) { "py" } else { "python3" };
+            if id == "chrome" {
+                let path = files.extension.display().to_string();
+                let ext = self.extension.read(c).value();
+                let id = ext.trim();
+                let valid = id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b));
+                body = body
+                    .child(txt(
+                        "1. chrome://extensions에서 개발자 모드를 켭니다.",
+                        13.,
+                        TEXT,
+                    ))
+                    .child(txt(
+                        "2. ‘압축해제된 확장 프로그램을 로드’로 extension 폴더를 선택합니다.",
+                        13.,
+                        TEXT,
+                    ))
+                    .child(row().child(txt("…/extension", 12., SUB)).child(button(
+                        "copy-extension",
+                        "확장 폴더 경로 복사",
+                        false,
+                        c,
+                        move |b, _, c| {
+                            c.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+                            b.notice = "확장 폴더 경로를 복사했습니다.".into();
+                        },
+                    )))
+                    .child(txt(
+                        "3. 확장 ID를 입력하고 등록 명령을 터미널에서 실행하세요.",
+                        13.,
+                        TEXT,
+                    ))
+                    .child(
+                        div()
+                            .max_w(px(365.))
+                            .child(Input::new(&self.extension).aria_label("Chrome 확장 ID (32자)")),
+                    );
+                let cmd = format!(
+                    "{py} {} chrome --binary {} --extension-id {id} --register",
+                    quote(&files.script),
+                    quote(&files.binary)
+                );
+                if valid {
+                    body = body.child(button(
+                        "register",
+                        "등록 명령 복사",
+                        true,
+                        c,
+                        move |b, _, c| {
+                            c.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
+                            b.notice = "등록 명령을 복사했습니다.".into();
+                        },
+                    ));
+                } else {
+                    body = body.child(txt(
+                        if id.is_empty() {
+                            "등록 명령 복사 · 확장 ID 입력 필요"
+                        } else {
+                            "확장 ID는 a부터 p까지의 소문자 32자입니다."
+                        },
+                        12.,
+                        if id.is_empty() { MUTED } else { AMBER },
+                    ));
+                }
+            } else {
+                for (key, title, cmd) in [
+                    (
+                        "hook-config",
+                        "Claude Code hook 설정",
+                        format!(
+                            "{py} {} claude --binary {} --output aitm-hooks.json",
+                            quote(&files.script),
+                            quote(&files.binary)
+                        ),
+                    ),
+                    (
+                        "hook-start",
+                        "Claude Code 실행",
+                        "claude --settings ./aitm-hooks.json".into(),
+                    ),
+                    (
+                        "gateway",
+                        "OpenClaw Gateway",
+                        format!(
+                            "{}{} openclaw",
+                            if cfg!(windows) { "& " } else { "" },
+                            quote(&files.binary)
+                        ),
+                    ),
+                ] {
+                    body = body
+                        .child(section(title))
+                        .child(txt(cmd.clone(), 12., SUB))
+                        .child(row().flex_none().child(button(
+                            key,
+                            format!("{title} 명령 복사"),
+                            false,
+                            c,
+                            move |b, _, c| {
+                                c.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
+                                b.notice = format!("{title} 명령을 복사했습니다.");
+                            },
+                        )));
+                }
+            }
         }
-        if !self.notice.is_empty() {
-            body = body.child(txt(self.notice.clone(), 13., AMBER));
-        }
-        body = body.child(txt(
-            "Codex · Antigravity · Hermes의 로컬 세션을 자동으로 감지합니다.",
-            13.,
-            SUB,
-        ));
+        body
+    }
+
+    pub(super) fn observation_settings(&self, mut body: Div, c: &Context<Self>) -> Div {
         let accept = |src: &str| self.connection_source.as_ref().is_none_or(|s| s == src);
         for svc in self
             .data
@@ -91,177 +214,34 @@ impl Board {
             };
             body = body.child(
                 row()
-                    .px(px(12.))
-                    .h(px(40.))
+                    .py(px(8.))
                     .flex_none()
-                    .bg(rgb(RAISED))
-                    .rounded(px(7.))
                     .child(dot(color))
-                    .child(txt(svc.name.clone(), 14., TEXT).flex_1())
-                    .child(txt(status, 12., color))
-                    .child(txt(
-                        format!(
-                            "{} · 마지막 관측 {}",
-                            if paused || !svc.connected {
-                                format!("마지막 연결 시 세션 {}개", svc.sessions)
-                            } else if svc.sessions == 0 && svc.name.ends_with(" · 자동 감지") {
-                                "프로세스 감지 · 식별된 세션 없음".into()
-                            } else {
-                                format!("세션 {}개", svc.sessions)
-                            },
-                            clock(svc.at)
-                        ),
-                        12.,
-                        SUB,
-                    )),
+                    .child(
+                        col()
+                            .flex_1()
+                            .gap(px(4.))
+                            .child(txt(svc.name.clone(), 14., TEXT))
+                            .child(txt(
+                                format!(
+                                    "{} · 마지막 관측 {}",
+                                    if paused || !svc.connected {
+                                        format!("마지막 연결 시 세션 {}개", svc.sessions)
+                                    } else if svc.sessions == 0
+                                        && svc.name.ends_with(" · 자동 감지")
+                                    {
+                                        "프로세스 감지 · 식별된 세션 없음".into()
+                                    } else {
+                                        format!("세션 {}개", svc.sessions)
+                                    },
+                                    clock(svc.at)
+                                ),
+                                12.,
+                                SUB,
+                            )),
+                    )
+                    .child(txt(status, 12., color)),
             );
-        }
-        if self.connection_source.as_ref().is_none_or(|src| {
-            !self
-                .data
-                .services
-                .iter()
-                .any(|svc| svc.source_name() == src && svc.name.ends_with(" · 자동 감지"))
-        }) {
-            for (id, name) in [
-                ("chrome", "Chrome 연결 방법"),
-                ("cli", "Claude Code / CLI · 봇 연결 방법"),
-            ] {
-                let open = self.expanded.contains(id);
-                body = body.child(
-                    control(id, name, open, c, move |b, _, _| {
-                        if !b.expanded.remove(id) {
-                            b.expanded.insert(id.into());
-                        }
-                    })
-                    .aria_expanded(open)
-                    .px(px(10.))
-                    .child(glyph(
-                        if open {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        },
-                        SUB,
-                        14.,
-                    ))
-                    .child(name),
-                );
-                if !open {
-                    continue;
-                }
-                let Some(files) = &self.setup else {
-                    body = body.child(txt(
-                        "배포 ZIP을 한 폴더에 풀고 README.txt의 연결 절차를 확인하세요.",
-                        13.,
-                        SUB,
-                    ));
-                    continue;
-                };
-                let py = if cfg!(windows) { "py" } else { "python3" };
-                if id == "chrome" {
-                    let path = files.extension.display().to_string();
-                    let ext = self.extension.read(c).value();
-                    let id = ext.trim();
-                    let valid = id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b));
-                    body = body
-                        .child(txt(
-                            "1. chrome://extensions에서 개발자 모드를 켭니다.",
-                            13.,
-                            TEXT,
-                        ))
-                        .child(txt(
-                            "2. ‘압축해제된 확장 프로그램을 로드’로 extension 폴더를 선택합니다.",
-                            13.,
-                            TEXT,
-                        ))
-                        .child(row().child(txt("…/extension", 12., SUB)).child(button(
-                            "copy-extension",
-                            "확장 폴더 경로 복사",
-                            false,
-                            c,
-                            move |b, _, c| {
-                                c.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-                                b.notice = "확장 폴더 경로를 복사했습니다.".into();
-                            },
-                        )))
-                        .child(txt(
-                            "3. 확장 ID를 입력하고 등록 명령을 터미널에서 실행하세요.",
-                            13.,
-                            TEXT,
-                        ))
-                        .child(div().max_w(px(365.)).child(
-                            Input::new(&self.extension).aria_label("Chrome 확장 ID (32자)"),
-                        ));
-                    let cmd = format!(
-                        "{py} {} chrome --binary {} --extension-id {id} --register",
-                        quote(&files.script),
-                        quote(&files.binary)
-                    );
-                    if valid {
-                        body = body.child(button(
-                            "register",
-                            "등록 명령 복사",
-                            true,
-                            c,
-                            move |b, _, c| {
-                                c.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
-                                b.notice = "등록 명령을 복사했습니다.".into();
-                            },
-                        ));
-                    } else {
-                        body = body.child(txt(
-                            if id.is_empty() {
-                                "등록 명령 복사 · 확장 ID 입력 필요"
-                            } else {
-                                "확장 ID는 a부터 p까지의 소문자 32자입니다."
-                            },
-                            12.,
-                            if id.is_empty() { MUTED } else { AMBER },
-                        ));
-                    }
-                } else {
-                    for (key, title, cmd) in [
-                        (
-                            "hook-config",
-                            "Claude Code hook 설정",
-                            format!(
-                                "{py} {} claude --binary {} --output aitm-hooks.json",
-                                quote(&files.script),
-                                quote(&files.binary)
-                            ),
-                        ),
-                        (
-                            "hook-start",
-                            "Claude Code 실행",
-                            "claude --settings ./aitm-hooks.json".into(),
-                        ),
-                        (
-                            "gateway",
-                            "OpenClaw Gateway",
-                            format!(
-                                "{}{} openclaw",
-                                if cfg!(windows) { "& " } else { "" },
-                                quote(&files.binary)
-                            ),
-                        ),
-                    ] {
-                        body = body
-                            .child(section(title))
-                            .child(txt(cmd.clone(), 12., SUB))
-                            .child(row().flex_none().child(button(
-                                key,
-                                format!("{title} 명령 복사"),
-                                false,
-                                c,
-                                move |b, _, c| {
-                                    c.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
-                                    b.notice = format!("{title} 명령을 복사했습니다.");
-                                },
-                            )));
-                    }
-                }
-            }
         }
         let sources: BTreeSet<_> = self
             .data
@@ -271,7 +251,25 @@ impl Board {
             .chain(self.data.sessions.iter().map(|s| s.source.clone()))
             .filter(|s| accept(s))
             .collect();
-        if !sources.is_empty() {
+        if sources.is_empty() {
+            body = body
+                .child(section("아직 감지된 소스가 없습니다"))
+                .child(txt(
+                    "Codex · Antigravity · Hermes의 로컬 세션은 실행되면 자동으로 표시됩니다.",
+                    13.,
+                    SUB,
+                ))
+                .child(row().child(button(
+                    "setup-empty",
+                    "연결 설정 열기",
+                    false,
+                    c,
+                    |b, _, _| {
+                        b.settings_section = SettingsSection::Connections;
+                        b.notice.clear();
+                    },
+                )));
+        } else {
             body = body.child(section("소스별 관측"));
         }
         for src in sources {
@@ -280,7 +278,19 @@ impl Board {
             body = body.child(
                 row()
                     .flex_none()
-                    .child(txt(src.clone(), 13., TEXT).w(px(215.)))
+                    .py(px(5.))
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .child(txt(src.clone(), 13., TEXT).flex_1().truncate())
+                    .child(txt(
+                        if paused {
+                            "일시 정지됨"
+                        } else {
+                            "관측 중"
+                        },
+                        12.,
+                        if paused { AMBER } else { SUB },
+                    ))
                     .child(
                         button(
                             format!("observe-{src}"),
@@ -318,16 +328,7 @@ impl Board {
                         } else {
                             Toggled::True
                         }),
-                    )
-                    .child(txt(
-                        if paused {
-                            "일시 정지됨"
-                        } else {
-                            "관측 중"
-                        },
-                        12.,
-                        if paused { AMBER } else { MUTED },
-                    )),
+                    ),
             );
         }
         let ss: Vec<_> = self
@@ -349,6 +350,7 @@ impl Board {
             body = body.child(
                 row()
                     .flex_none()
+                    .py(px(2.))
                     .id(format!("observer-{}-{}", s.source, s.id))
                     .tooltip(tip(observers))
                     .child(dot(if self.data.paused.contains(&s.source) {
@@ -373,57 +375,6 @@ impl Board {
                     )),
             );
         }
-        body = body.child(section("표시 설정")).child(
-            button(
-                "reduced",
-                if self.reduced {
-                    "움직임 줄이기 · 켬"
-                } else {
-                    "움직임 줄이기 · 끔"
-                },
-                self.reduced,
-                c,
-                |b, _, _| {
-                    let on = !b.reduced;
-                    let result = aitm::ipc::dir().and_then(|d| {
-                        let path = d.join("reduce-motion");
-                        if on {
-                            std::fs::create_dir_all(d)?;
-                            std::fs::write(path, b"1")?;
-                        } else if path.exists() {
-                            std::fs::remove_file(path)?;
-                        }
-                        Ok(())
-                    });
-                    match result {
-                        Ok(()) => {
-                            b.reduced = on;
-                            b.notice = format!("움직임 줄이기 {}", if on { "켬" } else { "끔" });
-                        }
-                        Err(e) => b.notice = e.to_string(),
-                    }
-                },
-            )
-            .role(Role::CheckBox)
-            .aria_label("움직임 줄이기")
-            .w(px(156.))
-            .justify_center()
-            .aria_toggled(if self.reduced {
-                Toggled::True
-            } else {
-                Toggled::False
-            }),
-        );
-        panel()
-            .flex_1()
-            .child(
-                row()
-                    .h(px(51.))
-                    .px(px(18.))
-                    .child(glyph("cable", VIOLET, 18.))
-                    .child(title("관측 연결")),
-            )
-            .child(line())
-            .child(scroll("connections", body))
+        body
     }
 }

@@ -76,7 +76,7 @@ impl Board {
         r
     }
     pub(super) fn recovery(&mut self, s: &Session) {
-        self.go(Page::Connections);
+        self.open_settings(SettingsSection::Observation);
         self.connection_source = Some(s.source.clone());
     }
     fn details(&self, s: &Session, c: &Context<Self>) -> Div {

@@ -10,6 +10,7 @@ mod local;
 mod monitor;
 mod motion;
 mod performance;
+mod settings;
 mod style;
 
 use aitm::{
@@ -21,6 +22,7 @@ use gpui::component::{
     input::{Input, InputEvent, InputState},
 };
 use gpui::{prelude::*, *};
+use settings::SettingsSection;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::mpsc,
@@ -34,7 +36,7 @@ enum Page {
     Monitor,
     Flow,
     Performance,
-    Connections,
+    Settings,
     History,
 }
 impl Page {
@@ -43,7 +45,7 @@ impl Page {
             Self::Monitor => "모니터",
             Self::Flow => "실행 흐름",
             Self::Performance => "성능",
-            Self::Connections => "연결",
+            Self::Settings => "설정",
             Self::History => "기록",
         }
     }
@@ -78,6 +80,7 @@ struct Board {
     hovered: Option<(String, String)>,
     expanded: BTreeSet<String>,
     resource: Option<String>,
+    settings_section: SettingsSection,
     connection_source: Option<String>,
     setup: Option<connections::SetupFiles>,
     notice: String,
@@ -224,6 +227,7 @@ impl Board {
             hovered: None,
             expanded: BTreeSet::new(),
             resource: None,
+            settings_section: SettingsSection::General,
             connection_source: None,
             setup: connections::SetupFiles::locate(),
             notice: String::new(),
@@ -429,7 +433,7 @@ impl Board {
             (Page::Monitor, "panels-top-left"),
             (Page::Performance, "chart-no-axes-combined"),
             (Page::History, "clock-3"),
-            (Page::Connections, "cable"),
+            (Page::Settings, "settings"),
         ] {
             let active = self.page == page || (self.page == Page::Flow && self.back.0 == page);
             bar = bar.child(
@@ -477,7 +481,7 @@ impl Render for Board {
                 Page::Flow => self.flow_page(c),
                 Page::History => self.history(c),
                 Page::Performance => self.performance(compact, c),
-                Page::Connections => self.connections(c),
+                Page::Settings => self.settings(compact, c),
             };
             center = center.child(content);
         }
