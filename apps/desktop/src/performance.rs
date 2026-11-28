@@ -1,5 +1,48 @@
 use super::*;
-pub fn chart(values: &[(i64, f64)], color: u32, unit: &str, gap: i64) -> Div {
+
+enum Plot {
+    Bars,
+    Line { gap_ms: i64 },
+}
+
+pub fn rate_chart(values: &[(i64, f64)], color: u32) -> Div {
+    chart(values, color, "tok/s", Plot::Bars)
+}
+
+fn paint_bars(values: &[(i64, f64)], bounds: Bounds<Pixels>, max: f64, color: u32, w: &mut Window) {
+    let width = f32::from(bounds.size.width);
+    if width <= 0. || max <= 0. {
+        return;
+    }
+    let columns = ((width / 5.).floor() as usize).clamp(1, 256);
+    let column_width = width / columns as f32;
+    let bar_width = px((column_width - 1.5).max(column_width * 0.7));
+    let start = values[0].0;
+    let span = values[values.len() - 1].0 - start;
+    // Where several samples share a column, preserve the peak. Unobserved
+    // columns stay empty, so missing data does not look like activity.
+    let mut peaks = vec![0.; columns];
+    for &(time, value) in values {
+        let column = if span > 0 {
+            let fraction = (time - start) as f64 / span as f64;
+            ((fraction * columns as f64) as usize).min(columns - 1)
+        } else {
+            columns / 2
+        };
+        peaks[column] = f64::max(peaks[column], value);
+    }
+    let bottom = bounds.bottom() - px(2.);
+    for (column, peak) in peaks.into_iter().enumerate().filter(|(_, peak)| *peak > 0.) {
+        let height = ((bounds.size.height - px(4.)) * (peak / max) as f32).max(px(0.8));
+        let x = bounds.left() + px((column as f32 + 0.5) * column_width) - bar_width / 2.;
+        w.paint_quad(fill(
+            Bounds::new(point(x, bottom - height), size(bar_width, height)),
+            rgb(color),
+        ));
+    }
+}
+
+fn chart(values: &[(i64, f64)], color: u32, unit: &str, plot: Plot) -> Div {
     let Some(&(start, _)) = values.first() else {
         return txt("측정값 없음", 12., MUTED);
     };
@@ -9,6 +52,19 @@ pub fn chart(values: &[(i64, f64)], color: u32, unit: &str, gap: i64) -> Div {
     let drawing = canvas(
         |_, _, _| (),
         move |bounds, _, w, _| {
+            let mut grid = PathBuilder::stroke(px(0.7));
+            for level in [0.0, 0.5, 1.0] {
+                let y = bounds.bottom() - px(2.) - (bounds.size.height - px(4.)) * level;
+                grid.move_to(point(bounds.left(), y));
+                grid.line_to(point(bounds.right(), y));
+            }
+            if let Ok(p) = grid.build() {
+                w.paint_path(p, rgb(LINE));
+            }
+            let Plot::Line { gap_ms } = plot else {
+                paint_bars(&values, bounds, max, color, w);
+                return;
+            };
             let xy = |t: i64, v: f64| {
                 point(
                     bounds.left()
@@ -19,20 +75,11 @@ pub fn chart(values: &[(i64, f64)], color: u32, unit: &str, gap: i64) -> Div {
                         - (bounds.size.height - px(4.)) * (v / max.max(0.001)) as f32,
                 )
             };
-            let mut grid = PathBuilder::stroke(px(0.7));
-            for level in [0.0, 0.5, 1.0] {
-                let y = bounds.bottom() - px(2.) - (bounds.size.height - px(4.)) * level;
-                grid.move_to(point(bounds.left(), y));
-                grid.line_to(point(bounds.right(), y));
-            }
-            if let Ok(p) = grid.build() {
-                w.paint_path(p, rgb(LINE));
-            }
             let mut path = PathBuilder::stroke(px(1.7));
             let mut prev = None;
             for (t, v) in &values {
                 let pt = xy(*t, *v);
-                if prev.is_some_and(|p| *t - p <= gap) {
+                if prev.is_some_and(|p| *t - p <= gap_ms) {
                     path.line_to(pt);
                 } else {
                     path.move_to(pt);
@@ -95,7 +142,7 @@ pub fn resource_charts(r: &Resource) -> Div {
                 .collect::<Vec<_>>(),
             GREEN,
             "%",
-            5000,
+            Plot::Line { gap_ms: 5000 },
         ))
         .child(section("RAM"))
         .child(chart(
@@ -105,7 +152,7 @@ pub fn resource_charts(r: &Resource) -> Div {
                 .collect::<Vec<_>>(),
             VIOLET,
             "MiB",
-            5000,
+            Plot::Line { gap_ms: 5000 },
         ))
 }
 impl Board {

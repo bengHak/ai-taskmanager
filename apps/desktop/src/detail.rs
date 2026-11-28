@@ -254,12 +254,7 @@ impl Board {
         };
         let mut p = col().gap(px(4.)).child(txt(desc, 12., color));
         if !s.speeds.is_empty() {
-            p = p.child(performance::chart(
-                &s.speeds,
-                if color == MUTED { MUTED } else { GREEN },
-                "tok/s",
-                if s.local.is_some() { 30000 } else { 5000 },
-            ));
+            p = p.child(performance::rate_chart(&s.speeds, color));
         }
         for ((run, call), v) in s.call_rates(n) {
             p = p.child(pair(
