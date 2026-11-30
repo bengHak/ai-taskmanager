@@ -39,7 +39,7 @@ Windows 네이티브 릴리스 빌드는 SDK의 `fxc.exe`로 셰이더를 컴파
 
 Apple Silicon Mac에서 에이전트를 실행해 둔 상태로 빈 전용 AITM DB에서 수집기를 시작했다. Finder와 같은 기본 PATH에서 Codex 2개, Antigravity CLI 2개, Hermes Gateway 라우팅 세션 1개를 1.42초에 발견했다. 같은 DB에서 수집기를 재시작한 뒤 0.80초에 다시 연결했다. 각 소스의 실제 입력·출력 수치, Codex 컨텍스트·계정 한도, Antigravity 자식 프로세스와 수신 포트를 확인했다. Hermes의 활성 턴을 입증할 수 없는 시점에는 상태 미확인으로 표시했다. 발견만으로 생성된 실행이나 미확인 결과는 0건이었다. 시간과 개수는 이 맥에서 그 시점에 관측한 값이다.
 
-배포본을 기존 AITM 창과 기본 사용자 DB에 적용한 뒤 모니터에서 세 소스를 확인하고 Codex 상세를 열어 토큰, 컨텍스트, 계정 한도, 자식 프로세스, 프로젝트 폴더 열기를 확인했다. 같은 맥에서 두 도구를 동시에 조회했을 때 번들 abtop 단독 스냅숏은 0개, AITM 로컬 관측은 Codex 6개·Antigravity 4개·Hermes 1개였다. Orca가 관리하는 세션과 Hermes Gateway가 실행 중이던 시점의 비교다.
+배포본을 기존 AITM 창과 기본 사용자 DB에 적용한 뒤 모니터에서 Codex 6개·Antigravity 4개·Hermes 1개를 확인했다. Codex 상세를 열어 토큰, 컨텍스트, 계정 한도, 자식 프로세스, 프로젝트 폴더 열기를 확인했다. Orca가 관리하는 세션과 Hermes Gateway가 실행 중이던 시점의 관측이다.
 
 비식별 로컬 메타데이터를 실제 데몬으로 전달한 배포용 GUI 시험에서는 대기·유휴 필터, 프로젝트별 상세, 출력 증가율 및 누적 토큰, Hermes 상태 미확인, 연결 끊김에서 소스별 일시 정지까지 확인했다. [추적 상세](screens/review/local-inspector.png) · [일시 정지 진단](screens/review/local-paused.png) · [820px 추적 상세](screens/review/compact-local-inspector.png) · [820px 일시 정지 진단](screens/review/compact-local-paused.png)
 
@@ -50,7 +50,7 @@ python3 tests/live_discovery.py Codex Antigravity Hermes
 python3 tests/desktop_e2e.py --local-only --bin-dir target/AITM.app/Contents/MacOS
 ```
 
-abtop의 CLI 스냅숏을 보조 소스로 사용한다. AITM은 PID와 에이전트 종류를 검증한 뒤 세션 메타데이터를 병합한다. Git·턴·도구 이름·자식 포트를 읽으며, 채팅 본문·요약·도구 인수는 저장 대상에서 제외한다. Tokscale과 비교한 항목은 Antigravity의 로컬 사용량 인식 및 응답 ID 중복 제거다. 전체 비용 분석·사용성 순위는 시험 범위 밖이다. [abtop 스냅숏 형식](https://github.com/graykode/abtop/blob/4b96568666c1f3b887202d14b0a1c6171315e520/src/snapshot.rs) · [Tokscale](https://github.com/junhoyeo/tokscale)
+AITM은 보조 수집기의 스냅숏에서 PID와 에이전트 종류를 검증한 뒤 세션 메타데이터를 병합한다. Git·턴·도구 이름·자식 포트를 읽으며, 채팅 본문·요약·도구 인수는 저장 대상에서 제외한다. Antigravity의 로컬 사용량 인식과 응답 ID 중복 제거를 확인했다.
 
 ## 이전 egui 버전의 동작 기록
 

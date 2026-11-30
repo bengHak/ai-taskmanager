@@ -37,7 +37,7 @@ def main():
         z.write(ROOT/"scripts/configure.py","configure.py")
         z.writestr("Start AITM.cmd",'@echo off\r\ncd /d "%~dp0"\r\nstart "" aitm-desktop.exe\r\n')
         z.writestr("README.txt", "Unzip the entire folder and run Start AITM.cmd. The collector stays running after the desktop closes.\r\n"
-                   "The Usage tab reads local token and cost data using the bundled Tokscale helper.\r\n"
+                   "The Usage tab shows local token usage and estimated costs by client.\r\n"
                    "Chrome: load extension/ unpacked at chrome://extensions. Register its ID with Python 3:\r\n"
                    "py configure.py chrome --binary aitm.exe --extension-id YOUR_ID --register\r\n"
                    "Remove registration: py configure.py chrome --unregister\r\n"

@@ -831,7 +831,7 @@ pub fn start(db: Arc<Mutex<Store>>) -> Option<mpsc::SyncSender<Probe>> {
                 known.insert(source);
                 let online = group.present && !(group.failed && group.rows.is_empty());
                 let evidence = if group.abtop {
-                    "로컬 세션 자동 감지 · abtop"
+                    "로컬 세션 자동 감지 · 보조 수집기"
                 } else {
                     match source {
                         "Hermes" => "로컬 세션 자동 감지 · Gateway / Orca",

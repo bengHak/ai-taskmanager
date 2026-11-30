@@ -19,8 +19,6 @@ AITM의 화면 상단 작업 상태는 확인할 세션과 새 결과를 표시�
 
 접힌 영역은 상태명과 건수의 글자 폭에 맞춘다. 펼친 패널에서는 필터 이름 전체를 표시하고, 폭이 좁으면 필터를 두 줄로 배치한다. 프로젝트와 세션 이름, 출처·브랜치·모델이 길면 줄바꿈한 만큼 행 높이가 늘어난다. 패널이 화면의 가용 높이에 닿으면 세션 목록만 스크롤된다.
 
-참고한 조작은 Atoll의 압축된 상태 표시, AloeNotch의 호버 유예와 크기 전환, NotchDrop과 Boring Notch의 펼침 패널, Nosy Notch의 에이전트 상태 우선순위다. 디자인과 AppKit 구현은 AITM의 관측 분류와 세션 액션을 사용한다. [Atoll](https://github.com/Ebullioscopic/Atoll) · [AloeNotch](https://github.com/xnucade/AloeNotch) · [NotchDrop](https://github.com/Lakr233/NotchDrop) · [Boring Notch](https://github.com/TheBoredTeam/boring.notch) · [Nosy Notch](https://github.com/ddkbs/nosynotch)
-
 ## 데이터와 디스플레이 배치
 
 ```text
