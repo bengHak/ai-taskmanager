@@ -173,7 +173,7 @@ impl Board {
             collapsed: BTreeSet::new(),
             source: None,
             display: false,
-            timeline: true,
+            timeline: settings::timeline_enabled(),
             span: 900000,
             end: None,
             camera: Default::default(),
@@ -393,7 +393,11 @@ impl Board {
                 self.detail = restore;
                 self.flow();
             }
-        } else if !search && self.page == Page::Monitor && matches!(key, "n" | "+" | "=" | "-") {
+        } else if !search
+            && self.page == Page::Monitor
+            && self.timeline
+            && matches!(key, "n" | "+" | "=" | "-")
+        {
             if key == "n" {
                 self.end = None;
             } else {

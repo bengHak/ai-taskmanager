@@ -2,13 +2,13 @@
 
 Chrome 대화, 터미널 에이전트, 로컬 모델, 봇의 작업 상태를 한 창에 표시하는 데스크톱 작업관리자. 창을 닫아도 사용자 계정의 수집기가 관측을 계속한다. 세션을 선택하면 도구 실행·승인 대기·응답 완료의 근거와 시간을 확인할 수 있다.
 
-![AITM 데스크톱에서 예시 세션 9개를 표시한 화면](docs/screens/gpui/monitor.png)
+![AITM 데스크톱에서 예시 세션 9개를 타임라인으로 표시한 화면](docs/screens/gpui/monitor.png)
 
-상태별 그룹과 활동 막대는 하나의 시간축을 쓴다. 세션명을 선택하면 상세가 열리고, 막대를 선택하면 단계별 경과 시간과 의존 관계를 볼 수 있다. [세션 상세](docs/screens/gpui/inspector.png) · [실행 흐름](docs/screens/gpui/flow.png) · [성능](docs/screens/gpui/performance.png)
+모니터는 기본으로 상태별 세션 목록을 보여 준다. **설정 → 일반 → 타임라인 표시**를 켜면 모든 세션의 활동 막대를 같은 시간축에서 볼 수 있다. 모니터의 **표시 설정**에서도 목록과 타임라인을 바꿀 수 있으며 선택은 앱을 다시 열어도 적용된다. [세션 상세](docs/screens/gpui/inspector.png) · [실행 흐름](docs/screens/gpui/flow.png) · [성능](docs/screens/gpui/performance.png)
 
 ## 실행
 
-Apple Silicon Mac에서는 `target/AITM-macos-arm64.zip`을 풀고 **AITM.app**을 연다. 앱이 사용자 수집기를 자동으로 시작한다. **AITM Demo.command**를 열면 9개 예시 세션으로 시간축과 실행 흐름을 조작할 수 있다. 배포본의 일반 실행과 데모에는 Rust·Python 설치가 필요 없다. 이 macOS 빌드는 로컬 ad-hoc 서명을 사용하며 Apple 공증은 받지 않았다.
+Apple Silicon Mac에서는 `target/AITM-macos-arm64.zip`을 풀고 **AITM.app**을 연다. 앱이 사용자 수집기를 자동으로 시작한다. **AITM Demo.command**를 열면 9개 예시 세션으로 목록과 실행 흐름을 살펴볼 수 있다. 배포본의 일반 실행과 데모에는 Rust·Python 설치가 필요 없다. 이 macOS 빌드는 로컬 ad-hoc 서명을 사용하며 Apple 공증은 받지 않았다.
 
 macOS에서 **설정 → 일반 → 화면 상단 작업 상태**를 켜면 노치 양옆이나 메뉴 막대에 작업 상태를 표시한다. 상태 카드를 선택해 세션을 좁혀 볼 수 있고, 모니터 창을 닫은 뒤에도 상태를 확인할 수 있다. 데모에서는 `자동`으로 시작한다. 데모를 끝낼 때는 메뉴 막대의 AITM 아이콘을 우클릭한 뒤 **AITM 종료**를 선택한다. [화면 상단 작업 상태 설계](docs/macos-top-bar.md)
 

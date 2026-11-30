@@ -77,7 +77,40 @@ fn setting_switch(
         )
 }
 
+const TIMELINE_SETTING: &str = "show-timeline";
+
+pub(super) fn timeline_enabled() -> bool {
+    aitm::ipc::dir().is_ok_and(|dir| dir.join(TIMELINE_SETTING).is_file())
+}
+
+fn save_toggle(name: &str, on: bool) -> std::io::Result<()> {
+    let dir = aitm::ipc::dir().map_err(std::io::Error::other)?;
+    let path = dir.join(name);
+    if on {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(path, b"1")
+    } else {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+}
+
 impl Board {
+    pub(super) fn set_timeline(&mut self, on: bool) {
+        match save_toggle(TIMELINE_SETTING, on) {
+            Ok(()) => {
+                if self.timeline != on {
+                    self.camera = Default::default();
+                }
+                self.timeline = on;
+                self.notice.clear();
+            }
+            Err(e) => self.notice = format!("타임라인 설정을 저장하지 못했습니다. {e}"),
+        }
+    }
+
     pub(super) fn open_settings(&mut self, section: SettingsSection) {
         self.go(Page::Settings);
         self.settings_section = section;
@@ -222,43 +255,51 @@ impl Board {
     }
 
     fn general_settings(&self, body: Div, c: &Context<Self>) -> Div {
-        let body = body.child(
-            row()
-                .py(px(9.))
-                .gap(px(20.))
-                .child(preference_title(
-                    "움직임 줄이기",
-                    "시간축의 이동과 패널 전환 효과를 줄입니다.",
-                ))
-                .child(setting_switch(
-                    "reduced",
-                    "움직임 줄이기",
-                    self.reduced,
-                    c,
-                    |b, _, _| {
-                        let on = !b.reduced;
-                        let result = aitm::ipc::dir().and_then(|d| {
-                            let path = d.join("reduce-motion");
-                            if on {
-                                std::fs::create_dir_all(d)?;
-                                std::fs::write(path, b"1")?;
-                            } else if let Err(e) = std::fs::remove_file(path)
-                                && e.kind() != std::io::ErrorKind::NotFound
-                            {
-                                return Err(e.into());
+        let body = body
+            .child(
+                row()
+                    .py(px(9.))
+                    .gap(px(20.))
+                    .child(preference_title(
+                        "타임라인 표시",
+                        "모니터에 세션별 활동 막대와 시간 탐색 도구를 표시합니다.",
+                    ))
+                    .child(setting_switch(
+                        "show-timeline",
+                        "타임라인 표시",
+                        self.timeline,
+                        c,
+                        |b, _, _| b.set_timeline(!b.timeline),
+                    )),
+            )
+            .child(line())
+            .child(
+                row()
+                    .py(px(9.))
+                    .gap(px(20.))
+                    .child(preference_title(
+                        "움직임 줄이기",
+                        "시간축의 이동과 패널 전환 효과를 줄입니다.",
+                    ))
+                    .child(setting_switch(
+                        "reduced",
+                        "움직임 줄이기",
+                        self.reduced,
+                        c,
+                        |b, _, _| {
+                            let on = !b.reduced;
+                            match save_toggle("reduce-motion", on) {
+                                Ok(()) => {
+                                    b.reduced = on;
+                                    b.notice.clear();
+                                }
+                                Err(e) => {
+                                    b.notice = format!("움직임 설정을 저장하지 못했습니다. {e}")
+                                }
                             }
-                            Ok(())
-                        });
-                        match result {
-                            Ok(()) => {
-                                b.reduced = on;
-                                b.notice.clear();
-                            }
-                            Err(e) => b.notice = format!("움직임 설정을 저장하지 못했습니다. {e}"),
-                        }
-                    },
-                )),
-        );
+                        },
+                    )),
+            );
         #[cfg(target_os = "macos")]
         let body = self.top_bar_settings(body.child(line()), c);
         body

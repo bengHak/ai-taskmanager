@@ -245,7 +245,7 @@ impl Board {
         }
         top = top.child(div().flex_1()).child(button(
             "display",
-            if self.source.is_some() || !self.timeline {
+            if self.source.is_some() {
                 "표시 설정 · 적용 중"
             } else {
                 "표시 설정"
@@ -272,16 +272,18 @@ impl Board {
                 .flex_wrap()
                 .px(px(14.))
                 .pb(px(9.))
-                .child(button(
-                    "timeline",
-                    "타임라인",
-                    self.timeline,
-                    c,
-                    |b, _, _| b.timeline = true,
-                ))
-                .child(button("list", "목록", !self.timeline, c, |b, _, _| {
-                    b.timeline = false
-                }))
+                .child(
+                    button("timeline", "타임라인", self.timeline, c, |b, _, _| {
+                        b.set_timeline(true)
+                    })
+                    .aria_selected(self.timeline),
+                )
+                .child(
+                    button("list", "목록", !self.timeline, c, |b, _, _| {
+                        b.set_timeline(false)
+                    })
+                    .aria_selected(!self.timeline),
+                )
                 .child(button(
                     "all-sources",
                     "모든 소스",
@@ -305,7 +307,11 @@ impl Board {
                     move |b, _, _| b.source = Some(v.clone()),
                 ));
             }
-            board = board.child(display);
+            board = board
+                .child(display)
+                .when(!self.detail && !self.notice.is_empty(), |b| {
+                    b.child(txt(self.notice.clone(), 12., AMBER).px(px(14.)).pb(px(9.)))
+                });
         }
         let width = f32::from(w.viewport_size().width)
             - 26.
@@ -313,14 +319,19 @@ impl Board {
         let gutter = (width * 0.34).clamp(236., 400.);
         let right = (width - gutter - 28. - ACTION_WIDTH).max(0.);
         let now = now();
-        let dt = self.frame.elapsed().as_secs_f32();
-        self.frame = Instant::now();
-        let (end, span, moving) =
-            self.camera
-                .frame(self.end.unwrap_or(now), self.span, dt, self.reduced);
-        if moving {
-            w.request_animation_frame();
-        }
+        let (end, span) = if self.timeline {
+            let dt = self.frame.elapsed().as_secs_f32();
+            self.frame = Instant::now();
+            let (end, span, moving) =
+                self.camera
+                    .frame(self.end.unwrap_or(now), self.span, dt, self.reduced);
+            if moving {
+                w.request_animation_frame();
+            }
+            (end, span)
+        } else {
+            (now, self.span)
+        };
         let start = end - span;
         let fraction = ((now - start) as f64 / span as f64) as f32;
         let mut axis = div()
@@ -522,30 +533,36 @@ impl Board {
                     .child(rail_line(fraction)),
             );
         }
-        board.child(viewport).child(line()).child(
-            row()
-                .flex_none()
-                .h(px(31.))
-                .px(px(15.))
-                .gap(px(13.))
-                .children(
-                    [
-                        ("실행", GREEN),
-                        ("도구", VIOLET),
-                        ("대기", AMBER),
-                        ("결과", BLUE),
-                        ("공백", RED),
-                    ]
-                    .map(|(v, col)| row().gap(px(4.)).child(dot(col)).child(txt(v, 11., SUB))),
-                )
-                .when(!compact, |r| {
-                    r.child(div().flex_1()).child(txt(
-                        "TPS · 수신 5초 / 로컬 출력 증가율 · ≈ 추정",
-                        11.,
-                        MUTED,
-                    ))
-                }),
-        )
+        board.child(viewport).when(self.timeline || !compact, |b| {
+            b.child(line()).child(
+                row()
+                    .flex_none()
+                    .h(px(31.))
+                    .px(px(15.))
+                    .gap(px(13.))
+                    .when(self.timeline, |r| {
+                        r.children(
+                            [
+                                ("실행", GREEN),
+                                ("도구", VIOLET),
+                                ("대기", AMBER),
+                                ("결과", BLUE),
+                                ("공백", RED),
+                            ]
+                            .map(|(v, col)| {
+                                row().gap(px(4.)).child(dot(col)).child(txt(v, 11., SUB))
+                            }),
+                        )
+                    })
+                    .when(!compact, |r| {
+                        r.child(div().flex_1()).child(txt(
+                            "TPS · 수신 5초 / 로컬 출력 증가율 · ≈ 추정",
+                            11.,
+                            MUTED,
+                        ))
+                    }),
+            )
+        })
     }
     #[allow(clippy::too_many_arguments)]
     fn session_row(
