@@ -116,20 +116,18 @@ static AITMView *Surface(NSRect frame, CGFloat radius, NSColor *background, NSCo
     return view;
 }
 
-static void ShapeNotch(NSView *view, BOOL left, BOOL right, CGFloat radius, CGFloat borderTop) {
+static void ShapeNotch(NSView *view, CGFloat radius, CGFloat borderTop) {
     CGFloat width = NSWidth(view.bounds);
     CGFloat height = NSHeight(view.bounds);
-    CGFloat minX = left ? NotchEar : 0;
-    CGFloat maxX = width - (right ? NotchEar : 0);
-    CGFloat leftRadius = left ? radius : 0;
-    CGFloat rightRadius = right ? radius : 0;
+    CGFloat minX = NotchEar;
+    CGFloat maxX = width - NotchEar;
     CGMutablePathRef outline = CGPathCreateMutable();
     CGPathMoveToPoint(outline, NULL, 0, 0);
     CGPathAddLineToPoint(outline, NULL, width, 0);
-    CGPathAddQuadCurveToPoint(outline, NULL, maxX, 0, maxX, right ? NotchEar : 0);
-    CGPathAddArcToPoint(outline, NULL, maxX, height, minX, height, rightRadius);
-    CGPathAddArcToPoint(outline, NULL, minX, height, minX, 0, leftRadius);
-    CGPathAddLineToPoint(outline, NULL, minX, left ? NotchEar : 0);
+    CGPathAddQuadCurveToPoint(outline, NULL, maxX, 0, maxX, NotchEar);
+    CGPathAddArcToPoint(outline, NULL, maxX, height, minX, height, radius);
+    CGPathAddArcToPoint(outline, NULL, minX, height, minX, 0, radius);
+    CGPathAddLineToPoint(outline, NULL, minX, NotchEar);
     CGPathAddQuadCurveToPoint(outline, NULL, minX, 0, 0, 0);
     CGPathCloseSubpath(outline);
     CAShapeLayer *mask = [CAShapeLayer layer];
@@ -140,8 +138,8 @@ static void ShapeNotch(NSView *view, BOOL left, BOOL right, CGFloat radius, CGFl
     if (borderTop > 0) {
         CGMutablePathRef edge = CGPathCreateMutable();
         CGPathMoveToPoint(edge, NULL, minX + .5, borderTop);
-        CGPathAddArcToPoint(edge, NULL, minX + .5, height - .5, maxX, height - .5, leftRadius);
-        CGPathAddArcToPoint(edge, NULL, maxX - .5, height - .5, maxX - .5, borderTop, rightRadius);
+        CGPathAddArcToPoint(edge, NULL, minX + .5, height - .5, maxX, height - .5, radius);
+        CGPathAddArcToPoint(edge, NULL, maxX - .5, height - .5, maxX - .5, borderTop, radius);
         CGPathAddLineToPoint(edge, NULL, maxX - .5, borderTop);
         CAShapeLayer *line = [CAShapeLayer layer];
         line.frame = view.bounds;
@@ -226,7 +224,7 @@ static AITMButton *PanelAction(NSView *parent, NSRect frame, NSString *label, NS
 @property(nonatomic) BOOL attachedToNotch;
 @end
 
-@interface AITMNotchWing : AITMPanel
+@interface AITMNotchPanel : AITMPanel
 @end
 
 @interface AITMTrackedView : AITMView
@@ -241,8 +239,7 @@ static AITMButton *PanelAction(NSView *parent, NSRect frame, NSString *label, NS
 @property(nonatomic) AITMAction action;
 @property(nonatomic) NSDictionary *data;
 @property(nonatomic) AITMPanel *panel;
-@property(nonatomic) AITMNotchWing *leftWing;
-@property(nonatomic) AITMNotchWing *rightWing;
+@property(nonatomic) AITMNotchPanel *notchPanel;
 @property(nonatomic) NSStatusItem *item;
 @property(nonatomic) NSPopover *popover;
 @property(nonatomic) id localMonitor;
@@ -263,12 +260,8 @@ static AITMButton *PanelAction(NSView *parent, NSRect frame, NSString *label, NS
 - (void)stop;
 @end
 
-@implementation AITMNotchWing
+@implementation AITMNotchPanel
 - (BOOL)canBecomeKeyWindow { return NO; }
-- (NSRect)constrainFrameRect:(NSRect)frame toScreen:(NSScreen *)screen {
-    // The controller positions each wing in the camera's auxiliary top area.
-    return frame;
-}
 @end
 
 @implementation AITMPanel
@@ -388,20 +381,22 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     self.panel = panel;
 }
 
-- (AITMNotchWing *)newWingWithTitle:(NSString *)title {
-    AITMNotchWing *wing = [[AITMNotchWing alloc] initWithContentRect:NSMakeRect(0, 0, 1, 1)
+- (void)prepareNotchPanel {
+    if (self.notchPanel) return;
+    AITMNotchPanel *panel = [[AITMNotchPanel alloc] initWithContentRect:NSMakeRect(0, 0, 1, 1)
         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
-    wing.title = title;
-    wing.opaque = NO;
-    wing.backgroundColor = NSColor.clearColor;
-    wing.hasShadow = NO;
-    wing.level = NSStatusWindowLevel;
-    wing.hidesOnDeactivate = NO;
-    wing.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace |
+    panel.title = @"AITM 노치 작업 상태";
+    panel.attachedToNotch = YES;
+    panel.opaque = NO;
+    panel.backgroundColor = NSColor.clearColor;
+    panel.hasShadow = NO;
+    panel.level = NSStatusWindowLevel;
+    panel.hidesOnDeactivate = NO;
+    panel.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace |
         NSWindowCollectionBehaviorTransient | NSWindowCollectionBehaviorFullScreenNone |
         NSWindowCollectionBehaviorIgnoresCycle;
-    return wing;
+    self.notchPanel = panel;
 }
 
 - (void)prepareMenu {
@@ -448,16 +443,13 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     return NSMakeSize(left, right);
 }
 
-- (NSView *)notchWing:(NSSize)size leading:(BOOL)leading {
+- (NSView *)notchWing:(NSRect)frame leading:(BOOL)leading {
     NSDictionary *lead = self.data[@"lead"];
     NSNumber *count = lead[@"count"];
     NSColor *tone = Accent(lead[@"kind"]);
+    NSSize size = frame.size;
     CGFloat middle = size.height / 2;
-    AITMTrackedView *view = [[AITMTrackedView alloc] initWithFrame:NSMakeRect(0, 0, size.width, size.height)];
-    view.controller = self;
-    view.wantsLayer = YES;
-    view.layer.backgroundColor = Color(NotchSurface).CGColor;
-    ShapeNotch(view, leading, !leading, MIN(10, size.height / 2), 0);
+    AITMView *view = [[AITMView alloc] initWithFrame:frame];
     NSInteger running = [self backgroundRunningCount];
     if (leading) {
         Icon(view, lead[@"icon"], NSMakeRect(16, middle - 9, 14, 18), 12, tone);
@@ -492,26 +484,28 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     return view;
 }
 
-- (void)renderNotchWings:(BOOL)visible {
+- (void)renderNotchPanel:(BOOL)visible {
     NSSize widths = visible ? [self notchWingWidths] : NSZeroSize;
     if (NSEqualSizes(widths, NSZeroSize)) {
-        [self.leftWing orderOut:nil];
-        [self.rightWing orderOut:nil];
+        [self.notchPanel orderOut:nil];
         return;
     }
-    if (!self.leftWing) self.leftWing = [self newWingWithTitle:@"AITM 노치 왼쪽"];
-    if (!self.rightWing) self.rightWing = [self newWingWithTitle:@"AITM 노치 오른쪽"];
-    // NSWindow snaps to whole points. Round black edges into the cutout so
-    // a half-point auxiliary boundary cannot leave a visible seam.
-    NSRect left = NSMakeRect(ceil(NSMinX(self.notch)) - widths.width, NSMinY(self.notch),
-                             widths.width, NSHeight(self.notch));
-    NSRect right = NSMakeRect(floor(NSMaxX(self.notch)), NSMinY(self.notch), widths.height, NSHeight(self.notch));
-    self.leftWing.contentView = [self notchWing:left.size leading:YES];
-    self.rightWing.contentView = [self notchWing:right.size leading:NO];
-    [self.leftWing setFrame:left display:YES];
-    [self.rightWing setFrame:right display:YES];
-    if (!self.leftWing.isVisible) [self.leftWing orderFrontRegardless];
-    if (!self.rightWing.isVisible) [self.rightWing orderFrontRegardless];
+    [self prepareNotchPanel];
+    CGFloat x = ceil(NSMinX(self.notch)) - widths.width;
+    CGFloat rightX = floor(NSMaxX(self.notch)) - x;
+    CGFloat width = rightX + widths.height;
+    CGFloat height = NSHeight(self.notch);
+    AITMTrackedView *view = [[AITMTrackedView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
+    view.controller = self;
+    view.wantsLayer = YES;
+    view.layer.backgroundColor = Color(NotchSurface).CGColor;
+    ShapeNotch(view, MIN(10, height / 2), 0);
+    // The controls flank the camera on a continuous black surface.
+    [view addSubview:[self notchWing:NSMakeRect(0, 0, widths.width, height) leading:YES]];
+    [view addSubview:[self notchWing:NSMakeRect(rightX, 0, widths.height, height) leading:NO]];
+    [self.notchPanel setFrame:NSMakeRect(x, NSMinY(self.notch), width, height) display:NO];
+    self.notchPanel.contentView = view;
+    if (!self.notchPanel.isVisible) [self.notchPanel orderFrontRegardless];
 }
 
 - (CGFloat)capsuleCountWidth {
@@ -673,7 +667,7 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     AITMView *view = Surface(tracked.bounds, attached ? 0 : 16, Color(attached ? NotchSurface : 0x08080a),
                              attached ? nil : Color(PanelRule));
     [tracked addSubview:view];
-    if (attached) ShapeNotch(view, YES, YES, 17, header);
+    if (attached) ShapeNotch(view, 17, header);
 
     CGFloat headerY = (header - 24) / 2;
     CGFloat titleWidth = attached ? (width - NSWidth(self.notch)) / 2 - padding - 8 : width - 160;
@@ -774,7 +768,7 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     BOOL attached = !NSIsEmptyRect(self.notch);
     BOOL hidden = NSIsEmptyRect(self.anchor) ||
         (self.mode == 1 && !self.expanded && [self.data[@"lead"][@"empty"] boolValue]);
-    [self renderNotchWings:attached && !hidden && !self.expanded];
+    [self renderNotchPanel:attached && !hidden && !self.expanded];
     if (hidden || (attached && !self.expanded)) {
         [self.panel orderOut:nil];
         return;
@@ -828,7 +822,7 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     [self removeMonitors];
     [self.popover close];
     [self.panel orderOut:nil];
-    [self renderNotchWings:NO];
+    [self renderNotchPanel:NO];
     self.anchor = NSZeroRect;
     self.notch = NSZeroRect;
     self.notchAuxiliaryWidths = NSZeroSize;
@@ -863,7 +857,7 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
 - (void)updateMenuBadge {
     NSDictionary *lead = self.data[@"lead"];
     NSNumber *count = lead[@"count"];
-    BOOL menuOnly = NSIsEmptyRect(self.anchor) || (!NSIsEmptyRect(self.notch) && !self.expanded && !self.leftWing.isVisible);
+    BOOL menuOnly = NSIsEmptyRect(self.anchor) || (!NSIsEmptyRect(self.notch) && !self.expanded && !self.notchPanel.isVisible);
     self.item.button.title = menuOnly && count.integerValue > 0
         ? [NSString stringWithFormat:@" %@", count] : @"";
     self.item.button.contentTintColor = Accent(lead[@"kind"]);
@@ -897,8 +891,7 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
                 [bar collapse];
                 return nil;
             }
-        } else if (!event.window || (event.window != bar.panel &&
-                    event.window != bar.leftWing && event.window != bar.rightWing)) {
+        } else if (!event.window || (event.window != bar.panel && event.window != bar.notchPanel)) {
             [bar collapse];
         }
         return event;
@@ -956,8 +949,7 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
 - (BOOL)pointerOverTopBar {
     NSPoint point = NSEvent.mouseLocation;
     return (self.panel.isVisible && NSPointInRect(point, self.panel.frame)) ||
-           (self.leftWing.isVisible && NSPointInRect(point, self.leftWing.frame)) ||
-           (self.rightWing.isVisible && NSPointInRect(point, self.rightWing.frame));
+           (self.notchPanel.isVisible && NSPointInRect(point, self.notchPanel.frame));
 }
 
 - (void)hoverEntered {
@@ -1046,7 +1038,7 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     [self removeMonitors];
     [self.popover close];
     [self.panel orderOut:nil];
-    [self renderNotchWings:NO];
+    [self renderNotchPanel:NO];
     if (self.item) [[NSStatusBar systemStatusBar] removeStatusItem:self.item];
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
