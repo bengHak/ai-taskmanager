@@ -264,6 +264,32 @@ async function test() {
     );
     assert.equal(active, observedTab);
     assert.equal(ctx.pages().length, tabCount);
+    const duplicate = await ctx.newPage();
+    await duplicate.goto(chatURL);
+    await duplicate.bringToFront();
+    const duplicateTab = await (await worker()).evaluate(
+      async (url) => (await chrome.tabs.query({ url, active: true }))[0]?.id,
+      chatURL,
+    );
+    assert.notEqual(duplicateTab, observedTab);
+    const observer = (tab) => Object.keys(read("test-chat").observed)
+      .find((id) => id.endsWith("-" + tab));
+    await eventually("duplicate ChatGPT tab observed", () => !!observer(duplicateTab));
+    const originalObserver = observer(observedTab);
+    const duplicateObserver = observer(duplicateTab);
+    await (await worker()).evaluate(
+      (tab) => chrome.tabs.sendMessage(tab, { type: "aitm.refresh" }),
+      observedTab,
+    );
+    await eventually("original tab is the latest observation", () => {
+      const { observed } = read("test-chat");
+      return observed[originalObserver] > observed[duplicateObserver];
+    });
+    cli("focus", source, "test-chat");
+    assert.equal(await (await worker()).evaluate(
+      async () => (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]?.id,
+    ), observedTab);
+    await duplicate.close();
     await other.close();
     await addTurn(chatTurn(2, true));
     await eventually(

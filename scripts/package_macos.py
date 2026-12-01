@@ -1,10 +1,11 @@
-"""Build a locally signed macOS app and zip its standalone demo and adapters."""
+"""Build a macOS app with optional Developer ID signing and notarization."""
 import argparse
 import plistlib
 import re
 import shutil
 import subprocess
 import tempfile
+import tomllib
 from pathlib import Path
 
 from install_tokscale import install, macos_platform
@@ -44,7 +45,12 @@ def main():
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
     parser.add_argument("--abtop", type=Path, help="Bundle a native abtop JSON collector")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "target")
+    parser.add_argument("--sign-identity", default="-", help="Developer ID Application identity")
+    parser.add_argument("--notary-profile", help="Keychain profile created by notarytool store-credentials")
     args = parser.parse_args()
+    if args.notary_profile and args.sign_identity == "-":
+        parser.error("--notary-profile requires a Developer ID Application identity")
+    version = tomllib.loads((ROOT / "apps/desktop/Cargo.toml").read_text())["package"]["version"]
     out = args.output_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out) as tmp:
@@ -66,21 +72,34 @@ def main():
         shutil.copy2(ROOT / "adapters/tokscale/LICENSE", folder / "tokscale-LICENSE")
         if args.abtop:
             shutil.copy2(args.abtop, binaries / "abtop")
-            subprocess.run(["codesign", "--force", "--sign", "-", binaries / "abtop"], check=True)
             shutil.copy2(ROOT / "adapters/abtop-LICENSE", folder / "abtop-LICENSE")
         load_commands = subprocess.check_output(["otool", "-l", binaries / "aitm-desktop"], text=True)
         minimum_os = re.search(r"\bminos\s+([\d.]+)", load_commands).group(1)
         info = dict(CFBundleName="AITM", CFBundleDisplayName="AITM",
                     CFBundleIdentifier=IDENTIFIER, CFBundleExecutable="aitm-desktop",
-                    CFBundlePackageType="APPL", CFBundleVersion="1", CFBundleShortVersionString="0.1.0",
+                    CFBundlePackageType="APPL", CFBundleVersion=version, CFBundleShortVersionString=version,
                     LSMinimumSystemVersion=minimum_os, NSHighResolutionCapable=True,
                     NSAppleEventsUsageDescription="AITM uses Terminal automation to open the exact tab containing your selected AI session.")
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))
         # Sign helpers individually before sealing the outer bundle.
-        for name in ("aitm", "aitm-daemon", "tokscale"):
-            subprocess.run(["codesign", "--force", "--sign", "-", binaries / name], check=True)
-        subprocess.run(["codesign", "--force", "--sign", "-", app], check=True)
+        sign = ["codesign", "--force", "--sign", args.sign_identity]
+        app_options = []
+        if args.sign_identity != "-":
+            sign.extend(["--options", "runtime", "--timestamp"])
+            entitlements = Path(tmp) / "app-entitlements.plist"
+            entitlements.write_bytes(plistlib.dumps({"com.apple.security.automation.apple-events": True}))
+            app_options = ["--entitlements", entitlements]
+        for binary in sorted(binaries.iterdir()):
+            if binary.name != "aitm-desktop":
+                subprocess.run([*sign, binary], check=True)
+        subprocess.run([*sign, *app_options, app], check=True)
         subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
+        if args.notary_profile:
+            submitted = Path(tmp) / "Notarization.zip"
+            subprocess.run(["ditto", "-c", "-k", "--keepParent", app, submitted], check=True)
+            subprocess.run(["xcrun", "notarytool", "submit", submitted, "--keychain-profile", args.notary_profile, "--wait"], check=True)
+            subprocess.run(["xcrun", "stapler", "staple", app], check=True)
+            subprocess.run(["xcrun", "stapler", "validate", app], check=True)
         extension = folder / "extension"
         extension.mkdir()
         shutil.copy2(ROOT / "extension/manifest.json", extension)
@@ -96,6 +115,7 @@ def main():
             "AITM.app을 열면 Codex, Antigravity, Hermes의 로컬 세션을 자동 감지합니다. 창을 닫아도 수집은 계속됩니다.\n"
             "사용량 탭에서 클라이언트별 로컬 토큰 사용량과 비용을 확인할 수 있습니다.\n"
             "설정 → 일반 → 화면 상단 작업 상태에서 노치 패널과 메뉴 막대 표시를 켤 수 있습니다.\n"
+            "Control+Option+Command+A로 응답 대기와 미확인 결과를 확인합니다. Enter로 원본을 열고 R로 최근 결과를 확인 처리합니다.\n"
             "AITM Demo.command를 열면 임시 데이터로 노치 패널과 화면을 볼 수 있습니다. 메뉴 막대 AITM 아이콘을 우클릭해 AITM 종료를 선택하면 데모가 정리됩니다.\n"
             "Hermes 상세 hook은 adapters/hermes/aitm-observer 폴더를 사용자 plugins에 설치한 뒤 hermes plugins enable aitm-observer로 활성화하세요. AITM_BIN은 AITM.app/Contents/MacOS/aitm의 절대 경로입니다.\n"
             "Chrome 확장은 extension 폴더를 압축해제된 확장으로 로드하세요. 다음 명령에서 EXTENSION_ID를 교체하세요.\n"

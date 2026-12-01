@@ -5,7 +5,8 @@ use std::{os::unix::fs::FileTypeExt, path::Path, process::Command};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 const TERMINAL: &str = "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal";
-const NO_TAB: &str = "원본 Terminal 탭을 확인할 수 없습니다.";
+const NO_TAB: &str =
+    "원본 Terminal 탭을 찾을 수 없습니다. 실행 중인 탭 또는 세션 상세를 확인해 주세요.";
 
 const FOCUS_TAB: &str = r#"
 on run argv
@@ -19,7 +20,7 @@ on run argv
                         set miniaturized of terminalWindow to false
                         set frontmost of terminalWindow to true
                         activate
-                        return true
+                        return tty of selected tab of terminalWindow is targetTTY
                     end if
                 end repeat
             end repeat
@@ -121,7 +122,7 @@ pub fn focus(key: ProcessKey) -> Result<()> {
     }
     ensure!(
         terminal_ancestor(&mut system, pid),
-        "Terminal.app에서 실행 중인 원본 탭을 확인할 수 없습니다."
+        "이 터미널은 원본 이동을 지원하지 않습니다. 현재는 Terminal.app과 그 안의 tmux를 지원합니다."
     );
     let tty = output(Command::new("/bin/ps").args(["-o", "tty=", "-p", &key.pid.to_string()]))?;
     refresh(&mut system, pid);
@@ -200,12 +201,14 @@ fn focus_tmux(system: &mut System, ancestors: &[Pid], address: &str, pane: &str)
             local.push((tty, attached));
         }
     }
-    let tty = local
-        .iter()
-        .find(|(_, attached)| attached == session)
-        .or_else(|| (local.len() == 1).then(|| &local[0]))
-        .map(|(tty, _)| *tty)
-        .context("연결된 Terminal.app의 tmux 탭을 하나 지정할 수 없습니다.")?;
+    let mut attached = local.iter().filter(|(_, attached)| attached == session);
+    let tty = match (attached.next(), attached.next(), local.as_slice()) {
+        (Some((tty, _)), None, _) | (None, None, [(tty, _)]) => *tty,
+        _ => bail!(
+            "원본 tmux pane을 열 Terminal.app 탭을 하나로 확인할 수 없습니다. 연결된 탭을 확인해 주세요."
+        ),
+    };
+    focus_tab(tty)?;
     let target = format!("{session}:{window}");
     run(&[
         "switch-client",
@@ -222,5 +225,10 @@ fn focus_tmux(system: &mut System, ancestors: &[Pid], address: &str, pane: &str)
         "-t",
         pane,
     ])?;
-    focus_tab(tty)
+    let active = run(&["display-message", "-p", "-c", tty, "#{pane_id}"])?;
+    ensure!(
+        active == pane,
+        "원본 tmux pane이 활성화되지 않았습니다. 연결된 창을 확인해 주세요."
+    );
+    Ok(())
 }

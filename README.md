@@ -12,7 +12,9 @@ Apple Silicon Mac에서는 `target/AITM-macos-arm64.zip`을 풀고 **AITM.app**�
 
 macOS에서 **설정 → 일반 → 화면 상단 작업 상태**를 켜면 노치 양옆이나 메뉴 막대에 작업 상태를 표시한다. 상태 카드를 선택해 세션을 좁혀 볼 수 있고, 모니터 창을 닫은 뒤에도 상태를 확인할 수 있다. 데모에서는 `자동`으로 시작한다. 데모를 끝낼 때는 메뉴 막대의 AITM 아이콘을 우클릭한 뒤 **AITM 종료**를 선택한다. [화면 상단 작업 상태 설계](docs/macos-top-bar.md)
 
-macOS에서 **Control+Option+Command+A**를 누르면 어느 앱에서든 **확인 필요** 목록이 열린다. `↑`/`↓` 또는 `j`/`k`로 고르고 `Enter`로 원본 세션에 돌아간다. Chrome은 관측한 프로필의 원본 탭을 연다. 터미널은 실행 중인 프로세스를 확인할 수 있는 Terminal.app 탭을 열며, 해당 탭에 tmux 클라이언트가 연결돼 있으면 같은 pane을 선택한다. 첫 Terminal 이동은 macOS 자동화 권한을 요청할 수 있다. `Shift+Enter`로 AITM 세션 상세, `Esc`로 닫기다. **설정 → 일반 → 확인 필요 전역 단축키**에서 끌 수 있다. 단축키가 켜져 있으면 창을 닫은 뒤에도 동작하며, AITM을 종료하면 해제된다.
+macOS에서 **Control+Option+Command+A**를 누르면 **확인 필요** 목록의 `응답 필요`와 `미확인 결과`를 볼 수 있다. `↑`/`↓` 또는 `j`/`k`로 고르고 `Enter`로 원본 세션을 연다. `R`로 선택한 세션의 가장 최근 미확인 결과를 확인 처리하고, `Shift+Enter`로 상세에서 결과별로 확인하거나 되돌릴 수 있다. `Esc`는 목록을 닫는다. Chrome은 관측한 프로필의 탭 ID와 대화 주소가 일치하는 탭을 연다. 터미널은 실행 중인 프로세스로 확인한 Terminal.app 탭이나 그 안의 tmux pane을 연다. 첫 Terminal 이동은 macOS 자동화 권한이 필요할 수 있다. 복귀 실패 시 목록에 원인과 상세 열기가 표시된다. 단축키는 모니터 창을 닫은 상태에서도 동작하며 **설정 → 일반 → 확인 필요 전역 단축키**에서 끌 수 있다.
+
+새 macOS 앱을 열면 같은 데이터 디렉터리의 이전 버전 수집기를 확인한 뒤 번들에 포함된 수집기로 교체한다. 기존 세션과 확인한 결과는 로컬 DB에 남는다. Chrome 확장을 이미 설치했다면 기존 확장 폴더의 파일을 새 버전으로 교체하고 `chrome://extensions`에서 확장을 새로고침한다.
 
 소스에서 실행할 때는 저장소에 고정한 Rust 도구 체인(rustup)과 Python 3가 있는 macOS 또는 Windows에서 저장소 루트에서 실행한다.
 
@@ -77,7 +79,7 @@ Codex·OpenCode·Hermes의 로컬 메타데이터에 상위 세션 ID가 있는 
 
 ### Chrome
 
-AITM 앱에서는 **설정 → 연결 → Chrome 연결 방법**에서 확장 경로와 등록 명령을 복사할 수 있다.
+AITM 앱에서는 **설정 → 연결 → Chrome 연결 방법**에서 확장 경로를 복사하고 native host를 등록할 수 있다. 등록 후 Chrome에서 기존 ChatGPT 대화를 열면 앱에 `ChatGPT 탭 감지됨`이 표시된다. **원본 탭 열기 테스트**를 눌러 해당 탭이 활성화되는지 확인한다.
 
 1. `chrome://extensions`에서 개발자 모드를 켜고 ‘압축해제된 확장 프로그램을 로드’로 저장소의 `extension` 폴더를 선택한다. 실행용 JavaScript가 포함돼 있다.
 2. 해당 확장 ID로 사용자 계정에 native host를 등록한다. 아래의 `EXTENSION_ID`를 실제 값으로 바꾸고 Windows 빌드에서는 바이너리 경로에 `.exe`를 붙인다.
@@ -103,6 +105,13 @@ claude --settings ./aitm-hooks.json
 ## 개발 및 검증
 
 소스에서 macOS 또는 Windows 배포본을 만들 때는 검증 워크플로에 있는 릴리스 빌드, 보조 수집기 설치, 운영체제별 패키징 명령을 사용한다. [배포 빌드 절차](.github/workflows/verify.yml)
+
+macOS 배포용 서명과 공증에는 Developer ID Application 인증서, `notarytool` 키체인 프로필, Python 3.11 이상이 필요하다. 릴리스 바이너리를 빌드한 Mac에서 다음 명령으로 서명과 공증 티켓이 포함된 ZIP을 만든다. 배포 스크립트는 앱 서명과 공증 티켓을 검사한다. [Apple 공증 문서](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+
+```sh
+python3 scripts/package_macos.py --abtop target/helper/bin/abtop \
+  --sign-identity 'Developer ID Application: …' --notary-profile AITM
+```
 
 ```sh
 cargo fmt --all --check

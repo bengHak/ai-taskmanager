@@ -96,8 +96,8 @@ fn main() -> Result<()> {
                     }
                     Request::Focus { source, session } => {
                         let tracked = db.lock().unwrap().session(&source, &session)?;
-                        let profile = browser_profile(&tracked, false)?;
-                        browsers.focus(profile, source, session)?;
+                        let (profile, tab) = browser_target(&tracked, false)?;
+                        browsers.focus(profile, tab, source, session)?;
                         return Ok(None);
                     }
                     Request::Prompt {
@@ -110,7 +110,7 @@ fn main() -> Result<()> {
                             prompt_matches(&tracked, &request),
                             "현재 브라우저 요청을 확인할 수 없습니다"
                         );
-                        let profile = browser_profile(&tracked, true)?;
+                        let (profile, _) = browser_target(&tracked, true)?;
                         let text = browsers.prompt(
                             profile,
                             source.clone(),
@@ -189,12 +189,14 @@ fn main() -> Result<()> {
             })();
             let reply = match reply {
                 Ok(s) => Reply {
+                    collector_version: s.as_ref().map(|_| env!("CARGO_PKG_VERSION").into()),
                     snapshot: s,
                     usage: usage_page,
                     error: None,
                     prompt,
                 },
                 Err(e) => Reply {
+                    collector_version: None,
                     snapshot: None,
                     usage: None,
                     error: Some(e.to_string()),
@@ -214,7 +216,7 @@ fn prompt_matches(session: &Session, request: &str) -> bool {
         && session.current().is_some_and(|run| run.request == request)
 }
 
-fn browser_profile(session: &Session, require_live: bool) -> Result<&str> {
+fn browser_target(session: &Session, require_live: bool) -> Result<(&str, u32)> {
     let site = session.browser_site().context("Chrome 대화가 아닙니다")?;
     session
         .observers
@@ -225,16 +227,17 @@ fn browser_profile(session: &Session, require_live: bool) -> Result<&str> {
             }
             let (profile, tab) = id.rsplit_once('-')?;
             uuid::Uuid::parse_str(profile).ok()?;
-            tab.parse::<u32>().ok()?;
+            let tab = tab.parse::<u32>().ok()?;
             (session.source == format!("{site} · {}", &profile[..8])).then_some((
                 *live,
                 session.observed.get(id).copied().unwrap_or(0),
                 profile,
+                tab,
             ))
         })
         .max()
-        .map(|(_, _, profile)| profile)
-        .context("연결된 Chrome 탭 정보가 없습니다")
+        .map(|(_, _, profile, tab)| (profile, tab))
+        .context("관측한 Chrome 탭 정보가 없습니다. 원래 대화를 열어 주세요.")
 }
 fn sample(out: Arc<Mutex<Snapshot>>, store: Arc<Mutex<Store>>) {
     let discovery = discovery::start(store.clone());

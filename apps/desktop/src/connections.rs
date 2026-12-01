@@ -1,4 +1,12 @@
 use super::*;
+
+#[derive(Default)]
+pub(super) enum ChromeCheck {
+    #[default]
+    Idle,
+    Checking,
+    Finished(Result<(), String>),
+}
 use std::path::{Path, PathBuf};
 
 pub(super) struct SetupFiles {
@@ -214,7 +222,58 @@ impl Board {
         body
     }
 
+    fn chatgpt_test_target(&self) -> Option<&Session> {
+        if self.status.is_some() {
+            return None;
+        }
+        self.data
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.browser_site() == Some("ChatGPT")
+                    && s.connected()
+                    && !self.data.paused.contains(&s.source)
+            })
+            .max_by_key(|s| {
+                s.observers
+                    .iter()
+                    .filter(|(_, live)| **live)
+                    .filter_map(|(id, _)| s.observed.get(id))
+                    .max()
+            })
+    }
+
+    fn test_chrome_focus(&mut self, c: &mut Context<Self>) {
+        if matches!(self.chrome_check, ChromeCheck::Checking) {
+            return;
+        }
+        let Some(session) = self.chatgpt_test_target() else {
+            return;
+        };
+        let (source, session) = (session.source.clone(), session.id.clone());
+        self.chrome_check = ChromeCheck::Checking;
+        let task = c.background_executor().spawn(async move {
+            send(Request::Focus { source, session })
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        });
+        c.spawn(async move |view, c| {
+            let result = task.await;
+            let _ = view.update(c, |view, c| {
+                view.chrome_check = if matches!(view.chrome_check, ChromeCheck::Checking) {
+                    ChromeCheck::Finished(result)
+                } else {
+                    return;
+                };
+                c.notify();
+            });
+        })
+        .detach();
+        c.notify();
+    }
+
     pub(super) fn chrome_host_banner(&self, c: &Context<Self>) -> Div {
+        let detected = self.chatgpt_test_target();
         let (icon, color, title_text, detail_text) = match &self.chrome_host {
             aitm::setup::ChromeHostStatus::Registered {
                 extension_id,
@@ -222,12 +281,12 @@ impl Board {
                 ..
             } => (
                 "circle-check",
-                GREEN,
+                if detected.is_some() { BLUE } else { SUB },
                 "Chrome 네이티브 브리지 등록됨".to_owned(),
                 extension_id
                     .as_deref()
-                    .map(|id| format!("확장 ID {} · 대화 탭을 열면 자동으로 관측됩니다.", short_extension_id(id)))
-                    .unwrap_or_else(|| "Chrome에서 대화 탭을 열면 자동으로 관측됩니다.".to_owned()),
+                    .map(|id| format!("확장 ID {}", short_extension_id(id)))
+                    .unwrap_or_default(),
             ),
             aitm::setup::ChromeHostStatus::Registered {
                 binary_exists: false,
@@ -251,7 +310,8 @@ impl Board {
                 "아래 3단계를 한 번 완료하면 ChatGPT·Claude·Gemini·Grok 탭을 실시간으로 관측합니다.".to_owned(),
             ),
         };
-        row()
+        let registered = self.chrome_host.is_ready();
+        col()
             .px(px(12.))
             .py(px(10.))
             .gap(px(10.))
@@ -259,28 +319,41 @@ impl Board {
             .border_1()
             .border_color(rgb(LINE))
             .bg(rgb(BG))
-            .child(glyph(icon, color, 16.))
-            .child(
+            .child(row().gap(px(8.)).child(glyph(icon, color, 16.)).child(
                 col()
                     .flex_1()
                     .gap(px(2.))
                     .child(txt(title_text, 13., color).font_weight(FontWeight::SEMIBOLD))
-                    .child(txt(detail_text, 12., SUB)),
-            )
-            .child(button(
+                    .when(!detail_text.is_empty(), |col| col.child(txt(detail_text, 12., SUB))),
+            ).child(button(
                 "refresh-chrome-host",
                 "상태 확인",
                 false,
                 c,
                 |b, _, _| {
                     b.refresh_chrome_host();
-                    b.notice = if b.chrome_host.is_ready() {
-                        "Chrome 네이티브 브리지 등록을 확인했습니다.".into()
-                    } else {
-                        "아직 Chrome 네이티브 브리지가 등록되지 않았습니다.".into()
-                    };
+                    if !matches!(b.chrome_check, ChromeCheck::Checking) {
+                        b.chrome_check = ChromeCheck::Idle;
+                    }
                 },
-            ))
+            )))
+            .when(registered, |banner| {
+                let (status, color) = match &self.chrome_check {
+                    ChromeCheck::Checking => ("ChatGPT 원본 탭을 여는 중입니다.".into(), SUB),
+                    ChromeCheck::Finished(Ok(())) if detected.is_some() => ("복귀 확인됨 · 원본 ChatGPT 탭을 열었습니다.".into(), GREEN),
+                    ChromeCheck::Finished(Err(error)) => (format!("복귀 실패 · {error}"), AMBER),
+                    _ => match detected {
+                        Some(s) => (format!("ChatGPT 탭 감지됨 · {}", session_label(s)), BLUE),
+                        None => ("Chrome에서 기존 ChatGPT 대화 하나를 열거나 새로고침하세요. 탭이 감지되면 복귀를 테스트할 수 있습니다.".into(), SUB),
+                    },
+                };
+                banner.child(
+                    row().items_center().gap(px(8.)).child(txt(status, 12., color).flex_1().min_w_0().whitespace_normal())
+                        .when(detected.is_some() && !matches!(self.chrome_check, ChromeCheck::Checking), |r| {
+                            r.child(button("test-chrome-focus", "원본 탭 열기 테스트", true, c, |b, _, c| b.test_chrome_focus(c)))
+                        }),
+                )
+            })
     }
 
     pub(super) fn chrome_setup(&self, files: &SetupFiles, details: Div, c: &Context<Self>) -> Div {

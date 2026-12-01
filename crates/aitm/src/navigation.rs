@@ -21,6 +21,12 @@ pub enum BrowserCommand {
         session: String,
         expires_at: i64,
     },
+    FocusTab {
+        source: String,
+        session: String,
+        tab: u32,
+        expires_at: i64,
+    },
     Prompt {
         source: String,
         session: String,
@@ -33,6 +39,16 @@ pub struct BrowserAck {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<BrowserPrompt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_issue: Option<FocusIssue>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FocusIssue {
+    TabMissing,
+    ConversationChanged,
+    WindowUnavailable,
 }
 #[derive(Serialize, Deserialize)]
 pub struct BrowserPrompt {
@@ -50,13 +66,26 @@ pub struct Browsers {
 }
 
 impl Browsers {
-    pub fn focus(&self, profile: &str, source: String, session: String) -> Result<()> {
-        let ack = self.command(profile, |expires_at| BrowserCommand::Focus {
+    pub fn focus(&self, profile: &str, tab: u32, source: String, session: String) -> Result<()> {
+        let ack = self.command(profile, |expires_at| BrowserCommand::FocusTab {
             source,
             session,
+            tab,
             expires_at,
         })?;
-        ensure!(ack.ok, "해당 대화의 열린 탭을 찾을 수 없습니다");
+        ensure!(
+            ack.ok,
+            "{}",
+            match ack.focus_issue {
+                Some(FocusIssue::TabMissing) =>
+                    "관측한 Chrome 탭이 닫혔습니다. 해당 대화를 다시 열어 주세요.",
+                Some(FocusIssue::ConversationChanged) =>
+                    "관측한 탭이 다른 대화로 바뀌었습니다. 원래 대화를 열어 주세요.",
+                Some(FocusIssue::WindowUnavailable) =>
+                    "Chrome 창을 활성화하지 못했습니다. 창을 열어 둔 상태에서 다시 시도해 주세요.",
+                None => "Chrome 탭을 열지 못했습니다. AITM 확장을 새로고침하고 다시 시도해 주세요.",
+            }
+        );
         Ok(())
     }
 
@@ -89,7 +118,7 @@ impl Browsers {
             .unwrap()
             .get(profile)
             .map(|(_, s)| s.clone())
-            .context("Chrome 관측기와 연결되지 않았습니다")?;
+            .context("원래 Chrome 프로필의 관측기와 연결되지 않았습니다. 해당 프로필에서 AITM 확장과 대화 탭을 확인해 주세요.")?;
         let (done, ack) = mpsc::channel();
         let timeout = Duration::from_millis(2500);
         sender
@@ -100,7 +129,7 @@ impl Browsers {
             })
             .map_err(|_| anyhow::anyhow!("Chrome 관측기가 응답할 수 없습니다"))?;
         ack.recv_timeout(timeout)
-            .context("Chrome 응답 대기 시간 초과")
+            .context("Chrome 응답이 끊겼습니다. 확장 프로그램을 새로고침하고 다시 시도해 주세요.")
     }
     pub fn listen(&self, profile: String, stream: &mut Stream) -> Result<()> {
         Uuid::parse_str(&profile)?;
@@ -118,6 +147,7 @@ impl Browsers {
                         let _ = p.done.send(BrowserAck {
                             ok: false,
                             prompt: None,
+                            focus_issue: None,
                         });
                         continue;
                     }

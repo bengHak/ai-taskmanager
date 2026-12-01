@@ -95,8 +95,18 @@ pub(super) fn show(c: &mut App) {
         return;
     }
     let feed = c.global::<Desktop>().feed.clone();
-    let rows = waiting(feed.read(c)).len().clamp(2, 5) as f32;
-    let bounds = Bounds::centered(None, size(px(548.), px(106. + 54. * rows)), c);
+    let items = entries(feed.read(c));
+    let rows = items.len().clamp(2, 5) as f32;
+    let headings = if items.first().map(|(g, _)| g) == items.last().map(|(g, _)| g) {
+        1.
+    } else {
+        2.
+    };
+    let bounds = Bounds::centered(
+        None,
+        size(px(548.), px(106. + 54. * rows + 25. * headings)),
+        c,
+    );
     c.activate(true);
     let window = gpui::open_window(
         WindowOptions {
@@ -126,15 +136,60 @@ fn matches_key(s: &Session, key: &Key) -> bool {
     s.source == key.0 && s.id == key.1
 }
 
-fn waiting(feed: &Feed) -> Vec<&Session> {
-    let mut sessions = Vec::new();
-    if feed.status.is_none() {
-        sessions.extend(feed.data.sessions.iter().filter(|s| {
-            s.connected() && !feed.data.paused.contains(&s.source) && monitor::category(s) == 0
-        }));
-        monitor::sort_sessions(&mut sessions);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Response,
+    Result,
+}
+
+impl Group {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Response => "응답 필요",
+            Self::Result => "미확인 결과",
+        }
     }
-    sessions
+}
+
+fn latest_unread(s: &Session) -> Option<(&str, i64)> {
+    s.results
+        .iter()
+        .filter(|(_, ack)| !**ack)
+        .map(|(id, _)| {
+            (
+                id.as_str(),
+                s.result_observations.get(id).map_or(0, |r| r.at),
+            )
+        })
+        .max_by_key(|(_, at)| *at)
+}
+
+fn entries(feed: &Feed) -> Vec<(Group, &Session)> {
+    if feed.status.is_some() {
+        return Vec::new();
+    }
+    let (mut responses, mut results) = (Vec::new(), Vec::new());
+    for s in &feed.data.sessions {
+        if feed.data.paused.contains(&s.source) {
+            continue;
+        }
+        if s.connected() && monitor::category(s) == 0 {
+            responses.push(s);
+        } else if let Some((_, at)) = latest_unread(s) {
+            results.push((at, s));
+        }
+    }
+    monitor::sort_sessions(&mut responses);
+    results.sort_by(|(a, sa), (b, sb)| b.cmp(a).then_with(|| sa.name().cmp(sb.name())));
+    responses
+        .into_iter()
+        .map(|s| (Group::Response, s))
+        .chain(results.into_iter().map(|(_, s)| (Group::Result, s)))
+        .collect()
+}
+
+fn selected_entry<'a>(feed: &'a Feed, id: &Key) -> Option<(Group, &'a Session)> {
+    entries(feed).into_iter().find(|(_, s)| matches_key(s, id))
 }
 
 enum Destination {
@@ -162,7 +217,7 @@ impl Destination {
         match self {
             Self::Browser(_) => "Chrome 탭 열기",
             Self::Terminal(_) => "터미널 열기",
-            Self::Details => "상세 열기",
+            Self::Details => "복귀 상태 확인",
         }
     }
 
@@ -191,17 +246,17 @@ struct Attention {
 impl Attention {
     fn new(feed: Entity<Feed>, w: &mut Window, c: &mut Context<Self>) -> Self {
         w.set_window_title("확인 필요");
-        let selected = waiting(feed.read(c)).first().map(|s| key(s));
+        let selected = entries(feed.read(c)).first().map(|(_, s)| key(s));
         let focus = c.focus_handle();
         focus.focus(w, c);
         let watch = c.observe(&feed, |this, feed, c| {
-            let sessions = waiting(feed.read(c));
+            let sessions = entries(feed.read(c));
             if !this
                 .selected
                 .as_ref()
-                .is_some_and(|key| sessions.iter().any(|s| matches_key(s, key)))
+                .is_some_and(|key| sessions.iter().any(|(_, s)| matches_key(s, key)))
             {
-                this.selected = sessions.first().map(|s| key(s));
+                this.selected = sessions.first().map(|(_, s)| key(s));
                 this.error = None;
             }
             c.notify();
@@ -223,11 +278,11 @@ impl Attention {
     }
 
     fn select_nearby(&mut self, forward: bool, c: &mut Context<Self>) {
-        let sessions = waiting(self.feed.read(c));
+        let sessions = entries(self.feed.read(c));
         let current = self
             .selected
             .as_ref()
-            .and_then(|key| sessions.iter().position(|s| matches_key(s, key)));
+            .and_then(|key| sessions.iter().position(|(_, s)| matches_key(s, key)));
         let next = current.map_or(0, |index| {
             if forward {
                 index + 1
@@ -235,10 +290,12 @@ impl Attention {
                 index.saturating_sub(1)
             }
         });
-        if let Some(s) = sessions.get(next) {
+        if let Some((group, s)) = sessions.get(next) {
             self.selected = Some(key(s));
             self.error = None;
-            self.scroll.scroll_to_item(next);
+            let second_group = Some(group) != sessions.first().map(|(group, _)| group);
+            self.scroll
+                .scroll_to_item(next + 1 + usize::from(second_group));
             c.notify();
         }
     }
@@ -252,16 +309,17 @@ impl Attention {
         if self.pending {
             return;
         }
-        let sessions = waiting(self.feed.read(c));
-        let Some(s) = sessions.into_iter().find(|s| matches_key(s, &id)) else {
+        let Some((_, s)) = selected_entry(self.feed.read(c), &id) else {
             return;
         };
         let destination = Destination::for_session(s);
+        self.selected = Some(id.clone());
         if matches!(destination, Destination::Details) {
-            Self::open_details(id, w, c);
+            self.error =
+                Some("원본 위치를 확인할 수 없습니다. 상세에서 세션 정보를 확인해 주세요.".into());
+            c.notify();
             return;
         }
-        self.selected = Some(id.clone());
         self.error = None;
         self.pending = true;
         c.notify();
@@ -276,6 +334,11 @@ impl Attention {
                 if let Err(error) = result {
                     if this.selected.as_ref() == Some(&id) {
                         this.error = Some(error);
+                        c.defer(move |c| {
+                            if window.update(c, |_, w, _| w.activate_window()).is_ok() {
+                                c.activate(true);
+                            }
+                        });
                     }
                     c.notify();
                 } else {
@@ -283,6 +346,46 @@ impl Attention {
                         let _ = window.update(c, |_, w, _| w.remove_window());
                     });
                 }
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_result(&mut self, c: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let Some((Group::Result, s)) = selected_entry(self.feed.read(c), &id) else {
+            return;
+        };
+        let Some((result, _)) = latest_unread(s) else {
+            return;
+        };
+        let result = result.to_owned();
+        if self.pending {
+            return;
+        }
+        self.pending = true;
+        self.error = None;
+        c.notify();
+        let task = c.background_executor().spawn(async move {
+            send(Request::Ack {
+                source: id.0,
+                session: id.1,
+                result,
+                value: true,
+            })
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        });
+        c.spawn(async move |view, c| {
+            let reply = task.await;
+            let _ = view.update(c, |view, c| {
+                view.pending = false;
+                view.error = reply.err().map(|err| {
+                    format!("결과를 확인 처리하지 못했습니다. 다시 시도해 주세요. {err}")
+                });
+                c.notify();
             });
         })
         .detach();
@@ -300,6 +403,7 @@ impl Attention {
             match k.key.as_str() {
                 "j" | "down" => self.select_nearby(true, c),
                 "k" | "up" => self.select_nearby(false, c),
+                "r" if !e.is_held => self.confirm_result(c),
                 "enter" if !e.is_held => {
                     if let Some(key) = self.selected.clone() {
                         self.open_session(key, w, c);
@@ -318,7 +422,7 @@ impl Render for Attention {
     fn render(&mut self, _: &mut Window, c: &mut Context<Self>) -> impl IntoElement {
         begin_text_frame();
         let feed = self.feed.read(c);
-        let sessions = waiting(feed);
+        let sessions = entries(feed);
         let mut list = col()
             .id("attention-list")
             .p(px(8.))
@@ -327,22 +431,53 @@ impl Render for Attention {
             .overflow_y_scroll()
             .track_scroll(&self.scroll);
         let at = now();
-        for s in &sessions {
+        let mut last_group = None;
+        for &(group, s) in &sessions {
+            let color = if group == Group::Response {
+                AMBER
+            } else {
+                BLUE
+            };
+            if last_group != Some(group) {
+                list = list.child(
+                    row()
+                        .h(px(23.))
+                        .flex_none()
+                        .px(px(11.))
+                        .child(txt(group.label(), 12., SUB).font_weight(FontWeight::SEMIBOLD)),
+                );
+                last_group = Some(group);
+            }
             let id = key(s);
             let active = self.selected.as_ref() == Some(&id);
             let name = session_label(s);
             let branch = s.local.as_ref().and_then(|local| local.branch.as_deref());
             let phase = s.phase();
-            let state = phase.label();
-            let since = s
-                .current()
-                .filter(|run| run.phase == phase)
-                .map_or(s.agent_state_at, |run| run.at);
+            let state = if group == Group::Result {
+                "새 결과"
+            } else {
+                phase.label()
+            };
+            let since = if group == Group::Result {
+                latest_unread(s).map_or(0, |(_, at)| at)
+            } else {
+                s.current()
+                    .filter(|run| run.phase == phase)
+                    .map_or(s.agent_state_at, |run| run.at)
+            };
             let meta = branch.map_or_else(
                 || s.source.clone(),
                 |branch| format!("{} · {branch}", s.source),
             );
             let parent = parent_caption(&feed.data, s);
+            let reason = (group == Group::Response)
+                .then(|| monitor::waiting_reason(s))
+                .flatten();
+            let context = [Some(meta.as_str()), parent.as_deref(), reason]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
             let action = Destination::for_session(s).label();
             let badge = if since > 0 && since <= at {
                 format!("{state} · {}", elapsed(at - since))
@@ -355,15 +490,8 @@ impl Render for Attention {
             let item = row()
                 .id(SharedString::from(format!("attention:{}:{}", id.0, id.1)))
                 .role(Role::Button)
-                .aria_label(format!(
-                    "{name}, {meta}, {badge}, {action}{}",
-                    parent
-                        .as_ref()
-                        .map_or_else(String::new, |parent| format!(", {parent}")),
-                ))
-                .when_some(parent.as_ref(), |item, parent| {
-                    item.tooltip(tip(parent.clone()))
-                })
+                .aria_label(format!("{name}, {context}, {badge}, {action}"))
+                .tooltip(tip(context.clone()))
                 .aria_selected(active)
                 .h(px(52.))
                 .flex_none()
@@ -379,30 +507,31 @@ impl Render for Attention {
                 .on_a11y_action(AccessibleAction::Click, move |_, w, c| {
                     let _ = view.update(c, |this, c| this.open_session(accessible.clone(), w, c));
                 })
-                .child(dot(AMBER))
+                .child(dot(color))
                 .child(
                     col()
                         .flex_1()
+                        .min_w_0()
                         .gap(px(2.))
                         .child(
                             txt(name, 13., TEXT)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .truncate(),
                         )
-                        .child(txt(parent.unwrap_or(meta), 11., SUB).truncate()),
+                        .child(txt(context, 11., SUB).truncate()),
                 )
-                .child(txt(badge, 11., AMBER).flex_shrink_0());
+                .child(txt(badge, 11., color).flex_shrink_0());
             list = list.child(item);
         }
 
-        let primary = self
+        let selected = self
             .selected
             .as_ref()
-            .and_then(|key| sessions.iter().find(|s| matches_key(s, key)))
-            .map(|s| Destination::for_session(s).label());
+            .and_then(|key| sessions.iter().find(|(_, s)| matches_key(s, key)));
+        let primary = selected.map(|(_, s)| Destination::for_session(s).label());
         let footer = self.error.as_deref().unwrap_or({
             if self.pending {
-                "원본 세션을 찾는 중…"
+                "처리 중…"
             } else {
                 "↑↓ 선택   ·   Esc 닫기"
             }
@@ -447,7 +576,7 @@ impl Render for Attention {
                         if feed.status.is_some() {
                             "연결되면 대기 중인 세션을 표시합니다."
                         } else {
-                            "승인이나 입력을 기다리는 세션이 여기에 표시됩니다."
+                            "응답이 필요한 세션과 미확인 결과가 여기에 표시됩니다."
                         },
                         12.,
                         SUB,
@@ -460,6 +589,7 @@ impl Render for Attention {
                 row()
                     .min_h(px(41.))
                     .flex_none()
+                    .gap(px(10.))
                     .px(px(18.))
                     .py(px(8.))
                     .border_t_1()
@@ -501,7 +631,25 @@ impl Render for Attention {
                         },
                     )
                     .when(self.error.is_none() && !self.pending, |row| {
-                        row.children(primary.map(|label| txt(format!("↵ {label}"), 12., VIOLET)))
+                        row.when(selected.is_some_and(|(g, _)| *g == Group::Result), |row| {
+                            let view = c.weak_entity();
+                            row.child(
+                                div()
+                                    .id("attention-confirm-result")
+                                    .role(Role::Button)
+                                    .aria_label("최근 결과 확인함")
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .text_color(rgb(BLUE))
+                                    .text_size(px(12.))
+                                    .on_click(c.listener(|view, _, _, c| view.confirm_result(c)))
+                                    .on_a11y_action(AccessibleAction::Click, move |_, _, c| {
+                                        let _ = view.update(c, |view, c| view.confirm_result(c));
+                                    })
+                                    .child("R 최근 결과 확인함"),
+                            )
+                        })
+                        .children(primary.map(|label| txt(format!("↵ {label}"), 12., VIOLET)))
                     }),
             )
     }
@@ -509,7 +657,7 @@ impl Render for Attention {
 
 #[cfg(test)]
 mod tests {
-    use super::{Feed, waiting};
+    use super::{Feed, entries, latest_unread};
     use aitm::{AgentState, Session, Snapshot};
     use std::{collections::BTreeMap, rc::Rc};
 
@@ -528,7 +676,18 @@ mod tests {
                 session("idle", AgentState::Waiting, true),
                 session("running", AgentState::Working, true),
                 session("disconnected", AgentState::Blocked, false),
-                session("paused", AgentState::Blocked, true),
+                Session {
+                    results: BTreeMap::from([("result".into(), false)]),
+                    ..session("browser", AgentState::Done, false)
+                },
+                Session {
+                    results: BTreeMap::from([("read".into(), true)]),
+                    ..session("read", AgentState::Done, true)
+                },
+                Session {
+                    results: BTreeMap::from([("paused".into(), false)]),
+                    ..session("paused", AgentState::Blocked, true)
+                },
             ],
             ..Default::default()
         });
@@ -538,13 +697,14 @@ mod tests {
             received: None,
         };
         assert_eq!(
-            waiting(&feed)
+            entries(&feed)
                 .iter()
-                .map(|s| s.source.as_str())
+                .map(|(group, s)| (group.label(), s.source.as_str()))
                 .collect::<Vec<_>>(),
-            ["approval"]
+            [("응답 필요", "approval"), ("미확인 결과", "browser")]
         );
+        assert_eq!(latest_unread(&feed.data.sessions[4]), Some(("result", 0)));
         feed.status = Some("수집기 연결 중".into());
-        assert!(waiting(&feed).is_empty());
+        assert!(entries(&feed).is_empty());
     }
 }

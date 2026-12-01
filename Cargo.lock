@@ -135,12 +135,13 @@ dependencies = [
 
 [[package]]
 name = "aitm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
  "directories",
  "interprocess",
+ "libc",
  "prost",
  "rusqlite",
  "schemars",
@@ -154,15 +155,18 @@ dependencies = [
 
 [[package]]
 name = "aitm-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aitm",
+ "anyhow",
  "cc",
  "chrono",
  "gpui-kit",
  "gpui-pre-macos",
+ "interprocess",
  "open",
  "serde_json",
+ "sysinfo 0.36.1",
 ]
 
 [[package]]

@@ -1,5 +1,6 @@
 //! Chrome Native Messaging host inspection and registration helpers.
 use anyhow::{Context, Result, ensure};
+#[cfg(not(windows))]
 use directories::BaseDirs;
 use serde_json::{Value, json};
 use std::{
@@ -80,6 +81,17 @@ fn mac_host_binary_path() -> Option<PathBuf> {
             .home_dir()
             .join("Library/Application Support/AITM/NativeMessagingHosts/aitm"),
     )
+}
+
+#[cfg(target_os = "macos")]
+pub fn refresh_staged_chrome_host(binary: &Path) -> Result<()> {
+    let ChromeHostStatus::Registered { binary_path, .. } = chrome_host_status() else {
+        return Ok(());
+    };
+    if mac_host_binary_path().as_ref() == Some(&binary_path) {
+        atomic_copy(binary, &binary_path)?;
+    }
+    Ok(())
 }
 
 pub fn chrome_host_status() -> ChromeHostStatus {

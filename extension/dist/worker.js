@@ -14,7 +14,8 @@ function listenForCommands(profile) {
     port.onMessage.addListener(async (command) => {
         let ok = command.kind === "ping";
         let prompt;
-        if ((command.kind === "focus" || command.kind === "prompt") &&
+        let focus_issue;
+        if ((command.kind === "focus" || command.kind === "focus_tab" || command.kind === "prompt") &&
             command.expires_at > Date.now()) {
             try {
                 const allowed = chrome.runtime.getManifest().content_scripts?.[0]?.matches;
@@ -26,7 +27,15 @@ function listenForCommands(profile) {
                         route.session === command.session &&
                         route.site + " · " + profile.slice(0, 8) === command.source);
                 };
-                const tabs = (await chrome.tabs.query({ url: allowed })).filter(isTarget);
+                const observed = command.kind === "focus_tab"
+                    ? await chrome.tabs.get(command.tab).catch(() => undefined)
+                    : undefined;
+                if (command.kind === "focus_tab") {
+                    focus_issue = !observed ? "tab_missing" : "conversation_changed";
+                }
+                const tabs = command.kind === "focus_tab"
+                    ? (observed && isTarget(observed) ? [observed] : [])
+                    : (await chrome.tabs.query({ url: allowed })).filter(isTarget);
                 tabs.sort((a, b) => Number(b.active) - Number(a.active) ||
                     (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0));
                 const id = tabs[0]?.id;
@@ -54,12 +63,21 @@ function listenForCommands(profile) {
                 else if (id !== undefined &&
                     command.expires_at > Date.now() &&
                     isTarget(await chrome.tabs.get(id))) {
+                    focus_issue = "tab_missing";
                     const tab = await chrome.tabs.update(id, { active: true });
                     if (!tab)
                         throw Error("closed tab");
-                    await chrome.windows.update(tab.windowId, { focused: true });
+                    focus_issue = "window_unavailable";
+                    const window = await chrome.windows.get(tab.windowId);
+                    const focused = await chrome.windows.update(tab.windowId, {
+                        focused: true,
+                        ...(window.state === "minimized" ? { state: "normal" } : {}),
+                    });
                     const current = await chrome.tabs.get(id);
-                    ok = current.active && isTarget(current);
+                    ok = !!focused?.focused && current.windowId === tab.windowId &&
+                        current.active && isTarget(current);
+                    if (!isTarget(current))
+                        focus_issue = "conversation_changed";
                 }
             }
             catch {
@@ -67,7 +85,7 @@ function listenForCommands(profile) {
             }
         }
         if (port === browserPort)
-            port.postMessage({ ok, prompt });
+            port.postMessage({ ok, prompt, focus_issue: ok ? undefined : focus_issue });
     });
     port.postMessage({ op: "listen", profile });
 }

@@ -71,6 +71,8 @@ pub struct Reply {
     pub usage: Option<crate::usage::Page>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<crate::navigation::BrowserPrompt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collector_version: Option<String>,
 }
 pub fn dir() -> Result<PathBuf> {
     let path = if let Some(s) = std::env::var_os("AITM_HOME") {
@@ -146,9 +148,42 @@ pub fn connect(request: Request) -> Result<Stream> {
 }
 pub fn send(request: Request) -> Result<Reply> {
     let stream = connect(request)?;
+    read_reply(&stream)
+}
+
+pub fn read_reply(stream: &Stream) -> Result<Reply> {
     let reply: Reply = read_json(stream, 64 * 1024 * 1024)?;
     if let Some(s) = reply.error {
         anyhow::bail!("{s}")
     }
     Ok(reply)
+}
+
+#[cfg(target_os = "macos")]
+pub fn collector_peer_pid(stream: &Stream) -> std::io::Result<u32> {
+    use std::{
+        mem::size_of_val,
+        os::fd::{AsFd, AsRawFd},
+    };
+
+    let Stream::UdSocket(socket) = stream;
+    let mut pid: libc::pid_t = 0;
+    let mut len = size_of_val(&pid) as libc::socklen_t;
+    // LOCAL_PEERPID identifies the daemon of this connection, even after an app move.
+    let status = unsafe {
+        libc::getsockopt(
+            socket.as_fd().as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut len,
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if pid <= 1 || len as usize != size_of_val(&pid) {
+        return Err(std::io::Error::other("invalid collector peer"));
+    }
+    Ok(pid as u32)
 }
