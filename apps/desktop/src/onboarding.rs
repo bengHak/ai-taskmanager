@@ -1327,7 +1327,7 @@ impl Board {
             ))
         });
 
-        let mut summary = row()
+        let summary = row()
             .flex_wrap()
             .p(px(12.))
             .gap(px(8.))
@@ -1369,13 +1369,13 @@ impl Board {
                 },
             ));
         #[cfg(target_os = "macos")]
-        {
+        let summary = {
             let mode = top_bar::mode();
-            summary = summary.child(badge(
+            summary.child(badge(
                 format!("상단 상태: {}", mode.label()),
                 if mode.enabled() { VIOLET } else { MUTED },
-            ));
-        }
+            ))
+        };
 
         body.child(reduced_card)
             .child(
