@@ -41,7 +41,7 @@ fn version(value: &str) -> Option<[u32; 3]> {
 
 #[cfg(target_os = "macos")]
 fn replace_outdated_collector(
-    stream: &interprocess::local_socket::Stream,
+    peer_pid: std::io::Result<u32>,
     reply: &aitm::ipc::Reply,
 ) -> anyhow::Result<bool> {
     use anyhow::ensure;
@@ -57,7 +57,7 @@ fn replace_outdated_collector(
     }
     let bundled = collector_path()?;
     ensure!(bundled.is_file(), "새 수집기 실행 파일을 찾을 수 없습니다.");
-    let pid = Pid::from_u32(aitm::ipc::collector_peer_pid(stream)?);
+    let pid = Pid::from_u32(peer_pid?);
     let mut system = System::new();
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
@@ -91,9 +91,8 @@ fn changes(after: Option<aitm::Cursor>) -> anyhow::Result<Option<aitm::ipc::Repl
     let request = Request::Changes { after };
     #[cfg(target_os = "macos")]
     {
-        let stream = aitm::ipc::connect(request)?;
-        let reply = aitm::ipc::read_reply(&stream)?;
-        if replace_outdated_collector(&stream, &reply)
+        let (reply, peer_pid) = aitm::ipc::send_with_collector_pid(request)?;
+        if replace_outdated_collector(peer_pid, &reply)
             .map_err(|e| anyhow::anyhow!("수집기를 업데이트하지 못했습니다. {e:#}"))?
         {
             return Ok(None);

@@ -138,11 +138,15 @@ pub fn write_json(w: &mut impl Write, v: &impl Serialize) -> Result<()> {
     w.flush()?;
     Ok(())
 }
-pub fn connect(request: Request) -> Result<Stream> {
+fn open_stream() -> Result<(Stream, String)> {
     let key = fs::read_to_string(dir()?.join("ipc.key")).context("start aitm-daemon first")?;
-    let mut stream = Stream::connect(name()?).context("collector offline")?;
+    let stream = Stream::connect(name()?).context("collector offline")?;
     #[cfg(unix)]
     stream.set_recv_timeout(Some(std::time::Duration::from_secs(4)))?;
+    Ok((stream, key))
+}
+pub fn connect(request: Request) -> Result<Stream> {
+    let (mut stream, key) = open_stream()?;
     write_json(&mut stream, &Envelope { key, request })?;
     Ok(stream)
 }
@@ -151,7 +155,7 @@ pub fn send(request: Request) -> Result<Reply> {
     read_reply(&stream)
 }
 
-pub fn read_reply(stream: &Stream) -> Result<Reply> {
+fn read_reply(stream: &Stream) -> Result<Reply> {
     let reply: Reply = read_json(stream, 64 * 1024 * 1024)?;
     if let Some(s) = reply.error {
         anyhow::bail!("{s}")
@@ -160,7 +164,16 @@ pub fn read_reply(stream: &Stream) -> Result<Reply> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn collector_peer_pid(stream: &Stream) -> std::io::Result<u32> {
+pub fn send_with_collector_pid(request: Request) -> Result<(Reply, std::io::Result<u32>)> {
+    let (mut stream, key) = open_stream()?;
+    // The daemon may close its end as soon as it writes the reply.
+    let pid = collector_peer_pid(&stream);
+    write_json(&mut stream, &Envelope { key, request })?;
+    Ok((read_reply(&stream)?, pid))
+}
+
+#[cfg(target_os = "macos")]
+fn collector_peer_pid(stream: &Stream) -> std::io::Result<u32> {
     use std::{
         mem::size_of_val,
         os::fd::{AsFd, AsRawFd},
