@@ -350,6 +350,13 @@ impl Session {
             .or(self.discovered_name.as_deref())
             .unwrap_or_else(|| self.browser_site().unwrap_or(&self.id))
     }
+    pub fn parent_id(&self) -> Option<&str> {
+        self.local
+            .as_ref()?
+            .parent_session_id
+            .as_deref()
+            .filter(|id| *id != self.id && crate::discovery::valid_id(id))
+    }
     pub fn browser_site(&self) -> Option<&str> {
         let (site, profile) = self.source.split_once(" · ")?;
         (matches!(site, "ChatGPT" | "Claude" | "Gemini" | "Grok")

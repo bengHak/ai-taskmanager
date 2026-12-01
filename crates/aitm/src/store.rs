@@ -529,6 +529,10 @@ impl Store {
                     }
                     if let Some(details) = &row.details {
                         let mut d = details.clone();
+                        d.parent_session_id = d
+                            .parent_session_id
+                            .filter(|parent| parent != &row.id && discovery::valid_id(parent))
+                            .or_else(|| existing.parent_id().map(str::to_owned));
                         let interval = now.timestamp_millis() - last;
                         if connected
                             && same_epoch
@@ -547,7 +551,13 @@ impl Store {
                         }
                         updated.local = Some(d);
                     } else if automatic {
-                        updated.local = None;
+                        updated.local =
+                            existing
+                                .parent_id()
+                                .map(|parent| crate::telemetry::LocalDetails {
+                                    parent_session_id: Some(parent.to_owned()),
+                                    ..Default::default()
+                                });
                     }
                     save(&tx, &updated)?;
                 }

@@ -43,7 +43,7 @@ fn source_guide(source: &str) -> Option<&'static str> {
     }
 }
 
-fn preference_title(label: &'static str, description: &'static str) -> Div {
+pub(super) fn preference_title(label: &'static str, description: &'static str) -> Div {
     col()
         .flex_1()
         .gap(px(5.))
@@ -51,7 +51,7 @@ fn preference_title(label: &'static str, description: &'static str) -> Div {
         .child(txt(description, 13., SUB))
 }
 
-fn setting_switch(
+pub(super) fn setting_switch(
     id: &'static str,
     label: &'static str,
     on: bool,
@@ -83,7 +83,7 @@ pub(super) fn timeline_enabled() -> bool {
     aitm::ipc::dir().is_ok_and(|dir| dir.join(TIMELINE_SETTING).is_file())
 }
 
-fn save_toggle(name: &str, on: bool) -> std::io::Result<()> {
+pub(super) fn save_toggle(name: &str, on: bool) -> std::io::Result<()> {
     let dir = aitm::ipc::dir().map_err(std::io::Error::other)?;
     let path = dir.join(name);
     if on {
@@ -98,6 +98,16 @@ fn save_toggle(name: &str, on: bool) -> std::io::Result<()> {
 }
 
 impl Board {
+    pub(super) fn set_reduced_motion(&mut self, on: bool) {
+        match save_toggle("reduce-motion", on) {
+            Ok(()) => {
+                self.reduced = on;
+                self.notice.clear();
+            }
+            Err(e) => self.notice = format!("움직임 설정을 저장하지 못했습니다. {e}"),
+        }
+    }
+
     pub(super) fn set_timeline(&mut self, on: bool) {
         match save_toggle(TIMELINE_SETTING, on) {
             Ok(()) => {
@@ -114,6 +124,9 @@ impl Board {
     pub(super) fn open_settings(&mut self, section: SettingsSection) {
         self.go(Page::Settings);
         self.settings_section = section;
+        if section == SettingsSection::Connections {
+            self.refresh_chrome_host();
+        }
     }
 
     fn settings_navigation(&self, compact: bool, c: &Context<Self>) -> Div {
@@ -136,6 +149,9 @@ impl Board {
                     move |b, _, _| {
                         if b.settings_section != section {
                             b.settings_section = section;
+                            if section == SettingsSection::Connections {
+                                b.refresh_chrome_host();
+                            }
                             b.notice.clear();
                         }
                     },
@@ -288,21 +304,64 @@ impl Board {
                         c,
                         |b, _, _| {
                             let on = !b.reduced;
-                            match save_toggle("reduce-motion", on) {
-                                Ok(()) => {
-                                    b.reduced = on;
-                                    b.notice.clear();
-                                }
-                                Err(e) => {
-                                    b.notice = format!("움직임 설정을 저장하지 못했습니다. {e}")
-                                }
-                            }
+                            b.set_reduced_motion(on);
                         },
                     )),
             );
         #[cfg(target_os = "macos")]
-        let body = self.top_bar_settings(body.child(line()), c);
-        body
+        let body = self
+            .top_bar_settings(body.child(line()), c)
+            .child(line())
+            .child(
+                row()
+                    .py(px(9.))
+                    .gap(px(20.))
+                    .child(
+                        preference_title(
+                            "확인 필요 전역 단축키",
+                            "⌃⌥⌘A로 확인이 필요한 세션을 엽니다. 창을 닫아도 사용할 수 있습니다.",
+                        )
+                        .children(
+                            attention::registration_error().map(|error| txt(error, 12., AMBER)),
+                        ),
+                    )
+                    .child(setting_switch(
+                        "attention-hotkey",
+                        "확인 필요 전역 단축키",
+                        attention::registered(),
+                        c,
+                        |b, _, _| {
+                            b.notice = attention::set_enabled(!attention::registered())
+                                .err()
+                                .unwrap_or_default();
+                        },
+                    ))
+                    .child(button(
+                        "open-attention",
+                        "목록 열기",
+                        false,
+                        c,
+                        |_, _, c| {
+                            c.defer(attention::show);
+                        },
+                    )),
+            );
+        body.child(line()).child(
+            row()
+                .py(px(9.))
+                .gap(px(20.))
+                .child(preference_title(
+                    "시작 가이드",
+                    "상태 그룹 안내, 연결 절차, 상단 표시 방식과 핵심 단축키를 다시 확인합니다.",
+                ))
+                .child(button(
+                    "reopen-onboarding",
+                    "시작 가이드 열기",
+                    false,
+                    c,
+                    |b, _, _| b.open_onboarding(true),
+                )),
+        )
     }
 
     #[cfg(target_os = "macos")]

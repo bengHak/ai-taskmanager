@@ -45,6 +45,69 @@ pub fn live_speed(s: &Session, at: i64) -> Option<(f64, bool)> {
 pub fn format_speed((rate, estimated): (f64, bool)) -> String {
     format!("{}{rate:.1}", if estimated { "≈" } else { "" })
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RowTps {
+    Live(f64, bool),
+    Previous(f64),
+}
+
+impl RowTps {
+    fn read(s: &Session, at: i64, online: bool) -> Option<Self> {
+        if online && s.connected() {
+            live_speed(s, at).map(|(rate, estimated)| Self::Live(rate, estimated))
+        } else {
+            s.speeds.last().map(|(_, rate)| Self::Previous(*rate))
+        }
+    }
+
+    fn description(self) -> String {
+        match self {
+            Self::Live(rate, estimated) => format!("{} tok/s", format_speed((rate, estimated))),
+            Self::Previous(rate) => format!("{rate:.1} tok/s · 이전"),
+        }
+    }
+
+    fn render(self) -> Div {
+        static TABULAR: std::sync::LazyLock<FontFeatures> = std::sync::LazyLock::new(|| {
+            FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
+        });
+        let (rate, estimated, previous) = match self {
+            Self::Live(rate, estimated) => (rate, estimated, false),
+            Self::Previous(rate) => (rate, false, true),
+        };
+        let digits = if rate >= 1_000_000. {
+            format!("{:.1e}", rate)
+        } else if rate >= 10_000. {
+            format!("{:.1}k", rate / 1000.)
+        } else {
+            format!("{rate:.1}")
+        };
+        let value = if estimated {
+            format!("≈{digits}")
+        } else {
+            digits
+        };
+        col()
+            .items_end()
+            .child(
+                row()
+                    .items_baseline()
+                    .gap(px(4.))
+                    .child(
+                        txt(
+                            value,
+                            if previous { 13. } else { 16. },
+                            if previous { SUB } else { GREEN },
+                        )
+                        .font_features(TABULAR.clone())
+                        .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(txt("tok/s", 10., SUB)),
+            )
+            .when(previous, |cell| cell.child(txt("이전", 10., MUTED)))
+    }
+}
 pub fn observation_time(s: &Session) -> String {
     if let Some(t) = s
         .local
@@ -109,6 +172,11 @@ const GROUPS: [(&str, &str, u32); 5] = [
 ];
 const GROUP_ORDER: [usize; 5] = [0, 2, 3, 1, 4];
 const ACTION_WIDTH: f32 = 94.;
+const TPS_WIDTH: f32 = 104.;
+fn tps_column() -> Div {
+    row().w(px(TPS_WIDTH)).pr(px(12.)).flex_none().justify_end()
+}
+
 fn rail_line(at: f32) -> Div {
     div()
         .absolute()
@@ -316,7 +384,8 @@ impl Board {
         let width = f32::from(w.viewport_size().width)
             - 26.
             - if self.detail && !compact { 354. } else { 0. };
-        let gutter = (width * 0.34).clamp(236., 400.);
+        let session_width = (width * 0.32).clamp(224., 384.);
+        let gutter = session_width + TPS_WIDTH;
         let right = (width - gutter - 28. - ACTION_WIDTH).max(0.);
         let now = now();
         let (end, span) = if self.timeline {
@@ -398,11 +467,14 @@ impl Board {
                 .gap_0()
                 .child(
                     row()
-                        .w(px(gutter))
+                        .w(px(session_width))
                         .child(txt("세션", 12., SUB).flex_1())
                         .when(self.timeline, |r| r.child(pan))
                         .pr(px(14.)),
                 )
+                .child(tps_column().id("tps-heading")
+                        .tooltip(tip("초당 출력 토큰 · 최근 5초 수신 또는 로컬 출력 증가율\n≈ 추정 · 이전은 마지막 측정값"))
+                    .child(txt("TPS", 12., TEXT).font_weight(FontWeight::SEMIBOLD)))
                 .child(axis)
                 .child(div().w(px(ACTION_WIDTH)).flex_none()),
         );
@@ -411,46 +483,154 @@ impl Board {
             .flex_1()
             .overflow_y_scroll()
             .track_scroll(&self.board_scroll);
-        if !groups
+        let has_rows = groups
             .iter()
             .enumerate()
-            .any(|(i, ss)| self.enabled(i) && !ss.is_empty())
-        {
+            .any(|(i, ss)| self.enabled(i) && !ss.is_empty());
+        if !has_rows {
             let empty = self.data.sessions.is_empty();
-            list = list.child(
-                col()
-                    .items_center()
-                    .mt(px(92.))
-                    .gap(px(13.))
-                    .child(glyph("radio-tower", MUTED, 28.))
-                    .child(title(if empty {
-                        "관측된 세션이 없습니다"
+            let mut empty_view = col()
+                .items_center()
+                .mt(px(if empty { 48. } else { 92. }))
+                .px(px(20.))
+                .pb(px(28.))
+                .gap(px(13.))
+                .child(glyph("radio-tower", MUTED, 28.))
+                .child(title(if empty {
+                    "관측된 세션이 없습니다"
+                } else {
+                    "일치하는 세션이 없습니다"
+                }))
+                .child(txt(
+                    if empty {
+                        "연결된 에이전트와 열린 로컬 세션을 찾습니다."
                     } else {
-                        "일치하는 세션이 없습니다"
-                    }))
-                    .child(txt(
-                        if empty {
-                            "연결된 에이전트와 열린 로컬 세션을 찾습니다."
-                        } else {
-                            "검색어나 상태 필터를 조정하세요."
-                        },
-                        13.,
-                        SUB,
-                    ))
-                    .child(if empty {
-                        button(
-                            "connect-first",
-                            "연결 상태 보기",
-                            false,
-                            c,
-                            |b, _, _| b.open_settings(SettingsSection::Connections),
-                        )
-                    } else {
-                        button("clear-filter", "필터 해제", false, c, |b, w, c| {
-                            b.clear(w, c)
-                        })
-                    }),
-            );
+                        "검색어나 상태 필터를 조정하세요."
+                    },
+                    13.,
+                    SUB,
+                ));
+            if empty {
+                empty_view = empty_view
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .justify_center()
+                            .gap(px(8.))
+                            .child(button(
+                                "connect-first",
+                                "연결 상태 보기",
+                                false,
+                                c,
+                                |b, _, _| b.open_settings(SettingsSection::Connections),
+                            ))
+                            .child(button(
+                                "empty-usage",
+                                "토큰 사용량 보기",
+                                false,
+                                c,
+                                |b, _, _| b.go(Page::Usage),
+                            ))
+                            .child(button(
+                                "empty-onboarding",
+                                "시작 가이드 다시 보기",
+                                false,
+                                c,
+                                |b, _, _| b.open_onboarding(true),
+                            )),
+                    )
+                    .child(
+                        if compact { col() } else { row().items_stretch() }
+                            .w_full()
+                            .max_w(px(760.))
+                            .mt(px(12.))
+                            .gap(px(10.))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .p(px(13.))
+                                    .gap(px(5.))
+                                    .rounded(px(10.))
+                                    .border_1()
+                                    .border_color(rgb(LINE))
+                                    .bg(rgb(BG))
+                                    .child(
+                                        row()
+                                            .gap(px(6.))
+                                            .child(glyph("terminal", GREEN, 14.))
+                                            .child(
+                                                txt("로컬 세션 자동 감지", 13., TEXT)
+                                                    .font_weight(FontWeight::SEMIBOLD),
+                                            ),
+                                    )
+                                    .child(txt(
+                                        "Codex, Antigravity, Claude Code, Hermes, Cursor 등의 세션을 열면 약 8초 안에 나타납니다.",
+                                        12.,
+                                        SUB,
+                                    )),
+                            )
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .p(px(13.))
+                                    .gap(px(5.))
+                                    .rounded(px(10.))
+                                    .border_1()
+                                    .border_color(rgb(LINE))
+                                    .bg(rgb(BG))
+                                    .child(
+                                        row()
+                                            .gap(px(6.))
+                                            .child(glyph("globe", BLUE, 14.))
+                                            .child(
+                                                txt("Chrome 웹 대화", 13., TEXT)
+                                                    .font_weight(FontWeight::SEMIBOLD),
+                                            ),
+                                    )
+                                    .child(txt(
+                                        "ChatGPT, Claude, Gemini, Grok 탭은 확장과 브리지를 한 번 연결하면 추적됩니다.",
+                                        12.,
+                                        SUB,
+                                    )),
+                            )
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .p(px(13.))
+                                    .gap(px(5.))
+                                    .rounded(px(10.))
+                                    .border_1()
+                                    .border_color(rgb(LINE))
+                                    .bg(rgb(BG))
+                                    .child(
+                                        row()
+                                            .gap(px(6.))
+                                            .child(glyph("database", VIOLET, 14.))
+                                            .child(
+                                                txt("과거 토큰 사용량", 13., TEXT)
+                                                    .font_weight(FontWeight::SEMIBOLD),
+                                            ),
+                                    )
+                                    .child(txt(
+                                        "실행 중인 세션이 없어도 64개 클라이언트의 누적 토큰과 비용을 바로 확인할 수 있습니다.",
+                                        12.,
+                                        SUB,
+                                    )),
+                            ),
+                    );
+            } else {
+                empty_view = empty_view.child(button(
+                    "clear-filter",
+                    "필터 해제",
+                    false,
+                    c,
+                    |b, w, c| b.clear(w, c),
+                ));
+            }
+            list = list.child(empty_view);
         }
         for i in GROUP_ORDER {
             let ss = &groups[i];
@@ -501,7 +681,7 @@ impl Board {
                 continue;
             }
             for s in ss {
-                list = list.child(self.session_row(s, gutter, right, start, end, now, c));
+                list = list.child(self.session_row(s, session_width, right, start, end, now, c));
             }
         }
         if self.timeline {
@@ -522,7 +702,7 @@ impl Board {
             }));
         }
         let mut viewport = col().relative().flex_1().overflow_hidden().child(list);
-        if self.timeline && (0.0..=1.0).contains(&fraction) {
+        if self.timeline && has_rows && (0.0..=1.0).contains(&fraction) {
             viewport = viewport.child(
                 div()
                     .absolute()
@@ -568,7 +748,7 @@ impl Board {
     fn session_row(
         &self,
         s: &Session,
-        gutter: f32,
+        session_width: f32,
         right: f32,
         start: i64,
         end: i64,
@@ -600,8 +780,15 @@ impl Board {
             observation.push_str(&format!(" · {reason}"));
         }
         let source = s.browser_site().unwrap_or(&s.source);
-        let label = format!(
-            "{} · {} · {} · 컨텍스트 {} · {}",
+        let parent = parent_caption(&self.data, s);
+        let tps = RowTps::read(
+            s,
+            at,
+            self.status.is_none() && !self.data.paused.contains(&s.source),
+        );
+        let tps_label = tps.map_or("미측정".into(), RowTps::description);
+        let mut label = format!(
+            "{} · {} · {} · 컨텍스트 {} · {} · TPS {}",
             display_name,
             source,
             observation,
@@ -610,8 +797,13 @@ impl Board {
                 "미확인 결과"
             } else {
                 "새 결과 없음"
-            }
+            },
+            tps_label,
         );
+        if let Some(parent) = &parent {
+            label.push_str(" · ");
+            label.push_str(parent);
+        }
         let ax_key = key.clone();
         let entity = c.weak_entity();
         let primary = row()
@@ -630,20 +822,23 @@ impl Board {
             .tab_stop(true)
             .h_full()
             .flex_none()
-            .w(px(gutter))
-            .pr(px(18.))
+            .w(px(session_width + TPS_WIDTH))
+            .gap_0()
             .tooltip(tip(format!(
-                "{} · {}\n{}\n{}",
+                "{} · {}{}\n{}\n{}",
                 display_name,
                 source,
+                parent
+                    .as_ref()
+                    .map_or_else(String::new, |parent| format!("\n{parent}")),
                 observation,
                 if lost {
-                    format!("마지막 수신 {}", clock(s.last))
+                    format!("마지막 수신 {} · TPS {}", clock(s.last), tps_label)
                 } else {
                     format!(
-                        "{} · 세션 속도 {} · 컨텍스트 {}",
+                        "{} · TPS {} · 컨텍스트 {}",
                         observation_time(s),
-                        speed(s),
+                        tps_label,
                         context(s)
                     )
                 }
@@ -686,7 +881,7 @@ impl Board {
                             .truncate(),
                     ),
             )
-            .child(txt(metadata, 11., SUB).truncate());
+            .child(txt(parent.unwrap_or(metadata), 11., SUB).truncate());
         let warning = percent(s).is_some_and(|n| n >= 80.);
         let (status, secondary, secondary_color) = if let Some(issue) = issue {
             let headline = if let Some(last) = last {
@@ -698,24 +893,13 @@ impl Board {
         } else if let Some(reason) = reason {
             (phase.label().into(), reason.into(), SUB)
         } else {
-            let rate = speed(s);
             let context = context(s);
-            let mut metrics = Vec::new();
-            if rate != "—" {
-                metrics.push(format!(
-                    "{rate} tok/s{}",
-                    if s.connected() { "" } else { " · 이전" }
-                ));
-            }
-            if context != "—" {
-                metrics.push(format!("{}{context}", if warning { "! " } else { "" }));
-            }
             (
                 phase.label().into(),
-                if metrics.is_empty() {
-                    "—".into()
+                if warning {
+                    format!("! {context}")
                 } else {
-                    metrics.join("  ·  ")
+                    context
                 },
                 if warning { AMBER } else { MUTED },
             )
@@ -731,18 +915,29 @@ impl Board {
             .hover(|r| r.bg(rgb(0x141418)))
             .child(
                 primary
-                    .child(glyph("git-branch", color, 16.))
-                    .child(identity)
                     .child(
-                        col()
+                        row()
+                            .w(px(session_width))
+                            .h_full()
                             .flex_none()
-                            .items_end()
-                            .child(txt(status, 11., color))
+                            .pr(px(8.))
+                            .child(glyph("git-branch", color, 16.))
+                            .child(identity)
                             .child(
-                                txt(secondary, 11., secondary_color)
-                                    .max_w(px(gutter * 0.52))
-                                    .truncate(),
+                                col()
+                                    .flex_none()
+                                    .items_end()
+                                    .child(txt(status, 11., color))
+                                    .child(
+                                        txt(secondary, 11., secondary_color)
+                                            .max_w(px(session_width * 0.52))
+                                            .truncate(),
+                                    ),
                             ),
+                    )
+                    .child(
+                        tps_column()
+                            .child(tps.map_or_else(|| txt("—", 12., MUTED), RowTps::render)),
                     ),
             );
         if self.timeline {
@@ -925,5 +1120,40 @@ impl Board {
             );
         }
         r.child(actions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RowTps, Session};
+    use aitm::{Phase, Run, Sample};
+
+    #[test]
+    fn tps_column_distinguishes_live_stale_and_previous_readings() {
+        let mut s = Session {
+            since: 1000,
+            observers: [("stream".into(), true)].into(),
+            runs: [(
+                "turn".into(),
+                Run {
+                    phase: Phase::Generating,
+                    samples: vec![Sample {
+                        at: 5000,
+                        tokens: 210,
+                        estimated: false,
+                        call: String::new(),
+                    }],
+                    ..Run::default()
+                },
+            )]
+            .into(),
+            speeds: vec![(5000, 32.)],
+            ..Session::default()
+        };
+        assert_eq!(RowTps::read(&s, 6000, true), Some(RowTps::Live(42., false)));
+        assert_eq!(RowTps::read(&s, 10_000, true), None);
+        assert_eq!(RowTps::read(&s, 6000, false), Some(RowTps::Previous(32.)));
+        s.observers.insert("stream".into(), false);
+        assert_eq!(RowTps::read(&s, 6000, true), Some(RowTps::Previous(32.)));
     }
 }

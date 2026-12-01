@@ -2,6 +2,8 @@
 extern crate gpui_kit as gpui;
 #[cfg(all(target_os = "macos", feature = "visual-tests"))]
 use gpui_macos as _;
+#[cfg(target_os = "macos")]
+mod attention;
 mod collector;
 mod connections;
 mod detail;
@@ -10,6 +12,7 @@ mod graph;
 mod local;
 mod monitor;
 mod motion;
+mod onboarding;
 mod performance;
 mod settings;
 mod style;
@@ -39,6 +42,7 @@ use style::*;
 type Key = (String, String);
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Page {
+    Onboarding,
     Monitor,
     Flow,
     Performance,
@@ -49,6 +53,7 @@ enum Page {
 impl Page {
     fn name(self) -> &'static str {
         match self {
+            Self::Onboarding => "시작 가이드",
             Self::Monitor => "모니터",
             Self::Flow => "실행 흐름",
             Self::Performance => "성능",
@@ -97,6 +102,8 @@ struct Board {
     observation_search: Entity<InputState>,
     connection_source: Option<String>,
     setup: Option<connections::SetupFiles>,
+    chrome_host: aitm::setup::ChromeHostStatus,
+    onboarding: onboarding::State,
     notice: String,
     fallback: bool,
     chrome_prompt: Option<detail::ChromePrompt>,
@@ -150,11 +157,16 @@ impl Board {
         let root = c.focus_handle();
         root.focus(w, c);
         let feed = feed.read(c);
+        let initial_page = if onboarding::should_show_on_launch() {
+            Page::Onboarding
+        } else {
+            Page::Monitor
+        };
         Self {
             data: feed.data.clone(),
             status: feed.status.clone(),
             received: feed.received,
-            page: Page::Monitor,
+            page: initial_page,
             back: (Page::Monitor, false),
             selected: None,
             detail: false,
@@ -190,11 +202,16 @@ impl Board {
             observation_search,
             connection_source: None,
             setup: connections::SetupFiles::locate(),
+            chrome_host: aitm::setup::chrome_host_status(),
+            onboarding: onboarding::State::new(),
             notice: String::new(),
             fallback: false,
             chrome_prompt: None,
             _watch: watches,
         }
+    }
+    fn refresh_chrome_host(&mut self) {
+        self.chrome_host = aitm::setup::chrome_host_status();
     }
     fn query(&self, c: &App) -> String {
         self.search.read(c).value().trim().to_lowercase()
@@ -242,6 +259,10 @@ impl Board {
         self.hovered = None;
     }
     fn leave(&mut self) {
+        if self.page == Page::Onboarding {
+            self.skip_onboarding();
+            return;
+        }
         if self.editing {
             self.editing = false;
         } else if self.display {
@@ -351,15 +372,19 @@ impl Board {
             && self.connection_source.is_none()
             && self.observation_search.focus_handle(c).is_focused(w);
         let search = self.active_search().focus_handle(c).is_focused(w);
-        if (k.modifiers.platform || k.modifiers.control) && key == "k" {
+        let extension_focused = self.extension.focus_handle(c).is_focused(w);
+        if (k.modifiers.platform || k.modifiers.control)
+            && key == "k"
+            && self.page != Page::Onboarding
+        {
             self.focus_search(w, c);
         } else if key == "escape" {
-            if search || source_search {
+            if search || source_search || extension_focused {
                 self.root.focus(w, c);
             } else {
                 self.leave();
             }
-        } else if self.editing || self.extension.focus_handle(c).is_focused(w) {
+        } else if self.editing || extension_focused || self.page == Page::Onboarding {
             return;
         } else if self.page == Page::Monitor
             && ((search && key == "down") || (!search && matches!(key, "down" | "up" | "j" | "k")))
@@ -480,6 +505,7 @@ impl Render for Board {
         let mut center = row().items_stretch().gap(px(8.)).flex_1().min_h_0();
         if !compact || !self.detail {
             let content = match self.page {
+                Page::Onboarding => self.onboarding_page(compact, c),
                 Page::Monitor => self.monitor(compact, w, c),
                 Page::Flow => self.flow_page(c),
                 Page::History => self.history(c),
@@ -490,6 +516,7 @@ impl Render for Board {
             center = center.child(content);
         }
         if self.detail
+            && self.page != Page::Onboarding
             && let Some(s) = self.chosen().cloned()
         {
             let side = self.inspector(&s, c);
@@ -507,9 +534,13 @@ impl Render for Board {
             .font_family(".SystemUIFont")
             .track_focus(&self.root)
             .capture_key_down(c.listener(|b, e, w, c| b.key(e, w, c)))
-            .child(self.top(compact, c));
+            .child(if self.page == Page::Onboarding {
+                self.onboarding_top(compact, c)
+            } else {
+                self.top(compact, c)
+            });
         if let Some(e) = &self.status
-            && self.page != Page::Settings
+            && !matches!(self.page, Page::Settings | Page::Onboarding)
         {
             root = root.child(txt(e.clone(), 12., AMBER).px(px(18.)));
         }
@@ -666,12 +697,18 @@ fn main() {
         #[cfg(target_os = "macos")]
         top_bar::refresh(feed.read(c));
         #[cfg(target_os = "macos")]
-        c.on_app_quit(|_| async { top_bar::stop() }).detach();
+        c.on_app_quit(|_| async {
+            attention::stop();
+            top_bar::stop();
+        })
+        .detach();
+        #[cfg(target_os = "macos")]
+        attention::start();
         c.on_window_closed(|c, _| {
             if c.windows().is_empty() {
                 c.global_mut::<Desktop>().board = None;
                 #[cfg(target_os = "macos")]
-                if top_bar::mode().enabled() {
+                if top_bar::mode().enabled() || attention::registered() {
                     return;
                 }
                 c.quit();
@@ -679,6 +716,13 @@ fn main() {
         })
         .detach();
         feed::subscribe(c, feed);
-        open_board(c, Some(Route::Monitor));
+        open_board(
+            c,
+            if onboarding::should_show_on_launch() {
+                None
+            } else {
+                Some(Route::Monitor)
+            },
+        );
     });
 }

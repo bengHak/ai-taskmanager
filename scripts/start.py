@@ -29,6 +29,7 @@ def main():
         if args.demo:
             env["AITM_AUTO_DISCOVERY"]="0"
             env["AITM_HOME"] = stack.enter_context(tempfile.TemporaryDirectory(prefix="aitm-"))
+            (Path(env["AITM_HOME"]) / "onboarding").write_text("done\n", encoding="utf-8")
             if sys.platform == "darwin":
                 (Path(env["AITM_HOME"]) / "top-bar").write_text("auto", encoding="utf-8")
         if not probe():

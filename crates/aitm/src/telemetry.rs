@@ -22,6 +22,8 @@ pub struct LocalDetails {
     pub git_modified: Option<u32>,
     pub turns: Option<u32>,
     pub subagents: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
     pub process: Option<ProcessKey>,
     pub project: Option<String>,
     pub model: Option<String>,
@@ -72,6 +74,37 @@ pub fn read_db(path: &Path) -> Result<Connection> {
     )?;
     db.busy_timeout(Duration::from_millis(250))?;
     Ok(db)
+}
+
+fn session_parent(db: &Connection, sql: &str, id: &str) -> Option<String> {
+    db.query_row(sql, [id], |r| r.get::<_, Option<String>>(0))
+        .ok()
+        .flatten()
+        .filter(|parent| parent != id && crate::discovery::valid_id(parent))
+}
+
+fn codex_parent(db: &Connection, id: &str) -> Option<String> {
+    session_parent(
+        db,
+        "SELECT parent_thread_id FROM thread_spawn_edges WHERE child_thread_id=?",
+        id,
+    )
+    .or_else(|| {
+        // Older state databases store spawn identity in the session source JSON.
+        session_parent(db,
+            "SELECT CASE WHEN json_valid(source) THEN json_extract(source,'$.subagent.thread_spawn.parent_thread_id') END FROM threads WHERE id=?",
+            id,
+        )
+    })
+}
+
+pub(crate) fn codex_parent_from_home(home: &Path, id: &str) -> Option<String> {
+    codex_parent(&read_db(&home.join("state_5.sqlite")).ok()?, id)
+}
+
+pub(crate) fn opencode_parent(home: &Path, id: &str) -> Option<String> {
+    let db = read_db(&home.join("opencode.db")).ok()?;
+    session_parent(&db, "SELECT parent_id FROM session WHERE id=?", id)
 }
 #[derive(Default, Deserialize)]
 struct Count {
@@ -255,6 +288,7 @@ impl Cache {
             model,
             branch,
             total,
+            parent_session_id: codex_parent(&db, id),
             codex_home: Some(home.to_path_buf()),
             ..Default::default()
         };
@@ -313,6 +347,7 @@ impl Cache {
         recorded.branch = d.branch;
         recorded.model = recorded.model.or(d.model);
         recorded.total = recorded.total.or(d.total);
+        recorded.parent_session_id = d.parent_session_id;
         Ok(recorded)
     }
     pub fn antigravity(&mut self, path: &Path) -> Result<LocalDetails> {
@@ -394,13 +429,39 @@ struct Usage {
 
 pub fn hermes(db: &Connection, id: &str) -> Result<Option<LocalDetails>> {
     Ok(db.query_row("SELECT model,cwd,git_branch,input_tokens,output_tokens,cache_read_tokens,last_activity_at FROM sessions WHERE id=? AND ended_at IS NULL AND coalesce(archived,0)=0 AND coalesce(hidden,0)=0",[id],|r|{
-        Ok(LocalDetails{model:r.get(0)?,project:r.get(1)?,branch:r.get(2)?,input:unsigned(r,3)?,output:unsigned(r,4)?,cached:unsigned(r,5)?,activity_at:r.get::<_,Option<f64>>(6)?.map(|t|(t*1000.)as i64),..Default::default()})
+        Ok(LocalDetails{model:r.get(0)?,project:r.get(1)?,branch:r.get(2)?,input:unsigned(r,3)?,output:unsigned(r,4)?,cached:unsigned(r,5)?,activity_at:r.get::<_,Option<f64>>(6)?.map(|t|(t*1000.)as i64),
+            parent_session_id: session_parent(db,"SELECT parent_session_id FROM sessions WHERE id=? AND source='subagent'",id),
+            ..Default::default()})
     }).optional()?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_reads_spawn_parent_from_both_schema_versions() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY, source TEXT)")
+            .unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES('child', ?)",
+            [r#"{"subagent":{"thread_spawn":{"parent_thread_id":"legacy-parent"}}}"#],
+        )
+        .unwrap();
+        assert_eq!(codex_parent(&db, "child").as_deref(), Some("legacy-parent"));
+        assert_eq!(codex_parent(&db, "parent"), None);
+        db.execute_batch(
+            "CREATE TABLE thread_spawn_edges(parent_thread_id TEXT, child_thread_id TEXT PRIMARY KEY);
+             INSERT INTO thread_spawn_edges VALUES('indexed-parent','child'), ('same','same');",
+        ).unwrap();
+        assert_eq!(
+            codex_parent(&db, "child").as_deref(),
+            Some("indexed-parent")
+        );
+        assert_eq!(codex_parent(&db, "same"), None);
+    }
+
     #[test]
     fn codex_metadata_does_not_copy_content_or_count_the_model_window_as_usage() {
         let mut d = LocalDetails::default();

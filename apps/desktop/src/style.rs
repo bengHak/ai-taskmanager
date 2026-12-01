@@ -79,6 +79,26 @@ pub fn session_label(s: &Session) -> String {
     }
 }
 
+pub fn parent_session<'a>(data: &'a Snapshot, session: &Session) -> Option<&'a Session> {
+    let parent = session.parent_id()?;
+    data.sessions
+        .iter()
+        .find(|candidate| candidate.source == session.source && candidate.id == parent)
+}
+
+pub fn parent_caption(data: &Snapshot, session: &Session) -> Option<String> {
+    let id = session.parent_id()?;
+    let name = parent_session(data, session).map_or_else(
+        || {
+            let short = id.get(..12).unwrap_or(id);
+            let suffix = if short.len() < id.len() { "…" } else { "" };
+            format!("{short}{suffix} · 미관측")
+        },
+        session_label,
+    );
+    Some(format!("상위 세션 · {name}"))
+}
+
 pub fn tone(p: Phase) -> u32 {
     match p {
         Phase::Active | Phase::Generating | Phase::Submitted => GREEN,

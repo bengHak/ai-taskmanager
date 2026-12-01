@@ -567,6 +567,33 @@ impl Board {
                         )),
                 );
         }
+        if let Some(id) = s.parent_id() {
+            let parent = parent_session(&self.data, s);
+            body = body.child(section("상위 세션")).child(
+                txt(
+                    parent.map_or_else(|| id.to_owned(), session_label),
+                    13.,
+                    TEXT,
+                )
+                .whitespace_normal(),
+            );
+            if let Some(parent) = parent {
+                let key = (parent.source.clone(), parent.id.clone());
+                body = body.child(row().child(button(
+                    "open-parent",
+                    "상위 세션 열기",
+                    false,
+                    c,
+                    move |b, _, _| b.select(key.clone()),
+                )));
+            } else {
+                body = body.child(txt(
+                    "AITM에서 이 세션을 아직 관측하지 않았습니다.",
+                    12.,
+                    SUB,
+                ));
+            }
+        }
         body = body.child(self.session_status(s, c));
         if !self.notice.is_empty() {
             body = body.child(txt(self.notice.clone(), 12., AMBER));

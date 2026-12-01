@@ -54,7 +54,10 @@ pub(super) fn subscribe(c: &mut App, feed: Entity<Feed>) {
                 .timer(Duration::from_millis(150))
                 .await;
             #[cfg(target_os = "macos")]
-            c.update(top_bar::dispatch);
+            c.update(|c| {
+                top_bar::dispatch(c);
+                attention::dispatch(c);
+            });
             let update = match rx.try_recv() {
                 Ok(update) => update,
                 Err(mpsc::TryRecvError::Empty) => continue,

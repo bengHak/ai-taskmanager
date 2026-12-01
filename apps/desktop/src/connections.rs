@@ -39,7 +39,7 @@ fn quote(path: &Path) -> String {
     format!("'{escaped}'")
 }
 
-fn connection_step(number: u8, title: &str, detail: &str) -> Div {
+pub(super) fn connection_step(number: u8, title: &str, detail: &str) -> Div {
     row()
         .items_start()
         .gap(px(10.))
@@ -59,6 +59,14 @@ fn connection_step(number: u8, title: &str, detail: &str) -> Div {
                 .child(txt(title.to_owned(), 13., TEXT).font_weight(FontWeight::SEMIBOLD))
                 .child(txt(detail.to_owned(), 13., SUB)),
         )
+}
+
+pub(super) fn short_extension_id(id: &str) -> String {
+    if id.len() >= 12 {
+        format!("{}…{}", &id[..6], &id[id.len() - 6..])
+    } else {
+        id.to_owned()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -206,40 +214,146 @@ impl Board {
         body
     }
 
-    fn chrome_setup(&self, files: &SetupFiles, details: Div, c: &Context<Self>) -> Div {
-        let path = files.extension.display().to_string();
-        let value = self.extension.read(c).value();
-        let id = value.trim();
-        let valid = id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b));
-        let details = details
-            .child(connection_step(
-                1,
-                "개발자 모드 켜기",
-                "Chrome에서 chrome://extensions를 열고 개발자 모드를 켜세요.",
+    pub(super) fn chrome_host_banner(&self, c: &Context<Self>) -> Div {
+        let (icon, color, title_text, detail_text) = match &self.chrome_host {
+            aitm::setup::ChromeHostStatus::Registered {
+                extension_id,
+                binary_exists: true,
+                ..
+            } => (
+                "circle-check",
+                GREEN,
+                "Chrome 네이티브 브리지 등록됨".to_owned(),
+                extension_id
+                    .as_deref()
+                    .map(|id| format!("확장 ID {} · 대화 탭을 열면 자동으로 관측됩니다.", short_extension_id(id)))
+                    .unwrap_or_else(|| "Chrome에서 대화 탭을 열면 자동으로 관측됩니다.".to_owned()),
+            ),
+            aitm::setup::ChromeHostStatus::Registered {
+                binary_exists: false,
+                ..
+            } => (
+                "circle-alert",
+                AMBER,
+                "브리지 실행 파일 재등록 필요".to_owned(),
+                "이전에 등록한 브리지 경로가 변경되었습니다. 확장 ID를 입력해 다시 등록하세요.".to_owned(),
+            ),
+            aitm::setup::ChromeHostStatus::Invalid(reason) => (
+                "circle-alert",
+                AMBER,
+                "Chrome 브리지 설정 확인 필요".to_owned(),
+                reason.clone(),
+            ),
+            aitm::setup::ChromeHostStatus::NotRegistered => (
+                "globe",
+                SUB,
+                "Chrome 브리지 미연결".to_owned(),
+                "아래 3단계를 한 번 완료하면 ChatGPT·Claude·Gemini·Grok 탭을 실시간으로 관측합니다.".to_owned(),
+            ),
+        };
+        row()
+            .px(px(12.))
+            .py(px(10.))
+            .gap(px(10.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(BG))
+            .child(glyph(icon, color, 16.))
+            .child(
+                col()
+                    .flex_1()
+                    .gap(px(2.))
+                    .child(txt(title_text, 13., color).font_weight(FontWeight::SEMIBOLD))
+                    .child(txt(detail_text, 12., SUB)),
+            )
+            .child(button(
+                "refresh-chrome-host",
+                "상태 확인",
+                false,
+                c,
+                |b, _, _| {
+                    b.refresh_chrome_host();
+                    b.notice = if b.chrome_host.is_ready() {
+                        "Chrome 네이티브 브리지 등록을 확인했습니다.".into()
+                    } else {
+                        "아직 Chrome 네이티브 브리지가 등록되지 않았습니다.".into()
+                    };
+                },
             ))
+    }
+
+    pub(super) fn chrome_setup(&self, files: &SetupFiles, details: Div, c: &Context<Self>) -> Div {
+        let ext_dir = files.extension.clone();
+        let path = files.extension.display().to_string();
+        let binary = files.binary.clone();
+        let value = self.extension.read(c).value();
+        let id = value.trim().to_owned();
+        let valid = aitm::setup::valid_chrome_extension_id(&id);
+        let details = details
+            .child(self.chrome_host_banner(c))
+            .child(
+                col()
+                    .gap(px(7.))
+                    .child(connection_step(
+                        1,
+                        "개발자 모드 켜기",
+                        "Chrome 주소창에 chrome://extensions를 열어 우측 상단의 개발자 모드를 켜세요.",
+                    ))
+                    .child(row().pl(px(33.)).child(button(
+                        "copy-chrome-url",
+                        "chrome://extensions 복사",
+                        false,
+                        c,
+                        |b, _, c| {
+                            c.write_to_clipboard(ClipboardItem::new_string(
+                                "chrome://extensions".into(),
+                            ));
+                            b.notice = "chrome://extensions 주소를 복사했습니다. Chrome 주소창에 붙여넣어 여세요.".into();
+                        },
+                    ))),
+            )
             .child(
                 col()
                     .gap(px(7.))
                     .child(connection_step(
                         2,
                         "AITM 확장 불러오기",
-                    "‘압축해제된 확장 프로그램을 로드’를 누르고, 복사한 확장 폴더 경로로 이동하세요.",
+                        "‘압축해제된 확장 프로그램을 로드’를 누르고 아래 extension 폴더를 선택하세요.",
                     ))
-                    .child(row().pl(px(33.)).child(button(
-                        "copy-extension",
-                        "확장 폴더 경로 복사",
-                        false,
-                        c,
-                        move |b, _, c| {
-                            c.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-                            b.notice = "확장 폴더 경로를 복사했습니다.".into();
-                        },
-                    ))),
+                    .child(
+                        row()
+                            .pl(px(33.))
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .child(button(
+                                "open-extension-folder",
+                                "확장 폴더 열기",
+                                false,
+                                c,
+                                move |b, _, _| match open::that(&ext_dir) {
+                                    Ok(()) => b.notice = "확장 폴더를 열었습니다.".into(),
+                                    Err(err) => {
+                                        b.notice = format!("확장 폴더를 열지 못했습니다. {err}")
+                                    }
+                                },
+                            ))
+                            .child(button(
+                                "copy-extension",
+                                "확장 폴더 경로 복사",
+                                false,
+                                c,
+                                move |b, _, c| {
+                                    c.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+                                    b.notice = "확장 폴더 경로를 복사했습니다.".into();
+                                },
+                            )),
+                    ),
             )
             .child(connection_step(
                 3,
                 "로컬 수집기 연결",
-                "확장 카드의 ID를 붙여넣은 뒤 등록 명령을 복사해 터미널에서 실행하세요.",
+                "확장 카드의 32자 ID를 붙여넣은 뒤 바로 등록하거나, 터미널에서 등록 명령을 실행하세요.",
             ));
         let mut form = col().pl(px(33.)).gap(px(7.)).child(
             div()
@@ -253,10 +367,38 @@ impl Board {
                 quote(&files.script),
                 quote(&files.binary)
             );
-            form = form.child(row().child(button("register", "등록 명령 복사", true, c, move |b, _, c| {
-                c.write_to_clipboard(ClipboardItem::new_string(command.clone()));
-                b.notice = "등록 명령을 복사했습니다. 터미널에서 실행한 뒤 Chrome 대화 탭을 열어 확인하세요.".into();
-            })));
+            let register_id = id.clone();
+            form = form.child(
+                row()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child(
+                        button("register-direct", "바로 등록", true, c, move |b, _, _| {
+                            match aitm::setup::register_chrome_host(&binary, &register_id) {
+                                Ok(_) => {
+                                    b.refresh_chrome_host();
+                                    b.notice = "Chrome 네이티브 브리지를 등록했습니다. Chrome 대화 탭을 새로고침하거나 열어 확인하세요.".into();
+                                }
+                                Err(err) => {
+                                    b.notice = format!("Chrome 브리지 등록에 실패했습니다. {err}");
+                                }
+                            }
+                        })
+                        .border_color(rgb(GREEN))
+                        .bg(wash(GREEN))
+                        .text_color(rgb(TEXT)),
+                    )
+                    .child(button(
+                        "register",
+                        "등록 명령 복사",
+                        false,
+                        c,
+                        move |b, _, c| {
+                            c.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+                            b.notice = "등록 명령을 복사했습니다. 터미널에서 실행한 뒤 Chrome 대화 탭을 열어 확인하세요.".into();
+                        },
+                    )),
+            );
         } else {
             form = form.child(txt(
                 if id.is_empty() {
@@ -271,8 +413,9 @@ impl Board {
         details.child(form)
     }
 
-    fn cli_setup(&self, files: &SetupFiles, mut details: Div, c: &Context<Self>) -> Div {
+    pub(super) fn cli_setup(&self, files: &SetupFiles, mut details: Div, c: &Context<Self>) -> Div {
         let py = if cfg!(windows) { "py" } else { "python3" };
+        let prefix = if cfg!(windows) { "& " } else { "" };
         for (key, title, cmd) in [
             (
                 "hook-config",
@@ -291,18 +434,27 @@ impl Board {
             (
                 "gateway",
                 "OpenClaw Gateway",
-                format!(
-                    "{}{} openclaw",
-                    if cfg!(windows) { "& " } else { "" },
-                    quote(&files.binary)
-                ),
+                format!("{prefix}{} openclaw", quote(&files.binary)),
+            ),
+            (
+                "orca-sync",
+                "Orca 세션 연결",
+                format!("{prefix}{} orca", quote(&files.binary)),
             ),
         ] {
             details = details.child(
                 col()
                     .gap(px(6.))
                     .child(txt(title, 13., TEXT).font_weight(FontWeight::SEMIBOLD))
-                    .child(txt(cmd.clone(), 12., SUB))
+                    .child(
+                        txt(cmd.clone(), 12., SUB)
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(7.))
+                            .bg(rgb(BG))
+                            .border_1()
+                            .border_color(rgb(LINE)),
+                    )
                     .child(row().child(button(
                         key,
                         format!("{title} 명령 복사"),
@@ -315,7 +467,21 @@ impl Board {
                     ))),
             );
         }
-        details
+        details.child(
+            row()
+                .gap(px(6.))
+                .pt(px(2.))
+                .child(glyph("shield-check", GREEN, 13.))
+                .child(
+                    txt(
+                        "프롬프트, 도구 인수, 응답 본문은 DB에 저장하지 않고 상태와 수치만 기록합니다.",
+                        12.,
+                        SUB,
+                    )
+                    .flex_1()
+                    .min_w_0(),
+                ),
+        )
     }
 
     pub(super) fn observation_settings(&self, mut body: Div, c: &Context<Self>) -> Div {

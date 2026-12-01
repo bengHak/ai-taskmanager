@@ -131,6 +131,18 @@ pub(super) fn supplement(
             r.state = Some(status);
         }
         let d = r.details.get_or_insert_with(Default::default);
+        if let Some(home) = &p.home {
+            match source {
+                "Codex" if d.codex_home.is_none() => {
+                    d.codex_home = Some(home.clone());
+                    d.parent_session_id = crate::telemetry::codex_parent_from_home(home, &id);
+                }
+                "OpenCode" if d.parent_session_id.is_none() => {
+                    d.parent_session_id = crate::telemetry::opencode_parent(home, &id);
+                }
+                _ => {}
+            }
+        }
         d.project = d.project.take().or(entry.cwd);
         d.model = d.model.take().or(entry.model.filter(|s| !s.is_empty()));
         d.branch = d

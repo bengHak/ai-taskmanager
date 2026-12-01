@@ -1,0 +1,280 @@
+//! Chrome Native Messaging host inspection and registration helpers.
+use anyhow::{Context, Result, ensure};
+use directories::BaseDirs;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+pub const CHROME_HOST: &str = "org.aitm.bridge";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChromeHostStatus {
+    NotRegistered,
+    Registered {
+        extension_id: Option<String>,
+        binary_path: PathBuf,
+        binary_exists: bool,
+    },
+    Invalid(String),
+}
+
+impl ChromeHostStatus {
+    pub fn is_ready(&self) -> bool {
+        matches!(
+            self,
+            Self::Registered {
+                binary_exists: true,
+                ..
+            }
+        )
+    }
+
+    pub fn extension_id(&self) -> Option<&str> {
+        match self {
+            Self::Registered { extension_id, .. } => extension_id.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+pub fn valid_chrome_extension_id(id: &str) -> bool {
+    let id = id.trim();
+    id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b))
+}
+
+pub fn chrome_manifest_path() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(
+            BaseDirs::new()?
+                .home_dir()
+                .join("Library/Application Support/Google/Chrome/NativeMessagingHosts")
+                .join(format!("{CHROME_HOST}.json")),
+        )
+    }
+    #[cfg(windows)]
+    {
+        Some(
+            PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+                .join("AITM/NativeMessagingHosts")
+                .join(format!("{CHROME_HOST}.json")),
+        )
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        Some(
+            BaseDirs::new()?
+                .home_dir()
+                .join(".config/google-chrome/NativeMessagingHosts")
+                .join(format!("{CHROME_HOST}.json")),
+        )
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_host_binary_path() -> Option<PathBuf> {
+    Some(
+        BaseDirs::new()?
+            .home_dir()
+            .join("Library/Application Support/AITM/NativeMessagingHosts/aitm"),
+    )
+}
+
+pub fn chrome_host_status() -> ChromeHostStatus {
+    let Some(path) = chrome_manifest_path() else {
+        return ChromeHostStatus::NotRegistered;
+    };
+    chrome_host_status_at(&path)
+}
+
+pub fn chrome_host_status_at(manifest: &Path) -> ChromeHostStatus {
+    if !manifest.is_file() {
+        return ChromeHostStatus::NotRegistered;
+    }
+    let Ok(raw) = fs::read_to_string(manifest) else {
+        return ChromeHostStatus::Invalid("매니페스트 파일을 읽을 수 없습니다".into());
+    };
+    let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+        return ChromeHostStatus::Invalid("매니페스트 JSON 형식이 올바르지 않습니다".into());
+    };
+    if data.get("name").and_then(Value::as_str) != Some(CHROME_HOST) {
+        return ChromeHostStatus::Invalid("다른 native host가 등록되어 있습니다".into());
+    }
+    let Some(path_str) = data.get("path").and_then(Value::as_str) else {
+        return ChromeHostStatus::Invalid("브리지 실행 경로가 비어 있습니다".into());
+    };
+    let binary_path = PathBuf::from(path_str);
+    let extension_id = data
+        .get("allowed_origins")
+        .and_then(Value::as_array)
+        .and_then(|origins| {
+            origins.iter().find_map(|origin| {
+                let id = origin
+                    .as_str()?
+                    .strip_prefix("chrome-extension://")?
+                    .strip_suffix('/')?;
+                valid_chrome_extension_id(id).then(|| id.to_owned())
+            })
+        });
+    let binary_exists = binary_path.is_file();
+    ChromeHostStatus::Registered {
+        extension_id,
+        binary_path,
+        binary_exists,
+    }
+}
+
+pub fn register_chrome_host(binary: &Path, extension_id: &str) -> Result<PathBuf> {
+    let manifest =
+        chrome_manifest_path().context("Chrome native host 경로를 확인할 수 없습니다")?;
+    #[cfg(target_os = "macos")]
+    let stage = mac_host_binary_path();
+    #[cfg(not(target_os = "macos"))]
+    let stage: Option<PathBuf> = None;
+
+    let path = register_chrome_host_at(binary, extension_id, &manifest, stage.as_deref())?;
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let status = std::process::Command::new("reg.exe")
+            .args([
+                "add",
+                &format!(r"HKCU\Software\Google\Chrome\NativeMessagingHosts\{CHROME_HOST}"),
+                "/ve",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &path.to_string_lossy(),
+                "/f",
+            ])
+            .creation_flags(0x08000000)
+            .status()
+            .context("Windows 레지스트리 등록 명령을 실행할 수 없습니다")?;
+        ensure!(status.success(), "Windows 레지스트리 등록에 실패했습니다");
+    }
+
+    Ok(path)
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().context("invalid target directory")?;
+    fs::create_dir_all(parent)?;
+    let stage = parent.join(format!(".aitm-stage-{}", uuid::Uuid::new_v4()));
+    let write_res = fs::write(&stage, bytes);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&stage);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&stage, path) {
+        let _ = fs::remove_file(&stage);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn atomic_copy(src: &Path, dst: &Path) -> Result<()> {
+    let parent = dst.parent().context("invalid host binary directory")?;
+    fs::create_dir_all(parent)?;
+    let stage = parent.join(format!(".aitm-bin-{}", uuid::Uuid::new_v4()));
+    let copy_res = fs::copy(src, &stage);
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(&stage);
+        return Err(err.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&stage, fs::Permissions::from_mode(0o755));
+    }
+    if let Err(err) = fs::rename(&stage, dst) {
+        let _ = fs::remove_file(&stage);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+pub fn register_chrome_host_at(
+    binary: &Path,
+    extension_id: &str,
+    manifest: &Path,
+    stage_binary_to: Option<&Path>,
+) -> Result<PathBuf> {
+    let id = extension_id.trim();
+    ensure!(
+        valid_chrome_extension_id(id),
+        "확장 ID는 a부터 p까지의 소문자 32자입니다."
+    );
+    let source_bin = fs::canonicalize(binary).context("aitm 실행 파일을 찾을 수 없습니다")?;
+    ensure!(
+        source_bin.is_file(),
+        "aitm 실행 파일 경로가 올바르지 않습니다"
+    );
+
+    let effective_bin = if let Some(dest) = stage_binary_to {
+        atomic_copy(&source_bin, dest)?;
+        dest.to_path_buf()
+    } else {
+        source_bin
+    };
+
+    let payload = json!({
+        "name": CHROME_HOST,
+        "description": "AITM local event bridge",
+        "path": effective_bin.to_string_lossy(),
+        "type": "stdio",
+        "allowed_origins": [format!("chrome-extension://{id}/")],
+    });
+    let mut text = serde_json::to_string_pretty(&payload)?;
+    text.push('\n');
+    atomic_write(manifest, text.as_bytes())?;
+    Ok(manifest.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_extension_ids() {
+        assert!(valid_chrome_extension_id(&"a".repeat(32)));
+        assert!(valid_chrome_extension_id(
+            "abcdefghijklmnopabcdefghijklmnop"
+        ));
+        assert!(!valid_chrome_extension_id("invalid"));
+        assert!(!valid_chrome_extension_id(&"q".repeat(32)));
+        assert!(!valid_chrome_extension_id(&"a".repeat(31)));
+    }
+
+    #[test]
+    fn registers_and_inspects_chrome_native_host_manifest() {
+        let dir = std::env::temp_dir().join(format!("aitm-setup-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let src_bin = dir.join("aitm-src");
+        fs::write(&src_bin, b"#!/bin/sh\n").unwrap();
+        let staged_bin = dir.join("staged/aitm");
+        let manifest = dir.join("NativeMessagingHosts/org.aitm.bridge.json");
+
+        assert_eq!(
+            chrome_host_status_at(&manifest),
+            ChromeHostStatus::NotRegistered
+        );
+
+        let id = "abcdefghijklmnopabcdefghijklmnop";
+        register_chrome_host_at(&src_bin, id, &manifest, Some(&staged_bin)).unwrap();
+
+        let status = chrome_host_status_at(&manifest);
+        assert!(status.is_ready());
+        assert_eq!(status.extension_id(), Some(id));
+        assert!(staged_bin.is_file());
+
+        fs::remove_file(&staged_bin).unwrap();
+        let broken = chrome_host_status_at(&manifest);
+        assert!(!broken.is_ready());
+        assert_eq!(broken.extension_id(), Some(id));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

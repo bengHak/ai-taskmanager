@@ -136,6 +136,11 @@ impl Candidate {
                 .map(PathBuf::from)
                 .or_else(|| base_home().map(|h| h.join(".gemini")))
                 .map(|h| h.join("antigravity-cli")),
+            "OpenCode" => env_path(p, "XDG_DATA_HOME=")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .or_else(|| account_home.as_ref().map(|home| home.join(".local/share")))
+                .map(|path| path.join("opencode")),
             _ => None,
         };
         let session = if source == "Hermes" {
@@ -157,7 +162,7 @@ impl Candidate {
         }
     }
 }
-fn valid_id(s: &str) -> bool {
+pub(crate) fn valid_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 256
         && s.chars()
@@ -521,6 +526,12 @@ fn collect(
             .unwrap_or_default();
             if p.source == "Codex" {
                 details.codex_home.clone_from(&p.home);
+            }
+            if p.source == "OpenCode" {
+                details.parent_session_id = p
+                    .home
+                    .as_deref()
+                    .and_then(|home| crate::telemetry::opencode_parent(home, &id));
             }
             if p.source == "Antigravity"
                 && let Some(home) = &p.home

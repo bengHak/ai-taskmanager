@@ -17,6 +17,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/debug")
     parser.add_argument("--local-only", action="store_true", help="Exercise local discovery using synthetic metadata")
+    parser.add_argument("--onboarding-only", action="store_true", help="Exercise onboarding flow and empty monitor only")
     parser.add_argument("--captures", type=Path, help="Save screenshots of the native window")
     args = parser.parse_args()
     binaries = args.bin_dir.resolve()
@@ -205,14 +206,43 @@ def main():
             print("Passed native local discovery filters, metrics, unknown state, and paused service diagnostics.")
 
         try:
+            if args.local_only:
+                env["AITM_SKIP_ONBOARDING"] = "1"
             start("aitm-daemon")
             desktop = start("aitm-desktop")
             wait("로컬 연결 정상")
+            if args.local_only:
+                wait("관측된 세션이 없습니다")
+                local_journey()
+                return
+            wait("실행 중인 AI 작업을 한눈에 관리하세요")
+            button("실행 중 미리보기")
+            wait("실시간 출력 속도")
+            capture("00-onboarding-1-welcome")
+            button("다음")
+            wait("실시간 환경 감지")
+            click(r"checkbox .*Chrome 웹 대화 연결 선택")
+            click(r"checkbox .*Claude Code 상세 Hook 및 CLI 봇 연결 선택")
+            capture("00-onboarding-2-sources")
+            button("다음")
+            wait("Chrome 웹 대화 연결")
+            wait("Claude Code / CLI · 봇 연결")
+            capture("00-onboarding-3-connect")
+            button("다음")
+            wait("표시 방식을 정하고 시작하세요")
+            wait("핵심 단축키")
+            button("자동 (권장)")
+            wait("마우스를 올려 펼치기")
+            capture("00-onboarding-4-finish")
+            button("끔")
+            button("모니터 시작하기")
+            assert (Path(env["AITM_HOME"]) / "onboarding").is_file()
             wait("관측된 세션이 없습니다")
             wait("마지막 활동 / 관측")
             absent("button 지금")
-            if args.local_only:
-                local_journey()
+            capture("00-empty-monitor")
+            if args.onboarding_only:
+                print("Passed native onboarding journey.")
                 return
             button("설정")
             wait("움직임 줄이기")
@@ -410,8 +440,13 @@ def main():
             button("모니터")
             wait("마지막 활동 / 관측")
             absent("button 지금")
+            button("설정")
+            button("시작 가이드 열기")
+            wait("실행 중인 AI 작업을 한눈에 관리하세요")
+            button("가이드 닫기")
+            wait("움직임 줄이기")
             assert any(s.get("title") == "Draft E2E" for s in json.loads(cli("snapshot"))["sessions"])
-            print("Passed native GUI journeys including setup, search, rename, result undo, navigation, observation pause and restart.")
+            print("Passed native GUI journeys including onboarding, setup, search, rename, result undo, navigation, observation pause and restart.")
         finally:
             for proc in reversed(children):
                 if proc.poll() is None:

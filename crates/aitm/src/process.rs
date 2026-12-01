@@ -2,6 +2,9 @@
 use crate::ProcessKey;
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
+#[cfg(target_os = "macos")]
+pub mod terminal;
+
 pub fn claude_ancestor() -> Option<ProcessKey> {
     let mut sys = System::new();
     let mut pid = Pid::from_u32(std::process::id());

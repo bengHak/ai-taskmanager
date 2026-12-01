@@ -16,6 +16,7 @@ set -eu
 bin="${0:A:h}/AITM.app/Contents/MacOS"
 export AITM_AUTO_DISCOVERY=0
 export AITM_HOME="$(mktemp -d "${TMPDIR:-/tmp}/aitm-demo.XXXXXXXX")"
+printf 'done\n' > "$AITM_HOME/onboarding"
 printf 'auto\n' > "$AITM_HOME/top-bar"
 daemon=""
 feed=""
@@ -72,7 +73,8 @@ def main():
         info = dict(CFBundleName="AITM", CFBundleDisplayName="AITM",
                     CFBundleIdentifier=IDENTIFIER, CFBundleExecutable="aitm-desktop",
                     CFBundlePackageType="APPL", CFBundleVersion="1", CFBundleShortVersionString="0.1.0",
-                    LSMinimumSystemVersion=minimum_os, NSHighResolutionCapable=True)
+                    LSMinimumSystemVersion=minimum_os, NSHighResolutionCapable=True,
+                    NSAppleEventsUsageDescription="AITM uses Terminal automation to open the exact tab containing your selected AI session.")
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))
         # Sign helpers individually before sealing the outer bundle.
         for name in ("aitm", "aitm-daemon", "tokscale"):
