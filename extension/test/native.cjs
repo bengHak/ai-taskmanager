@@ -390,7 +390,10 @@ async function test() {
       );
     const firstEpoch = await epoch();
     await extensionPage.evaluate(async (id) => {
-      await chrome.developerPrivate.reload(id, { failQuietly: true });
+      // The CDP load bypasses the profile's Developer mode setting; a user
+      // reloading an unpacked extension in chrome://extensions already has it on.
+      await chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true });
+      await chrome.developerPrivate.reload(id, { failQuietly: false });
     }, id);
     await eventually(
       "extension reattached to an existing tab",
@@ -491,7 +494,7 @@ async function test() {
     }
     assert.throws(() => cli("focus", source, "test-chat"));
     console.log(
-      "Passed: native Chrome delivery on four DOM fixtures, original tab activation, fast completion, freeze/resume events, extension reload, durable replay, acknowledgements and two-tab teardown",
+      "Passed: native Chrome delivery on four DOM fixtures, exact focus with a duplicate tab open, fast completion, freeze/resume, extension reload, durable replay, acknowledgements and tab teardown",
     );
   } catch (error) {
     const sw = ctx?.serviceWorkers()[0];

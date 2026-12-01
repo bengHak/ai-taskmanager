@@ -1,5 +1,6 @@
 """Exercise the actual CLI, daemon, native-messaging framing and a fresh SQLite database."""
 import datetime as dt
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -85,14 +86,14 @@ def exercise(home):
             session = monitored[f"client-{client}"]
             assert session["source"] == label and session["runs"]["job"]["phase"] == "Active"
         assert not native({**e, "schema_version":99})
-        with sqlite3.connect(Path(home)/"events.sqlite3") as db:
+        with closing(sqlite3.connect(Path(home)/"events.sqlite3")) as db, db:
             assert all("NEVER_PERSIST_TEST_TEXT" not in row[0] for row in db.execute("select body from events"))
             db.execute("CREATE TRIGGER fail_write BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT,'disk fault'); END")
             db.execute("CREATE TRIGGER fail_insert BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT,'disk fault'); END")
         retry = {**e, "event_id":"retry", "seq":2, "kind":"observer.lost"}
         retry.pop("payload")
         assert not native(retry)
-        with sqlite3.connect(Path(home)/"events.sqlite3") as db:
+        with closing(sqlite3.connect(Path(home)/"events.sqlite3")) as db, db:
             assert db.execute("select count(*) from events where id='retry'").fetchone()[0] == 0
             db.execute("DROP TRIGGER fail_write")
             db.execute("DROP TRIGGER fail_insert")
