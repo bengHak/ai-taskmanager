@@ -5,6 +5,33 @@ type PromptTarget = (Key, String);
 const EVENT_PREVIEW_SIZE: usize = 4;
 pub(super) const EVENT_PAGE_SIZE: usize = 60;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HistoryFilter {
+    Waiting,
+    Results,
+    Issues,
+}
+
+impl HistoryFilter {
+    const ALL: [Self; 3] = [Self::Waiting, Self::Results, Self::Issues];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Waiting => "응답 대기",
+            Self::Results => "결과",
+            Self::Issues => "실패·끊김",
+        }
+    }
+
+    fn includes(self, phase: Phase) -> bool {
+        match self {
+            Self::Waiting => matches!(phase, Phase::Waiting | Phase::Blocked),
+            Self::Results => matches!(phase, Phase::Ready | Phase::Completed),
+            Self::Issues => matches!(phase, Phase::Failed | Phase::Gap | Phase::Interrupted),
+        }
+    }
+}
+
 pub(super) struct ChromePrompt {
     target: PromptTarget,
     result: Option<Result<BrowserPrompt, String>>,
@@ -252,59 +279,144 @@ impl Board {
     }
     pub(super) fn open_original(&mut self, key: Key, c: &mut Context<Self>) {
         let probe = key.clone();
-        self.notice = "크롬 탭 확인 중".into();
-        c.spawn(async move |this, c| {
-            let result = c
-                .background_executor()
-                .spawn(async move {
-                    send(Request::Focus {
-                        source: probe.0,
-                        session: probe.1,
-                    })
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
+        self.return_to_source(
+            key,
+            true,
+            move || {
+                send(Request::Focus {
+                    source: probe.0,
+                    session: probe.1,
                 })
-                .await;
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            },
+            c,
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn terminal_target(s: &Session) -> Option<aitm::ProcessKey> {
+        s.process.or_else(|| {
+            let local = s.local.as_ref()?;
+            (s.observers.get("local-discovery") == Some(&true)).then_some(local.process)?
+        })
+    }
+
+    fn return_to_source(
+        &mut self,
+        key: Key,
+        browser: bool,
+        open: impl FnOnce() -> Result<(), String> + Send + 'static,
+        c: &mut Context<Self>,
+    ) {
+        self.fallback = false;
+        self.notice = if browser {
+            "Chrome 탭 확인 중"
+        } else {
+            "터미널 확인 중"
+        }
+        .into();
+        c.spawn(async move |this, c| {
+            let result = c.background_executor().spawn(async move { open() }).await;
             let _ = this.update(c, |b, c| {
                 if b.selected.as_ref() == Some(&key) {
-                    b.fallback = result.is_err();
-                    b.notice = result
-                        .err()
-                        .unwrap_or_else(|| "크롬 탭으로 이동했습니다.".into());
+                    b.fallback = browser && result.is_err();
+                    b.notice = result.err().unwrap_or_else(|| {
+                        if browser {
+                            "Chrome 탭으로 이동했습니다."
+                        } else {
+                            "터미널로 이동했습니다."
+                        }
+                        .into()
+                    });
                     c.notify();
                 }
             });
         })
         .detach();
     }
-    fn origin(&self, s: &Session, c: &Context<Self>) -> Div {
-        let mut r = row().flex_wrap();
-        if let Some(url) = Self::original(s) {
-            let key = (s.source.clone(), s.id.clone());
-            r = r.child(button(
-                "open-source",
+    pub(super) fn return_button(
+        &self,
+        s: &Session,
+        id: &'static str,
+        primary: bool,
+        c: &Context<Self>,
+    ) -> Option<Control> {
+        let key = (s.source.clone(), s.id.clone());
+        if Self::original(s).is_some() {
+            return Some(button(
+                id,
                 "크롬 탭으로 이동 ↗",
-                !s.unread(),
+                primary,
                 c,
                 move |b, _, c| {
+                    b.set_return_selection(&key);
                     b.open_original(key.clone(), c);
                 },
             ));
-            if self.fallback {
-                r = r.child(button(
-                    "fallback",
-                    "기본 브라우저로 대화 주소 열기",
-                    false,
-                    c,
-                    move |b, _, _| {
-                        if let Err(e) = open::that(&url) {
-                            b.notice = e.to_string();
-                        }
-                    },
-                ));
-            }
         }
-        r
+        #[cfg(target_os = "macos")]
+        if let Some(process) = Self::terminal_target(s) {
+            return Some(button(
+                id,
+                "터미널 열기 ↗",
+                primary,
+                c,
+                move |b, _, c| {
+                    b.set_return_selection(&key);
+                    b.return_to_source(
+                        key.clone(),
+                        false,
+                        move || {
+                            aitm::process::terminal::focus(process)
+                                .map_err(|error| error.to_string())
+                        },
+                        c,
+                    );
+                },
+            ));
+        }
+        None
+    }
+
+    fn set_return_selection(&mut self, key: &Key) {
+        if self.selected.as_ref() != Some(key) {
+            let detail = self.detail;
+            self.select(key.clone());
+            self.detail = detail;
+        }
+    }
+
+    pub(super) fn browser_fallback(&self, s: &Session, c: &Context<Self>) -> Option<Control> {
+        let url = self.fallback.then(|| Self::original(s)).flatten()?;
+        Some(button(
+            "fallback",
+            "기본 브라우저로 대화 주소 열기",
+            false,
+            c,
+            move |b, _, _| {
+                if let Err(e) = open::that(&url) {
+                    b.notice = e.to_string();
+                }
+            },
+        ))
+    }
+
+    fn parent_link(&self, s: &Session, c: &Context<Self>) -> Option<Control> {
+        let parent = parent_session(&self.data, s)?;
+        let key = (parent.source.clone(), parent.id.clone());
+        Some(button(
+            "open-parent",
+            "상위 세션 열기",
+            false,
+            c,
+            move |b, _, _| {
+                if b.page == Page::Flow {
+                    (b.page, b.detail) = b.back;
+                }
+                b.select(key.clone());
+            },
+        ))
     }
     pub(super) fn recovery(&mut self, source: String) {
         self.open_settings(SettingsSection::Observation);
@@ -503,9 +615,6 @@ impl Board {
         if !s.results.is_empty() {
             card = card.child(self.result_review(s, c));
         }
-        if Self::original(s).is_some() {
-            card = card.child(self.origin(s, c));
-        }
         if s.source == "Claude Code"
             && !s.id.is_empty()
             && s.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
@@ -577,15 +686,8 @@ impl Board {
                 )
                 .whitespace_normal(),
             );
-            if let Some(parent) = parent {
-                let key = (parent.source.clone(), parent.id.clone());
-                body = body.child(row().child(button(
-                    "open-parent",
-                    "상위 세션 열기",
-                    false,
-                    c,
-                    move |b, _, _| b.select(key.clone()),
-                )));
+            if let Some(link) = self.parent_link(s, c) {
+                body = body.child(row().child(link));
             } else {
                 body = body.child(txt(
                     "AITM에서 이 세션을 아직 관측하지 않았습니다.",
@@ -597,6 +699,38 @@ impl Board {
         body = body.child(self.session_status(s, c));
         if !self.notice.is_empty() {
             body = body.child(txt(self.notice.clone(), 12., AMBER));
+        }
+        body = body.children(self.browser_fallback(s, c));
+        let mut children = self
+            .data
+            .sessions
+            .iter()
+            .filter(|child| child.source == s.source && child.parent_id() == Some(&s.id));
+        if let Some(first) = children.next() {
+            body = body.child(section("하위 세션"));
+            for child in std::iter::once(first).chain(children) {
+                let key = (child.source.clone(), child.id.clone());
+                let name = child.name().to_owned();
+                body = body.child(
+                    control(
+                        format!("child-{}", child.id),
+                        name.clone(),
+                        false,
+                        c,
+                        move |b, _, _| b.select(key.clone()),
+                    )
+                    .w_full()
+                    .min_w_0()
+                    .px(px(8.))
+                    .child(glyph("git-branch", ACCENT, 13.))
+                    .child(txt(name, 12., TEXT).flex_1().truncate())
+                    .child(txt(
+                        child.phase().label(),
+                        11.,
+                        tone(child.phase()),
+                    )),
+                );
+            }
         }
         if let Some(activity) = self.event_preview(s, c) {
             body = body.child(activity);
@@ -630,8 +764,14 @@ impl Board {
                     .px(px(16.))
                     .h(px(44.))
                     .flex_none()
-                    .child(glyph("panel-right", VIOLET, 16.))
-                    .child(txt(s.browser_site().unwrap_or(&s.source).to_owned(), 13., SUB).flex_1())
+                    .child(glyph("panel-right", SUB, 16.))
+                    .child(
+                        txt(source_label(s).to_owned(), 13., SUB)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .children(self.return_button(s, "inspector-return", true, c))
                     .child(button("dismiss", "닫기", false, c, |b, _, _| {
                         b.detail = false;
                         b.editing = false;
@@ -775,7 +915,14 @@ impl Board {
                             b.pinned = None;
                         },
                     ))
-                    .child(txt(s.source.clone(), 12., SUB)),
+                    .child(
+                        txt(source_label(s).to_owned(), 12., SUB)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .children(self.parent_link(s, c))
+                    .children(self.return_button(s, "flow-return", true, c)),
             )
             .child(line());
         let mut tabs = row().px(px(18.)).py(px(8.));
@@ -843,7 +990,7 @@ impl Board {
                     ))
                     .child(txt(monitor::observation_time(s), 12., MUTED)),
             )
-            .child(self.origin(s, c));
+            .children(self.browser_fallback(s, c));
         if !self.notice.is_empty() {
             body = body.child(txt(self.notice.clone(), 12., AMBER));
         }
@@ -923,6 +1070,7 @@ impl Board {
             .iter()
             .filter(|s| s.matches_search(&query))
             .flat_map(|s| s.activity_marks().map(move |(index, m)| (s, index, m)))
+            .filter(|(_, _, mark)| self.history_filter.is_none_or(|f| f.includes(mark.phase)))
             .collect();
         marks.sort_by_key(|(_, _, m)| std::cmp::Reverse(m.at));
         let mut body = scroll_content().gap_0();
@@ -933,27 +1081,30 @@ impl Board {
                     .items_center()
                     .gap(px(12.))
                     .child(glyph("clock-3", MUTED, 28.))
-                    .child(title(if query.is_empty() {
-                        "아직 기록된 이벤트가 없습니다"
-                    } else {
+                    .child(title(if !query.is_empty() {
                         "검색과 일치하는 이벤트가 없습니다"
+                    } else if self.history_filter.is_some() {
+                        "조건에 일치하는 이벤트가 없습니다"
+                    } else {
+                        "아직 기록된 이벤트가 없습니다"
                     }))
-                    .when(!query.is_empty(), |p| {
+                    .when(!query.is_empty() || self.history_filter.is_some(), |p| {
                         p.child(button(
                             "clear-history",
                             "전체 기록 보기",
                             false,
                             c,
-                            |b, w, c| b.clear(w, c),
+                            |b, w, c| {
+                                b.history_filter = None;
+                                b.clear(w, c);
+                            },
                         ))
                     }),
             );
         }
         if !marks.is_empty() {
             body = body.child(
-                row()
-                    .flex_none()
-                    .h(px(35.))
+                table_heading()
                     .px(px(8.))
                     .py(px(6.))
                     .child(txt("시각", 12., MUTED).w(px(68.)))
@@ -972,7 +1123,15 @@ impl Board {
             });
             if day != date {
                 date = day;
-                body = body.child(section(date.clone()));
+                body = body.child(
+                    row()
+                        .h(px(34.))
+                        .px(px(8.))
+                        .border_b_1()
+                        .border_color(rgb(LINE))
+                        .child(glyph("calendar", MUTED, 13.))
+                        .child(txt(date.clone(), 12., SUB).font_weight(FontWeight::SEMIBOLD)),
+                );
             }
             let k = (s.source.clone(), s.id.clone());
             let n = session_label(s);
@@ -991,7 +1150,7 @@ impl Board {
                     c,
                     move |b, _, _| b.select(k.clone()),
                 )
-                .h(px(36.))
+                .h(px(42.))
                 .rounded_none()
                 .border_0()
                 .border_b_1()
@@ -1014,7 +1173,14 @@ impl Board {
                     .px(px(18.))
                     .h(px(52.))
                     .child(glyph("clock-3", VIOLET, 18.))
-                    .child(title("기록")),
+                    .child(title("기록").flex_1())
+                    .children(HistoryFilter::ALL.into_iter().map(|filter| {
+                        let on = self.history_filter == Some(filter);
+                        button(filter.label(), filter.label(), on, c, move |b, _, _| {
+                            b.history_filter = (b.history_filter != Some(filter)).then_some(filter);
+                        })
+                        .aria_selected(on)
+                    })),
             )
             .child(line())
             .child(scroll("history", body))

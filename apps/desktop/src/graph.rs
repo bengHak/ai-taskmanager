@@ -153,7 +153,7 @@ impl Board {
                             path.line_to(p(x, y));
                             path.line_to(p(x - 5., y + 3.));
                             if let Ok(path) = path.build() {
-                                w.paint_path(path, rgb(if lit { VIOLET } else { LINE }));
+                                w.paint_path(path, rgb(if lit { ACCENT } else { LINE }));
                             }
                         }
                     },
@@ -204,8 +204,14 @@ impl Board {
                 .justify_center()
                 .flex_col()
                 .gap(px(3.))
-                .border_color(if selected { rgb(color) } else { rgb(LINE) })
-                .bg(if lit { wash(color) } else { rgb(SURFACE) })
+                .border_color(rgb(if selected { ACCENT } else { LINE }))
+                .bg(if selected {
+                    rgb(SELECTED)
+                } else if lit {
+                    wash(color)
+                } else {
+                    rgb(SURFACE)
+                })
                 .child(
                     row()
                         .w_full()
@@ -261,6 +267,11 @@ impl Board {
                             12.,
                             VIOLET,
                         ))
+                    })
+                    .when(width > 720., |bar| {
+                        bar.child(div().flex_1())
+                            .child(glyph("chevron-right", MUTED, 13.))
+                            .child(txt("가로로 이동", 11., MUTED))
                     }),
             )
             .child(

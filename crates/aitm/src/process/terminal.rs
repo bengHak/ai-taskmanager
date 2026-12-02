@@ -5,6 +5,7 @@ use std::{os::unix::fs::FileTypeExt, path::Path, process::Command};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 const TERMINAL: &str = "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal";
+const LOGIN: &str = "/usr/bin/login";
 const NO_TAB: &str =
     "원본 Terminal 탭을 찾을 수 없습니다. 실행 중인 탭 또는 세션 상세를 확인해 주세요.";
 
@@ -16,11 +17,12 @@ on run argv
             repeat with terminalWindow in windows
                 repeat with terminalTab in tabs of terminalWindow
                     if tty of terminalTab is targetTTY then
+                        set windowID to id of terminalWindow
                         set selected of terminalTab to true
-                        set miniaturized of terminalWindow to false
-                        set frontmost of terminalWindow to true
+                        set miniaturized of window id windowID to false
+                        set frontmost of window id windowID to true
                         activate
-                        return tty of selected tab of terminalWindow is targetTTY
+                        return tty of selected tab of window id windowID is targetTTY
                     end if
                 end repeat
             end repeat
@@ -54,19 +56,30 @@ fn ancestry(system: &mut System, mut pid: Pid) -> Vec<Pid> {
             break;
         };
         ancestry.push(pid);
-        if let Some(parent) = process.parent().filter(|parent| parent.as_u32() > 1) {
-            pid = parent;
-        } else {
+        let parent = process.parent().or_else(|| {
+            // Terminal starts shells through setuid login. On macOS, sysinfo
+            // can read its executable while its BSD process info is denied.
+            if process.exe() != Some(Path::new(LOGIN)) {
+                return None;
+            }
+            output(Command::new("/bin/ps").args(["-o", "ppid=", "-p", &pid.to_string()]))
+                .ok()?
+                .parse::<u32>()
+                .ok()
+                .map(Pid::from_u32)
+        });
+        let Some(parent) = parent.filter(|parent| parent.as_u32() > 1) else {
             break;
-        }
+        };
+        pid = parent;
     }
     ancestry
 }
 
-fn terminal_ancestor(system: &mut System, pid: Pid) -> bool {
-    ancestry(system, pid)
-        .into_iter()
-        .any(|pid| system.process(pid).and_then(|p| p.exe()) == Some(Path::new(TERMINAL)))
+fn includes_terminal(system: &System, ancestors: &[Pid]) -> bool {
+    ancestors
+        .iter()
+        .any(|&pid| system.process(pid).and_then(|p| p.exe()) == Some(Path::new(TERMINAL)))
 }
 
 fn number(value: &str) -> bool {
@@ -121,7 +134,7 @@ pub fn focus(key: ProcessKey) -> Result<()> {
         return focus_tmux(&mut system, &ancestors, &address, &pane);
     }
     ensure!(
-        terminal_ancestor(&mut system, pid),
+        includes_terminal(&system, &ancestors),
         "이 터미널은 원본 이동을 지원하지 않습니다. 현재는 Terminal.app과 그 안의 tmux를 지원합니다."
     );
     let tty = output(Command::new("/bin/ps").args(["-o", "tty=", "-p", &key.pid.to_string()]))?;
@@ -196,9 +209,11 @@ fn focus_tmux(system: &mut System, ancestors: &[Pid], address: &str, pane: &str)
         };
         if let Ok(pid) = pid.parse::<u32>()
             && valid_tty(tty)
-            && terminal_ancestor(system, Pid::from_u32(pid))
         {
-            local.push((tty, attached));
+            let ancestors = ancestry(system, Pid::from_u32(pid));
+            if includes_terminal(system, &ancestors) {
+                local.push((tty, attached));
+            }
         }
     }
     let mut attached = local.iter().filter(|(_, attached)| attached == session);

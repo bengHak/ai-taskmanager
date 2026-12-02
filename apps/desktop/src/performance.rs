@@ -283,6 +283,32 @@ impl Board {
             .map(|s| &s.source)
             .chain(self.data.resources.iter().map(|r| &r.name))
             .collect();
+        let query = self.query(c);
+        let mut sources: Vec<_> = sources
+            .into_iter()
+            .filter_map(|src| {
+                let source_matches = src.to_lowercase().contains(&query);
+                let sessions: Vec<_> = self
+                    .data
+                    .sessions
+                    .iter()
+                    .filter(|s| s.source == *src && (source_matches || s.matches_search(&query)))
+                    .collect();
+                (source_matches || !sessions.is_empty()).then_some((src, sessions))
+            })
+            .collect();
+        sources.sort_by_key(|(src, sessions)| {
+            (
+                !sessions.iter().any(|s| {
+                    s.connected()
+                        && !s.phase().ended()
+                        && monitor::percent(s).is_some_and(|v| v >= 80.)
+                }),
+                !sessions.iter().any(|s| s.connected() && !s.phase().ended()),
+                sessions.is_empty(),
+                *src,
+            )
+        });
         let mut list = scroll_content().child(
             row()
                 .flex_wrap()
@@ -319,7 +345,7 @@ impl Board {
             132.
         });
         list = list.child(
-            row()
+            table_heading()
                 .px(px(8.))
                 .h(px(30.))
                 .flex_none()
@@ -329,13 +355,22 @@ impl Board {
                         .map(|s| metric_label(s, MUTED).w(column).flex_none()),
                 ),
         );
-        for src in sources {
-            let ss: Vec<_> = self
-                .data
-                .sessions
-                .iter()
-                .filter(|s| s.source == *src)
-                .collect();
+        if sources.is_empty() {
+            list = list.child(
+                txt(
+                    if query.is_empty() {
+                        "관측된 성능 데이터가 없습니다"
+                    } else {
+                        "검색과 일치하는 소스나 세션이 없습니다"
+                    },
+                    13.,
+                    SUB,
+                )
+                .px(px(8.))
+                .py(px(12.)),
+            );
+        }
+        for (src, ss) in sources {
             let usage = self.data.resources.iter().find(|r| r.name == *src);
             let src = src.clone();
             let expanded = self.expanded.contains(&src);
@@ -345,8 +380,9 @@ impl Board {
                 .h(px(50.))
                 .flex_none()
                 .px(px(8.))
-                .rounded(px(7.))
-                .bg(rgb(RAISED));
+                .border_b_1()
+                .border_color(rgb(LINE))
+                .bg(rgb(if expanded { SELECTED } else { SURFACE }));
             if ss.is_empty() {
                 r = r.child(div().w(px(24.)).flex_none());
             } else {

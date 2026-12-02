@@ -71,9 +71,14 @@ pub(super) fn setting_switch(
                 .h(px(19.))
                 .px(px(3.))
                 .when(on, |r| r.justify_end())
-                .bg(rgb(if on { VIOLET } else { 0x45454f }))
+                .bg(rgb(if on { ACCENT } else { CONTROL_BORDER }))
                 .rounded_full()
-                .child(div().size(px(13.)).bg(rgb(TEXT)).rounded_full()),
+                .child(
+                    div()
+                        .size(px(13.))
+                        .bg(rgb(if on { BG } else { TEXT }))
+                        .rounded_full(),
+                ),
         )
 }
 

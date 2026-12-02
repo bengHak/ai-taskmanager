@@ -14,12 +14,12 @@ static const CGFloat NotchEar = 8;
 static const CGFloat WingLabelX = 35;
 static const CGFloat WingLabelTrailing = 10;
 static const uint32_t NotchSurface = 0x000000;
-static const uint32_t PanelSurface = 0x101013;
-static const uint32_t PanelSelected = 0x1d1d22;
-static const uint32_t PanelText = 0xededf0;
-static const uint32_t PanelSecondary = 0xa7a7b1;
-static const uint32_t PanelMuted = 0x888894;
-static const uint32_t PanelRule = 0x26262c;
+static const uint32_t PanelSurface = 0x141920;
+static const uint32_t PanelSelected = 0x1c3439;
+static const uint32_t PanelText = 0xeaf0f4;
+static const uint32_t PanelSecondary = 0xb7c4ce;
+static const uint32_t PanelMuted = 0x96a6b4;
+static const uint32_t PanelRule = 0x303943;
 
 static NSColor *Color(uint32_t rgb) {
     return [NSColor colorWithSRGBRed:((rgb >> 16) & 255) / 255.0
@@ -30,8 +30,8 @@ static NSColor *Color(uint32_t rgb) {
 static NSColor *Accent(NSString *kind) {
     if ([kind isEqualToString:@"waiting"]) return Color(0xf0b24a);
     if ([kind isEqualToString:@"lost"]) return Color(0xef7379);
-    if ([kind isEqualToString:@"result"]) return Color(0x47c9ff);
-    if ([kind isEqualToString:@"running"]) return Color(0x52cf91);
+    if ([kind isEqualToString:@"result"]) return Color(0x57d3f5);
+    if ([kind isEqualToString:@"running"]) return Color(0x57d49a);
     return Color(PanelMuted);
 }
 
@@ -93,7 +93,7 @@ static NSImage *Symbol(NSString *name, CGFloat size) {
         [outline fill];
     }
     if (self.window.isKeyWindow && self.window.firstResponder == self) {
-        [Color(0xb7bdff) setStroke];
+        [Color(0x78ddd1) setStroke];
         outline.lineWidth = 1.25;
         [outline stroke];
     }
@@ -664,7 +664,7 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     if (!detached) tracked.controller = self;
     tracked.listFilter = self.selectedGroup;
     tracked.wantsLayer = YES;
-    AITMView *view = Surface(tracked.bounds, attached ? 0 : 16, Color(attached ? NotchSurface : 0x08080a),
+    AITMView *view = Surface(tracked.bounds, attached ? 0 : 16, Color(attached ? NotchSurface : 0x10141a),
                              attached ? nil : Color(PanelRule));
     [tracked addSubview:view];
     if (attached) ShapeNotch(view, 17, header);

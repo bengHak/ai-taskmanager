@@ -7,6 +7,7 @@ mod attention;
 mod collector;
 mod connections;
 mod detail;
+mod explorer;
 mod feed;
 mod graph;
 mod local;
@@ -84,6 +85,7 @@ struct Board {
     flow_scroll: ScrollHandle,
     groups: [bool; 5],
     collapsed: BTreeSet<usize>,
+    collapsed_parents: BTreeSet<Key>,
     source: Option<String>,
     display: bool,
     timeline: bool,
@@ -94,6 +96,7 @@ struct Board {
     reduced: bool,
     tab: usize,
     event_limit: usize,
+    history_filter: Option<detail::HistoryFilter>,
     pinned: Option<(String, String)>,
     hovered: Option<(String, String)>,
     expanded: BTreeSet<String>,
@@ -134,7 +137,7 @@ impl Board {
             c.subscribe(&search, |b, _, e: &InputEvent, c| {
                 if matches!(e, InputEvent::Change) {
                     b.detail = false;
-                    if b.page != Page::History {
+                    if !matches!(b.page, Page::History | Page::Performance) {
                         b.page = Page::Monitor;
                     }
                     b.board_scroll.scroll_to_top_of_item(0);
@@ -184,6 +187,7 @@ impl Board {
             flow_scroll: ScrollHandle::new(),
             groups: [false; 5],
             collapsed: BTreeSet::new(),
+            collapsed_parents: BTreeSet::new(),
             source: None,
             display: false,
             timeline: settings::timeline_enabled(),
@@ -195,6 +199,7 @@ impl Board {
                 || aitm::ipc::dir().is_ok_and(|d| d.join("reduce-motion").is_file()),
             tab: 1,
             event_limit: detail::EVENT_PAGE_SIZE,
+            history_filter: None,
             pinned: None,
             hovered: None,
             expanded: BTreeSet::new(),
@@ -351,7 +356,10 @@ impl Board {
         self.search.update(c, |s, c| s.set_value("", w, c));
     }
     fn focus_search(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        if !matches!(self.page, Page::Monitor | Page::History | Page::Usage) {
+        if !matches!(
+            self.page,
+            Page::Monitor | Page::History | Page::Usage | Page::Performance
+        ) {
             self.go(Page::Monitor);
         }
         if f32::from(w.viewport_size().width) < 1020. {
@@ -397,7 +405,10 @@ impl Board {
                     .iter()
                     .position(|k| self.row_focus.get(k).is_some_and(|f| f.is_focused(w)));
                 let i = if search {
-                    0
+                    self.first_explorer_match(c)
+                        .filter(|_| !self.timeline)
+                        .and_then(|key| keys.iter().position(|candidate| *candidate == key))
+                        .unwrap_or(0)
                 } else if matches!(key, "up" | "k") {
                     current.unwrap_or(1).saturating_sub(1)
                 } else {
@@ -441,16 +452,17 @@ impl Board {
     }
     fn top(&self, compact: bool, c: &Context<Self>) -> Div {
         let mut bar = row()
-            .h(px(52.))
+            .h(px(54.))
             .px(px(16.))
-            .gap(px(6.))
+            .gap(px(5.))
             .flex_none()
             .child(glyph("activity", GREEN, 20.))
             .child(
                 txt("AITM", 17., TEXT)
                     .font_weight(FontWeight::BOLD)
-                    .mr(px(if compact { 5. } else { 15. })),
-            );
+                    .mr(px(if compact { 4. } else { 10. })),
+            )
+            .child(div().h(px(21.)).w(px(1.)).bg(rgb(LINE)).mr(px(4.)));
         for (page, name) in [
             (Page::Monitor, "panels-top-left"),
             (Page::Performance, "chart-no-axes-combined"),
@@ -463,39 +475,55 @@ impl Board {
                 control(page.name(), page.name(), active, c, move |b, _, _| {
                     b.go(page)
                 })
-                .px(px(9.))
-                .child(glyph(name, if active { TEXT } else { MUTED }, 14.))
-                .child(page.name()),
+                .aria_selected(active)
+                .px(px(if compact { 7. } else { 10. }))
+                .when(!compact || page == Page::Monitor, |tab| {
+                    tab.child(glyph(name, if active { ACCENT } else { MUTED }, 14.))
+                })
+                .child(if page == Page::Monitor {
+                    "세션 탐색기"
+                } else {
+                    page.name()
+                }),
             );
         }
         bar.child(div().flex_1())
-            .when(self.page != Page::Settings, |bar| {
-                bar.child(
-                    div().w(px(if compact { 148. } else { 225. })).child(
-                        Input::new(self.active_search())
-                            .small()
-                            .aria_label(if self.page == Page::Usage {
-                                "사용량 검색"
-                            } else {
-                                "세션 검색"
-                            })
-                            .cleanable(true),
-                    ),
-                )
-            })
+            .when(
+                matches!(
+                    self.page,
+                    Page::Monitor | Page::History | Page::Usage | Page::Performance
+                ),
+                |bar| {
+                    bar.child(
+                        div().w(px(if compact { 148. } else { 225. })).child(
+                            Input::new(self.active_search())
+                                .small()
+                                .aria_label(if self.page == Page::Usage {
+                                    "사용량 검색"
+                                } else {
+                                    "세션 검색"
+                                })
+                                .cleanable(true),
+                        ),
+                    )
+                },
+            )
             .child(
                 row()
-                    .ml(px(8.))
+                    .ml(px(5.))
                     .child(dot(if self.status.is_none() { GREEN } else { AMBER }))
-                    .child(txt(
-                        if self.status.is_none() {
-                            "로컬 연결 정상"
-                        } else {
-                            "수집기 연결 대기"
-                        },
-                        12.,
-                        SUB,
-                    )),
+                    .child(
+                        txt(
+                            if self.status.is_none() {
+                                "로컬 연결 정상"
+                            } else {
+                                "수집기 연결 대기"
+                            },
+                            12.,
+                            SUB,
+                        )
+                        .when(compact, |label| label.text_size(px(11.))),
+                    ),
             )
     }
 }
@@ -512,7 +540,7 @@ impl Render for Board {
                 Page::Flow => self.flow_page(c),
                 Page::History => self.history(c),
                 Page::Performance => self.performance(compact, c),
-                Page::Usage => self.usage_page(c),
+                Page::Usage => self.usage_page(compact, c),
                 Page::Settings => self.settings(compact, c),
             };
             center = center.child(content);
@@ -575,7 +603,7 @@ fn panel() -> Div {
         .bg(rgb(SURFACE))
         .border_1()
         .border_color(rgb(LINE))
-        .rounded(px(14.))
+        .rounded(px(8.))
         .overflow_hidden()
 }
 struct Desktop {
@@ -690,6 +718,17 @@ fn main() {
     application.run(|c| {
         gpui::init(c);
         Theme::change(ThemeMode::Dark, None, c);
+        let theme = Theme::global_mut(c);
+        theme.colors.background = rgb(SURFACE).into();
+        theme.colors.foreground = rgb(TEXT).into();
+        theme.colors.border = rgb(LINE).into();
+        theme.colors.input = rgb(CONTROL_BORDER).into();
+        theme.colors.muted = rgb(RAISED).into();
+        theme.colors.muted_foreground = rgb(MUTED).into();
+        theme.colors.primary = rgb(ACCENT).into();
+        theme.colors.primary_foreground = rgb(BG).into();
+        theme.colors.ring = rgb(ACCENT).into();
+        theme.colors.selection = rgb(SELECTED).into();
         c.set_window_appearance(Some(WindowAppearance::Dark));
         let feed = c.new(|_| Feed::new());
         c.set_global(Desktop {

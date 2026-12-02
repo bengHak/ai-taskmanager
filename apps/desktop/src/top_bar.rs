@@ -167,9 +167,9 @@ pub(super) fn refresh(feed: &Feed) {
 // presentation order so an action or a broken connection surfaces before routine work.
 const ROW_LIMIT: usize = 4;
 const GROUPS: [(usize, &str, &str, &str); 4] = [
-    (0, "waiting", "확인 필요", "exclamationmark.bubble"),
+    (0, "waiting", "응답 필요", "exclamationmark.bubble"),
     (3, "lost", "관측 문제", "bolt.slash"),
-    (2, "result", "새 결과", "tray.full"),
+    (2, "result", "미확인 결과", "tray.full"),
     (1, "running", "실행 중", "waveform"),
 ];
 
@@ -224,7 +224,7 @@ fn summarize(feed: &Feed) -> Value {
         })
         .collect();
     let mut rows = Vec::with_capacity(GROUPS.len() * ROW_LIMIT);
-    for (index, kind, label, icon) in GROUPS {
+    for (index, kind, _, icon) in GROUPS {
         let group = &mut groups[index];
         monitor::sort_sessions(group);
         for s in group.iter().take(ROW_LIMIT) {
@@ -240,6 +240,10 @@ fn summarize(feed: &Feed) -> Value {
                     meta.push_str(detail);
                 }
             }
+            if let Some(parent) = parent_caption(&feed.data, s) {
+                meta.push_str(" · ");
+                meta.push_str(&parent);
+            }
             let (metric, warn) = row_metric(s, at);
             rows.push(json!({
                 "kind": kind,
@@ -248,7 +252,7 @@ fn summarize(feed: &Feed) -> Value {
                 "meta": meta,
                 "source": s.source,
                 "session": s.id,
-                "status": if s.observation_lost() { "관측 끊김" } else if index == 2 { label } else { s.phase().label() },
+                "status": if s.observation_lost() { "관측 끊김".into() } else if index == 2 { format!("미확인 {}건", unread_count(s)) } else { monitor::waiting_reason(s).unwrap_or(s.phase().label()).into() },
                 "metric": metric,
                 "warn": warn,
             }));

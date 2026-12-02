@@ -43,16 +43,20 @@ pub fn clock(t: i64) -> String {
         .unwrap_or_default()
 }
 use super::*;
-pub const BG: u32 = 0x08080a;
-pub const SURFACE: u32 = 0x101013;
-pub const RAISED: u32 = 0x1d1d22;
-pub const LINE: u32 = 0x29292f;
-pub const TEXT: u32 = 0xededf0;
-pub const SUB: u32 = 0xa7a7b1;
-pub const MUTED: u32 = 0x888894;
-pub const GREEN: u32 = 0x52cf91;
-pub const BLUE: u32 = 0x47c9ff;
-pub const VIOLET: u32 = 0xa2a8ff;
+pub const BG: u32 = 0x10141a;
+pub const SURFACE: u32 = 0x141920;
+pub const RAISED: u32 = 0x1b222b;
+pub const HOVER: u32 = 0x202a33;
+pub const SELECTED: u32 = 0x1c3439;
+pub const LINE: u32 = 0x303943;
+pub const CONTROL_BORDER: u32 = 0x475561;
+pub const ACCENT: u32 = 0x78ddd1;
+pub const TEXT: u32 = 0xeaf0f4;
+pub const SUB: u32 = 0xb7c4ce;
+pub const MUTED: u32 = 0x96a6b4;
+pub const GREEN: u32 = 0x57d49a;
+pub const BLUE: u32 = 0x57d3f5;
+pub const VIOLET: u32 = 0xb3b8f9;
 pub const AMBER: u32 = 0xf0b24a;
 pub const RED: u32 = 0xef7379;
 
@@ -99,6 +103,26 @@ pub fn parent_caption(data: &Snapshot, session: &Session) -> Option<String> {
     Some(format!("상위 세션 · {name}"))
 }
 
+pub fn unread_count(session: &Session) -> usize {
+    session
+        .results
+        .values()
+        .filter(|&&checked| !checked)
+        .count()
+}
+
+pub fn source_label(s: &Session) -> &str {
+    s.browser_site().unwrap_or(&s.source)
+}
+
+pub fn branch_label(s: &Session) -> Option<&str> {
+    s.local
+        .as_ref()?
+        .branch
+        .as_deref()
+        .filter(|branch| !branch.trim().is_empty())
+}
+
 pub fn tone(p: Phase) -> u32 {
     match p {
         Phase::Active | Phase::Generating | Phase::Submitted => GREEN,
@@ -112,9 +136,9 @@ pub fn tone(p: Phase) -> u32 {
 pub fn wash(c: u32) -> Rgba {
     let c = rgb(c);
     Rgba {
-        r: c.r * 0.16 + 0.08,
-        g: c.g * 0.16 + 0.08,
-        b: c.b * 0.16 + 0.09,
+        r: c.r * 0.13 + 0.08,
+        g: c.g * 0.13 + 0.10,
+        b: c.b * 0.13 + 0.13,
         a: 1.,
     }
 }
@@ -158,6 +182,22 @@ pub fn dot(c: u32) -> Div {
 }
 pub fn line() -> Div {
     div().h(px(1.)).w_full().flex_none().bg(rgb(LINE))
+}
+pub fn table_heading() -> Div {
+    row()
+        .flex_none()
+        .h(px(38.))
+        .bg(rgb(RAISED))
+        .border_b_1()
+        .border_color(rgb(LINE))
+}
+
+pub fn tag(text: impl Into<SharedString>, color: u32) -> Div {
+    txt(text, 11., color)
+        .px(px(6.))
+        .py(px(2.))
+        .rounded(px(4.))
+        .bg(wash(color))
 }
 pub fn pair(k: impl Into<SharedString>, v: impl Into<SharedString>) -> Div {
     row()
@@ -214,17 +254,17 @@ pub fn control(
         .aria_label(label)
         .focusable()
         .tab_stop(true)
-        .focus_visible(|s| s.border_color(rgb(VIOLET)))
-        .h(px(28.))
+        .focus_visible(|s| s.border_color(rgb(ACCENT)))
+        .h(px(30.))
         .flex_none()
-        .rounded(px(7.))
+        .rounded(px(6.))
         .border_1()
-        .border_color(rgb(if on { 0x474752 } else { LINE }))
-        .bg(rgb(if on { 0x292930 } else { SURFACE }))
+        .border_color(rgb(if on { CONTROL_BORDER } else { LINE }))
+        .bg(rgb(if on { SELECTED } else { SURFACE }))
         .text_size(px(12.))
-        .text_color(rgb(if on { TEXT } else { SUB }))
+        .text_color(rgb(if on { ACCENT } else { SUB }))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+        .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
         .on_a11y_action(AccessibleAction::Click, move |_, w, c| {
             let _ = entity.update(c, |b, c| {
                 accessible(b, w, c);

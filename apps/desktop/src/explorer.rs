@@ -1,0 +1,627 @@
+use super::*;
+use monitor::{GROUP_ORDER, RowTps, category, context, observation_time, waiting_reason};
+
+pub(super) struct ExplorerRow<'a> {
+    session: &'a Session,
+    depth: usize,
+    last_sibling: bool,
+    child_count: usize,
+    total_children: usize,
+    open: bool,
+    context_only: bool,
+    hidden_attention: usize,
+}
+
+impl ExplorerRow<'_> {
+    pub(super) fn key(&self) -> Key {
+        (self.session.source.clone(), self.session.id.clone())
+    }
+}
+
+fn outline<'a>(
+    sessions: &'a [Session],
+    matching: impl IntoIterator<Item = &'a Session>,
+    collapsed: &BTreeSet<Key>,
+    reveal: bool,
+    attention: impl Fn(&Session) -> bool,
+) -> Vec<ExplorerRow<'a>> {
+    let index: BTreeMap<_, _> = sessions
+        .iter()
+        .enumerate()
+        .map(|(i, s)| ((s.source.as_str(), s.id.as_str()), i))
+        .collect();
+    let mut parents: Vec<_> = sessions
+        .iter()
+        .map(|s| {
+            s.parent_id()
+                .and_then(|id| index.get(&(s.source.as_str(), id)).copied())
+        })
+        .collect();
+    let mut roots = vec![None; sessions.len()];
+    let mut visiting = vec![false; sessions.len()];
+    for first in 0..sessions.len() {
+        let mut path = Vec::new();
+        let mut i = first;
+        let root = loop {
+            if let Some(root) = roots[i] {
+                break root;
+            }
+            visiting[i] = true;
+            path.push(i);
+            match parents[i] {
+                Some(parent) if !visiting[parent] => i = parent,
+                _ => {
+                    // An incomplete or cyclic observation has a visible root.
+                    parents[i] = None;
+                    break i;
+                }
+            }
+        };
+        for i in path {
+            roots[i] = Some(root);
+            visiting[i] = false;
+        }
+    }
+
+    let mut included = vec![false; sessions.len()];
+    let mut matches = vec![false; sessions.len()];
+    let mut order = Vec::new();
+    let mut root_order = Vec::new();
+    let mut included_roots = BTreeSet::new();
+    for s in matching {
+        let i = index[&(s.source.as_str(), s.id.as_str())];
+        matches[i] = true;
+        order.push(i);
+        if let Some(root) = roots[i]
+            && included_roots.insert(root)
+        {
+            root_order.push(root);
+        }
+        let mut ancestor = Some(i);
+        while let Some(j) = ancestor {
+            if std::mem::replace(&mut included[j], true) {
+                break;
+            }
+            ancestor = parents[j];
+        }
+    }
+    order.extend((0..sessions.len()).filter(|&i| included[i] && !matches[i]));
+    let mut children = vec![Vec::new(); sessions.len()];
+    let mut total_children = vec![0; sessions.len()];
+    for &parent in parents.iter().flatten() {
+        total_children[parent] += 1;
+    }
+    for i in order {
+        if let Some(parent) = parents[i] {
+            children[parent].push(i);
+        }
+    }
+
+    // Traverse every included node once so collapsed parents can report pending descendants.
+    let mut all = Vec::new();
+    let mut stack: Vec<_> = root_order
+        .into_iter()
+        .rev()
+        .map(|i| (i, 0, false))
+        .collect();
+    while let Some((i, depth, last)) = stack.pop() {
+        all.push((i, depth, last));
+        stack.extend(
+            children[i]
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(position, &child)| (child, depth + 1, position + 1 == children[i].len())),
+        );
+    }
+    let mut pending = vec![0; sessions.len()];
+    for &(i, _, _) in all.iter().rev() {
+        if let Some(parent) = parents[i] {
+            pending[parent] += pending[i] + usize::from(matches[i] && attention(&sessions[i]));
+        }
+    }
+    let mut hidden_below = None;
+    all.into_iter()
+        .filter_map(|(i, depth, last_sibling)| {
+            if hidden_below.is_some_and(|parent_depth| depth > parent_depth) {
+                return None;
+            }
+            let s = &sessions[i];
+            let open = reveal || !collapsed.contains(&(s.source.clone(), s.id.clone()));
+            hidden_below = (!open).then_some(depth);
+            Some(ExplorerRow {
+                session: s,
+                depth,
+                last_sibling,
+                child_count: children[i].len(),
+                total_children: total_children[i],
+                open,
+                context_only: !matches[i],
+                hidden_attention: if open { 0 } else { pending[i] },
+            })
+        })
+        .collect()
+}
+
+struct Columns {
+    source: f32,
+    state: f32,
+    activity: f32,
+}
+
+impl Columns {
+    fn for_width(width: f32) -> Self {
+        Self {
+            source: (width * 0.25).clamp(158., 352.),
+            state: (width * 0.19).clamp(120., 232.),
+            activity: (width * 0.13).clamp(93., 165.),
+        }
+    }
+
+    fn heading(&self) -> Div {
+        table_heading()
+            .px(px(15.))
+            .gap(px(14.))
+            .child(txt("세션", 12., SUB).flex_1())
+            .child(txt("도구 / 브랜치", 12., SUB).w(px(self.source)))
+            .child(txt("상태", 12., SUB).w(px(self.state)))
+            .child(txt("최근 활동", 12., SUB).w(px(self.activity)))
+    }
+}
+
+pub(super) fn explorer_heading(width: f32) -> Div {
+    Columns::for_width(width).heading()
+}
+
+impl Board {
+    fn reveal_parents(&self, c: &App) -> bool {
+        self.groups.contains(&true) || !self.query(c).is_empty() || self.source.is_some()
+    }
+
+    pub(super) fn explorer_rows(&self, c: &App) -> Vec<ExplorerRow<'_>> {
+        let groups = self.groups_of(c);
+        outline(
+            &self.data.sessions,
+            GROUP_ORDER
+                .into_iter()
+                .filter(|&group| self.enabled(group))
+                .flat_map(|group| groups[group].iter().copied()),
+            &self.collapsed_parents,
+            self.reveal_parents(c),
+            |s| self.observation_lost(s) || matches!(category(s), 0 | 2 | 3),
+        )
+    }
+
+    pub(super) fn first_explorer_match(&self, c: &App) -> Option<Key> {
+        self.explorer_rows(c)
+            .into_iter()
+            .find(|r| !r.context_only)
+            .map(|r| r.key())
+    }
+
+    pub(super) fn explorer(&self, board: Div, width: f32, w: &Window, c: &Context<Self>) -> Div {
+        let rows = self.explorer_rows(c);
+        let current = rows
+            .iter()
+            .find(|r| self.row_focus[&r.key()].is_focused(w))
+            .or_else(|| {
+                rows.iter()
+                    .find(|r| self.selected.as_ref().is_some_and(|k| *k == r.key()))
+            })
+            .or_else(|| {
+                rows.iter()
+                    .find(|r| !r.context_only && matches!(category(r.session), 0 | 2 | 3))
+            })
+            .or_else(|| rows.first());
+        let selected = current.map(ExplorerRow::key);
+        let columns = Columns::for_width(width);
+        let at = now();
+        let list = col()
+            .id("board-rows")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.board_scroll)
+            .children(rows.iter().map(|r| {
+                self.explorer_row(r, &columns, at, selected.as_ref() == Some(&r.key()), c)
+            }));
+        board
+            .child(columns.heading())
+            .child(list)
+            .children(current.map(|r| self.explorer_actions(r, c)))
+    }
+
+    fn explorer_row(
+        &self,
+        node: &ExplorerRow<'_>,
+        columns: &Columns,
+        at: i64,
+        selected: bool,
+        c: &Context<Self>,
+    ) -> Div {
+        let s = node.session;
+        let key = node.key();
+        let name = s.name();
+        let source = source_label(s);
+        let branch = branch_label(s);
+        let lost = self.observation_lost(s);
+        let unread = unread_count(s);
+        let reason = waiting_reason(s);
+        let (status, color) = if lost {
+            (self.observation_issue(s).to_owned(), RED)
+        } else if let Some(reason) = reason {
+            (reason.to_owned(), AMBER)
+        } else if unread > 0 && category(s) == 2 {
+            (format!("미확인 {unread}건"), BLUE)
+        } else {
+            (s.phase().label().to_owned(), tone(s.phase()))
+        };
+        let parent = parent_caption(&self.data, s);
+        let tps = RowTps::read(
+            s,
+            at,
+            self.status.is_none() && !self.data.paused.contains(&s.source),
+        )
+        .map_or_else(|| "미측정".into(), RowTps::description);
+        let activity_at = s
+            .local
+            .as_ref()
+            .and_then(|d| d.activity_at)
+            .unwrap_or(s.progress);
+        let time = if activity_at <= 0 {
+            "—".into()
+        } else if at - activity_at < 60_000 {
+            "방금".into()
+        } else {
+            format!("{} 전", elapsed(at - activity_at))
+        };
+        let row_label = format!(
+            "{} · {source} · {status}{}{}{} · 컨텍스트 {} · TPS {tps}",
+            session_label(s),
+            branch.map_or_else(String::new, |branch| format!(" · {branch}")),
+            parent
+                .as_ref()
+                .map_or_else(String::new, |p| format!(" · {p}")),
+            if node.context_only {
+                " · 상위 맥락"
+            } else {
+                ""
+            },
+            context(s),
+        );
+        let color = if node.context_only { MUTED } else { color };
+
+        let root_hint = (node.depth == 0)
+            .then(|| parent.as_deref().or_else(|| session_folder_prefix(s)))
+            .flatten();
+        let label = col()
+            .flex_1()
+            .min_w_0()
+            .gap(px(3.))
+            .child(
+                txt(
+                    name.to_owned(),
+                    13.,
+                    if node.context_only { SUB } else { TEXT },
+                )
+                .font_weight(FontWeight::SEMIBOLD)
+                .min_w_0()
+                .truncate(),
+            )
+            .when(
+                root_hint.is_some() || node.total_children > 0 || node.context_only,
+                |label| {
+                    label.child(
+                        row()
+                            .gap(px(5.))
+                            .min_w_0()
+                            .when(node.context_only, |r| r.child(tag("상위 맥락", MUTED)))
+                            .when_some(root_hint.filter(|_| !node.context_only), |r, hint| {
+                                r.child(txt(hint.to_owned(), 11., MUTED).flex_shrink_1().truncate())
+                            })
+                            .when(node.total_children > 0, |r| {
+                                let count = if node.child_count < node.total_children {
+                                    format!("하위 {}/{}", node.child_count, node.total_children)
+                                } else {
+                                    format!("하위 {}", node.total_children)
+                                };
+                                r.child(tag(count, MUTED))
+                            })
+                            .when(node.hidden_attention > 0, |r| {
+                                r.child(tag(format!("확인 {}", node.hidden_attention), AMBER))
+                            }),
+                    )
+                },
+            );
+        let branch = branch.map(|branch| {
+            row()
+                .gap(px(4.))
+                .min_w_0()
+                .child(glyph("git-branch", MUTED, 11.))
+                .child(
+                    txt(branch.to_owned(), 11., SUB)
+                        .font_family(if cfg!(target_os = "windows") {
+                            "Consolas"
+                        } else {
+                            "Menlo"
+                        })
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                )
+        });
+        let ax_key = key.clone();
+        let click_key = key.clone();
+        let entity = c.weak_entity();
+        let primary = row()
+            .id(format!("session-{}-{}", s.source, s.id))
+            .role(Role::Button)
+            .aria_label(row_label.clone())
+            .tooltip(tip(format!("{row_label}\n{}", observation_time(s))))
+            .aria_selected(selected)
+            .track_focus(&self.row_focus[&key])
+            .tab_stop(true)
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            .gap(px(14.))
+            .cursor_pointer()
+            .focus_visible(|r| r.border_color(rgb(ACCENT)))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .on_click(c.listener(move |b, _, w, c| {
+                b.row_focus[&click_key].focus(w, c);
+                b.select(click_key.clone());
+                c.notify();
+            }))
+            .on_a11y_action(AccessibleAction::Click, move |_, w, c| {
+                let _ = entity.update(c, |b, c| {
+                    b.row_focus[&ax_key].focus(w, c);
+                    b.select(ax_key.clone());
+                    c.notify();
+                });
+            })
+            .child(label)
+            .child(
+                col()
+                    .gap(px(3.))
+                    .w(px(columns.source))
+                    .flex_none()
+                    .child(txt(source.to_owned(), 12., TEXT).truncate())
+                    .children(branch),
+            )
+            .child(
+                col()
+                    .gap(px(3.))
+                    .w(px(columns.state))
+                    .flex_none()
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .min_w_0()
+                            .child(dot(color))
+                            .child(txt(status, 12., color).flex_1().min_w_0().truncate()),
+                    )
+                    .when(monitor::percent(s).is_some_and(|n| n >= 80.), |p| {
+                        p.child(txt(format!("컨텍스트 {}", context(s)), 11., AMBER).pl(px(13.)))
+                    }),
+            )
+            .child(
+                col()
+                    .gap(px(3.))
+                    .w(px(columns.activity))
+                    .flex_none()
+                    .child(txt(time, 12., SUB))
+                    .when(tps != "미측정", |p| {
+                        p.child(txt(tps, 11., MUTED).truncate())
+                    }),
+            );
+
+        let indent = (node.depth.min(5) as f32) * 15.;
+        let glyph_color = if selected { ACCENT } else { MUTED };
+        let icon = session_glyph(s, node.total_children > 0);
+        let action = key.clone();
+        let disclose = if node.child_count == 0 || self.reveal_parents(c) {
+            div()
+                .w(px(23.))
+                .flex_none()
+                .when(node.child_count > 0, |r| {
+                    r.child(glyph("chevron-down", MUTED, 13.))
+                })
+                .into_any_element()
+        } else {
+            control(
+                format!("tree-{}-{}", s.source, s.id),
+                format!(
+                    "{} 하위 세션 {}",
+                    session_label(s),
+                    if node.open { "접기" } else { "펼치기" }
+                ),
+                false,
+                c,
+                move |b, _, _| {
+                    if !b.collapsed_parents.remove(&action) {
+                        b.collapsed_parents.insert(action.clone());
+                    }
+                },
+            )
+            .aria_expanded(node.open)
+            .w(px(23.))
+            .justify_center()
+            .bg(gpui::transparent_black())
+            .border_color(gpui::transparent_black())
+            .child(glyph(
+                if node.open {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                SUB,
+                13.,
+            ))
+            .into_any_element()
+        };
+        row()
+            .relative()
+            .w_full()
+            .h(px(52.))
+            .flex_none()
+            .pl(px(14. + indent))
+            .pr(px(14.))
+            .gap(px(5.))
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(if selected { SELECTED } else { SURFACE }))
+            .hover(|r| r.bg(rgb(HOVER)))
+            .when(node.depth > 0, |r| {
+                r.child(
+                    div()
+                        .absolute()
+                        .left(px(14. + indent))
+                        .top_0()
+                        .h(relative(if node.last_sibling { 0.5 } else { 1. }))
+                        .w(px(1.))
+                        .bg(rgb(CONTROL_BORDER)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(14. + indent))
+                        .top(px(26.))
+                        .w(px(14.))
+                        .h(px(1.))
+                        .bg(rgb(CONTROL_BORDER)),
+                )
+            })
+            .child(disclose)
+            .child(glyph(icon, glyph_color, 15.))
+            .child(primary)
+    }
+
+    fn explorer_actions(&self, node: &ExplorerRow<'_>, c: &Context<Self>) -> Div {
+        let s = node.session;
+        let key = node.key();
+        let lost = self.observation_lost(s);
+        let show_fallback = self.selected.as_ref() == Some(&key);
+        let detail = key.clone();
+        let recover = key.0.clone();
+        let source_action = (!lost)
+            .then(|| self.return_button(s, "explorer-return", true, c))
+            .flatten();
+        let metadata = branch_label(s).map_or_else(
+            || source_label(s).to_owned(),
+            |branch| format!("{} · {branch}", source_label(s)),
+        );
+        row()
+            .h(px(46.))
+            .flex_none()
+            .px(px(14.))
+            .gap(px(8.))
+            .bg(rgb(RAISED))
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(glyph(
+                session_glyph(s, node.total_children > 0),
+                ACCENT,
+                15.,
+            ))
+            .child(
+                txt(s.name().to_owned(), 12., TEXT)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate(),
+            )
+            .child(txt(metadata, 12., SUB).max_w(px(228.)).truncate())
+            .child(button(
+                "explorer-details",
+                "상세 열기",
+                !lost && source_action.is_none(),
+                c,
+                move |b, _, _| {
+                    b.select(detail.clone());
+                },
+            ))
+            .when(lost, |bar| {
+                bar.child(button(
+                    "explorer-recovery",
+                    "연결 확인",
+                    true,
+                    c,
+                    move |b, _, _| {
+                        b.select(key.clone());
+                        b.recovery(recover.clone());
+                    },
+                ))
+            })
+            .children(source_action)
+            .when(!lost && show_fallback, |bar| {
+                bar.children(self.browser_fallback(s, c))
+            })
+    }
+}
+
+fn session_glyph(s: &Session, has_children: bool) -> &'static str {
+    if has_children {
+        "git-branch"
+    } else if s.browser_site().is_some() {
+        "globe"
+    } else {
+        "terminal"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::outline;
+    use aitm::Session;
+    use std::collections::BTreeSet;
+
+    fn session(source: &str, id: &str, parent: Option<&str>) -> Session {
+        Session {
+            source: source.into(),
+            id: id.into(),
+            local: parent.map(|id| aitm::telemetry::LocalDetails {
+                parent_session_id: Some(id.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn filtered_child_keeps_its_parent_and_reveals_collapsed_matches() {
+        let sessions = [
+            session("Codex", "root", None),
+            session("Codex", "child", Some("root")),
+            session("Other", "child", Some("root")),
+            session("Codex", "other-child", Some("root")),
+        ];
+        let collapsed = BTreeSet::from([("Codex".into(), "root".into())]);
+        let rows = outline(
+            &sessions,
+            [&sessions[1], &sessions[2]],
+            &collapsed,
+            true,
+            |_| true,
+        );
+        assert_eq!(rows.iter().map(|r| r.depth).collect::<Vec<_>>(), [0, 1, 0]);
+        assert!(rows[0].context_only);
+        assert_eq!((rows[0].child_count, rows[0].total_children), (1, 2));
+        assert!(!rows[2].context_only);
+        let rows = outline(&sessions, &sessions, &collapsed, false, |_| true);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].hidden_attention, 2);
+    }
+
+    #[test]
+    fn cyclic_parent_metadata_keeps_each_session_visible_once() {
+        let sessions = [
+            session("Codex", "first", Some("second")),
+            session("Codex", "second", Some("first")),
+            session("Codex", "third", Some("missing")),
+        ];
+        let rows = outline(&sessions, &sessions, &BTreeSet::new(), false, |_| false);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.iter().map(|r| r.depth).collect::<Vec<_>>(), [0, 1, 0]);
+    }
+}

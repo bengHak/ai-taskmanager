@@ -150,7 +150,7 @@ async function test() {
     }
     ctx = await chromium.launchPersistentContext(profile, {
       executablePath: process.env.CHROME_BIN || chromium.executablePath(),
-      headless: true,
+      headless: process.env.AITM_CHROME_HEADFUL !== "1",
       ignoreDefaultArgs: ["--disable-extensions"],
       args: ["--enable-unsafe-extension-debugging"],
       env: { ...env, HOME: dir },
@@ -200,6 +200,13 @@ async function test() {
       );
     const observedTab = await tabId(chatURL);
     const tabCount = ctx.pages().length;
+    const activeTab = async (requireFocusedWindow = false) =>
+      (await worker()).evaluate(async (requireFocusedWindow) => {
+        const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        if (!tab || (requireFocusedWindow && !(await chrome.windows.get(tab.windowId)).focused))
+          return undefined;
+        return tab.id;
+      }, requireFocusedWindow);
     // Optional macOS leg: drive the real panel against this same isolated browser
     // and collector. The existing Chrome assertions verify the GUI's effect.
     const desktopAction = (action, ...options) => {
@@ -237,32 +244,37 @@ async function test() {
       );
     };
     if (process.env.AITM_DESKTOP_E2E === "1") {
+      fs.writeFileSync(path.join(env.AITM_HOME, "onboarding"), "done\n");
       desktop = spawn(
         path.join(root, "target/debug", filename("aitm-desktop")),
         [],
         { env, stdio: "ignore" },
       );
       desktopAction("wait", "--text", conversationTitle);
-      pressButton("표시 설정");
-      desktopAction("wait", "--text", "button 목록");
-      pressButton("목록");
-      pressButton(conversationTitle);
+      assert.notEqual(await activeTab(), observedTab);
+      pressButton("크롬 탭으로 이동");
+      try {
+        await eventually("explorer focused the observed Chrome tab", async () =>
+          (await activeTab(true)) === observedTab,
+        );
+      } catch (error) {
+        console.error(desktopAction("get-app-state", "--no-screenshot").snapshot.treeText);
+        throw error;
+      }
+      await other.bringToFront();
+      pressButton("상세 열기");
       desktopAction("wait", "--text", "TEST-USER-PROMPT-1");
       const detail = desktopAction("get-app-state", "--no-screenshot").snapshot.treeText;
       assert.ok(!detail.includes("TEST-ASSISTANT-REPLY") && !detail.includes("TEST-EDIT-CONTROL"));
+      assert.notEqual(await activeTab(), observedTab);
       pressButton("크롬 탭으로 이동");
-      desktopAction("wait", "--text", "크롬 탭으로 이동했습니다");
+      await eventually("detail focused the observed Chrome tab", async () =>
+        (await activeTab(true)) === observedTab,
+      );
     } else {
       cli("focus", source, "test-chat");
     }
-    const active = await (
-      await worker()
-    ).evaluate(
-      async () =>
-        (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]
-          ?.id,
-    );
-    assert.equal(active, observedTab);
+    assert.equal(await activeTab(), observedTab);
     assert.equal(ctx.pages().length, tabCount);
     const duplicate = await ctx.newPage();
     await duplicate.goto(chatURL);

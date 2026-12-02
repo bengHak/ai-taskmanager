@@ -84,7 +84,7 @@ impl Board {
         });
     }
 
-    pub(super) fn usage_page(&mut self, c: &mut Context<Self>) -> Div {
+    pub(super) fn usage_page(&mut self, compact: bool, c: &mut Context<Self>) -> Div {
         let query = Query {
             client: self.usage.client.clone(),
             page: self.usage.page,
@@ -126,7 +126,13 @@ impl Board {
         }
         let caption = report.map_or_else(
             || "전체 기간".into(),
-            |r| format!("전체 기간 · {}개 클라이언트 지원", r.supported),
+            |r| {
+                if query.client.is_some() {
+                    "전체 기간 · 추정 비용 포함".into()
+                } else {
+                    format!("전체 기간 · 표시된 클라이언트 {}개", r.clients.len())
+                }
+            },
         );
         header = header
             .child(txt(caption, 12., SUB).truncate())
@@ -164,7 +170,7 @@ impl Board {
             body = body.child(txt(message, 12., color).px(px(18.)).py(px(9.)));
         }
         if let Some(report) = current.filter(|r| r.updated_at.is_some()) {
-            body = body.child(report_body(report, &query, c));
+            body = body.child(report_body(report, &query, compact, c));
         } else if status.is_none() {
             body = body.child(
                 txt(
@@ -198,16 +204,21 @@ const COLUMNS: [(&str, f32); 6] = [
     ("비용 (USD)", 94.),
 ];
 
-fn metric(values: [String; 6], color: u32) -> Div {
-    row()
-        .flex_none()
-        .children(COLUMNS.into_iter().zip(values).map(|((_, width), value)| {
-            txt(value, 12., color)
-                .w(px(width))
-                .flex_none()
-                .text_right()
-                .truncate()
-        }))
+fn metric(values: [String; 6], color: u32, compact: bool) -> Div {
+    row().flex_none().children(
+        COLUMNS
+            .into_iter()
+            .zip(values)
+            .enumerate()
+            .filter(|(i, _)| !compact || !matches!(i, 3 | 4))
+            .map(|(_, ((_, width), value))| {
+                txt(value, 12., color)
+                    .w(px(width))
+                    .flex_none()
+                    .text_right()
+                    .truncate()
+            }),
+    )
 }
 
 fn values(amounts: Amounts) -> [String; 6] {
@@ -243,9 +254,9 @@ fn values(amounts: Amounts) -> [String; 6] {
     [total, input, output, cache, reasoning, cost]
 }
 
-fn report_body(report: &ReportPage, query: &Query, c: &Context<Board>) -> Div {
+fn report_body(report: &ReportPage, query: &Query, compact: bool, c: &Context<Board>) -> Div {
     let detail = query.client.is_some();
-    let header = row()
+    let header = table_heading()
         .gap(px(12.))
         .px(px(18.))
         .h(px(35.))
@@ -264,7 +275,11 @@ fn report_body(report: &ReportPage, query: &Query, c: &Context<Board>) -> Div {
             .min_w_0()
             .flex_1(),
         )
-        .child(metric(COLUMNS.map(|(label, _)| label.to_owned()), SUB))
+        .child(metric(
+            COLUMNS.map(|(label, _)| label.to_owned()),
+            SUB,
+            compact,
+        ))
         .child(div().w(px(14.)).flex_none());
     let total = row()
         .gap(px(12.))
@@ -274,7 +289,7 @@ fn report_body(report: &ReportPage, query: &Query, c: &Context<Board>) -> Div {
         .border_b_1()
         .border_color(rgb(LINE))
         .child(txt("전체 기간 합계", 12., TEXT).min_w_0().flex_1())
-        .child(metric(values(report.summary), TEXT))
+        .child(metric(values(report.summary), TEXT, compact))
         .child(div().w(px(14.)).flex_none());
     let mut list = col().w_full();
     if report.clients.is_empty() && report.entries.is_empty() {
@@ -297,7 +312,7 @@ fn report_body(report: &ReportPage, query: &Query, c: &Context<Board>) -> Div {
                 c,
                 move |b, w, c| b.usage_client(Some(id.clone()), w, c),
             )
-            .h(px(38.))
+            .h(px(44.))
             .rounded_none()
             .border_0()
             .border_b_1()
@@ -309,7 +324,11 @@ fn report_body(report: &ReportPage, query: &Query, c: &Context<Board>) -> Div {
                     .flex_1()
                     .truncate(),
             )
-            .child(metric(values(client.amounts), SUB))
+            .child(metric(values(client.amounts), SUB, compact))
+            .tooltip(tip(format!(
+                "캐시 읽기 {} · 쓰기 {}\n추론 {} 토큰",
+                client.amounts.cache_read, client.amounts.cache_write, client.amounts.reasoning,
+            )))
             .child(glyph("chevron-right", MUTED, 14.)),
         );
     }
@@ -355,7 +374,7 @@ fn report_body(report: &ReportPage, query: &Query, c: &Context<Board>) -> Div {
                         .child(txt(model, 13., TEXT).truncate())
                         .child(txt(detail, 11., SUB).truncate()),
                 )
-                .child(metric(values(entry.amounts), SUB))
+                .child(metric(values(entry.amounts), SUB, compact))
                 .child(div().w(px(14.)).flex_none()),
         );
     }
@@ -368,8 +387,9 @@ fn report_body(report: &ReportPage, query: &Query, c: &Context<Board>) -> Div {
         .flex_none()
         .child(txt(
             format!(
-                "{} 수집 · 비용은 추정치 포함",
-                clock(report.updated_at.unwrap_or_default())
+                "{} 수집 · {}개 클라이언트 지원 · 비용은 추정치 포함",
+                clock(report.updated_at.unwrap_or_default()),
+                report.supported,
             ),
             11.,
             MUTED,

@@ -47,13 +47,13 @@ pub fn format_speed((rate, estimated): (f64, bool)) -> String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum RowTps {
+pub(super) enum RowTps {
     Live(f64, bool),
     Previous(f64),
 }
 
 impl RowTps {
-    fn read(s: &Session, at: i64, online: bool) -> Option<Self> {
+    pub(super) fn read(s: &Session, at: i64, online: bool) -> Option<Self> {
         if online && s.connected() {
             live_speed(s, at).map(|(rate, estimated)| Self::Live(rate, estimated))
         } else {
@@ -61,7 +61,7 @@ impl RowTps {
         }
     }
 
-    fn description(self) -> String {
+    pub(super) fn description(self) -> String {
         match self {
             Self::Live(rate, estimated) => format!("{} tok/s", format_speed((rate, estimated))),
             Self::Previous(rate) => format!("{rate:.1} tok/s · 이전"),
@@ -164,13 +164,13 @@ pub(super) fn sort_sessions(sessions: &mut [&Session]) {
     });
 }
 const GROUPS: [(&str, &str, u32); 5] = [
-    ("확인 필요", "circle-alert", AMBER),
+    ("응답 필요", "circle-alert", AMBER),
     ("실행 중", "activity", GREEN),
-    ("새 결과", "inbox", BLUE),
+    ("미확인 결과", "inbox", BLUE),
     ("관측 문제", "unplug", RED),
     ("대기·유휴·기타", "moon", SUB),
 ];
-const GROUP_ORDER: [usize; 5] = [0, 2, 3, 1, 4];
+pub(super) const GROUP_ORDER: [usize; 5] = [0, 2, 3, 1, 4];
 const ACTION_WIDTH: f32 = 94.;
 const TPS_WIDTH: f32 = 104.;
 fn tps_column() -> Div {
@@ -212,7 +212,7 @@ impl Board {
         }
     }
 
-    fn groups_of(&self, c: &App) -> [Vec<&Session>; 5] {
+    pub(super) fn groups_of(&self, c: &App) -> [Vec<&Session>; 5] {
         let query = self.query(c);
         let mut groups: [Vec<&Session>; 5] = Default::default();
         for s in &self.data.sessions {
@@ -235,10 +235,13 @@ impl Board {
         }
         groups
     }
-    fn enabled(&self, i: usize) -> bool {
+    pub(super) fn enabled(&self, i: usize) -> bool {
         !self.groups.contains(&true) || self.groups[i]
     }
     pub(super) fn visible_keys(&self, c: &App) -> Vec<Key> {
+        if !self.timeline {
+            return self.explorer_rows(c).into_iter().map(|r| r.key()).collect();
+        }
         let groups = self.groups_of(c);
         GROUP_ORDER
             .into_iter()
@@ -247,6 +250,13 @@ impl Board {
             .collect()
     }
     pub(super) fn row_index(&self, key: &Key, c: &App) -> usize {
+        if !self.timeline {
+            return self
+                .explorer_rows(c)
+                .iter()
+                .position(|r| r.key() == *key)
+                .unwrap_or(0);
+        }
         let mut n = 0;
         let groups = self.groups_of(c);
         for i in GROUP_ORDER {
@@ -278,6 +288,7 @@ impl Board {
             .map(|s| (s.source.clone(), s.id.clone()))
             .collect();
         self.row_focus.retain(|k, _| present.contains(k));
+        self.collapsed_parents.retain(|k| present.contains(k));
         for k in present {
             self.row_focus
                 .entry(k)
@@ -306,12 +317,51 @@ impl Board {
                 .aria_selected(self.groups[i])
                 .px(px(8.))
                 .gap(px(5.))
-                .child(glyph(icon, color, 13.))
-                .child(txt(n.to_string(), 14., color).font_weight(FontWeight::BOLD))
-                .child(label),
+                .child(glyph(icon, if n == 0 { MUTED } else { color }, 13.))
+                .child(label)
+                .child(
+                    txt(n.to_string(), 13., if n == 0 { MUTED } else { color })
+                        .font_weight(FontWeight::SEMIBOLD),
+                ),
             );
         }
-        top = top.child(div().flex_1()).child(button(
+        top = top.child(div().flex_1());
+        #[cfg(target_os = "macos")]
+        {
+            top = top.child(
+                control(
+                    "attention-open",
+                    "확인 필요 목록 열기",
+                    false,
+                    c,
+                    |_, _, c| attention::show(c),
+                )
+                .px(px(8.))
+                .gap(px(6.))
+                .child(glyph("inbox", ACCENT, 14.))
+                .child(txt(
+                    if attention::registered() && !compact {
+                        "⌃⌥⌘A"
+                    } else {
+                        "확인 목록"
+                    },
+                    12.,
+                    SUB,
+                )),
+            );
+        }
+        top = top.child(button(
+            "timeline",
+            if self.timeline {
+                "트리 목록"
+            } else {
+                "타임라인"
+            },
+            self.timeline,
+            c,
+            |b, _, _| b.set_timeline(!b.timeline),
+        ));
+        top = top.child(button(
             "display",
             if self.source.is_some() {
                 "표시 설정 · 적용 중"
@@ -336,29 +386,13 @@ impl Board {
         }
         let mut board = panel().flex_1().child(top);
         if self.display {
-            let mut display = row()
-                .flex_wrap()
-                .px(px(14.))
-                .pb(px(9.))
-                .child(
-                    button("timeline", "타임라인", self.timeline, c, |b, _, _| {
-                        b.set_timeline(true)
-                    })
-                    .aria_selected(self.timeline),
-                )
-                .child(
-                    button("list", "목록", !self.timeline, c, |b, _, _| {
-                        b.set_timeline(false)
-                    })
-                    .aria_selected(!self.timeline),
-                )
-                .child(button(
-                    "all-sources",
-                    "모든 소스",
-                    self.source.is_none(),
-                    c,
-                    |b, _, _| b.source = None,
-                ));
+            let mut display = row().flex_wrap().px(px(14.)).pb(px(9.)).child(button(
+                "all-sources",
+                "모든 소스",
+                self.source.is_none(),
+                c,
+                |b, _, _| b.source = None,
+            ));
             for src in self
                 .data
                 .sessions
@@ -375,15 +409,26 @@ impl Board {
                     move |b, _, _| b.source = Some(v.clone()),
                 ));
             }
-            board = board
-                .child(display)
-                .when(!self.detail && !self.notice.is_empty(), |b| {
-                    b.child(txt(self.notice.clone(), 12., AMBER).px(px(14.)).pb(px(9.)))
-                });
+            board = board.child(display);
         }
+        board = board.when(!self.detail && !self.notice.is_empty(), |b| {
+            b.child(
+                txt(self.notice.clone(), 12., SUB)
+                    .px(px(14.))
+                    .pb(px(9.))
+                    .whitespace_normal(),
+            )
+        });
         let width = f32::from(w.viewport_size().width)
             - 26.
             - if self.detail && !compact { 354. } else { 0. };
+        let has_rows = groups
+            .iter()
+            .enumerate()
+            .any(|(i, ss)| self.enabled(i) && !ss.is_empty());
+        if !self.timeline && has_rows {
+            return self.explorer(board, width, w, c);
+        }
         let session_width = (width * 0.32).clamp(224., 384.);
         let gutter = session_width + TPS_WIDTH;
         let right = (width - gutter - 28. - ACTION_WIDTH).max(0.);
@@ -459,7 +504,7 @@ impl Board {
                     b.end = (next < style::now()).then_some(next);
                 }
             }));
-        board = board.child(line()).child(
+        let timeline_heading =
             row()
                 .flex_none()
                 .h(px(41.))
@@ -476,17 +521,17 @@ impl Board {
                         .tooltip(tip("초당 출력 토큰 · 최근 5초 수신 또는 로컬 출력 증가율\n≈ 추정 · 이전은 마지막 측정값"))
                     .child(txt("TPS", 12., TEXT).font_weight(FontWeight::SEMIBOLD)))
                 .child(axis)
-                .child(div().w(px(ACTION_WIDTH)).flex_none()),
-        );
+                .child(div().w(px(ACTION_WIDTH)).flex_none());
+        board = if self.timeline {
+            board.child(line()).child(timeline_heading)
+        } else {
+            board.child(explorer::explorer_heading(width))
+        };
         let mut list = col()
             .id("board-rows")
             .flex_1()
             .overflow_y_scroll()
             .track_scroll(&self.board_scroll);
-        let has_rows = groups
-            .iter()
-            .enumerate()
-            .any(|(i, ss)| self.enabled(i) && !ss.is_empty());
         if !has_rows {
             let empty = self.data.sessions.is_empty();
             let mut empty_view = col()
@@ -503,7 +548,7 @@ impl Board {
                 }))
                 .child(txt(
                     if empty {
-                        "연결된 에이전트와 열린 로컬 세션을 찾습니다."
+                        "사용 중인 터미널 도구에서 작업을 열거나 Chrome을 연결하세요."
                     } else {
                         "검색어나 상태 필터를 조정하세요."
                     },
@@ -511,116 +556,33 @@ impl Board {
                     SUB,
                 ));
             if empty {
-                empty_view = empty_view
-                    .child(
-                        row()
-                            .flex_wrap()
-                            .justify_center()
-                            .gap(px(8.))
-                            .child(button(
-                                "connect-first",
-                                "연결 상태 보기",
-                                false,
-                                c,
-                                |b, _, _| b.open_settings(SettingsSection::Connections),
-                            ))
-                            .child(button(
-                                "empty-usage",
-                                "토큰 사용량 보기",
-                                false,
-                                c,
-                                |b, _, _| b.go(Page::Usage),
-                            ))
-                            .child(button(
-                                "empty-onboarding",
-                                "시작 가이드 다시 보기",
-                                false,
-                                c,
-                                |b, _, _| b.open_onboarding(true),
-                            )),
-                    )
-                    .child(
-                        if compact { col() } else { row().items_stretch() }
-                            .w_full()
-                            .max_w(px(760.))
-                            .mt(px(12.))
-                            .gap(px(10.))
-                            .child(
-                                col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .p(px(13.))
-                                    .gap(px(5.))
-                                    .rounded(px(10.))
-                                    .border_1()
-                                    .border_color(rgb(LINE))
-                                    .bg(rgb(BG))
-                                    .child(
-                                        row()
-                                            .gap(px(6.))
-                                            .child(glyph("terminal", GREEN, 14.))
-                                            .child(
-                                                txt("로컬 세션 자동 감지", 13., TEXT)
-                                                    .font_weight(FontWeight::SEMIBOLD),
-                                            ),
-                                    )
-                                    .child(txt(
-                                        "Codex, Antigravity, Claude Code, Hermes, Cursor 등의 세션을 열면 약 8초 안에 나타납니다.",
-                                        12.,
-                                        SUB,
-                                    )),
-                            )
-                            .child(
-                                col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .p(px(13.))
-                                    .gap(px(5.))
-                                    .rounded(px(10.))
-                                    .border_1()
-                                    .border_color(rgb(LINE))
-                                    .bg(rgb(BG))
-                                    .child(
-                                        row()
-                                            .gap(px(6.))
-                                            .child(glyph("globe", BLUE, 14.))
-                                            .child(
-                                                txt("Chrome 웹 대화", 13., TEXT)
-                                                    .font_weight(FontWeight::SEMIBOLD),
-                                            ),
-                                    )
-                                    .child(txt(
-                                        "ChatGPT, Claude, Gemini, Grok 탭은 확장과 브리지를 한 번 연결하면 추적됩니다.",
-                                        12.,
-                                        SUB,
-                                    )),
-                            )
-                            .child(
-                                col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .p(px(13.))
-                                    .gap(px(5.))
-                                    .rounded(px(10.))
-                                    .border_1()
-                                    .border_color(rgb(LINE))
-                                    .bg(rgb(BG))
-                                    .child(
-                                        row()
-                                            .gap(px(6.))
-                                            .child(glyph("database", VIOLET, 14.))
-                                            .child(
-                                                txt("과거 토큰 사용량", 13., TEXT)
-                                                    .font_weight(FontWeight::SEMIBOLD),
-                                            ),
-                                    )
-                                    .child(txt(
-                                        "실행 중인 세션이 없어도 64개 클라이언트의 누적 토큰과 비용을 바로 확인할 수 있습니다.",
-                                        12.,
-                                        SUB,
-                                    )),
-                            ),
-                    );
+                empty_view = empty_view.child(
+                    row()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap(px(8.))
+                        .child(button(
+                            "connect-first",
+                            "연결 상태 보기",
+                            true,
+                            c,
+                            |b, _, _| b.open_settings(SettingsSection::Connections),
+                        ))
+                        .child(button(
+                            "empty-usage",
+                            "토큰 사용량 보기",
+                            false,
+                            c,
+                            |b, _, _| b.go(Page::Usage),
+                        ))
+                        .child(button(
+                            "empty-onboarding",
+                            "시작 가이드 다시 보기",
+                            false,
+                            c,
+                            |b, _, _| b.open_onboarding(true),
+                        )),
+                );
             } else {
                 empty_view = empty_view.child(button(
                     "clear-filter",
@@ -843,10 +805,10 @@ impl Board {
                     )
                 }
             )))
-            .bg(rgb(if picked { 0x19191f } else { SURFACE }))
+            .bg(rgb(if picked { SELECTED } else { SURFACE }))
             .cursor_pointer()
-            .focus_visible(|s| s.border_1().border_color(rgb(VIOLET)))
-            .hover(|s| s.bg(rgb(0x19191e)))
+            .focus_visible(|s| s.border_1().border_color(rgb(ACCENT)))
+            .hover(|s| s.bg(rgb(HOVER)))
             .on_click(c.listener(move |b, _, _, c| {
                 b.select(k.clone());
                 c.notify();
@@ -881,7 +843,8 @@ impl Board {
                             .truncate(),
                     ),
             )
-            .child(txt(parent.unwrap_or(metadata), 11., SUB).truncate());
+            .children(parent.map(|p| txt(p, 10., SUB).truncate()))
+            .child(txt(metadata, 10., MUTED).truncate());
         let warning = percent(s).is_some_and(|n| n >= 80.);
         let (status, secondary, secondary_color) = if let Some(issue) = issue {
             let headline = if let Some(last) = last {
@@ -911,8 +874,8 @@ impl Board {
             .w_full()
             .flex_none()
             .gap_0()
-            .bg(rgb(if picked { 0x19191f } else { SURFACE }))
-            .hover(|r| r.bg(rgb(0x141418)))
+            .bg(rgb(if picked { SELECTED } else { SURFACE }))
+            .hover(|r| r.bg(rgb(HOVER)))
             .child(
                 primary
                     .child(
@@ -970,7 +933,7 @@ impl Board {
                         .top(px(17.))
                         .h(px(16.))
                         .rounded(px(6.))
-                        .bg(rgb(0x1e1e25)),
+                        .bg(rgb(RAISED)),
                 );
             }
             while let Some((n, m)) = marks.next() {

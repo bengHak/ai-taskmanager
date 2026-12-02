@@ -24,7 +24,7 @@ impl Step {
         match self {
             Self::Welcome => "소개",
             Self::Sources => "환경",
-            Self::Connect => "연결",
+            Self::Connect => "연결 안내",
             Self::Finish => "마무리",
         }
     }
@@ -123,25 +123,19 @@ struct PreviewRow {
     metric: &'static str,
     action: &'static str,
     summary: &'static str,
-    bars: &'static [(f32, f32, u32)],
 }
 
 const PREVIEW_ROWS: [PreviewRow; 4] = [
     PreviewRow {
-        group: "확인 필요",
+        group: "응답 필요",
         icon: "circle-alert",
         color: AMBER,
         title: "로그인 오류 수정",
         source: "Claude Code",
-        status: "확인 대기",
+        status: "승인 필요",
         metric: "71%",
-        action: "대기 확인",
-        summary: "에이전트가 도구 승인이나 사용자 입력을 기다리면 가장 위에 모입니다. ‘대기 확인’으로 상세와 원본 세션을 바로 열 수 있습니다.",
-        bars: &[
-            (0.06, 0.34, VIOLET),
-            (0.42, 0.26, GREEN),
-            (0.70, 0.22, AMBER),
-        ],
+        action: "상세 열기",
+        summary: "대기 사유와 상위 세션을 확인한 뒤 선택한 작업의 상세나 원본을 엽니다.",
     },
     PreviewRow {
         group: "실행 중",
@@ -153,23 +147,17 @@ const PREVIEW_ROWS: [PreviewRow; 4] = [
         metric: "42.6 tok/s",
         action: "흐름 보기",
         summary: "지금 응답 생성이나 도구 실행이 진행 중인 세션입니다. 실시간 출력 속도(TPS), 컨텍스트 점유율, 호출 흐름을 추적합니다.",
-        bars: &[(0.10, 0.36, VIOLET), (0.48, 0.44, GREEN)],
     },
     PreviewRow {
-        group: "새 결과",
+        group: "미확인 결과",
         icon: "inbox",
         color: BLUE,
         title: "문서 초안",
         source: "ChatGPT",
-        status: "결과 준비",
+        status: "미확인 1건",
         metric: "미확인",
         action: "결과 보기",
         summary: "새 응답이 완료되어 아직 확인하지 않은 세션입니다. ‘결과 보기’로 확인 처리하거나 언제든 미확인으로 되돌릴 수 있습니다.",
-        bars: &[
-            (0.08, 0.28, VIOLET),
-            (0.38, 0.40, GREEN),
-            (0.80, 0.05, BLUE),
-        ],
     },
     PreviewRow {
         group: "관측 문제",
@@ -181,7 +169,6 @@ const PREVIEW_ROWS: [PreviewRow; 4] = [
         metric: "공백 3분",
         action: "연결 확인",
         summary: "진행 중이던 작업의 연결이 끊겼거나 실패하면 완료로 오판하지 않고 공백 구간과 마지막 관측 근거를 그대로 표시합니다.",
-        bars: &[(0.12, 0.38, GREEN), (0.52, 0.40, RED)],
     },
 ];
 
@@ -285,12 +272,12 @@ impl Board {
             .child(glyph("activity", GREEN, 20.))
             .child(txt("AITM", 17., TEXT).font_weight(FontWeight::BOLD))
             .child(
-                txt("시작 가이드", 11., VIOLET)
+                txt("시작 가이드", 11., ACCENT)
                     .font_weight(FontWeight::MEDIUM)
                     .px(px(8.))
                     .py(px(3.))
                     .rounded(px(6.))
-                    .bg(wash(VIOLET)),
+                    .bg(rgb(SELECTED)),
             )
             .child(div().flex_1())
             .child(
@@ -346,7 +333,7 @@ impl Board {
                 .items_center()
                 .justify_center()
                 .rounded_full()
-                .bg(rgb(if active { 0x323346 } else { RAISED }))
+                .bg(rgb(if active { SELECTED } else { RAISED }))
                 .into_any_element()
             };
             stepper = stepper.child(
@@ -369,8 +356,8 @@ impl Board {
                 .h(px(34.))
                 .px(px(10.))
                 .gap(px(6.))
-                .border_color(rgb(if active { VIOLET } else { LINE }))
-                .bg(rgb(if active { 0x191923 } else { SURFACE }))
+                .border_color(rgb(if active { CONTROL_BORDER } else { LINE }))
+                .bg(rgb(if active { SELECTED } else { SURFACE }))
                 .child(indicator)
                 .child(
                     txt(
@@ -444,8 +431,8 @@ impl Board {
                 .h(px(32.))
                 .px(px(14.))
                 .gap(px(6.))
-                .border_color(rgb(VIOLET))
-                .bg(wash(VIOLET))
+                .border_color(rgb(ACCENT))
+                .bg(rgb(SELECTED))
                 .text_color(rgb(TEXT))
                 .child("다음")
                 .child(glyph("arrow-right", TEXT, 14.)),
@@ -463,7 +450,7 @@ impl Board {
                     .h(px(32.))
                     .px(px(12.))
                     .gap(px(6.))
-                    .child(glyph("database", VIOLET, 14.))
+                    .child(glyph("database", SUB, 14.))
                     .child("토큰 사용량 먼저 보기"),
                 )
                 .child(
@@ -531,121 +518,104 @@ impl Board {
             );
         }
 
-        let mut preview_rows = col().w_full();
+        let mut preview_rows = col().w_full().child(
+            table_heading()
+                .px(px(13.))
+                .gap(px(12.))
+                .child(txt("세션", 12., SUB).flex_1())
+                .child(txt("도구", 12., SUB).w(px(115.)))
+                .child(txt("상태", 12., SUB).w(px(96.))),
+        );
         for (i, item) in PREVIEW_ROWS.iter().enumerate() {
             let picked = i == selected;
-            let mut timeline = div()
-                .relative()
-                .flex_1()
-                .min_w_0()
-                .h(px(22.))
-                .rounded(px(5.))
-                .bg(rgb(0x131318))
-                .overflow_hidden();
-            for &(left, width, color) in item.bars {
-                timeline = timeline.child(
-                    div()
-                        .absolute()
-                        .top(px(3.))
-                        .bottom(px(3.))
-                        .left(relative(left))
-                        .w(relative(width))
-                        .rounded(px(4.))
-                        .bg(wash(color))
-                        .border_b_2()
-                        .border_color(rgb(color)),
+            if i == 0 {
+                preview_rows = preview_rows.child(
+                    row()
+                        .h(px(37.))
+                        .px(px(13.))
+                        .gap(px(7.))
+                        .border_b_1()
+                        .border_color(rgb(LINE))
+                        .child(glyph("chevron-down", MUTED, 12.))
+                        .child(glyph("git-branch", MUTED, 13.))
+                        .child(txt("인증 흐름 점검", 12., SUB))
+                        .child(tag("하위 1", SUB)),
                 );
             }
-            timeline = timeline.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(relative(0.92))
-                    .w(px(1.))
-                    .bg(rgb(0x64646c)),
+            preview_rows = preview_rows.child(
+                control(
+                    format!("onboarding-preview-row-{i}"),
+                    format!("{} · {} · {}", item.group, item.title, item.status),
+                    picked,
+                    c,
+                    move |b, _, _| b.onboarding.preview = i,
+                )
+                .aria_selected(picked)
+                .w_full()
+                .h(px(43.))
+                .px(px(13.))
+                .gap(px(12.))
+                .rounded_none()
+                .border_0()
+                .border_b_1()
+                .border_color(rgb(LINE))
+                .bg(rgb(if picked { SELECTED } else { SURFACE }))
+                .child(
+                    row()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(7.))
+                        .pl(px(if i == 0 { 18. } else { 0. }))
+                        .child(glyph(
+                            if i == 0 { "git-branch" } else { item.icon },
+                            item.color,
+                            14.,
+                        ))
+                        .child(txt(item.title, 13., TEXT).flex_1().min_w_0().truncate()),
+                )
+                .child(txt(item.source, 12., SUB).w(px(115.)).truncate())
+                .child(
+                    row()
+                        .w(px(96.))
+                        .flex_none()
+                        .gap(px(5.))
+                        .child(dot(item.color))
+                        .child(txt(item.status, 11., item.color).truncate()),
+                ),
             );
-
-            let mut row_btn = control(
-                format!("onboarding-preview-row-{i}"),
-                format!("{} · {} · {}", item.group, item.title, item.status),
-                picked,
-                c,
-                move |b, _, _| b.onboarding.preview = i,
-            )
-            .aria_selected(picked)
-            .w_full()
-            .h(px(46.))
-            .px(px(12.))
-            .gap(px(10.))
-            .rounded_none()
-            .border_0()
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(if picked { 0x171720 } else { BG }))
-            .child(
-                row()
-                    .size(px(22.))
-                    .rounded(px(6.))
-                    .justify_center()
-                    .bg(wash(item.color))
-                    .child(glyph(item.icon, item.color, 13.)),
-            )
-            .child(
-                col()
-                    .w(px(if compact { 148. } else { 176. }))
-                    .flex_none()
-                    .gap(px(1.))
-                    .child(
-                        txt(item.title, 13., TEXT)
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate(),
-                    )
-                    .child(txt(item.source, 11., SUB).truncate()),
-            )
-            .child(
-                col()
-                    .w(px(86.))
-                    .flex_none()
-                    .items_end()
-                    .gap(px(1.))
-                    .child(txt(item.status, 11., item.color))
-                    .child(txt(item.metric, 11., MUTED)),
-            );
-            if self.timeline && !compact {
-                row_btn = row_btn.child(timeline);
-            } else {
-                row_btn = row_btn.child(div().flex_1());
-            }
-            row_btn = row_btn.child(
-                txt(item.action, 11., if picked { TEXT } else { SUB })
-                    .px(px(8.))
-                    .py(px(3.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(rgb(if picked { item.color } else { LINE }))
-                    .bg(rgb(SURFACE)),
-            );
-            preview_rows = preview_rows.child(row_btn);
         }
 
-        let explainer = row()
-            .px(px(14.))
-            .py(px(11.))
-            .gap(px(10.))
-            .bg(rgb(SURFACE))
-            .child(badge(active.group, active.color))
-            .child(txt(active.summary, 12., TEXT).flex_1().min_w_0());
-
         let preview_card = col()
-            .rounded(px(12.))
+            .rounded(px(8.))
             .border_1()
             .border_color(rgb(LINE))
-            .bg(rgb(BG))
+            .bg(rgb(SURFACE))
             .overflow_hidden()
-            .child(filter_bar)
+            .child(
+                filter_bar
+                    .child(div().flex_1())
+                    .child(tag("예시 세션", SUB)),
+            )
             .child(preview_rows)
-            .child(explainer);
+            .child(
+                row()
+                    .px(px(13.))
+                    .py(px(10.))
+                    .bg(rgb(RAISED))
+                    .gap(px(8.))
+                    .child(glyph("git-branch", ACCENT, 14.))
+                    .child(txt(active.title, 12., TEXT).flex_1().truncate())
+                    .child(txt(active.metric, 11., MUTED))
+                    .child(tag(active.action, ACCENT)),
+            )
+            .child(
+                txt(active.summary, 12., SUB)
+                    .px(px(13.))
+                    .py(px(9.))
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .whitespace_normal(),
+            );
 
         let trust = if compact {
             col()
@@ -916,7 +886,7 @@ impl Board {
         .gap(px(12.))
         .rounded(px(10.))
         .border_color(rgb(if chrome_selected { VIOLET } else { LINE }))
-        .bg(rgb(if chrome_selected { 0x171722 } else { BG }))
+        .bg(rgb(if chrome_selected { SELECTED } else { BG }))
         .child(
             row()
                 .size(px(34.))
@@ -985,7 +955,7 @@ impl Board {
         .gap(px(12.))
         .rounded(px(10.))
         .border_color(rgb(if cli_selected { VIOLET } else { LINE }))
-        .bg(rgb(if cli_selected { 0x171722 } else { BG }))
+        .bg(rgb(if cli_selected { SELECTED } else { BG }))
         .child(
             row()
                 .size(px(34.))
@@ -1273,7 +1243,29 @@ impl Board {
 
         #[cfg(target_os = "macos")]
         {
-            body = body.child(self.onboarding_top_bar_card(c));
+            body = body
+                .child(
+                    row()
+                        .flex_wrap()
+                        .p(px(12.))
+                        .gap(px(10.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .bg(rgb(RAISED))
+                        .child(glyph("inbox", ACCENT, 16.))
+                        .child(txt("확인 필요 목록", 13., TEXT).font_weight(FontWeight::SEMIBOLD))
+                        .child(tag("⌃⌥⌘A", ACCENT))
+                        .child(div().flex_1())
+                        .child(button(
+                            "onboarding-attention",
+                            "확인 필요 목록 열어보기",
+                            true,
+                            c,
+                            |_, _, c| attention::show(c),
+                        )),
+                )
+                .child(self.onboarding_top_bar_card(compact, c));
         }
 
         let reduced_card = row()
@@ -1393,7 +1385,7 @@ impl Board {
     }
 
     #[cfg(target_os = "macos")]
-    fn onboarding_top_bar_card(&self, c: &Context<Self>) -> Div {
+    fn onboarding_top_bar_card(&self, compact: bool, c: &Context<Self>) -> Div {
         use top_bar::Mode;
 
         let selected = top_bar::mode();
@@ -1487,11 +1479,7 @@ impl Board {
                 .border_1()
                 .border_color(rgb(LINE))
                 .justify_center()
-                .child(txt(
-                    "모니터 창을 열었을 때만 작업 상태를 확인합니다.",
-                    12.,
-                    MUTED,
-                )),
+                .child(txt("상단 상태 표시가 꺼져 있습니다.", 12., MUTED)),
         };
 
         let mut choices = row().flex_wrap().gap(px(6.));
@@ -1517,13 +1505,13 @@ impl Board {
                     },
                 )
                 .h(px(34.))
-                .border_color(rgb(if active { VIOLET } else { LINE }))
+                .border_color(rgb(if active { CONTROL_BORDER } else { LINE }))
                 .aria_selected(active),
             );
         }
 
         let description = match selected {
-            Mode::Off => "상단 패널을 띄우지 않고 모니터 창에서만 확인합니다.",
+            Mode::Off => "상단 패널은 표시하지 않으며 전역 확인 목록은 따로 열 수 있습니다.",
             Mode::Auto => {
                 "노치가 있는 MacBook에서는 노치 양옆에, 외장 화면에서는 메뉴 막대에 표시합니다."
             }
@@ -1532,8 +1520,8 @@ impl Board {
         };
 
         col()
-            .p(px(15.))
-            .gap(px(11.))
+            .p(px(if compact { 11. } else { 15. }))
+            .gap(px(if compact { 6. } else { 11. }))
             .rounded(px(11.))
             .border_1()
             .border_color(rgb(LINE))
@@ -1541,10 +1529,10 @@ impl Board {
             .child(
                 row()
                     .gap(px(8.))
-                    .child(glyph("panel-top", VIOLET, 16.))
+                    .child(glyph("panel-top", ACCENT, 16.))
                     .child(settings::preference_title(
                         "화면 상단 작업 상태",
-                        "모니터 창을 닫아도 확인 필요·새 결과를 바로 볼 수 있습니다. 누르면 즉시 미리 적용됩니다.",
+                        "창을 닫았을 때 작업 상태를 표시할 위치입니다.",
                     )),
             )
             .child(preview)
