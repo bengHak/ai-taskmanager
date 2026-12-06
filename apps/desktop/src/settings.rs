@@ -167,6 +167,8 @@ impl Board {
         .border_color(rgb(LINE));
         for section in SettingsSection::ALL {
             let selected = self.settings_section == section;
+            let show_update_dot =
+                section == SettingsSection::General && self.update_status.has_available_update();
             nav = nav.child(
                 control(
                     format!("settings-{}", section.name()),
@@ -196,7 +198,9 @@ impl Board {
                     if selected { VIOLET } else { SUB },
                     16.,
                 ))
-                .child(section.name()),
+                .child(section.name())
+                .when(show_update_dot && !compact, |tab| tab.child(div().flex_1()))
+                .when(show_update_dot, |tab| tab.child(dot(ACCENT))),
             );
         }
         nav
@@ -390,20 +394,377 @@ impl Board {
                         },
                     )),
             );
-        body.child(line()).child(
+        body.child(line())
+            .child(
+                row()
+                    .py(px(9.))
+                    .gap(px(20.))
+                    .child(preference_title(
+                        "시작 가이드",
+                        "상태 그룹 안내, 연결 절차, 상단 표시 방식과 핵심 단축키를 다시 확인합니다.",
+                    ))
+                    .child(button(
+                        "reopen-onboarding",
+                        "시작 가이드 열기",
+                        false,
+                        c,
+                        |b, _, _| b.open_onboarding(true),
+                    )),
+            )
+            .child(line())
+            .child(self.update_settings(c))
+    }
+
+    fn update_settings(&self, c: &Context<Self>) -> Div {
+        use update::Status;
+
+        let status = &self.update_status;
+        let busy = status.is_busy();
+        let has_update = status.has_available_update();
+        let can_install = !busy && status.installable_update().is_some();
+        let release_url = status.release_url().to_owned();
+
+        let (icon, icon_color, badge): (&'static str, u32, Option<(String, u32)>) = match status {
+            Status::Idle => ("package", SUB, None),
+            Status::Checking { .. } => ("refresh-cw", BLUE, Some(("확인 중".into(), BLUE))),
+            Status::UpToDate { .. } => ("circle-check", GREEN, Some(("최신 버전".into(), GREEN))),
+            Status::Available(u) => (
+                "download",
+                ACCENT,
+                Some((format!("v{} 사용 가능", u.latest_version), ACCENT)),
+            ),
+            Status::Downloading { update: u, .. } => (
+                "download",
+                ACCENT,
+                Some((format!("v{} 다운로드 중", u.latest_version), BLUE)),
+            ),
+            Status::Verifying { update: u } => (
+                "shield-check",
+                BLUE,
+                Some((format!("v{} 검증 중", u.latest_version), BLUE)),
+            ),
+            Status::Extracting { update: u } => (
+                "package",
+                BLUE,
+                Some((format!("v{} 준비 중", u.latest_version), BLUE)),
+            ),
+            Status::Installing { update: u } => (
+                "download",
+                GREEN,
+                Some((format!("v{} 적용 중", u.latest_version), GREEN)),
+            ),
+            Status::Error {
+                available: Some(u), ..
+            } => (
+                "circle-alert",
+                AMBER,
+                Some((format!("v{} 사용 가능", u.latest_version), AMBER)),
+            ),
+            Status::Error {
+                available: None, ..
+            } => ("circle-alert", AMBER, Some(("확인 실패".into(), AMBER))),
+        };
+
+        let mut actions = row().flex_wrap().gap(px(6.));
+        if can_install {
+            actions = actions.child(
+                button(
+                    "update-install",
+                    "지금 업데이트",
+                    true,
+                    c,
+                    |b, _, c| b.start_self_update(c),
+                )
+                .border_color(rgb(GREEN))
+                .bg(wash(GREEN))
+                .text_color(rgb(TEXT)),
+            );
+        }
+        if !matches!(
+            status,
+            Status::Downloading { .. }
+                | Status::Verifying { .. }
+                | Status::Extracting { .. }
+                | Status::Installing { .. }
+        ) {
+            actions = actions.child(button(
+                "update-check",
+                if matches!(status, Status::Checking { .. }) {
+                    "확인 중…"
+                } else {
+                    "업데이트 확인"
+                },
+                false,
+                c,
+                |b, _, c| b.check_for_updates(c),
+            ));
+        }
+        actions = actions.child(button(
+            "update-open-release",
+            "릴리즈 페이지 열기",
+            false,
+            c,
+            move |b, _, _| b.open_release_page(release_url.clone()),
+        ));
+
+        let mut card = col()
+            .p(px(14.))
+            .gap(px(11.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgb(if has_update { CONTROL_BORDER } else { LINE }))
+            .bg(rgb(BG))
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(glyph(icon, icon_color, 16.))
+                            .child(txt("업데이트", 14., TEXT).font_weight(FontWeight::SEMIBOLD))
+                            .child(tag(format!("현재 v{}", env!("CARGO_PKG_VERSION")), SUB))
+                            .children(badge.map(|(label, color)| tag(label, color))),
+                    )
+                    .child(actions),
+            );
+
+        match status {
+            Status::Idle => {
+                card = card.child(
+                    txt(
+                        "GitHub 최신 릴리즈를 확인해 새 버전이 있으면 안전하게 업데이트할 수 있습니다.",
+                        13.,
+                        SUB,
+                    )
+                    .whitespace_normal(),
+                );
+            }
+            Status::Checking { .. } => {
+                card = card.child(
+                    txt("GitHub 최신 릴리즈를 확인하는 중입니다…", 13., SUB).whitespace_normal(),
+                );
+            }
+            Status::UpToDate {
+                checked_at,
+                latest_tag,
+            } => {
+                card = card.child(
+                    txt(
+                        format!(
+                            "최신 버전입니다. 최근 확인 {} · 최신 릴리즈 {latest_tag}",
+                            clock(*checked_at)
+                        ),
+                        13.,
+                        SUB,
+                    )
+                    .whitespace_normal(),
+                );
+            }
+            Status::Available(u) => {
+                let mut headline = format!("새 버전 v{} 사용 가능", u.latest_version);
+                if let Some(date) = &u.published_at {
+                    headline.push_str(&format!(" · {date}"));
+                }
+                if let Some(asset) = &u.asset {
+                    if let Some(size) = asset.size {
+                        headline.push_str(&format!(
+                            " · {} ({})",
+                            asset.name,
+                            update::asset_size_label(size)
+                        ));
+                    } else {
+                        headline.push_str(&format!(" · {}", asset.name));
+                    }
+                }
+                card = card.child(
+                    txt(headline, 13., TEXT)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .whitespace_normal(),
+                );
+                if !u.notes.is_empty() {
+                    card = card.child(
+                        col()
+                            .gap(px(4.))
+                            .px(px(11.))
+                            .py(px(9.))
+                            .rounded(px(7.))
+                            .bg(rgb(SURFACE))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .child(
+                                txt("릴리즈 노트 요약", 12., MUTED)
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(txt(u.notes.clone(), 12., SUB).whitespace_normal())
+                            .when(u.notes_truncated, |notes| {
+                                notes.child(txt(
+                                    "전체 변경 내역은 릴리즈 페이지에서 확인하세요.",
+                                    11.,
+                                    MUTED,
+                                ))
+                            }),
+                    );
+                }
+                if let Some(reason) = u.install_target.unsupported_reason() {
+                    card = card.child(
+                        row()
+                            .items_start()
+                            .gap(px(6.))
+                            .child(glyph("circle-alert", AMBER, 14.))
+                            .child(
+                                txt(reason.message(), 12., AMBER)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal(),
+                            ),
+                    );
+                } else if u.asset.is_none() {
+                    let expected = update::Platform::current()
+                        .expected_asset_name()
+                        .unwrap_or("플랫폼 패키지");
+                    card = card.child(
+                        row()
+                            .items_start()
+                            .gap(px(6.))
+                            .child(glyph("circle-alert", AMBER, 14.))
+                            .child(
+                                txt(
+                                    format!(
+                                        "이 릴리즈에 현재 플랫폼용 자동 업데이트 파일({expected})이 없습니다. 릴리즈 페이지에서 직접 받아 주세요."
+                                    ),
+                                    12.,
+                                    AMBER,
+                                )
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal(),
+                            ),
+                    );
+                } else {
+                    let integrity_note = if u
+                        .asset
+                        .as_ref()
+                        .and_then(|a| a.sha256.as_ref())
+                        .is_some()
+                    {
+                        "지금 업데이트를 누르면 GitHub 패키지를 받아 SHA-256 무결성을 검증한 뒤 앱을 다시 시작합니다."
+                    } else {
+                        "지금 업데이트를 누르면 GitHub 패키지를 받아 압축 구조를 검증한 뒤 앱을 다시 시작합니다."
+                    };
+                    card = card.child(
+                        row()
+                            .items_start()
+                            .gap(px(6.))
+                            .child(glyph("shield-check", GREEN, 14.))
+                            .child(
+                                txt(integrity_note, 12., SUB)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal(),
+                            ),
+                    );
+                }
+            }
+            Status::Downloading {
+                downloaded, total, ..
+            } => {
+                card = card.child(
+                    txt(
+                        update::download_progress_label(*downloaded, *total),
+                        13.,
+                        TEXT,
+                    )
+                    .whitespace_normal(),
+                );
+                if let Some(total) = total.filter(|&t| t > 0) {
+                    let ratio = ((*downloaded).min(total) as f32 / total as f32).clamp(0.02, 1.0);
+                    card = card.child(
+                        div()
+                            .h(px(6.))
+                            .w_full()
+                            .rounded_full()
+                            .bg(rgb(SURFACE))
+                            .overflow_hidden()
+                            .child(div().h_full().w(relative(ratio)).bg(rgb(ACCENT))),
+                    );
+                }
+            }
+            Status::Verifying { .. } => {
+                card = card.child(
+                    txt("SHA-256 무결성을 검증하는 중입니다…", 13., BLUE).whitespace_normal(),
+                );
+            }
+            Status::Extracting { .. } => {
+                card = card.child(
+                    txt(
+                        "업데이트 패키지를 안전하게 압축 해제하고 번들 구조를 확인하는 중입니다…",
+                        13.,
+                        BLUE,
+                    )
+                    .whitespace_normal(),
+                );
+            }
+            Status::Installing { .. } => {
+                card = card.child(
+                    txt(
+                        "업데이트를 적용하고 AITM을 다시 시작하는 중입니다…",
+                        13.,
+                        GREEN,
+                    )
+                    .whitespace_normal(),
+                );
+            }
+            Status::Error {
+                message, available, ..
+            } => {
+                card = card.child(
+                    row()
+                        .items_start()
+                        .gap(px(6.))
+                        .child(glyph("circle-alert", AMBER, 14.))
+                        .child(
+                            txt(message.clone(), 12., AMBER)
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal(),
+                        ),
+                );
+                if let Some(u) = available
+                    && u.can_self_update()
+                {
+                    card = card.child(
+                        txt(
+                            format!(
+                                "v{} 업데이트를 다시 시도하거나 릴리즈 페이지에서 직접 받을 수 있습니다.",
+                                u.latest_version
+                            ),
+                            12.,
+                            SUB,
+                        )
+                        .whitespace_normal(),
+                    );
+                }
+            }
+        }
+
+        col().py(px(9.)).gap(px(12.)).child(card).child(
             row()
-                .py(px(9.))
+                .py(px(4.))
                 .gap(px(20.))
                 .child(preference_title(
-                    "시작 가이드",
-                    "상태 그룹 안내, 연결 절차, 상단 표시 방식과 핵심 단축키를 다시 확인합니다.",
+                    "시작 시 업데이트 자동 확인",
+                    "앱을 열 때 GitHub 최신 릴리즈를 백그라운드에서 확인합니다. 설치와 재시작은 사용자가 선택할 때만 진행합니다.",
                 ))
-                .child(button(
-                    "reopen-onboarding",
-                    "시작 가이드 열기",
-                    false,
+                .child(setting_switch(
+                    "auto-update-check",
+                    "시작 시 업데이트 자동 확인",
+                    self.auto_update_check,
                     c,
-                    |b, _, _| b.open_onboarding(true),
+                    |b, _, _| b.set_auto_update_check(!b.auto_update_check),
                 )),
         )
     }
