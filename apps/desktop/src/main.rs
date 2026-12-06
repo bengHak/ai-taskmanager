@@ -968,6 +968,15 @@ fn main() {
         }
     });
     application.run(|c| {
+        #[cfg(target_os = "macos")]
+        {
+            unsafe extern "C" {
+                fn aitm_set_unbundled_dock_icon(bytes: *const u8, len: usize);
+            }
+            let icon = include_bytes!("../assets/icon/preview.png");
+            // GPUI runs this callback on the AppKit main thread.
+            unsafe { aitm_set_unbundled_dock_icon(icon.as_ptr(), icon.len()) };
+        }
         gpui::init(c);
         Theme::change(ThemeMode::Dark, None, c);
         let theme = Theme::global_mut(c);

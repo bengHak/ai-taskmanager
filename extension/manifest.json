@@ -2,6 +2,12 @@
   "manifest_version": 3,
   "name": "AITM \u00b7 AI session observer",
   "version": "0.1.1",
+  "icons": {
+    "16": "icons/aitm-16.png",
+    "32": "icons/aitm-32.png",
+    "48": "icons/aitm-48.png",
+    "128": "icons/aitm-128.png"
+  },
   "permissions": [
     "nativeMessaging",
     "storage",

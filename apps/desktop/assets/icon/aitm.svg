@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 64 64">
+  <title>AITM</title>
+  <defs>
+    <linearGradient id="slate" x2=".45" y2="1">
+      <stop stop-color="#283c45"/>
+      <stop offset=".58" stop-color="#141920"/>
+      <stop offset="1" stop-color="#10141a"/>
+    </linearGradient>
+    <linearGradient id="trace" x1="0" y1="1" x2=".86" y2=".2">
+      <stop stop-color="#20c9b8"/>
+      <stop offset=".65" stop-color="#68f2de"/>
+      <stop offset="1" stop-color="#adfff0"/>
+    </linearGradient>
+  </defs>
+  <!-- Continuous corners give the dark tile a soft shoulder at Dock scale. -->
+  <path fill="url(#slate)" stroke="#43505a" stroke-width=".35"
+        d="M18 .3H46C59.1 .3 63.7 4.9 63.7 18V46C63.7 59.1 59.1 63.7 46 63.7H18C4.9 63.7 .3 59.1 .3 46V18C.3 4.9 4.9 .3 18 .3Z"/>
+  <!-- The rising edge of the A settles into a horizontal activity interval. -->
+  <path fill="url(#trace)"
+        d="M7 47 23.8 16.3Q24.9 14.2 27.4 14.2H30Q31.8 14.2 32.7 16L40.2 30H55.5L52.2 36.4H37.8Q36.2 36.4 35.4 34.8L28.4 21.8 14.9 47Z"/>
+  <path fill="#3bcebb" d="M25.7 40.6H48.8L45.5 47H22.3Z"/>
+</svg>
