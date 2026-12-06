@@ -920,8 +920,8 @@ fn hydrate_stored_prompts(
         };
         checked.insert(key, stamp);
         if let Some(preview) = found {
-            let store = db.lock().unwrap();
-            if !store.is_paused(&s.source) {
+            let paused = db.lock().unwrap().is_paused(&s.source);
+            if !paused {
                 prompts
                     .lock()
                     .unwrap()

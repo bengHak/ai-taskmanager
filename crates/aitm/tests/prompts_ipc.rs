@@ -1,7 +1,10 @@
 use aitm::{
+    BrowserTurn, Change, Event,
     hooks::Hook,
-    ipc::{Request, send},
+    ipc::{Request, connect, read_json, send, write_json},
+    navigation::{BrowserAck, BrowserCommand, BrowserPrompt},
 };
+use chrono::Utc;
 use std::{
     path::Path,
     process::{Child, Command, Stdio},
@@ -154,7 +157,93 @@ fn in_memory_prompts_survive_completion_clear_on_pause_and_never_hit_sqlite_or_s
             }
         }
 
-        // 5. Pausing a source clears its in-memory prompts and ignores further prompt updates.
+        // 5. ChatGPT TurnSnapshot triggers background browser prompt fetch without deadlocking db,
+        // updates when a new turn arrives, and never persists prompt text to SQLite or Snapshot.
+        let profile = uuid::Uuid::new_v4().to_string();
+        let source = format!("ChatGPT · {}", &profile[..8]);
+        let observer = format!("{profile}-7");
+        let mut browser_stream = connect(Request::ListenBrowser {
+            profile: profile.clone(),
+        })
+        .unwrap();
+        let browser_thread = thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok(cmd) = read_json::<BrowserCommand>(&mut browser_stream, 8192) else {
+                    break;
+                };
+                let ack = match cmd {
+                    BrowserCommand::Ping => BrowserAck {
+                        ok: true,
+                        prompt: None,
+                        focus_issue: None,
+                    },
+                    BrowserCommand::Prompt { request, .. } => BrowserAck {
+                        ok: true,
+                        prompt: Some(BrowserPrompt {
+                            text: format!("SECRET_BROWSER_{request}"),
+                            truncated: false,
+                        }),
+                        focus_issue: None,
+                    },
+                    _ => BrowserAck {
+                        ok: false,
+                        prompt: None,
+                        focus_issue: None,
+                    },
+                };
+                if write_json(&mut browser_stream, &ack).is_err() {
+                    break;
+                }
+            }
+        });
+        // Give the daemon thread a moment to register the browser profile listener.
+        thread::sleep(Duration::from_millis(100));
+        for (seq, req_id) in [(1, "user-1"), (2, "user-2")] {
+            send(Request::Ingest {
+                event: Box::new(Event {
+                    schema_version: 1,
+                    event_id: format!("chat-{seq}"),
+                    source_id: source.clone(),
+                    session_id: "chat-s1".into(),
+                    observer_id: observer.clone(),
+                    epoch: 1,
+                    seq,
+                    observed_at: Utc::now(),
+                    request_id: req_id.into(),
+                    run_id: req_id.into(),
+                    call_id: String::new(),
+                    evidence: "화면 관측".into(),
+                    change: Change::TurnSnapshot(BrowserTurn::Generating {
+                        title: Some("테스트 대화".into()),
+                    }),
+                }),
+            })
+            .unwrap();
+            let expected = format!("SECRET_BROWSER_{req_id}");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let list = send(Request::Prompts {
+                    sessions: vec![(source.clone(), "chat-s1".into())],
+                })
+                .unwrap()
+                .prompts
+                .unwrap();
+                if list.first().is_some_and(|p| p.text == expected) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {expected}, got {list:?}"
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+            // Snapshot must still respond immediately (no db deadlock) and stay prompt-free.
+            let snap = serde_json::to_string(&send(Request::Snapshot).unwrap().snapshot).unwrap();
+            assert!(!snap.contains("SECRET_BROWSER_"));
+        }
+        drop(browser_thread);
+
+        // 6. Pausing a source clears its in-memory prompts and ignores further prompt updates.
         send(Request::Observe {
             source: "Antigravity".into(),
             enabled: false,

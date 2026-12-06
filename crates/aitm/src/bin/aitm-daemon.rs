@@ -196,12 +196,15 @@ fn main() -> Result<()> {
                             session.clone(),
                             request.clone(),
                         )?;
-                        let current = db.lock().unwrap().session(&source, &session)?;
+                        let (current, paused) = {
+                            let store = db.lock().unwrap();
+                            (store.session(&source, &session)?, store.is_paused(&source))
+                        };
                         ensure!(
                             prompt_matches(&current, &request),
                             "현재 브라우저 요청이 바뀌었습니다"
                         );
-                        if !db.lock().unwrap().is_paused(&source) {
+                        if !paused {
                             prompts.lock().unwrap().set_preview(
                                 source,
                                 session,
@@ -240,7 +243,8 @@ fn main() -> Result<()> {
                                 && session.len() <= 256,
                             "invalid prompt target"
                         );
-                        if !db.lock().unwrap().is_paused(&source) {
+                        let paused = db.lock().unwrap().is_paused(&source);
+                        if !paused {
                             prompts.lock().unwrap().set(
                                 source,
                                 session,
@@ -413,20 +417,26 @@ fn main() -> Result<()> {
                             source.clone(),
                             session.clone(),
                             request.clone(),
-                        ) && let Ok(current) = db.lock().unwrap().session(&source, &session)
-                            && prompt_matches(&current, &request)
-                            && !db.lock().unwrap().is_paused(&source)
-                        {
-                            prompts.lock().unwrap().set_preview(
-                                source,
-                                session,
-                                Some(request),
-                                prompt::PromptPreview {
-                                    text: text.text,
-                                    truncated: text.truncated,
-                                },
-                                chrono::Utc::now().timestamp_millis(),
-                            );
+                        ) {
+                            let still_valid = {
+                                let store = db.lock().unwrap();
+                                !store.is_paused(&source)
+                                    && store
+                                        .session(&source, &session)
+                                        .is_ok_and(|current| prompt_matches(&current, &request))
+                            };
+                            if still_valid {
+                                prompts.lock().unwrap().set_preview(
+                                    source,
+                                    session,
+                                    Some(request),
+                                    prompt::PromptPreview {
+                                        text: text.text,
+                                        truncated: text.truncated,
+                                    },
+                                    chrono::Utc::now().timestamp_millis(),
+                                );
+                            }
                         }
                     });
                 }
