@@ -136,6 +136,7 @@
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id !== chrome.runtime.id) return;
     if (message.type === "aitm.refresh") {
+      suspended = false;
       scan(true);
       respond({ observing: true });
     } else if (message.type === "aitm.prompt") {

@@ -580,3 +580,293 @@ fn automatic_discovery_distinguishes_idle_departure_from_lost_work() {
     assert!(!unknown.connected() && !unknown.observation_lost());
     assert_eq!(unknown.marks.last().unwrap().phase, Phase::Discovered);
 }
+
+#[test]
+fn issue_ack_persists_across_reopen_preserves_history_and_supports_undo() {
+    let dir = std::env::temp_dir().join(format!("aitm-issue-ack-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("events.sqlite3");
+
+    let mut db = Store::open(&path).unwrap();
+    db.ingest(&event("gap-session", 0, Change::Generating))
+        .unwrap();
+    db.ingest(&event("gap-session", 1, Change::Lost)).unwrap();
+
+    let before = db.session("source", "gap-session").unwrap();
+    assert!(before.observation_lost());
+    assert!(before.has_unacknowledged_issue());
+    assert!(!before.issue_acknowledged());
+    let gap_marks_before = before
+        .marks
+        .iter()
+        .filter(|m| m.phase == Phase::Gap)
+        .count();
+    assert_eq!(gap_marks_before, 1);
+
+    let marker = db.ack_issue("source", "gap-session", true).unwrap();
+    assert!(marker.is_some());
+    let after = db.session("source", "gap-session").unwrap();
+    // Never delete Gap marks or fabricate completion.
+    assert!(after.observation_lost());
+    assert_eq!(after.phase(), Phase::Generating);
+    assert!(after.issue_acknowledged());
+    assert!(!after.has_unacknowledged_issue());
+    assert_eq!(
+        after.marks.iter().filter(|m| m.phase == Phase::Gap).count(),
+        gap_marks_before
+    );
+    drop(db);
+
+    // Reopen SQLite from disk and verify persistence.
+    let mut db = Store::open(&path).unwrap();
+    let reopened = db.session("source", "gap-session").unwrap();
+    assert!(reopened.observation_lost());
+    assert!(reopened.issue_acknowledged());
+    assert!(!reopened.has_unacknowledged_issue());
+    let all = db.sessions().unwrap();
+    assert_eq!(all.len(), 1);
+    assert!(all[0].issue_acknowledged());
+
+    // Undo restores the issue to unacknowledged without modifying marks.
+    db.ack_issue("source", "gap-session", false).unwrap();
+    let undone = db.session("source", "gap-session").unwrap();
+    assert!(undone.has_unacknowledged_issue());
+    assert!(!undone.issue_acknowledged());
+    assert_eq!(
+        undone
+            .marks
+            .iter()
+            .filter(|m| m.phase == Phase::Gap)
+            .count(),
+        gap_marks_before
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn issue_ack_migrates_legacy_database_without_acknowledgements_table() {
+    let dir = std::env::temp_dir().join(format!("aitm-legacy-mig-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("events.sqlite3");
+
+    // Seed a database with the pre-migration schema (no issue_acknowledgements table).
+    {
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute_batch(
+            "CREATE TABLE events(cursor INTEGER PRIMARY KEY,id TEXT NOT NULL UNIQUE,source TEXT NOT NULL,observer TEXT NOT NULL,epoch INTEGER NOT NULL,seq INTEGER NOT NULL,body TEXT NOT NULL,UNIQUE(source,observer,epoch,seq));
+             CREATE TABLE observation_settings(source TEXT PRIMARY KEY,enabled INTEGER NOT NULL,since INTEGER NOT NULL);
+             CREATE TABLE inventory_watches(service TEXT PRIMARY KEY,source TEXT NOT NULL,observer TEXT NOT NULL,epoch INTEGER NOT NULL);
+             CREATE TABLE discovery_aliases(source TEXT NOT NULL,host_id TEXT NOT NULL,native_id TEXT NOT NULL,PRIMARY KEY(source,host_id));
+             CREATE TABLE services(name TEXT PRIMARY KEY, body TEXT NOT NULL);
+             CREATE TABLE sessions(source TEXT,id TEXT,body TEXT NOT NULL,PRIMARY KEY(source,id));",
+        )
+        .unwrap();
+        let legacy_session = serde_json::json!({
+            "source": "Codex",
+            "id": "legacy-failed",
+            "runs": {
+                "r1": {
+                    "request": "q1",
+                    "phase": "Failed",
+                    "at": 5000,
+                    "calls": {},
+                    "samples": [],
+                    "context": null,
+                    "limit": null,
+                    "input": null,
+                    "output": null,
+                    "rates": {}
+                }
+            },
+            "results": {},
+            "observers": { "local": true },
+            "observed": { "local": 5000 },
+            "speeds": [],
+            "last": 5000,
+            "progress": 5000,
+            "marks": [
+                { "at": 5000, "phase": "Failed", "run": "r1", "call": "", "evidence": "stream" }
+            ],
+            "since": 4000
+        });
+        raw.execute(
+            "INSERT INTO sessions VALUES('Codex','legacy-failed',?)",
+            [legacy_session.to_string()],
+        )
+        .unwrap();
+    }
+
+    // Open through Store::open to run additive migration.
+    let mut db = Store::open(&path).unwrap();
+    let migrated = db.session("Codex", "legacy-failed").unwrap();
+    assert_eq!(migrated.phase(), Phase::Failed);
+    assert!(migrated.has_unacknowledged_issue());
+    assert!(!migrated.issue_acknowledged());
+
+    db.ack_issue("Codex", "legacy-failed", true).unwrap();
+    drop(db);
+
+    let db = Store::open(&path).unwrap();
+    let reloaded = db.session("Codex", "legacy-failed").unwrap();
+    assert!(reloaded.issue_acknowledged());
+    assert!(!reloaded.has_unacknowledged_issue());
+    assert_eq!(reloaded.phase(), Phase::Failed);
+    assert_eq!(reloaded.marks.len(), 1);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn new_disconnect_or_new_failure_resurfaces_after_prior_issue_ack() {
+    let mut db = memory();
+
+    // 1) Observation loss acknowledged -> stray duplicate Lost does NOT resurface ->
+    //    reconnect + new disconnect DOES resurface, keeping both Gap marks.
+    db.ingest(&event("gap", 0, Change::Generating)).unwrap();
+    db.ingest(&event("gap", 1, Change::Lost)).unwrap();
+    db.ack_issue("source", "gap", true).unwrap();
+    assert!(db.session("source", "gap").unwrap().issue_acknowledged());
+
+    let mut stray_lost = event("gap", 2, Change::Lost);
+    stray_lost.observer_id = "other-dead-observer".into();
+    db.ingest(&stray_lost).unwrap();
+    assert!(db.session("source", "gap").unwrap().issue_acknowledged());
+
+    db.ingest(&event("gap", 3, Change::Snapshot)).unwrap();
+    let reconnected = db.session("source", "gap").unwrap();
+    assert!(reconnected.connected());
+    assert!(reconnected.current_issue().is_none());
+
+    db.ingest(&event("gap", 4, Change::Lost)).unwrap();
+    let second_gap = db.session("source", "gap").unwrap();
+    assert!(second_gap.observation_lost());
+    assert!(second_gap.has_unacknowledged_issue());
+    assert!(!second_gap.issue_acknowledged());
+    assert_eq!(
+        second_gap
+            .marks
+            .iter()
+            .filter(|m| m.phase == Phase::Gap)
+            .count(),
+        2
+    );
+
+    // 2) Failed run acknowledged -> heartbeat does NOT resurface ->
+    //    new failed run DOES resurface, keeping both Failed marks.
+    db.ingest(&event("fail", 0, Change::Generating)).unwrap();
+    db.ingest(&event(
+        "fail",
+        1,
+        Change::Ended {
+            outcome: Outcome::Failed,
+        },
+    ))
+    .unwrap();
+    db.ack_issue("source", "fail", true).unwrap();
+    assert!(db.session("source", "fail").unwrap().issue_acknowledged());
+
+    db.ingest(&event("fail", 2, Change::Heartbeat)).unwrap();
+    let after_hb = db.session("source", "fail").unwrap();
+    assert!(after_hb.issue_acknowledged());
+    assert!(!after_hb.has_unacknowledged_issue());
+
+    let mut next_run_start = event("fail", 3, Change::Generating);
+    next_run_start.request_id = "q2".into();
+    next_run_start.run_id = "r2".into();
+    db.ingest(&next_run_start).unwrap();
+    let mut next_run_fail = event(
+        "fail",
+        4,
+        Change::Ended {
+            outcome: Outcome::Failed,
+        },
+    );
+    next_run_fail.request_id = "q2".into();
+    next_run_fail.run_id = "r2".into();
+    db.ingest(&next_run_fail).unwrap();
+    let second_fail = db.session("source", "fail").unwrap();
+    assert!(second_fail.has_unacknowledged_issue());
+    assert!(!second_fail.issue_acknowledged());
+    assert_eq!(
+        second_fail
+            .marks
+            .iter()
+            .filter(|m| m.phase == Phase::Failed)
+            .count(),
+        2
+    );
+
+    // 3) Acknowledged failure followed by a new active run that loses connection resurfaces.
+    db.ack_issue("source", "fail", true).unwrap();
+    assert!(db.session("source", "fail").unwrap().issue_acknowledged());
+    let mut r3_start = event("fail", 5, Change::Generating);
+    r3_start.request_id = "q3".into();
+    r3_start.run_id = "r3".into();
+    db.ingest(&r3_start).unwrap();
+    let mut r3_lost = event("fail", 6, Change::Lost);
+    r3_lost.request_id = "q3".into();
+    r3_lost.run_id = "r3".into();
+    db.ingest(&r3_lost).unwrap();
+    let lost_after_fail = db.session("source", "fail").unwrap();
+    assert!(lost_after_fail.observation_lost());
+    assert!(lost_after_fail.has_unacknowledged_issue());
+}
+
+#[test]
+fn issue_ack_propagates_through_session_cursor_and_alias_migration() {
+    use aitm::inventory::{Inventory, InventoryRow};
+    let mut db = memory();
+    let mut report = Inventory {
+        source: "Codex".into(),
+        service: "Codex · 자동 감지".into(),
+        observer: "local-discovery".into(),
+        epoch: 1,
+        evidence: "local".into(),
+        complete: true,
+        rows: Some(vec![InventoryRow {
+            id: "host-1".into(),
+            orca_id: Some("host-1".into()),
+            label: Some("project".into()),
+            details: None,
+            state: Some(AgentState::Working),
+            active_runs: None,
+        }]),
+    };
+    db.inventory(&report).unwrap();
+    report.rows = Some(vec![]);
+    db.inventory(&report).unwrap();
+
+    let mut initial = Snapshot::default();
+    db.session_changes("inst", None, &mut initial).unwrap();
+    assert!(initial.sessions[0].has_unacknowledged_issue());
+
+    db.ack_issue("Codex", "host-1", true).unwrap();
+    let mut delta = Snapshot::default();
+    db.session_changes(
+        "inst",
+        Some(&initial.sync.as_ref().unwrap().cursor),
+        &mut delta,
+    )
+    .unwrap();
+    assert!(!delta.sync.as_ref().unwrap().full);
+    assert_eq!(delta.sessions.len(), 1);
+    assert!(delta.sessions[0].issue_acknowledged());
+
+    // Migrating host-1 -> native-1 preserves the acknowledged issue record.
+    report.rows = Some(vec![InventoryRow {
+        id: "native-1".into(),
+        orca_id: Some("host-1".into()),
+        label: Some("project".into()),
+        details: None,
+        state: Some(AgentState::Working),
+        active_runs: None,
+    }]);
+    db.inventory(&report).unwrap();
+    // Reconnecting cleared the active issue; disconnecting again creates a NEW gap that resurfaces.
+    report.rows = Some(vec![]);
+    db.inventory(&report).unwrap();
+    let native = db.session("Codex", "native-1").unwrap();
+    assert!(native.observation_lost());
+    assert!(native.has_unacknowledged_issue());
+}

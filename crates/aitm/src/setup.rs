@@ -287,6 +287,19 @@ mod tests {
         assert!(!broken.is_ready());
         assert_eq!(broken.extension_id(), Some(id));
 
+        // One-click repair using the recorded extension ID restores host readiness.
+        register_chrome_host_at(
+            &src_bin,
+            broken.extension_id().unwrap(),
+            &manifest,
+            Some(&staged_bin),
+        )
+        .unwrap();
+        let repaired = chrome_host_status_at(&manifest);
+        assert!(repaired.is_ready());
+        assert_eq!(repaired.extension_id(), Some(id));
+        assert!(staged_bin.is_file());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

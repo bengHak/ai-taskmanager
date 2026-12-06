@@ -57,6 +57,20 @@ pub enum Request {
         result: String,
         value: bool,
     },
+    AckIssue {
+        source: String,
+        session: String,
+        acknowledged: bool,
+    },
+    Rescan,
+    RefreshBrowser {
+        source: String,
+        session: String,
+    },
+    ReopenBrowser {
+        source: String,
+        session: String,
+    },
 }
 #[derive(Serialize, Deserialize)]
 pub struct Envelope {

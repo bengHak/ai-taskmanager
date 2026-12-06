@@ -444,6 +444,75 @@ impl Attention {
         .detach();
     }
 
+    fn confirm_selected(&mut self, c: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        match selected_entry(self.feed.read(c), &id).map(|(group, _)| group) {
+            Some(Group::Result) => self.confirm_result(c),
+            Some(Group::Recovery) => self.confirm_issue(c),
+            _ => {}
+        }
+    }
+
+    fn confirm_issue(&mut self, c: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let Some((Group::Recovery, _)) = selected_entry(self.feed.read(c), &id) else {
+            return;
+        };
+        if self.pending {
+            return;
+        }
+        self.pending = true;
+        self.error = None;
+        self.feedback = None;
+        let source = id.0.clone();
+        let session = id.1.clone();
+        c.notify();
+        let task = c.background_executor().spawn(async move {
+            send(Request::AckIssue {
+                source: id.0,
+                session: id.1,
+                acknowledged: true,
+            })
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        });
+        c.spawn(async move |view, c| {
+            let reply = task.await;
+            let _ = view.update(c, |view, c| {
+                view.pending = false;
+                match reply {
+                    Ok(()) => {
+                        view.feed.update(c, |feed, c| {
+                            if let Some(s) = Rc::make_mut(&mut feed.data)
+                                .sessions
+                                .iter_mut()
+                                .find(|s| s.source == source && s.id == session)
+                            {
+                                s.acknowledged_issue = s.current_issue();
+                            }
+                            c.notify();
+                        });
+                        c.global::<Desktop>().collector.poll_now();
+                        top_bar::refresh(view.feed.read(c));
+                        view.feedback = Some("관측 문제를 확인 처리했습니다.".into());
+                        if let Some(item) = view.selected_item {
+                            view.scroll.scroll_to_item(item);
+                        }
+                    }
+                    Err(err) => {
+                        view.error = Some(format!("관측 문제를 확인 처리하지 못했습니다. {err}"));
+                    }
+                }
+                c.notify();
+            });
+        })
+        .detach();
+    }
+
     fn on_key(&mut self, e: &KeyDownEvent, w: &mut Window, c: &mut Context<Self>) {
         let k = &e.keystroke;
         if k.key == "escape" {
@@ -456,7 +525,7 @@ impl Attention {
             match k.key.as_str() {
                 "j" | "down" => self.select_nearby(true, c),
                 "k" | "up" => self.select_nearby(false, c),
-                "r" if !e.is_held => self.confirm_result(c),
+                "r" if !e.is_held => self.confirm_selected(c),
                 "enter" if !e.is_held => {
                     if let Some(key) = self.selected.clone() {
                         self.open_session(key, w, c);
@@ -649,6 +718,43 @@ impl Render for Attention {
                         12.,
                         SUB,
                     ))
+                    .when(feed.status.is_some(), |empty| {
+                        let view = c.weak_entity();
+                        empty.child(
+                            div()
+                                .id("attention-restart-collector")
+                                .role(Role::Button)
+                                .aria_label("수집기 재시작")
+                                .mt(px(8.))
+                                .px(px(10.))
+                                .py(px(5.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgb(CONTROL_BORDER))
+                                .bg(rgb(SELECTED))
+                                .text_size(px(12.))
+                                .text_color(rgb(ACCENT))
+                                .cursor_pointer()
+                                .on_click(c.listener(|this, _, _, c| {
+                                    this.error = None;
+                                    this.feedback =
+                                        Some("수집기를 재시작하고 다시 연결하는 중입니다…".into());
+                                    c.global::<Desktop>().collector.restart();
+                                    c.notify();
+                                }))
+                                .on_a11y_action(AccessibleAction::Click, move |_, _, c| {
+                                    let _ = view.update(c, |this, c| {
+                                        this.error = None;
+                                        this.feedback = Some(
+                                            "수집기를 재시작하고 다시 연결하는 중입니다…".into(),
+                                        );
+                                        c.global::<Desktop>().collector.restart();
+                                        c.notify();
+                                    });
+                                })
+                                .child("수집기 재시작"),
+                        )
+                    })
                     .into_any_element()
             } else {
                 col()
@@ -750,6 +856,27 @@ impl Render for Attention {
                                     .child("R 최근 결과 확인함"),
                             )
                         })
+                        .when(
+                            selected.is_some_and(|(g, _)| *g == Group::Recovery),
+                            |row| {
+                                let view = c.weak_entity();
+                                row.child(
+                                    div()
+                                        .id("attention-confirm-issue")
+                                        .role(Role::Button)
+                                        .aria_label("문제 확인함")
+                                        .cursor_pointer()
+                                        .flex_shrink_0()
+                                        .text_color(rgb(RED))
+                                        .text_size(px(12.))
+                                        .on_click(c.listener(|view, _, _, c| view.confirm_issue(c)))
+                                        .on_a11y_action(AccessibleAction::Click, move |_, _, c| {
+                                            let _ = view.update(c, |view, c| view.confirm_issue(c));
+                                        })
+                                        .child("R 문제 확인함"),
+                                )
+                            },
+                        )
                         .when_some(primary, |row, (key, label)| {
                             let accessible = key.clone();
                             let view = c.weak_entity();
@@ -836,5 +963,90 @@ mod tests {
         assert_eq!(latest_unread(&feed.data.sessions[4]), Some(("result", 0)));
         feed.status = Some("수집기 연결 중".into());
         assert!(entries(&feed).is_empty());
+    }
+
+    #[test]
+    fn acknowledged_issues_leave_attention_and_new_issues_resurface() {
+        use aitm::{Mark, Phase, Run};
+
+        let mut acked_gap = Session {
+            source: "Codex".into(),
+            id: "acked-gap".into(),
+            agent_state: Some(AgentState::Working),
+            observers: BTreeMap::from([("local-discovery".into(), false)]),
+            marks: vec![Mark {
+                at: 1000,
+                phase: Phase::Gap,
+                run: String::new(),
+                call: String::new(),
+                evidence: "lost".into(),
+            }],
+            ..Default::default()
+        };
+        acked_gap.acknowledged_issue = acked_gap.current_issue();
+
+        let mut acked_gap_with_unread = acked_gap.clone();
+        acked_gap_with_unread.id = "acked-unread".into();
+        acked_gap_with_unread.results.insert("r1".into(), false);
+
+        let mut resurfaced_fail = Session {
+            source: "Codex".into(),
+            id: "resurfaced-fail".into(),
+            observers: BTreeMap::from([("stream".into(), true)]),
+            runs: BTreeMap::from([(
+                "r1".into(),
+                Run {
+                    request: "q1".into(),
+                    phase: Phase::Failed,
+                    at: 1000,
+                    ..Run::default()
+                },
+            )]),
+            marks: vec![Mark {
+                at: 1000,
+                phase: Phase::Failed,
+                run: "r1".into(),
+                call: String::new(),
+                evidence: "stream".into(),
+            }],
+            ..Default::default()
+        };
+        resurfaced_fail.acknowledged_issue = resurfaced_fail.current_issue();
+        // A newer failed run must resurface under "관측 문제".
+        resurfaced_fail.runs.insert(
+            "r2".into(),
+            Run {
+                request: "q2".into(),
+                phase: Phase::Failed,
+                at: 2000,
+                ..Run::default()
+            },
+        );
+        resurfaced_fail.marks.push(Mark {
+            at: 2000,
+            phase: Phase::Failed,
+            run: "r2".into(),
+            call: String::new(),
+            evidence: "stream".into(),
+        });
+
+        let feed = Feed {
+            data: Rc::new(Snapshot {
+                sessions: vec![acked_gap, acked_gap_with_unread, resurfaced_fail],
+                ..Default::default()
+            }),
+            status: None,
+            received: Some(1),
+        };
+        assert_eq!(
+            entries(&feed)
+                .iter()
+                .map(|(group, s)| (group.label(), s.id.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("관측 문제", "resurfaced-fail"),
+                ("미확인 결과", "acked-unread"),
+            ]
+        );
     }
 }

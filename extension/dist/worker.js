@@ -1,5 +1,11 @@
 "use strict";
 importScripts("sites.js");
+const ALLOWED_ORIGIN = {
+    ChatGPT: "https://chatgpt.com",
+    Claude: "https://claude.ai",
+    Gemini: "https://gemini.google.com",
+    Grok: "https://grok.com",
+};
 let browserPort;
 function listenForCommands(profile) {
     if (browserPort)
@@ -15,10 +21,15 @@ function listenForCommands(profile) {
         let ok = command.kind === "ping";
         let prompt;
         let focus_issue;
-        if ((command.kind === "focus" || command.kind === "focus_tab" || command.kind === "prompt") &&
-            command.expires_at > Date.now()) {
+        const supported = command.kind === "focus" ||
+            command.kind === "focus_tab" ||
+            command.kind === "prompt" ||
+            command.kind === "refresh" ||
+            command.kind === "reopen";
+        if (supported && command.expires_at > Date.now()) {
             try {
-                const allowed = chrome.runtime.getManifest().content_scripts?.[0]?.matches;
+                const script = chrome.runtime.getManifest().content_scripts?.[0];
+                const allowed = script?.matches;
                 if (!allowed)
                     throw Error("missing sites");
                 const isTarget = (tab) => {
@@ -26,6 +37,24 @@ function listenForCommands(profile) {
                     return (!!route &&
                         route.session === command.session &&
                         route.site + " · " + profile.slice(0, 8) === command.source);
+                };
+                const refreshTab = async (tabId) => {
+                    const response = await chrome.tabs
+                        .sendMessage(tabId, { type: "aitm.refresh" })
+                        .catch(() => undefined);
+                    if (!response?.observing && script?.js) {
+                        await chrome.scripting.executeScript({
+                            target: { tabId },
+                            files: script.js,
+                        });
+                    }
+                };
+                const focusWindow = async (windowId) => {
+                    const window = await chrome.windows.get(windowId);
+                    return chrome.windows.update(windowId, {
+                        focused: true,
+                        ...(window.state === "minimized" ? { state: "normal" } : {}),
+                    });
                 };
                 const observed = command.kind === "focus_tab"
                     ? await chrome.tabs.get(command.tab).catch(() => undefined)
@@ -60,6 +89,71 @@ function listenForCommands(profile) {
                         }
                     }
                 }
+                else if (command.kind === "refresh") {
+                    if (!tabs.length) {
+                        focus_issue = "tab_missing";
+                    }
+                    else {
+                        const live = tabs.filter((tab) => tab.id !== undefined && !tab.discarded);
+                        if (!live.length) {
+                            focus_issue = "tab_discarded";
+                        }
+                        else {
+                            for (const tab of live) {
+                                if (command.expires_at <= Date.now())
+                                    break;
+                                if (tab.id === undefined)
+                                    continue;
+                                await refreshTab(tab.id);
+                                const current = await chrome.tabs.get(tab.id).catch(() => undefined);
+                                if (current && isTarget(current)) {
+                                    ok = true;
+                                }
+                            }
+                            if (ok)
+                                void enqueue(drain).catch(() => { });
+                        }
+                    }
+                }
+                else if (command.kind === "reopen") {
+                    const url = typeof command.url === "string" ? command.url : "";
+                    const route = url ? identifyConversation(url) : undefined;
+                    const validUrl = !!route &&
+                        route.session === command.session &&
+                        route.site + " · " + profile.slice(0, 8) === command.source &&
+                        new URL(url).origin === ALLOWED_ORIGIN[route.site];
+                    if (validUrl && command.expires_at > Date.now()) {
+                        if (id !== undefined) {
+                            const wasDiscarded = !!tabs[0]?.discarded;
+                            const tab = await chrome.tabs.update(id, { active: true });
+                            if (!tab)
+                                throw Error("closed tab");
+                            focus_issue = "window_unavailable";
+                            await focusWindow(tab.windowId);
+                            if (!wasDiscarded) {
+                                await refreshTab(id).catch(() => { });
+                            }
+                            const current = await chrome.tabs.get(id);
+                            ok = current.active && isTarget(current);
+                            if (ok)
+                                void enqueue(drain).catch(() => { });
+                        }
+                        else {
+                            focus_issue = "window_unavailable";
+                            let created = await chrome.tabs
+                                .create({ url, active: true })
+                                .catch(() => undefined);
+                            if (created?.windowId !== undefined) {
+                                await focusWindow(created.windowId).catch(() => { });
+                            }
+                            else if (!created) {
+                                const win = await chrome.windows.create({ url, focused: true });
+                                created = win?.tabs?.[0];
+                            }
+                            ok = created?.id !== undefined;
+                        }
+                    }
+                }
                 else if (id !== undefined &&
                     command.expires_at > Date.now() &&
                     isTarget(await chrome.tabs.get(id))) {
@@ -68,11 +162,7 @@ function listenForCommands(profile) {
                     if (!tab)
                         throw Error("closed tab");
                     focus_issue = "window_unavailable";
-                    const window = await chrome.windows.get(tab.windowId);
-                    const focused = await chrome.windows.update(tab.windowId, {
-                        focused: true,
-                        ...(window.state === "minimized" ? { state: "normal" } : {}),
-                    });
+                    const focused = await focusWindow(tab.windowId);
                     const current = await chrome.tabs.get(id);
                     ok = !!focused?.focused && current.windowId === tab.windowId &&
                         current.active && isTarget(current);
@@ -110,13 +200,7 @@ chrome.runtime.onMessage.addListener((event, sender, respond) => {
         return;
     // pagehide can refer to the previous conversation during SPA navigation.
     const site = event.source_id;
-    const allowedOrigin = {
-        ChatGPT: "https://chatgpt.com",
-        Claude: "https://claude.ai",
-        Gemini: "https://gemini.google.com",
-        Grok: "https://grok.com",
-    };
-    if (new URL(sender.url).origin !== allowedOrigin[site])
+    if (new URL(sender.url).origin !== ALLOWED_ORIGIN[site])
         return;
     const tab = sender.tab.id;
     const key = "tab" + tab;

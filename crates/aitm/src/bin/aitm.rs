@@ -31,6 +31,22 @@ fn main() -> Result<()> {
                 session: args.next().context("missing session")?,
             })?;
         }
+        Some("refresh-browser") => {
+            send(Request::RefreshBrowser {
+                source: args.next().context("missing source")?,
+                session: args.next().context("missing session")?,
+            })?;
+        }
+        Some("reopen-browser") => {
+            send(Request::ReopenBrowser {
+                source: args.next().context("missing source")?,
+                session: args.next().context("missing session")?,
+            })?;
+        }
+        Some("rescan") => {
+            ensure!(args.next().is_none(), "unexpected rescan argument");
+            send(Request::Rescan)?;
+        }
         Some("schema") => println!(
             "{}",
             serde_json::to_string_pretty(&schemars::schema_for!(Event))?
@@ -124,10 +140,20 @@ fn main() -> Result<()> {
                 value,
             })?;
         }
+        Some(mode @ ("ack-issue" | "undo-issue")) => {
+            let acknowledged = mode == "ack-issue";
+            let source = args.next().context("missing source")?;
+            let session = args.next().context("missing session")?;
+            send(Request::AckIssue {
+                source,
+                session,
+                acknowledged,
+            })?;
+        }
         None => native()?,
         Some(origin) if origin.starts_with("chrome-extension://") => native()?,
         _ => anyhow::bail!(
-            "usage: aitm snapshot | monitor-clients | usage [--client ID] [--search TEXT] [--page N] [--refresh] | replay [--client ID] < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT"
+            "usage: aitm snapshot | rescan | monitor-clients | usage [--client ID] [--search TEXT] [--page N] [--refresh] | replay [--client ID] < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT | ack-issue/undo-issue SOURCE SESSION | focus/refresh-browser/reopen-browser SOURCE SESSION"
         ),
     }
     Ok(())

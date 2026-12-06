@@ -110,6 +110,8 @@ struct Board {
     onboarding: onboarding::State,
     notice: String,
     fallback: bool,
+    rescanning: bool,
+    browser_syncing: Option<Key>,
     chrome_prompt: Option<detail::ChromePrompt>,
     _watch: Vec<Subscription>,
 }
@@ -129,9 +131,13 @@ impl Board {
         let watches = vec![
             c.observe_in(feed, w, |b, feed, _, c| {
                 let feed = feed.read(c);
+                let reconnected = b.status.is_some() && feed.status.is_none();
                 b.data = feed.data.clone();
                 b.status = feed.status.clone();
                 b.received = feed.received;
+                if reconnected && b.notice.contains("수집기") {
+                    b.notice = "수집기에 다시 연결했습니다.".into();
+                }
                 c.notify();
             }),
             c.subscribe(&search, |b, _, e: &InputEvent, c| {
@@ -213,12 +219,229 @@ impl Board {
             onboarding: onboarding::State::new(),
             notice: String::new(),
             fallback: false,
+            rescanning: false,
+            browser_syncing: None,
             chrome_prompt: None,
             _watch: watches,
         }
     }
     fn refresh_chrome_host(&mut self) {
         self.chrome_host = aitm::setup::chrome_host_status();
+    }
+    fn aitm_binary_path(&self) -> Option<std::path::PathBuf> {
+        if let Some(files) = &self.setup {
+            return Some(files.binary_path().to_path_buf());
+        }
+        let candidate = std::env::current_exe()
+            .ok()?
+            .with_file_name(format!("aitm{}", std::env::consts::EXE_SUFFIX));
+        candidate.is_file().then_some(candidate)
+    }
+    fn poll_collector(&self, c: &App) {
+        c.global::<Desktop>().collector.poll_now();
+    }
+    fn restart_collector(&mut self, c: &mut Context<Self>) {
+        self.notice = "수집기를 재시작하고 다시 연결하는 중입니다…".into();
+        c.global::<Desktop>().collector.restart();
+        c.notify();
+    }
+    fn resume_observation(&mut self, source: String, c: &mut Context<Self>) {
+        if self.cmd(
+            Request::Observe {
+                source: source.clone(),
+                enabled: true,
+            },
+            "관측을 재개했습니다.",
+        ) {
+            self.edit_feed(c, |data| {
+                data.paused.retain(|s| s != &source);
+            });
+            self.notice = format!("{source} · {}", self.notice);
+            self.poll_collector(c);
+        }
+    }
+    fn ack_issue(&mut self, key: &Key, acknowledged: bool, c: &mut Context<Self>) {
+        if self.cmd(
+            Request::AckIssue {
+                source: key.0.clone(),
+                session: key.1.clone(),
+                acknowledged,
+            },
+            if acknowledged {
+                "관측 문제를 확인 처리했습니다."
+            } else {
+                "관측 문제 확인을 되돌렸습니다."
+            },
+        ) {
+            self.edit_feed(c, |data| {
+                if let Some(s) = data
+                    .sessions
+                    .iter_mut()
+                    .find(|s| s.source == key.0 && s.id == key.1)
+                {
+                    s.acknowledged_issue = if acknowledged {
+                        s.current_issue()
+                    } else {
+                        None
+                    };
+                }
+            });
+            self.poll_collector(c);
+        }
+    }
+    fn rescan_local(&mut self, c: &mut Context<Self>) {
+        if self.rescanning {
+            return;
+        }
+        self.rescanning = true;
+        self.notice = "로컬 세션을 다시 스캔하는 중입니다…".into();
+        c.notify();
+        c.spawn(async move |this, c| {
+            let result = c
+                .background_executor()
+                .spawn(async move { send(Request::Rescan).map(|_| ()).map_err(|e| e.to_string()) })
+                .await;
+            let _ = this.update(c, |b, c| {
+                b.rescanning = false;
+                match result {
+                    Ok(()) => {
+                        b.notice = "로컬 세션을 다시 스캔했습니다.".into();
+                        b.poll_collector(c);
+                    }
+                    Err(err) => {
+                        b.notice = format!("로컬 다시 스캔에 실패했습니다. {err}");
+                    }
+                }
+                c.notify();
+            });
+        })
+        .detach();
+    }
+    fn resync_browser(&mut self, key: Key, c: &mut Context<Self>) {
+        if self.browser_syncing.is_some() {
+            return;
+        }
+        self.browser_syncing = Some(key.clone());
+        self.fallback = false;
+        self.notice = "Chrome 스냅샷을 다시 요청하는 중입니다…".into();
+        c.notify();
+        let request_key = key.clone();
+        c.spawn(async move |this, c| {
+            let result = c
+                .background_executor()
+                .spawn(async move {
+                    send(Request::RefreshBrowser {
+                        source: request_key.0,
+                        session: request_key.1,
+                    })
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = this.update(c, |b, c| {
+                b.browser_syncing = None;
+                b.refresh_chrome_host();
+                match result {
+                    Ok(()) => {
+                        b.notice = "Chrome 탭에서 최신 스냅샷을 요청했습니다.".into();
+                        b.poll_collector(c);
+                    }
+                    Err(err) => {
+                        b.fallback = true;
+                        b.notice = err;
+                    }
+                }
+                c.notify();
+            });
+        })
+        .detach();
+    }
+    fn reopen_browser(&mut self, key: Key, c: &mut Context<Self>) {
+        let Some(session) = self
+            .data
+            .sessions
+            .iter()
+            .find(|s| s.source == key.0 && s.id == key.1)
+        else {
+            self.notice = "세션을 찾을 수 없습니다.".into();
+            return;
+        };
+        let Some(url) = aitm::navigation::verified_conversation_url(session) else {
+            self.notice = "등록된 웹 소스의 검증된 대화 주소를 확인할 수 없습니다.".into();
+            return;
+        };
+        if self.browser_syncing.is_some() {
+            return;
+        }
+        self.browser_syncing = Some(key.clone());
+        self.notice = "Chrome 대화를 다시 여는 중입니다…".into();
+        c.notify();
+        let request_key = key.clone();
+        c.spawn(async move |this, c| {
+            let result = c
+                .background_executor()
+                .spawn(async move {
+                    match send(Request::ReopenBrowser {
+                        source: request_key.0,
+                        session: request_key.1,
+                    }) {
+                        Ok(_) => Ok("Chrome에서 대화를 다시 열었습니다."),
+                        Err(_) => open::that(&url)
+                            .map(|_| "기본 브라우저에서 검증된 대화 주소를 열었습니다.")
+                            .map_err(|e| format!("대화를 열지 못했습니다. {e}")),
+                    }
+                })
+                .await;
+            let _ = this.update(c, |b, c| {
+                b.browser_syncing = None;
+                match result {
+                    Ok(msg) => {
+                        b.notice = msg.into();
+                        b.poll_collector(c);
+                    }
+                    Err(err) => {
+                        b.notice = err;
+                    }
+                }
+                c.notify();
+            });
+        })
+        .detach();
+    }
+    fn repair_chrome_host(&mut self) {
+        let Some(binary) = self.aitm_binary_path() else {
+            self.notice =
+                "aitm 실행 파일을 찾을 수 없습니다. 연결 설정에서 경로를 확인하세요.".into();
+            return;
+        };
+        if let Some(ext_id) = self.chrome_host.extension_id().map(str::to_owned) {
+            #[cfg(target_os = "macos")]
+            if self.chrome_host.is_ready() {
+                match aitm::setup::refresh_staged_chrome_host(&binary) {
+                    Ok(()) => {
+                        self.refresh_chrome_host();
+                        self.notice = "Chrome 네이티브 브리지를 최신 상태로 갱신했습니다.".into();
+                    }
+                    Err(err) => {
+                        self.notice = format!("Chrome 브리지 갱신에 실패했습니다. {err}");
+                    }
+                }
+                return;
+            }
+            match aitm::setup::register_chrome_host(&binary, &ext_id) {
+                Ok(_) => {
+                    self.refresh_chrome_host();
+                    self.notice = "Chrome 네이티브 브리지를 다시 등록했습니다. Chrome 대화 탭을 새로고침하거나 스냅샷을 다시 요청하세요.".into();
+                }
+                Err(err) => {
+                    self.notice = format!("Chrome 브리지 재등록에 실패했습니다. {err}");
+                }
+            }
+        } else {
+            self.open_settings(SettingsSection::Connections);
+            self.expanded.insert("chrome".into());
+            self.notice = "Chrome 확장 ID를 입력해 브리지를 등록해 주세요.".into();
+        }
     }
     fn query(&self, c: &App) -> String {
         self.search.read(c).value().trim().to_lowercase()
@@ -235,6 +458,9 @@ impl Board {
             self.chrome_prompt = None;
         }
         self.selected = Some(key);
+        if self.chosen().is_some_and(|s| s.browser_site().is_some()) {
+            self.refresh_chrome_host();
+        }
         self.detail = true;
         self.inspector_scroll.set_offset(Point::default());
         self.editing = false;
@@ -572,7 +798,25 @@ impl Render for Board {
         if let Some(e) = &self.status
             && !matches!(self.page, Page::Settings | Page::Onboarding)
         {
-            root = root.child(txt(e.clone(), 12., AMBER).px(px(18.)));
+            root = root.child(
+                row()
+                    .px(px(18.))
+                    .py(px(4.))
+                    .gap(px(10.))
+                    .child(
+                        txt(e.clone(), 12., AMBER)
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal(),
+                    )
+                    .child(button(
+                        "banner-restart-collector",
+                        "수집기 재시작",
+                        true,
+                        c,
+                        |b, _, c| b.restart_collector(c),
+                    )),
+            );
         }
         root.child(center.mx(px(12.))).child(
             row()
@@ -608,6 +852,7 @@ fn panel() -> Div {
 }
 struct Desktop {
     feed: Entity<Feed>,
+    collector: collector::Handle,
     board: Option<(AnyWindowHandle, Entity<Board>)>,
 }
 
@@ -731,8 +976,10 @@ fn main() {
         theme.colors.selection = rgb(SELECTED).into();
         c.set_window_appearance(Some(WindowAppearance::Dark));
         let feed = c.new(|_| Feed::new());
+        let (rx, collector) = collector::subscribe();
         c.set_global(Desktop {
             feed: feed.clone(),
+            collector,
             board: None,
         });
         #[cfg(target_os = "macos")]
@@ -756,7 +1003,7 @@ fn main() {
             }
         })
         .detach();
-        feed::subscribe(c, feed);
+        feed::subscribe(c, feed, rx);
         open_board(
             c,
             if onboarding::should_show_on_launch() {

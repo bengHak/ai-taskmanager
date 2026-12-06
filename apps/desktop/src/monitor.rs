@@ -138,17 +138,54 @@ pub(super) fn last_signal(s: &Session, at: i64) -> Option<String> {
     (s.last > 0).then(|| format!("{} 전", elapsed(at - s.last)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IssueCause {
+    CollectorOffline,
+    Paused,
+    BrowserLost,
+    LocalLost,
+    Failed,
+}
+
+pub(super) fn issue_cause_for(s: &Session, offline: bool, paused: bool) -> Option<IssueCause> {
+    if offline && s.has_unsettled_work() {
+        Some(IssueCause::CollectorOffline)
+    } else if paused && s.observation_lost() {
+        Some(IssueCause::Paused)
+    } else if s.observation_lost() {
+        if s.browser_site().is_some() {
+            Some(IssueCause::BrowserLost)
+        } else {
+            Some(IssueCause::LocalLost)
+        }
+    } else if s.phase() == Phase::Failed {
+        Some(IssueCause::Failed)
+    } else {
+        None
+    }
+}
+
+pub(super) fn acknowledged_issue_label(s: &Session) -> &'static str {
+    if s.observation_lost() {
+        "관측 끊김 · 확인됨"
+    } else {
+        "실패 · 확인됨"
+    }
+}
+
 pub(super) fn category(s: &Session) -> usize {
-    if s.observation_lost() || s.phase() == Phase::Failed {
+    if s.has_unacknowledged_issue() {
         3
-    } else if matches!(s.phase(), Phase::Waiting | Phase::Blocked) {
+    } else if s.connected() && matches!(s.phase(), Phase::Waiting | Phase::Blocked) {
         0
     } else if s.unread() {
         2
-    } else if matches!(
-        s.phase(),
-        Phase::Active | Phase::Submitted | Phase::Generating | Phase::Tool
-    ) {
+    } else if s.connected()
+        && matches!(
+            s.phase(),
+            Phase::Active | Phase::Submitted | Phase::Generating | Phase::Tool
+        )
+    {
         1
     } else {
         4
@@ -198,15 +235,31 @@ fn segment(x: f32, w: f32, color: u32) -> Div {
         .bg(wash(color))
 }
 impl Board {
+    pub(super) fn collector_lost(&self, s: &Session) -> bool {
+        self.status.is_some() && s.has_unsettled_work() && !s.issue_acknowledged()
+    }
+
     pub(super) fn observation_lost(&self, s: &Session) -> bool {
-        (self.status.is_some() || !s.connected()) && s.has_unsettled_work()
+        self.collector_lost(s) || (s.observation_lost() && !s.issue_acknowledged())
+    }
+
+    pub(super) fn has_active_issue(&self, s: &Session) -> bool {
+        self.collector_lost(s) || s.has_unacknowledged_issue()
+    }
+
+    pub(super) fn issue_cause(&self, s: &Session) -> Option<IssueCause> {
+        issue_cause_for(
+            s,
+            self.status.is_some(),
+            self.data.paused.contains(&s.source),
+        )
     }
 
     pub(super) fn observation_issue(&self, s: &Session) -> &'static str {
-        if self.data.paused.contains(&s.source) {
-            "관측 일시 정지"
-        } else if self.status.is_some() {
+        if self.status.is_some() {
             "수집기 연결 끊김"
+        } else if self.data.paused.contains(&s.source) {
+            "관측 일시 정지"
         } else {
             "관측 연결 끊김"
         }
@@ -222,7 +275,7 @@ impl Board {
                 .is_none_or(|source| *source == s.source)
                 && s.matches_search(&query)
             {
-                let group = if self.observation_lost(s) {
+                let group = if self.collector_lost(s) {
                     3
                 } else {
                     category(s)
@@ -722,9 +775,12 @@ impl Board {
         let k = key.clone();
         let display_name = session_label(s);
         let lost = self.observation_lost(s);
+        let acked_issue = !self.collector_lost(s) && s.issue_acknowledged();
         let phase = s.phase();
         let issue = lost.then(|| self.observation_issue(s));
-        let color = if self.data.paused.contains(&s.source) && lost {
+        let color = if acked_issue {
+            SUB
+        } else if self.status.is_none() && self.data.paused.contains(&s.source) && lost {
             AMBER
         } else {
             tone(if lost { Phase::Gap } else { phase })
@@ -733,6 +789,13 @@ impl Board {
         let last = last_signal(s, at);
         let mut observation = match issue {
             Some(issue) => format!("{issue} · 마지막 확인 {}", phase.label()),
+            None if acked_issue => {
+                format!(
+                    "{} · 마지막 확인 {}",
+                    acknowledged_issue_label(s),
+                    phase.label()
+                )
+            }
             None => phase.label().into(),
         };
         if lost && let Some(last) = &last {
@@ -853,6 +916,12 @@ impl Board {
                 issue.into()
             };
             (headline, format!("마지막 확인 · {}", phase.label()), SUB)
+        } else if acked_issue {
+            (
+                acknowledged_issue_label(s).into(),
+                format!("마지막 확인 · {}", phase.label()),
+                MUTED,
+            )
         } else if let Some(reason) = reason {
             (phase.label().into(), reason.into(), SUB)
         } else {
@@ -1051,9 +1120,14 @@ impl Board {
             r = r.child(txt(observation_time(s), 12., SUB).flex_1());
         }
         let kind = category(s);
+        let cause = self.issue_cause(s);
         let browser = Self::original(s).is_some();
         let action = if lost {
-            Some("연결 확인")
+            match cause {
+                Some(IssueCause::CollectorOffline) => Some("수집기 재시작"),
+                Some(IssueCause::Paused) => Some("관측 재개"),
+                _ => Some("연결 확인"),
+            }
         } else if kind == 2 {
             Some("결과 보기")
         } else if kind == 0 && browser {
@@ -1061,7 +1135,7 @@ impl Board {
         } else if kind == 0 {
             Some("대기 확인")
         } else if kind == 3 {
-            Some("실패 확인")
+            Some("문제 확인함")
         } else if browser && !self.detail {
             Some("원본 열기 ↗")
         } else {
@@ -1072,11 +1146,27 @@ impl Board {
             let id = format!("action-{}-{}", s.source, s.id);
             actions = actions.child(
                 button(id, label, false, c, move |b, _, c| {
-                    b.select(key.clone());
                     if lost {
-                        b.recovery(key.0.clone());
-                    } else if browser && matches!(kind, 0 | 1 | 4) {
-                        b.open_original(key.clone(), c);
+                        match cause {
+                            Some(IssueCause::CollectorOffline) => {
+                                b.select(key.clone());
+                                b.restart_collector(c);
+                            }
+                            Some(IssueCause::Paused) => {
+                                b.resume_observation(key.0.clone(), c);
+                            }
+                            _ => {
+                                b.select(key.clone());
+                                b.recovery(key.0.clone());
+                            }
+                        }
+                    } else if kind == 3 {
+                        b.ack_issue(&key, true, c);
+                    } else {
+                        b.select(key.clone());
+                        if browser && matches!(kind, 0 | 1 | 4) {
+                            b.open_original(key.clone(), c);
+                        }
                     }
                 })
                 .aria_label(format!("{label} · {display_name}")),
@@ -1118,5 +1208,124 @@ mod tests {
         assert_eq!(RowTps::read(&s, 6000, false), Some(RowTps::Previous(32.)));
         s.observers.insert("stream".into(), false);
         assert_eq!(RowTps::read(&s, 6000, true), Some(RowTps::Previous(32.)));
+    }
+
+    #[test]
+    fn category_and_issue_causes_respect_acknowledged_issues() {
+        use super::{IssueCause, category, issue_cause_for};
+        use aitm::{AgentState, Mark};
+
+        let mut lost_generating = Session {
+            source: "ChatGPT · 1234abcd".into(),
+            id: "conv-1".into(),
+            observers: [("profile-1".into(), false)].into(),
+            runs: [(
+                "r1".into(),
+                Run {
+                    request: "q1".into(),
+                    phase: Phase::Generating,
+                    at: 1000,
+                    ..Run::default()
+                },
+            )]
+            .into(),
+            marks: vec![Mark {
+                at: 1200,
+                phase: Phase::Gap,
+                run: String::new(),
+                call: String::new(),
+                evidence: "브라우저 관측 신호 만료".into(),
+            }],
+            last: 1200,
+            progress: 1000,
+            since: 900,
+            ..Session::default()
+        };
+        assert_eq!(category(&lost_generating), 3);
+        assert_eq!(
+            issue_cause_for(&lost_generating, false, false),
+            Some(IssueCause::BrowserLost)
+        );
+        assert_eq!(
+            issue_cause_for(&lost_generating, false, true),
+            Some(IssueCause::Paused)
+        );
+        assert_eq!(
+            issue_cause_for(&lost_generating, true, true),
+            Some(IssueCause::CollectorOffline)
+        );
+
+        // Once acknowledged, a disconnected Generating session leaves group 3 and
+        // goes to group 4 (not group 1 "실행 중") unless it has unread results.
+        lost_generating.acknowledged_issue = lost_generating.current_issue();
+        assert_eq!(category(&lost_generating), 4);
+        lost_generating.results.insert("res-1".into(), false);
+        assert_eq!(category(&lost_generating), 2);
+
+        // A disconnected Waiting session that is acknowledged does NOT enter group 0 ("응답 필요").
+        let mut lost_waiting = Session {
+            source: "Codex".into(),
+            id: "codex-1".into(),
+            agent_state: Some(AgentState::Blocked),
+            observers: [("local-discovery".into(), false)].into(),
+            ..Session::default()
+        };
+        assert_eq!(category(&lost_waiting), 3);
+        assert_eq!(
+            issue_cause_for(&lost_waiting, false, false),
+            Some(IssueCause::LocalLost)
+        );
+        lost_waiting.acknowledged_issue = lost_waiting.current_issue();
+        assert_eq!(category(&lost_waiting), 4);
+
+        // A Failed session leaves group 3 once acknowledged, then resurfaces on a new failed run.
+        let mut failed = Session {
+            source: "Codex".into(),
+            id: "codex-fail".into(),
+            observers: [("stream".into(), true)].into(),
+            runs: [(
+                "r1".into(),
+                Run {
+                    request: "q1".into(),
+                    phase: Phase::Failed,
+                    at: 2000,
+                    ..Run::default()
+                },
+            )]
+            .into(),
+            marks: vec![Mark {
+                at: 2000,
+                phase: Phase::Failed,
+                run: "r1".into(),
+                call: String::new(),
+                evidence: "stream".into(),
+            }],
+            ..Session::default()
+        };
+        assert_eq!(category(&failed), 3);
+        assert_eq!(
+            issue_cause_for(&failed, false, false),
+            Some(IssueCause::Failed)
+        );
+        failed.acknowledged_issue = failed.current_issue();
+        assert_eq!(category(&failed), 4);
+
+        failed.runs.insert(
+            "r2".into(),
+            Run {
+                request: "q2".into(),
+                phase: Phase::Failed,
+                at: 3000,
+                ..Run::default()
+            },
+        );
+        failed.marks.push(Mark {
+            at: 3000,
+            phase: Phase::Failed,
+            run: "r2".into(),
+            call: String::new(),
+            evidence: "stream".into(),
+        });
+        assert_eq!(category(&failed), 3);
     }
 }

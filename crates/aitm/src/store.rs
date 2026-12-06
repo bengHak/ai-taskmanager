@@ -1,7 +1,25 @@
 use crate::*;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
+
+fn parse_issue_marker(
+    kind: Option<String>,
+    mark_count: Option<i64>,
+    at: Option<i64>,
+    run_id: Option<String>,
+    last_observed: Option<i64>,
+) -> Option<IssueMarker> {
+    let kind = IssueKind::parse(kind.as_deref()?)?;
+    let mark_count = usize::try_from(mark_count?).ok()?;
+    Some(IssueMarker {
+        kind,
+        mark_count,
+        at: at?,
+        run_id: run_id.unwrap_or_default(),
+        last_observed: last_observed.unwrap_or_default(),
+    })
+}
 
 fn visible_session(s: &Session) -> bool {
     !(s.source == "Hermes"
@@ -34,6 +52,7 @@ impl Store {
  CREATE TABLE IF NOT EXISTS discovery_aliases(source TEXT NOT NULL,host_id TEXT NOT NULL,native_id TEXT NOT NULL,PRIMARY KEY(source,host_id));
  CREATE TABLE IF NOT EXISTS services(name TEXT PRIMARY KEY, body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS sessions(source TEXT,id TEXT,body TEXT NOT NULL,PRIMARY KEY(source,id));
+ CREATE TABLE IF NOT EXISTS issue_acknowledgements(source TEXT NOT NULL,id TEXT NOT NULL,kind TEXT NOT NULL,mark_count INTEGER NOT NULL,at INTEGER NOT NULL,run_id TEXT NOT NULL,last_observed INTEGER NOT NULL,acknowledged_at INTEGER NOT NULL,PRIMARY KEY(source,id));
  CREATE TABLE IF NOT EXISTS session_revisions(revision INTEGER PRIMARY KEY AUTOINCREMENT,source TEXT NOT NULL,id TEXT NOT NULL,UNIQUE(source,id));
  CREATE TRIGGER IF NOT EXISTS session_insert AFTER INSERT ON sessions BEGIN INSERT OR REPLACE INTO session_revisions(source,id) VALUES(NEW.source,NEW.id); END;
  CREATE TRIGGER IF NOT EXISTS session_update AFTER UPDATE ON sessions BEGIN INSERT OR REPLACE INTO session_revisions(source,id) VALUES(NEW.source,NEW.id); END;
@@ -42,12 +61,30 @@ impl Store {
         Ok(Self(db))
     }
     pub fn sessions(&self) -> Result<Vec<Session>> {
-        let mut q = self
-            .0
-            .prepare("SELECT body FROM sessions ORDER BY source,id")?;
-        let rows = q.query_map([], |r| r.get::<_, String>(0))?;
+        let mut q = self.0.prepare(
+            "SELECT s.body,a.kind,a.mark_count,a.at,a.run_id,a.last_observed
+             FROM sessions s
+             LEFT JOIN issue_acknowledgements a ON a.source=s.source AND a.id=s.id
+             ORDER BY s.source,s.id",
+        )?;
+        let rows = q.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+            ))
+        })?;
         let sessions: Vec<Session> = rows
-            .map(|s| Ok(serde_json::from_str(&s?)?))
+            .map(|row| {
+                let (body, kind, mark_count, at, run_id, last_observed) = row?;
+                let mut session: Session = serde_json::from_str(&body)?;
+                session.acknowledged_issue =
+                    parse_issue_marker(kind, mark_count, at, run_id, last_observed);
+                Ok(session)
+            })
             .collect::<Result<_>>()?;
         Ok(sessions.into_iter().filter(visible_session).collect())
     }
@@ -82,6 +119,46 @@ impl Store {
         save(&tx, &s)?;
         tx.commit()?;
         Ok(())
+    }
+    pub fn ack_issue(
+        &mut self,
+        source: &str,
+        id: &str,
+        acknowledged: bool,
+    ) -> Result<Option<IssueMarker>> {
+        let tx = self.0.transaction()?;
+        let mut s = load(&tx, source, id)?;
+        ensure!(!s.id.is_empty(), "unknown session");
+        let marker = if acknowledged {
+            let marker = s.current_issue().context("확인할 관측 문제가 없습니다")?;
+            let now = chrono::Utc::now().timestamp_millis();
+            tx.execute(
+                "INSERT OR REPLACE INTO issue_acknowledgements(source,id,kind,mark_count,at,run_id,last_observed,acknowledged_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    source,
+                    id,
+                    marker.kind.as_str(),
+                    i64::try_from(marker.mark_count)?,
+                    marker.at,
+                    marker.run_id,
+                    marker.last_observed,
+                    now
+                ],
+            )?;
+            s.acknowledged_issue = Some(marker.clone());
+            Some(marker)
+        } else {
+            tx.execute(
+                "DELETE FROM issue_acknowledgements WHERE source=? AND id=?",
+                params![source, id],
+            )?;
+            s.acknowledged_issue = None;
+            None
+        };
+        save(&tx, &s)?;
+        tx.commit()?;
+        Ok(marker)
     }
 }
 fn record(tx: &rusqlite::Transaction, e: &Event) -> Result<bool> {
@@ -138,15 +215,32 @@ fn record(tx: &rusqlite::Transaction, e: &Event) -> Result<bool> {
     Ok(true)
 }
 fn load(db: &Connection, source: &str, id: &str) -> Result<Session> {
-    let raw: Option<String> = db
+    let raw = db
         .query_row(
-            "SELECT body FROM sessions WHERE source=? AND id=?",
+            "SELECT s.body,a.kind,a.mark_count,a.at,a.run_id,a.last_observed
+             FROM sessions s
+             LEFT JOIN issue_acknowledgements a ON a.source=s.source AND a.id=s.id
+             WHERE s.source=? AND s.id=?",
             params![source, id],
-            |r| r.get(0),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                ))
+            },
         )
         .optional()?;
     Ok(match raw {
-        Some(s) => serde_json::from_str(&s)?,
+        Some((body, kind, mark_count, at, run_id, last_observed)) => {
+            let mut session: Session = serde_json::from_str(&body)?;
+            session.acknowledged_issue =
+                parse_issue_marker(kind, mark_count, at, run_id, last_observed);
+            session
+        }
         None => Session::default(),
     })
 }
@@ -383,10 +477,23 @@ fn discovery_id(
             if target.title.is_none() {
                 target.title = fallback.title;
             }
+            if target.acknowledged_issue.is_none() {
+                target.acknowledged_issue = fallback.acknowledged_issue;
+            }
             target.since = target.since.min(fallback.since);
             target.marks.extend(fallback.marks);
             target.marks.sort_by_key(|m| m.at);
         }
+        tx.execute(
+            "INSERT OR IGNORE INTO issue_acknowledgements(source,id,kind,mark_count,at,run_id,last_observed,acknowledged_at)
+             SELECT source,?3,kind,mark_count,at,run_id,last_observed,acknowledged_at
+             FROM issue_acknowledgements WHERE source=?1 AND id=?2",
+            params![source, host, &row.id],
+        )?;
+        tx.execute(
+            "DELETE FROM issue_acknowledgements WHERE source=? AND id=?",
+            params![source, host],
+        )?;
         save(tx, &target)?;
         tx.execute(
             "DELETE FROM sessions WHERE source=? AND id=?",
@@ -677,12 +784,30 @@ impl Store {
             after.filter(|c| c.instance == instance && (0..=revision).contains(&c.revision));
         let mut removed = Vec::new();
         {
-            let mut q=tx.prepare("SELECT r.source,r.id,s.body FROM session_revisions r LEFT JOIN sessions s ON s.id=r.id AND s.source=r.source WHERE revision>? ORDER BY r.source,r.id")?;
+            let mut q = tx.prepare(
+                "SELECT r.source,r.id,s.body,a.kind,a.mark_count,a.at,a.run_id,a.last_observed
+                 FROM session_revisions r
+                 LEFT JOIN sessions s ON s.id=r.id AND s.source=r.source
+                 LEFT JOIN issue_acknowledgements a ON a.source=r.source AND a.id=r.id
+                 WHERE revision>?
+                 ORDER BY r.source,r.id",
+            )?;
             let mut rows = q.query([after.map_or(0, |c| c.revision)])?;
             while let Some(row) = rows.next()? {
+                let marker = parse_issue_marker(
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                );
                 let session = row
                     .get::<_, Option<String>>(2)?
-                    .map(|data| serde_json::from_str::<Session>(&data))
+                    .map(|data| -> Result<Session> {
+                        let mut s: Session = serde_json::from_str(&data)?;
+                        s.acknowledged_issue = marker.clone();
+                        Ok(s)
+                    })
                     .transpose()?
                     .filter(visible_session);
                 match session {

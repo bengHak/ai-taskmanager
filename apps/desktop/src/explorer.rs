@@ -1,5 +1,8 @@
 use super::*;
-use monitor::{GROUP_ORDER, RowTps, category, context, observation_time, waiting_reason};
+use monitor::{
+    GROUP_ORDER, IssueCause, RowTps, acknowledged_issue_label, category, context, observation_time,
+    waiting_reason,
+};
 
 pub(super) struct ExplorerRow<'a> {
     session: &'a Session,
@@ -188,7 +191,7 @@ impl Board {
                 .flat_map(|group| groups[group].iter().copied()),
             &self.collapsed_parents,
             self.reveal_parents(c),
-            |s| self.observation_lost(s) || matches!(category(s), 0 | 2 | 3),
+            |s| self.has_active_issue(s) || matches!(category(s), 0 | 2 | 3),
         )
     }
 
@@ -209,8 +212,11 @@ impl Board {
                     .find(|r| self.selected.as_ref().is_some_and(|k| *k == r.key()))
             })
             .or_else(|| {
-                rows.iter()
-                    .find(|r| !r.context_only && matches!(category(r.session), 0 | 2 | 3))
+                rows.iter().find(|r| {
+                    !r.context_only
+                        && (self.has_active_issue(r.session)
+                            || matches!(category(r.session), 0 | 2 | 3))
+                })
             })
             .or_else(|| rows.first());
         let selected = current.map(ExplorerRow::key);
@@ -245,10 +251,20 @@ impl Board {
         let source = source_label(s);
         let branch = branch_label(s);
         let lost = self.observation_lost(s);
+        let acked_issue = !self.collector_lost(s) && s.issue_acknowledged();
         let unread = unread_count(s);
         let reason = waiting_reason(s);
         let (status, color) = if lost {
-            (self.observation_issue(s).to_owned(), RED)
+            (
+                self.observation_issue(s).to_owned(),
+                if self.status.is_none() && self.data.paused.contains(&s.source) {
+                    AMBER
+                } else {
+                    RED
+                },
+            )
+        } else if acked_issue {
+            (acknowledged_issue_label(s).to_owned(), SUB)
         } else if let Some(reason) = reason {
             (reason.to_owned(), AMBER)
         } else if unread > 0 && category(s) == 2 {
@@ -502,20 +518,25 @@ impl Board {
         let s = node.session;
         let key = node.key();
         let lost = self.observation_lost(s);
+        let active_issue = self.has_active_issue(s);
+        let acked_issue = !self.collector_lost(s) && s.issue_acknowledged();
+        let cause = self.issue_cause(s);
         let show_fallback = self.selected.as_ref() == Some(&key);
         let detail = key.clone();
         let recover = key.0.clone();
         let source_action = (!lost)
-            .then(|| self.return_button(s, "explorer-return", true, c))
+            .then(|| self.return_button(s, "explorer-return", !active_issue && !acked_issue, c))
             .flatten();
         let metadata = branch_label(s).map_or_else(
             || source_label(s).to_owned(),
             |branch| format!("{} · {branch}", source_label(s)),
         );
-        row()
-            .h(px(46.))
+        let mut bar = row()
+            .min_h(px(46.))
             .flex_none()
+            .flex_wrap()
             .px(px(14.))
+            .py(px(6.))
             .gap(px(8.))
             .bg(rgb(RAISED))
             .border_t_1()
@@ -535,28 +556,168 @@ impl Board {
             .child(button(
                 "explorer-details",
                 "상세 열기",
-                !lost && source_action.is_none(),
+                !active_issue && !acked_issue && source_action.is_none(),
                 c,
                 move |b, _, _| {
                     b.select(detail.clone());
                 },
-            ))
-            .when(lost, |bar| {
-                bar.child(button(
-                    "explorer-recovery",
-                    "연결 확인",
-                    true,
+            ));
+        if active_issue {
+            match cause {
+                Some(IssueCause::CollectorOffline) => {
+                    bar = bar.child(button(
+                        "explorer-restart-collector",
+                        "수집기 재시작",
+                        true,
+                        c,
+                        |b, _, c| b.restart_collector(c),
+                    ));
+                }
+                Some(IssueCause::Paused) => {
+                    let resume_source = key.0.clone();
+                    let ack_key = key.clone();
+                    let recovery_key = key.clone();
+                    bar = bar
+                        .child(button(
+                            "explorer-resume-observe",
+                            "관측 재개",
+                            true,
+                            c,
+                            move |b, _, c| b.resume_observation(resume_source.clone(), c),
+                        ))
+                        .child(button(
+                            "explorer-ack-issue",
+                            "문제 확인함",
+                            false,
+                            c,
+                            move |b, _, c| b.ack_issue(&ack_key, true, c),
+                        ))
+                        .child(button(
+                            "explorer-recovery",
+                            "연결 확인",
+                            false,
+                            c,
+                            move |b, _, _| {
+                                b.select(recovery_key.clone());
+                                b.recovery(recover.clone());
+                            },
+                        ));
+                }
+                Some(IssueCause::BrowserLost) => {
+                    let sync_key = key.clone();
+                    let reopen_key = key.clone();
+                    let ack_key = key.clone();
+                    let recovery_key = key.clone();
+                    let has_url = Self::original(s).is_some();
+                    bar = bar
+                        .child(button(
+                            "explorer-resync-browser",
+                            if self.browser_syncing.as_ref() == Some(&key) {
+                                "스냅샷 요청 중…"
+                            } else {
+                                "스냅샷 다시 받기"
+                            },
+                            true,
+                            c,
+                            move |b, _, c| {
+                                b.select(sync_key.clone());
+                                b.resync_browser(sync_key.clone(), c);
+                            },
+                        ))
+                        .when(has_url, |bar| {
+                            bar.child(button(
+                                "explorer-reopen-browser",
+                                "대화 다시 열기",
+                                false,
+                                c,
+                                move |b, _, c| {
+                                    b.select(reopen_key.clone());
+                                    b.reopen_browser(reopen_key.clone(), c);
+                                },
+                            ))
+                        })
+                        .child(button(
+                            "explorer-ack-issue",
+                            "문제 확인함",
+                            false,
+                            c,
+                            move |b, _, c| b.ack_issue(&ack_key, true, c),
+                        ))
+                        .child(button(
+                            "explorer-recovery",
+                            "연결 확인",
+                            false,
+                            c,
+                            move |b, _, _| {
+                                b.select(recovery_key.clone());
+                                b.recovery(recover.clone());
+                            },
+                        ));
+                }
+                Some(IssueCause::LocalLost) => {
+                    let ack_key = key.clone();
+                    let recovery_key = key.clone();
+                    bar = bar
+                        .child(button(
+                            "explorer-rescan-local",
+                            if self.rescanning {
+                                "다시 스캔 중…"
+                            } else {
+                                "다시 스캔"
+                            },
+                            true,
+                            c,
+                            |b, _, c| b.rescan_local(c),
+                        ))
+                        .child(button(
+                            "explorer-ack-issue",
+                            "문제 확인함",
+                            false,
+                            c,
+                            move |b, _, c| b.ack_issue(&ack_key, true, c),
+                        ))
+                        .child(button(
+                            "explorer-recovery",
+                            "연결 확인",
+                            false,
+                            c,
+                            move |b, _, _| {
+                                b.select(recovery_key.clone());
+                                b.recovery(recover.clone());
+                            },
+                        ));
+                }
+                Some(IssueCause::Failed) => {
+                    let ack_key = key.clone();
+                    bar = bar
+                        .child(button(
+                            "explorer-ack-issue",
+                            "문제 확인함",
+                            true,
+                            c,
+                            move |b, _, c| b.ack_issue(&ack_key, true, c),
+                        ))
+                        .children(source_action);
+                }
+                None => {}
+            }
+        } else if acked_issue {
+            let undo_key = key.clone();
+            bar = bar
+                .child(button(
+                    "explorer-undo-issue",
+                    "문제 확인 되돌리기",
+                    false,
                     c,
-                    move |b, _, _| {
-                        b.select(key.clone());
-                        b.recovery(recover.clone());
-                    },
+                    move |b, _, c| b.ack_issue(&undo_key, false, c),
                 ))
-            })
-            .children(source_action)
-            .when(!lost && show_fallback, |bar| {
+                .children(source_action);
+        } else {
+            bar = bar.children(source_action).when(show_fallback, |bar| {
                 bar.children(self.browser_fallback(s, c))
-            })
+            });
+        }
+        bar
     }
 }
 
