@@ -1,0 +1,2 @@
+// GPUI loads the window class icon from group icon resource 1.
+1 ICON "AITM.ico"

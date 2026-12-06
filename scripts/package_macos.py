@@ -59,6 +59,9 @@ def main():
         contents = app / "Contents"
         binaries = contents / "MacOS"
         binaries.mkdir(parents=True)
+        resources = contents / "Resources"
+        resources.mkdir()
+        shutil.copy2(ROOT / "apps/desktop/assets/icon/AITM.icns", resources)
         for name in ("aitm", "aitm-daemon", "aitm-desktop"):
             shutil.copy2(args.bin_dir / name, binaries / name)
         archs = subprocess.check_output(["lipo", "-archs", binaries / "aitm-desktop"], text=True).split()
@@ -76,7 +79,7 @@ def main():
         load_commands = subprocess.check_output(["otool", "-l", binaries / "aitm-desktop"], text=True)
         minimum_os = re.search(r"\bminos\s+([\d.]+)", load_commands).group(1)
         info = dict(CFBundleName="AITM", CFBundleDisplayName="AITM",
-                    CFBundleIdentifier=IDENTIFIER, CFBundleExecutable="aitm-desktop",
+                    CFBundleIdentifier=IDENTIFIER, CFBundleIconFile="AITM.icns", CFBundleExecutable="aitm-desktop",
                     CFBundlePackageType="APPL", CFBundleVersion=version, CFBundleShortVersionString=version,
                     LSMinimumSystemVersion=minimum_os, NSHighResolutionCapable=True,
                     NSAppleEventsUsageDescription="AITM uses Terminal automation to open the exact tab containing your selected AI session.")
@@ -103,6 +106,7 @@ def main():
         extension = folder / "extension"
         extension.mkdir()
         shutil.copy2(ROOT / "extension/manifest.json", extension)
+        shutil.copytree(ROOT / "extension/icons", extension / "icons")
         shutil.copytree(ROOT / "extension/dist", extension / "dist")
         shutil.copy2(ROOT / "scripts/configure.py", folder)
         shutil.copytree(ROOT / "adapters/hermes/aitm-observer", folder / "adapters/hermes/aitm-observer", ignore=shutil.ignore_patterns("__pycache__"))

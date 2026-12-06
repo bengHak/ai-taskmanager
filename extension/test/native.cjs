@@ -39,9 +39,11 @@ function installTestExtension(root, dir) {
     path.join(extension, "manifest.json"),
     JSON.stringify(manifest),
   );
-  fs.cpSync(path.join(root, "extension/dist"), path.join(extension, "dist"), {
-    recursive: true,
-  });
+  for (const folder of ["dist", "icons"]) {
+    fs.cpSync(path.join(root, "extension", folder), path.join(extension, folder), {
+      recursive: true,
+    });
+  }
   return { id, extension };
 }
 

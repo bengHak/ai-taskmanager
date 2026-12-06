@@ -162,6 +162,7 @@ dependencies = [
  "anyhow",
  "cc",
  "chrono",
+ "embed-resource",
  "gpui-kit",
  "gpui-pre-macos",
  "open",

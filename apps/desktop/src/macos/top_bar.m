@@ -3,6 +3,13 @@
 #include <stdint.h>
 #include <sys/sysctl.h>
 
+void aitm_set_unbundled_dock_icon(const uint8_t *bytes, size_t len) {
+    if ([NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleIconFile"]) return;
+    NSData *data = [NSData dataWithBytes:bytes length:len];
+    NSImage *image = [[NSImage alloc] initWithData:data];
+    if (image) NSApp.applicationIconImage = image;
+}
+
 typedef void (*AITMAction)(uint8_t, const char *, const char *);
 
 static const CGFloat CapsuleHeight = 38;

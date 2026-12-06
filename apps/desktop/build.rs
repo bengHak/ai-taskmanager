@@ -1,4 +1,15 @@
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let dir = "assets/icon";
+        println!("cargo:rerun-if-changed={dir}/AITM.ico");
+        println!("cargo:rerun-if-changed={dir}/aitm.rc");
+        embed_resource::compile(
+            "assets/icon/aitm.rc",
+            embed_resource::ParamsIncludeDirs([dir]),
+        )
+        .manifest_required()
+        .expect("compile AITM executable icon");
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=src/macos/top_bar.m");
         println!("cargo:rerun-if-changed=src/macos/attention_hotkey.m");
