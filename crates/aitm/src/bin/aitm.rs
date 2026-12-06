@@ -117,6 +117,15 @@ fn main() -> Result<()> {
         Some("hook") => {
             let mut hook: aitm::hooks::Hook =
                 serde_json::from_reader(io::stdin().take(4 * 1024 * 1024))?;
+            hook.prompt = if hook.hook_event_name == "UserPromptSubmit" {
+                hook.prompt.map(|raw| {
+                    let stripped = aitm::prompt::strip_injected_context(&raw);
+                    let limit = stripped.floor_char_boundary(4096);
+                    stripped[..limit].to_owned()
+                })
+            } else {
+                None
+            };
             hook.process = aitm::process::claude_ancestor();
             send(Request::Hook { hook })?;
         }

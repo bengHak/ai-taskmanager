@@ -396,6 +396,29 @@ impl Store {
 }
 
 impl Store {
+    pub fn is_paused(&self, source: &str) -> bool {
+        self.0
+            .query_row(
+                "SELECT enabled FROM observation_settings WHERE source=?",
+                [source],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            == Some(false)
+    }
+    pub fn resolve_alias(&self, source: &str, host_id: &str) -> Option<String> {
+        self.0
+            .query_row(
+                "SELECT native_id FROM discovery_aliases WHERE source=? AND host_id=?",
+                params![source, host_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
     pub fn paused(&self) -> Result<Vec<String>> {
         let mut q = self
             .0

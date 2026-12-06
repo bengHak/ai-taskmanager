@@ -145,7 +145,8 @@ impl Board {
 
     fn prompt_target(&self) -> Option<PromptTarget> {
         let s = self.chosen()?;
-        if !self.detail
+        if !self.show_prompts
+            || !self.detail
             || self.status.is_some()
             || !s.connected()
             || s.browser_site() != Some("ChatGPT")
@@ -202,6 +203,29 @@ impl Board {
             result: None,
             _task: task,
         });
+    }
+
+    fn prompt_preview_section(&self, s: &Session, preview: &aitm::prompt::PromptPreview) -> Div {
+        let mut part = col()
+            .gap(px(4.))
+            .child(section(if s.phase().ended() || s.phase() == Phase::Ready {
+                "최근 프롬프트"
+            } else {
+                "현재 프롬프트"
+            }))
+            .child(
+                txt(preview.text.clone(), 13., TEXT)
+                    .w_full()
+                    .whitespace_normal()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(6.))
+                    .bg(rgb(BG)),
+            );
+        if preview.truncated {
+            part = part.child(txt("프롬프트 일부 표시", 11., SUB));
+        }
+        part
     }
 
     fn chrome_prompt_section(&self, s: &Session, c: &Context<Self>) -> Div {
@@ -942,8 +966,12 @@ impl Board {
                 .children(usage)
                 .when(has_rate, |p| p.child(self.rate(s)));
         }
-        if s.browser_site() == Some("ChatGPT") {
-            body = body.child(self.chrome_prompt_section(s, c));
+        if self.show_prompts {
+            if s.browser_site() == Some("ChatGPT") {
+                body = body.child(self.chrome_prompt_section(s, c));
+            } else if let Some(preview) = self.session_prompt(s) {
+                body = body.child(self.prompt_preview_section(s, preview));
+            }
         }
         body = body.child(self.details(s, c));
         if !measured {

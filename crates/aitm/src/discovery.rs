@@ -136,6 +136,13 @@ impl Candidate {
                 .map(PathBuf::from)
                 .or_else(|| base_home().map(|h| h.join(".gemini")))
                 .map(|h| h.join("antigravity-cli")),
+            "Antigravity IDE Extension" => account_home
+                .as_ref()
+                .map(|home| home.join(".gemini/antigravity")),
+            "Claude Code" => env_path(p, "CLAUDE_CONFIG_DIR=")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .or_else(|| account_home.as_ref().map(|home| home.join(".claude"))),
             "OpenCode" => env_path(p, "XDG_DATA_HOME=")
                 .map(PathBuf::from)
                 .filter(|path| path.is_absolute())
@@ -532,6 +539,26 @@ fn collect(
                     .home
                     .as_deref()
                     .and_then(|home| crate::telemetry::opencode_parent(home, &id));
+                if details.last_prompt.is_none() {
+                    details.last_prompt = p
+                        .home
+                        .as_deref()
+                        .and_then(|home| crate::telemetry::opencode_last_prompt(home, &id));
+                }
+            }
+            if p.source == "Antigravity IDE Extension"
+                && details.last_prompt.is_none()
+                && let Some(home) = &p.home
+            {
+                details.last_prompt = crate::telemetry::antigravity_prompt_from_path(
+                    &home.join("conversations").join(format!("{id}.db")),
+                );
+            }
+            if p.source == "Hermes"
+                && details.last_prompt.is_none()
+                && let Some(home) = &p.home
+            {
+                details.last_prompt = crate::telemetry::hermes_prompt_from_home(home, &id);
             }
             if p.source == "Antigravity"
                 && let Some(home) = &p.home
@@ -554,6 +581,16 @@ fn collect(
             }
             if details.project.is_none() {
                 details.project = p.cwd.clone();
+            }
+            if p.source == "Claude Code"
+                && details.last_prompt.is_none()
+                && let Some(home) = &p.home
+            {
+                details.last_prompt = crate::telemetry::claude_code_last_prompt(
+                    home,
+                    details.project.as_deref(),
+                    &id,
+                );
             }
             if single && !p.gateway {
                 details.process = Some(ProcessKey {
@@ -799,7 +836,105 @@ pub fn recover_codex_now(db: &Mutex<Store>) -> Result<()> {
     recover_codex(db, &mut cache, &homes)
 }
 
-pub fn start(db: Arc<Mutex<Store>>) -> Option<mpsc::SyncSender<Probe>> {
+fn hydrate_stored_prompts(
+    db: &Mutex<Store>,
+    prompts: &Mutex<crate::prompt::PromptStore>,
+    cache: &mut Cache,
+    codex_homes: &[PathBuf],
+    checked: &mut BTreeMap<(String, String), i64>,
+) {
+    let (sessions, paused) = {
+        let store = db.lock().unwrap();
+        let Ok(sessions) = store.sessions() else {
+            return;
+        };
+        let paused: BTreeSet<String> = store.paused().unwrap_or_default().into_iter().collect();
+        (sessions, paused)
+    };
+    let agy_home = std::env::var_os("GEMINI_CLI_HOME")
+        .map(PathBuf::from)
+        .or_else(|| base_home().map(|h| h.join(".gemini")))
+        .map(|h| h.join("antigravity-cli"));
+    let agy_ext_home = base_home().map(|h| h.join(".gemini/antigravity"));
+    let hermes_home = std::env::var_os("HERMES_HOME")
+        .map(PathBuf::from)
+        .or_else(|| base_home().map(|h| h.join(".hermes")));
+    let opencode_home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| base_home().map(|home| home.join(".local/share")))
+        .map(|path| path.join("opencode"));
+    let claude_home = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| base_home().map(|home| home.join(".claude")));
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    for s in sessions {
+        if paused.contains(&s.source) {
+            continue;
+        }
+        let key = (s.source.clone(), s.id.clone());
+        let stamp = s.progress.max(s.last);
+        if checked.get(&key).is_some_and(|prev| *prev >= stamp) {
+            continue;
+        }
+        if prompts.lock().unwrap().get(&s.source, &s.id).is_some() {
+            checked.insert(key, stamp);
+            continue;
+        }
+        let found = match s.source.as_str() {
+            "Antigravity" if uuid(&s.id).is_some() => agy_home.as_deref().and_then(|home| {
+                crate::telemetry::antigravity_prompt_from_path(
+                    &home.join("conversations").join(format!("{}.db", s.id)),
+                )
+            }),
+            "Antigravity IDE Extension" if uuid(&s.id).is_some() => {
+                agy_ext_home.as_deref().and_then(|home| {
+                    crate::telemetry::antigravity_prompt_from_path(
+                        &home.join("conversations").join(format!("{}.db", s.id)),
+                    )
+                })
+            }
+            "Codex" => {
+                let recorded = s.local.as_ref().and_then(|d| d.codex_home.as_ref());
+                let homes = recorded.map_or(codex_homes, std::slice::from_ref);
+                homes
+                    .iter()
+                    .find_map(|home| cache.codex_prompt(home, &s.id))
+            }
+            "Hermes" => hermes_home
+                .as_deref()
+                .and_then(|home| crate::telemetry::hermes_prompt_from_home(home, &s.id)),
+            "OpenCode" => opencode_home
+                .as_deref()
+                .and_then(|home| crate::telemetry::opencode_last_prompt(home, &s.id)),
+            "Claude Code" => claude_home.as_deref().and_then(|home| {
+                crate::telemetry::claude_code_last_prompt(
+                    home,
+                    s.local.as_ref().and_then(|d| d.project.as_deref()),
+                    &s.id,
+                )
+            }),
+            _ => None,
+        };
+        checked.insert(key, stamp);
+        if let Some(preview) = found {
+            let store = db.lock().unwrap();
+            if !store.is_paused(&s.source) {
+                prompts
+                    .lock()
+                    .unwrap()
+                    .set_preview(s.source, s.id, None, preview, now_ms);
+            }
+        }
+    }
+}
+
+pub fn start(
+    db: Arc<Mutex<Store>>,
+    prompts: Arc<Mutex<crate::prompt::PromptStore>>,
+) -> Option<mpsc::SyncSender<Probe>> {
     if std::env::var_os("AITM_AUTO_DISCOVERY").as_deref() == Some(OsStr::new("0")) {
         return None;
     }
@@ -807,12 +942,21 @@ pub fn start(db: Arc<Mutex<Store>>) -> Option<mpsc::SyncSender<Probe>> {
     let (recover_tx, recover_rx) =
         mpsc::sync_channel::<(Vec<PathBuf>, Option<mpsc::SyncSender<()>>)>(1);
     let recovery_db = db.clone();
+    let hydration_prompts = prompts.clone();
     thread::spawn(move || {
         let mut cache = Cache::default();
+        let mut checked = BTreeMap::new();
         for (homes, done) in recover_rx {
             if let Err(e) = recover_codex(&recovery_db, &mut cache, &homes) {
                 eprintln!("Codex recovery: {e}");
             }
+            hydrate_stored_prompts(
+                &recovery_db,
+                &hydration_prompts,
+                &mut cache,
+                &homes,
+                &mut checked,
+            );
             if let Some(done) = done {
                 let _ = done.try_send(());
             }
@@ -825,6 +969,7 @@ pub fn start(db: Arc<Mutex<Store>>) -> Option<mpsc::SyncSender<Probe>> {
         let mut cache = Cache::default();
         let mut next_recovery = Instant::now();
         let codex_homes = default_codex_homes();
+        let _ = recover_tx.try_send((codex_homes.clone(), None));
         for Probe {
             candidates,
             orca_running,
@@ -864,6 +1009,7 @@ pub fn start(db: Arc<Mutex<Store>>) -> Option<mpsc::SyncSender<Probe>> {
             for source in &known {
                 found.entry(*source).or_default();
             }
+            let now_ms = chrono::Utc::now().timestamp_millis();
             for (source, group) in found {
                 if !group.present
                     && (!known.contains(source) || group.partial || orca_partial(orca.as_ref()))
@@ -882,6 +1028,21 @@ pub fn start(db: Arc<Mutex<Store>>) -> Option<mpsc::SyncSender<Probe>> {
                         _ => "로컬 세션 자동 감지",
                     }
                 };
+                let row_prompts: Vec<_> = if online {
+                    group
+                        .rows
+                        .values()
+                        .map(|row| {
+                            (
+                                row.id.clone(),
+                                row.orca_id.clone(),
+                                row.details.as_ref().and_then(|d| d.last_prompt.clone()),
+                            )
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let report = Inventory {
                     source: source.into(),
                     observer: "local-discovery".into(),
@@ -891,8 +1052,40 @@ pub fn start(db: Arc<Mutex<Store>>) -> Option<mpsc::SyncSender<Probe>> {
                     complete: !group.partial,
                     rows: online.then(|| group.rows.into_values().collect()),
                 };
-                if let Err(e) = db.lock().unwrap().inventory(&report) {
-                    eprintln!("{source} discovery: {e}");
+                let recorded = {
+                    let mut store = db.lock().unwrap();
+                    match store.inventory(&report) {
+                        Ok(()) if !store.is_paused(source) => row_prompts
+                            .into_iter()
+                            .map(|(id, orca_id, preview)| {
+                                let resolved = match orca_id.as_deref() {
+                                    Some(host) if host == id => store
+                                        .resolve_alias(source, host)
+                                        .unwrap_or_else(|| id.clone()),
+                                    _ => id.clone(),
+                                };
+                                (id, orca_id, resolved, preview)
+                            })
+                            .collect(),
+                        Ok(()) => Vec::new(),
+                        Err(e) => {
+                            eprintln!("{source} discovery: {e}");
+                            Vec::new()
+                        }
+                    }
+                };
+                if !recorded.is_empty() {
+                    let mut prompt_store = prompts.lock().unwrap();
+                    for (id, orca_id, resolved, preview) in recorded {
+                        if let Some(host) = orca_id.as_deref()
+                            && host != id
+                        {
+                            prompt_store.migrate(source, host, &id);
+                        }
+                        if let Some(preview) = preview {
+                            prompt_store.set_preview(source, resolved, None, preview, now_ms);
+                        }
+                    }
                 }
             }
             if force_recovery || Instant::now() >= next_recovery {

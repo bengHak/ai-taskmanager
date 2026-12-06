@@ -2,7 +2,7 @@ use aitm::{ipc::*, store::Store, *};
 use anyhow::{Context, Result, ensure};
 use interprocess::local_socket::{ListenerOptions, prelude::*};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     sync::{Arc, Condvar, Mutex, mpsc},
     thread,
@@ -99,6 +99,7 @@ fn main() -> Result<()> {
         }
     }
     let db = Arc::new(Mutex::new(db));
+    let prompts = Arc::new(Mutex::new(prompt::PromptStore::default()));
     let metrics = Arc::new(Mutex::new(Snapshot::default()));
     let watchdog = db.clone();
     thread::spawn(move || {
@@ -118,14 +119,18 @@ fn main() -> Result<()> {
     let bindings = db.clone();
     let rescan = Arc::new(RescanTrigger::default());
     let sample_rescan = rescan.clone();
-    thread::spawn(move || sample(output, bindings, sample_rescan));
+    let discovery_prompts = prompts.clone();
+    thread::spawn(move || sample(output, bindings, sample_rescan, discovery_prompts));
     eprintln!("AITM collecting in {}", path.display());
     let browsers = Arc::new(navigation::Browsers::default());
+    let browser_prompt_attempts = Arc::new(Mutex::new(BTreeMap::<(String, String), String>::new()));
     let usage = Arc::new(usage::Collector::new());
     for stream in listener.incoming() {
         let browsers = browsers.clone();
+        let browser_prompt_attempts = browser_prompt_attempts.clone();
         let Ok(mut stream) = stream else { continue };
         let db = db.clone();
+        let prompts = prompts.clone();
         let metrics = metrics.clone();
         let key = key.clone();
         let instance = instance.clone();
@@ -133,6 +138,7 @@ fn main() -> Result<()> {
         let rescan = rescan.clone();
         thread::spawn(move || {
             let mut prompt = None;
+            let mut session_prompts = None;
             let mut usage_page = None;
             let reply = (|| -> Result<Option<Snapshot>> {
                 #[cfg(unix)]
@@ -195,85 +201,236 @@ fn main() -> Result<()> {
                             prompt_matches(&current, &request),
                             "현재 브라우저 요청이 바뀌었습니다"
                         );
+                        if !db.lock().unwrap().is_paused(&source) {
+                            prompts.lock().unwrap().set_preview(
+                                source,
+                                session,
+                                Some(request),
+                                prompt::PromptPreview {
+                                    text: text.text.clone(),
+                                    truncated: text.truncated,
+                                },
+                                chrono::Utc::now().timestamp_millis(),
+                            );
+                        }
                         prompt = Some(text);
+                        return Ok(None);
+                    }
+                    Request::Prompts { sessions } => {
+                        let paused: BTreeSet<String> = db
+                            .lock()
+                            .unwrap()
+                            .paused()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .collect();
+                        session_prompts = Some(prompts.lock().unwrap().query(&sessions, &paused));
+                        return Ok(None);
+                    }
+                    Request::UpdatePrompt {
+                        source,
+                        session,
+                        request,
+                        text,
+                    } => {
+                        ensure!(
+                            !source.is_empty()
+                                && source.len() <= 256
+                                && !session.is_empty()
+                                && session.len() <= 256,
+                            "invalid prompt target"
+                        );
+                        if !db.lock().unwrap().is_paused(&source) {
+                            prompts.lock().unwrap().set(
+                                source,
+                                session,
+                                request,
+                                &text,
+                                chrono::Utc::now().timestamp_millis(),
+                            );
+                        }
                         return Ok(None);
                     }
                     _ => {}
                 }
-                let mut db = db.lock().unwrap();
-                match env.request {
-                    Request::ListenBrowser { .. }
-                    | Request::Focus { .. }
-                    | Request::RefreshBrowser { .. }
-                    | Request::ReopenBrowser { .. }
-                    | Request::Rescan
-                    | Request::Prompt { .. }
-                    | Request::Usage { .. } => unreachable!(),
-                    request @ (Request::Snapshot | Request::Changes { .. }) => {
-                        let mut s = metrics.lock().unwrap().clone();
-                        if let Request::Changes { after } = request {
-                            db.session_changes(&instance, after.as_ref(), &mut s)?;
-                        } else {
-                            s.sessions = db.sessions()?;
+                let mut post_ingest_browser_fetch = None;
+                let mut nudge_rescan = false;
+                let result = {
+                    let mut db = db.lock().unwrap();
+                    match env.request {
+                        Request::ListenBrowser { .. }
+                        | Request::Focus { .. }
+                        | Request::RefreshBrowser { .. }
+                        | Request::ReopenBrowser { .. }
+                        | Request::Rescan
+                        | Request::Prompt { .. }
+                        | Request::Prompts { .. }
+                        | Request::UpdatePrompt { .. }
+                        | Request::Usage { .. } => unreachable!(),
+                        request @ (Request::Snapshot | Request::Changes { .. }) => {
+                            let mut s = metrics.lock().unwrap().clone();
+                            if let Request::Changes { after } = request {
+                                db.session_changes(&instance, after.as_ref(), &mut s)?;
+                            } else {
+                                s.sessions = db.sessions()?;
+                            }
+                            s.services = db.services()?;
+                            s.paused = db.paused()?;
+                            Ok(Some(s))
                         }
-                        s.services = db.services()?;
-                        s.paused = db.paused()?;
-                        Ok(Some(s))
-                    }
-                    Request::Ingest { event } => {
-                        db.ingest(&event)?;
-                        Ok(None)
-                    }
-                    Request::Hook { hook } => {
-                        let s = db.session("Claude Code", &hook.session_id)?;
-                        for mut e in hooks::normalize(hook, &s)? {
-                            e.seq = db.next_seq(&e.source_id, &e.observer_id, e.epoch)?;
-                            db.ingest(&e)?;
+                        Request::Ingest { event } => {
+                            let inserted = db.ingest(&event)?;
+                            if inserted
+                                && matches!(
+                                    event.change,
+                                    Change::TurnSnapshot(_)
+                                        | Change::Submitted
+                                        | Change::Generating
+                                        | Change::Ready { .. }
+                                )
+                            {
+                                let tracked = db.session(&event.source_id, &event.session_id)?;
+                                if tracked.browser_site() == Some("ChatGPT")
+                                    && tracked.connected()
+                                    && !db.is_paused(&tracked.source)
+                                    && let Some(request) = tracked
+                                        .current()
+                                        .map(|run| run.request.clone())
+                                        .filter(|req| !req.is_empty())
+                                {
+                                    let key = (tracked.source.clone(), tracked.id.clone());
+                                    let needs_refresh = {
+                                        let mut store = prompts.lock().unwrap();
+                                        let cached = store
+                                            .request_id(&tracked.source, &tracked.id)
+                                            .map(str::to_owned);
+                                        if cached.as_deref().is_some_and(|id| id != request) {
+                                            store.remove(&tracked.source, &tracked.id);
+                                        }
+                                        cached.as_deref() != Some(request.as_str())
+                                    };
+                                    if needs_refresh
+                                        && let Ok((profile, _)) = browser_target(&tracked, true)
+                                    {
+                                        let mut attempts = browser_prompt_attempts.lock().unwrap();
+                                        if attempts.get(&key).map(String::as_str)
+                                            != Some(request.as_str())
+                                        {
+                                            attempts.insert(key, request.clone());
+                                            post_ingest_browser_fetch = Some((
+                                                profile.to_owned(),
+                                                tracked.source,
+                                                tracked.id,
+                                                request,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(None)
                         }
-                        Ok(None)
-                    }
-                    Request::Rename {
-                        source,
-                        session,
-                        title,
-                    } => {
-                        db.rename(&source, &session, &title)?;
-                        Ok(None)
-                    }
-                    Request::Observe { source, enabled } => {
-                        db.observe(&source, enabled)?;
-                        drop(db);
-                        if enabled {
-                            rescan.nudge();
+                        Request::Hook { mut hook } => {
+                            let submitted_prompt = (hook.hook_event_name == "UserPromptSubmit")
+                                .then(|| hook.prompt.take())
+                                .flatten();
+                            let turn_id = hook.turn_id.clone();
+                            let session_id = hook.session_id.clone();
+                            let paused = db.is_paused("Claude Code");
+                            let s = db.session("Claude Code", &hook.session_id)?;
+                            for mut e in hooks::normalize(hook, &s)? {
+                                e.seq = db.next_seq(&e.source_id, &e.observer_id, e.epoch)?;
+                                db.ingest(&e)?;
+                            }
+                            if !paused && let Some(text) = submitted_prompt {
+                                prompts.lock().unwrap().set(
+                                    "Claude Code",
+                                    session_id,
+                                    turn_id,
+                                    &text,
+                                    chrono::Utc::now().timestamp_millis(),
+                                );
+                            }
+                            Ok(None)
                         }
-                        Ok(None)
+                        Request::Rename {
+                            source,
+                            session,
+                            title,
+                        } => {
+                            db.rename(&source, &session, &title)?;
+                            Ok(None)
+                        }
+                        Request::Observe { source, enabled } => {
+                            db.observe(&source, enabled)?;
+                            if !enabled {
+                                prompts.lock().unwrap().clear_source(&source);
+                                browser_prompt_attempts
+                                    .lock()
+                                    .unwrap()
+                                    .retain(|(src, _), _| src != &source);
+                            } else {
+                                nudge_rescan = true;
+                            }
+                            Ok(None)
+                        }
+                        Request::Inventory { report } => {
+                            db.inventory(&report)?;
+                            Ok(None)
+                        }
+                        Request::Service { status } => {
+                            db.service(status)?;
+                            Ok(None)
+                        }
+                        Request::Ack {
+                            source,
+                            session,
+                            result,
+                            value,
+                        } => {
+                            db.ack(&source, &session, &result, value)?;
+                            Ok(None)
+                        }
+                        Request::AckIssue {
+                            source,
+                            session,
+                            acknowledged,
+                        } => {
+                            db.ack_issue(&source, &session, acknowledged)?;
+                            Ok(None)
+                        }
                     }
-                    Request::Inventory { report } => {
-                        db.inventory(&report)?;
-                        Ok(None)
-                    }
-                    Request::Service { status } => {
-                        db.service(status)?;
-                        Ok(None)
-                    }
-                    Request::Ack {
-                        source,
-                        session,
-                        result,
-                        value,
-                    } => {
-                        db.ack(&source, &session, &result, value)?;
-                        Ok(None)
-                    }
-                    Request::AckIssue {
-                        source,
-                        session,
-                        acknowledged,
-                    } => {
-                        db.ack_issue(&source, &session, acknowledged)?;
-                        Ok(None)
-                    }
+                };
+                if nudge_rescan {
+                    rescan.nudge();
                 }
+                if let Some((profile, source, session, request)) = post_ingest_browser_fetch {
+                    let browsers = browsers.clone();
+                    let db = db.clone();
+                    let prompts = prompts.clone();
+                    thread::spawn(move || {
+                        if let Ok(text) = browsers.prompt(
+                            &profile,
+                            source.clone(),
+                            session.clone(),
+                            request.clone(),
+                        ) && let Ok(current) = db.lock().unwrap().session(&source, &session)
+                            && prompt_matches(&current, &request)
+                            && !db.lock().unwrap().is_paused(&source)
+                        {
+                            prompts.lock().unwrap().set_preview(
+                                source,
+                                session,
+                                Some(request),
+                                prompt::PromptPreview {
+                                    text: text.text,
+                                    truncated: text.truncated,
+                                },
+                                chrono::Utc::now().timestamp_millis(),
+                            );
+                        }
+                    });
+                }
+                result
             })();
             let reply = match reply {
                 Ok(s) => Reply {
@@ -282,6 +439,7 @@ fn main() -> Result<()> {
                     usage: usage_page,
                     error: None,
                     prompt,
+                    prompts: session_prompts,
                 },
                 Err(e) => Reply {
                     collector_version: None,
@@ -289,6 +447,7 @@ fn main() -> Result<()> {
                     usage: None,
                     error: Some(e.to_string()),
                     prompt: None,
+                    prompts: None,
                 },
             };
             let _ = write_json(&mut stream, &reply);
@@ -327,8 +486,13 @@ fn browser_target(session: &Session, require_live: bool) -> Result<(&str, u32)> 
         .map(|(_, _, profile, tab)| (profile, tab))
         .context("관측한 Chrome 탭 정보가 없습니다. 원래 대화를 열어 주세요.")
 }
-fn sample(out: Arc<Mutex<Snapshot>>, store: Arc<Mutex<Store>>, rescan: Arc<RescanTrigger>) {
-    let discovery = discovery::start(store.clone());
+fn sample(
+    out: Arc<Mutex<Snapshot>>,
+    store: Arc<Mutex<Store>>,
+    rescan: Arc<RescanTrigger>,
+    prompts: Arc<Mutex<prompt::PromptStore>>,
+) {
+    let discovery = discovery::start(store.clone(), prompts);
     let mut sys = System::new();
     let mut previous = false;
     let mut next_probe = std::time::Instant::now();

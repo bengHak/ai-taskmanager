@@ -8,6 +8,7 @@ pub mod discovery;
 pub mod inventory;
 pub mod navigation;
 pub mod process;
+pub mod prompt;
 pub mod setup;
 pub mod streams;
 pub mod telemetry;

@@ -191,15 +191,49 @@ where
     r
 }
 
-pub fn subscribe() -> (mpsc::Receiver<Result<Snapshot, String>>, Handle) {
+pub(super) struct CollectorUpdate {
+    pub snapshot: Snapshot,
+    pub prompts: Option<BTreeMap<Key, aitm::prompt::PromptPreview>>,
+}
+
+fn fetch_prompts(
+    sessions: &BTreeSet<Key>,
+    paused: &[String],
+) -> Option<BTreeMap<Key, aitm::prompt::PromptPreview>> {
+    let keys: Vec<Key> = sessions
+        .iter()
+        .filter(|(source, _)| !paused.contains(source))
+        .take(512)
+        .cloned()
+        .collect();
+    if keys.is_empty() {
+        return Some(BTreeMap::new());
+    }
+    let reply = send(Request::Prompts { sessions: keys }).ok()?;
+    let list = reply.prompts?;
+    Some(
+        list.into_iter()
+            .map(|entry| {
+                let preview = entry.preview();
+                ((entry.source, entry.session), preview)
+            })
+            .collect(),
+    )
+}
+
+pub fn subscribe() -> (mpsc::Receiver<Result<CollectorUpdate, String>>, Handle) {
     let (tx, recv) = mpsc::sync_channel(1);
     let (cmd_tx, cmd_rx) = mpsc::sync_channel(4);
     thread::spawn(move || {
         let mut cursor = None;
+        let mut known_sessions = BTreeSet::<Key>::new();
         let mut next_launch = Instant::now();
         let mut pending_restart = false;
         loop {
             let force_restart = std::mem::take(&mut pending_restart);
+            if force_restart {
+                known_sessions.clear();
+            }
             let r = poll_once(
                 &mut cursor,
                 &mut next_launch,
@@ -209,7 +243,31 @@ pub fn subscribe() -> (mpsc::Receiver<Result<Snapshot, String>>, Handle) {
                 &mut start_collector,
                 &mut thread::sleep,
             );
-            if tx.send(r).is_err() {
+            let update = match r {
+                Ok(snapshot) => {
+                    match &snapshot.sync {
+                        Some(sync) if !sync.full => {
+                            for s in &snapshot.sessions {
+                                known_sessions.insert((s.source.clone(), s.id.clone()));
+                            }
+                            for removed in &sync.removed {
+                                known_sessions.remove(removed);
+                            }
+                        }
+                        _ => {
+                            known_sessions = snapshot
+                                .sessions
+                                .iter()
+                                .map(|s| (s.source.clone(), s.id.clone()))
+                                .collect();
+                        }
+                    }
+                    let prompts = fetch_prompts(&known_sessions, &snapshot.paused);
+                    Ok(CollectorUpdate { snapshot, prompts })
+                }
+                Err(err) => Err(err),
+            };
+            if tx.send(update).is_err() {
                 break;
             }
             match cmd_rx.recv_timeout(Duration::from_secs(1)) {
@@ -270,6 +328,7 @@ mod tests {
                     }),
                     usage: None,
                     prompt: None,
+                    prompts: None,
                     collector_version: Some("0.1.1".into()),
                 }))
             }

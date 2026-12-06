@@ -310,10 +310,15 @@ impl Board {
         let root_hint = (node.depth == 0)
             .then(|| parent.as_deref().or_else(|| session_folder_prefix(s)))
             .flatten();
+        let prompt = (!node.context_only)
+            .then(|| monitor::row_prompt_text(self.session_prompt(s)))
+            .flatten();
+        let has_meta = root_hint.is_some() || node.total_children > 0 || node.context_only;
+        let (row_height, connector_top) = explorer_row_height(prompt.is_some(), has_meta);
         let label = col()
             .flex_1()
             .min_w_0()
-            .gap(px(3.))
+            .gap(px(if prompt.is_some() && has_meta { 2. } else { 3. }))
             .child(
                 txt(
                     name.to_owned(),
@@ -324,31 +329,31 @@ impl Board {
                 .min_w_0()
                 .truncate(),
             )
-            .when(
-                root_hint.is_some() || node.total_children > 0 || node.context_only,
-                |label| {
-                    label.child(
-                        row()
-                            .gap(px(5.))
-                            .min_w_0()
-                            .when(node.context_only, |r| r.child(tag("상위 맥락", MUTED)))
-                            .when_some(root_hint.filter(|_| !node.context_only), |r, hint| {
-                                r.child(txt(hint.to_owned(), 11., MUTED).flex_shrink_1().truncate())
-                            })
-                            .when(node.total_children > 0, |r| {
-                                let count = if node.child_count < node.total_children {
-                                    format!("하위 {}/{}", node.child_count, node.total_children)
-                                } else {
-                                    format!("하위 {}", node.total_children)
-                                };
-                                r.child(tag(count, MUTED))
-                            })
-                            .when(node.hidden_attention > 0, |r| {
-                                r.child(tag(format!("확인 {}", node.hidden_attention), AMBER))
-                            }),
-                    )
-                },
-            );
+            .when_some(prompt, |label, text| {
+                label.child(txt(text, 11., SUB).min_w_0().w_full().truncate())
+            })
+            .when(has_meta, |label| {
+                label.child(
+                    row()
+                        .gap(px(5.))
+                        .min_w_0()
+                        .when(node.context_only, |r| r.child(tag("상위 맥락", MUTED)))
+                        .when_some(root_hint.filter(|_| !node.context_only), |r, hint| {
+                            r.child(txt(hint.to_owned(), 11., MUTED).flex_shrink_1().truncate())
+                        })
+                        .when(node.total_children > 0, |r| {
+                            let count = if node.child_count < node.total_children {
+                                format!("하위 {}/{}", node.child_count, node.total_children)
+                            } else {
+                                format!("하위 {}", node.total_children)
+                            };
+                            r.child(tag(count, MUTED))
+                        })
+                        .when(node.hidden_attention > 0, |r| {
+                            r.child(tag(format!("확인 {}", node.hidden_attention), AMBER))
+                        }),
+                )
+            });
         let branch = branch.map(|branch| {
             row()
                 .gap(px(4.))
@@ -480,7 +485,7 @@ impl Board {
         row()
             .relative()
             .w_full()
-            .h(px(52.))
+            .h(px(row_height))
             .flex_none()
             .pl(px(14. + indent))
             .pr(px(14.))
@@ -503,7 +508,7 @@ impl Board {
                     div()
                         .absolute()
                         .left(px(14. + indent))
-                        .top(px(26.))
+                        .top(px(connector_top))
                         .w(px(14.))
                         .h(px(1.))
                         .bg(rgb(CONTROL_BORDER)),
@@ -721,6 +726,14 @@ impl Board {
     }
 }
 
+fn explorer_row_height(has_prompt: bool, has_meta: bool) -> (f32, f32) {
+    if has_prompt && has_meta {
+        (68., 34.)
+    } else {
+        (52., 26.)
+    }
+}
+
 fn session_glyph(s: &Session, has_children: bool) -> &'static str {
     if has_children {
         "git-branch"
@@ -784,5 +797,13 @@ mod tests {
         let rows = outline(&sessions, &sessions, &BTreeSet::new(), false, |_| false);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows.iter().map(|r| r.depth).collect::<Vec<_>>(), [0, 1, 0]);
+    }
+
+    #[test]
+    fn explorer_row_height_expands_only_when_prompt_and_meta_coexist() {
+        assert_eq!(super::explorer_row_height(false, false), (52., 26.));
+        assert_eq!(super::explorer_row_height(true, false), (52., 26.));
+        assert_eq!(super::explorer_row_height(false, true), (52., 26.));
+        assert_eq!(super::explorer_row_height(true, true), (68., 34.));
     }
 }

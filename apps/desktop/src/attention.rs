@@ -946,6 +946,7 @@ mod tests {
         });
         let mut feed = Feed {
             data,
+            prompts: Rc::default(),
             status: None,
             received: None,
         };
@@ -1035,6 +1036,7 @@ mod tests {
                 sessions: vec![acked_gap, acked_gap_with_unread, resurfaced_fail],
                 ..Default::default()
             }),
+            prompts: Rc::default(),
             status: None,
             received: Some(1),
         };

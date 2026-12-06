@@ -83,9 +83,14 @@ pub(super) fn setting_switch(
 }
 
 const TIMELINE_SETTING: &str = "show-timeline";
+const HIDE_PROMPTS_SETTING: &str = "hide-prompt-preview";
 
 pub(super) fn timeline_enabled() -> bool {
     aitm::ipc::dir().is_ok_and(|dir| dir.join(TIMELINE_SETTING).is_file())
+}
+
+pub(super) fn prompts_enabled() -> bool {
+    !aitm::ipc::dir().is_ok_and(|dir| dir.join(HIDE_PROMPTS_SETTING).is_file())
 }
 
 pub(super) fn save_toggle(name: &str, on: bool) -> std::io::Result<()> {
@@ -123,6 +128,19 @@ impl Board {
                 self.notice.clear();
             }
             Err(e) => self.notice = format!("타임라인 설정을 저장하지 못했습니다. {e}"),
+        }
+    }
+
+    pub(super) fn set_show_prompts(&mut self, on: bool) {
+        match save_toggle(HIDE_PROMPTS_SETTING, !on) {
+            Ok(()) => {
+                self.show_prompts = on;
+                if !on {
+                    self.chrome_prompt = None;
+                }
+                self.notice.clear();
+            }
+            Err(e) => self.notice = format!("프롬프트 표시 설정을 저장하지 못했습니다. {e}"),
         }
     }
 
@@ -291,6 +309,23 @@ impl Board {
                         self.timeline,
                         c,
                         |b, _, _| b.set_timeline(!b.timeline),
+                    )),
+            )
+            .child(line())
+            .child(
+                row()
+                    .py(px(9.))
+                    .gap(px(20.))
+                    .child(preference_title(
+                        "마지막 프롬프트 표시",
+                        "세션 목록과 상세에 각 세션의 마지막 사용자 프롬프트를 작게 표시합니다. 본문은 메모리에만 유지합니다.",
+                    ))
+                    .child(setting_switch(
+                        "show-prompts",
+                        "마지막 프롬프트 표시",
+                        self.show_prompts,
+                        c,
+                        |b, _, _| b.set_show_prompts(!b.show_prompts),
                     )),
             )
             .child(line())

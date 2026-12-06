@@ -32,6 +32,16 @@ pub enum Request {
         session: String,
         request: String,
     },
+    Prompts {
+        sessions: Vec<(String, String)>,
+    },
+    UpdatePrompt {
+        source: String,
+        session: String,
+        #[serde(default)]
+        request: Option<String>,
+        text: String,
+    },
     Changes {
         after: Option<crate::Cursor>,
     },
@@ -85,6 +95,8 @@ pub struct Reply {
     pub usage: Option<crate::usage::Page>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<crate::navigation::BrowserPrompt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompts: Option<Vec<crate::prompt::SessionPrompt>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collector_version: Option<String>,
 }
