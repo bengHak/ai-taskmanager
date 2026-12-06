@@ -46,6 +46,10 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
         db.execute_batch("PRAGMA journal_mode=WAL;
+ PRAGMA synchronous=NORMAL;
+ PRAGMA temp_store=MEMORY;
+ PRAGMA cache_size=-8000;
+ PRAGMA busy_timeout=5000;
  CREATE TABLE IF NOT EXISTS events(cursor INTEGER PRIMARY KEY,id TEXT NOT NULL UNIQUE,source TEXT NOT NULL,observer TEXT NOT NULL,epoch INTEGER NOT NULL,seq INTEGER NOT NULL,body TEXT NOT NULL,UNIQUE(source,observer,epoch,seq));
  CREATE TABLE IF NOT EXISTS observation_settings(source TEXT PRIMARY KEY,enabled INTEGER NOT NULL,since INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS inventory_watches(service TEXT PRIMARY KEY,source TEXT NOT NULL,observer TEXT NOT NULL,epoch INTEGER NOT NULL);
@@ -57,11 +61,15 @@ impl Store {
  CREATE TRIGGER IF NOT EXISTS session_insert AFTER INSERT ON sessions BEGIN INSERT OR REPLACE INTO session_revisions(source,id) VALUES(NEW.source,NEW.id); END;
  CREATE TRIGGER IF NOT EXISTS session_update AFTER UPDATE ON sessions BEGIN INSERT OR REPLACE INTO session_revisions(source,id) VALUES(NEW.source,NEW.id); END;
  CREATE TRIGGER IF NOT EXISTS session_delete AFTER DELETE ON sessions BEGIN INSERT OR REPLACE INTO session_revisions(source,id) VALUES(OLD.source,OLD.id); END;
+ CREATE INDEX IF NOT EXISTS idx_sessions_bound ON sessions(source,id,json_extract(coalesce(json_extract(body,'$.process'),CASE WHEN json_extract(body,'$.observers.local-discovery')=1 THEN json_extract(body,'$.local.process') END),'$.pid'),json_extract(coalesce(json_extract(body,'$.process'),CASE WHEN json_extract(body,'$.observers.local-discovery')=1 THEN json_extract(body,'$.local.process') END),'$.start')) WHERE coalesce(json_extract(body,'$.process'),CASE WHEN json_extract(body,'$.observers.local-discovery')=1 THEN json_extract(body,'$.local.process') END) IS NOT NULL;
+ CREATE INDEX IF NOT EXISTS idx_sessions_local_live ON sessions(source,id,json_extract(body,'$.observed.local-discovery')) WHERE json_extract(body,'$.observers.local-discovery')=1;
+ CREATE INDEX IF NOT EXISTS idx_sessions_web_live ON sessions(source,id) WHERE instr(json_extract(body,'$.observers'),':true')>0 AND substr(source,1,instr(source,' · ')-1) IN ('ChatGPT','Claude','Gemini','Grok') AND source NOT GLOB '*예시';
+ CREATE INDEX IF NOT EXISTS idx_sessions_codex_recovery ON sessions(source,id) WHERE source='Codex' AND json_extract(body,'$.observers.local-discovery')=0 AND json_extract(body,'$.agent_state') IN ('working','blocked');
  INSERT INTO session_revisions(source,id) SELECT source,id FROM sessions s WHERE NOT EXISTS(SELECT 1 FROM session_revisions r WHERE r.source=s.source AND r.id=s.id);")?;
         Ok(Self(db))
     }
     pub fn sessions(&self) -> Result<Vec<Session>> {
-        let mut q = self.0.prepare(
+        let mut q = self.0.prepare_cached(
             "SELECT s.body,a.kind,a.mark_count,a.at,a.run_id,a.last_observed
              FROM sessions s
              LEFT JOIN issue_acknowledgements a ON a.source=s.source AND a.id=s.id
@@ -162,37 +170,54 @@ impl Store {
     }
 }
 fn record(tx: &rusqlite::Transaction, e: &Event) -> Result<bool> {
+    Ok(record_inner(tx, e, true)?.0)
+}
+
+fn record_inner(
+    tx: &rusqlite::Transaction,
+    e: &Event,
+    persist_session: bool,
+) -> Result<(bool, Option<Session>)> {
     e.validate()?;
     let settings: Option<(bool, i64)> = tx
-        .query_row(
-            "SELECT enabled,since FROM observation_settings WHERE source=?",
-            [&e.source_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .prepare_cached("SELECT enabled,since FROM observation_settings WHERE source=?")?
+        .query_row([&e.source_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     if settings.is_some_and(|(enabled, since)| !enabled || e.observed_at.timestamp_millis() < since)
     {
-        return Ok(false);
+        return Ok((false, None));
     }
-    let previous:Option<(i64,i64)>=tx.query_row("SELECT epoch,seq FROM events WHERE source=?1 AND observer=?2 ORDER BY epoch DESC,seq DESC LIMIT 1",params![e.source_id,e.observer_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let previous: Option<(i64, i64)> = tx
+        .prepare_cached(
+            "SELECT epoch,seq FROM events WHERE source=?1 AND observer=?2 ORDER BY epoch DESC,seq DESC LIMIT 1",
+        )?
+        .query_row(params![e.source_id, e.observer_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
     let body = serde_json::to_string(e)?;
-    let n = tx.execute(
-        "INSERT OR IGNORE INTO events(id,source,observer,epoch,seq,body) VALUES(?,?,?,?,?,?)",
-        params![e.event_id, e.source_id, e.observer_id, e.epoch, e.seq, body],
-    )?;
+    let n = tx
+        .prepare_cached(
+            "INSERT OR IGNORE INTO events(id,source,observer,epoch,seq,body) VALUES(?,?,?,?,?,?)",
+        )?
+        .execute(params![
+            e.event_id,
+            e.source_id,
+            e.observer_id,
+            e.epoch,
+            e.seq,
+            body
+        ])?;
     if n == 0 {
         let original: Option<String> = tx
-            .query_row(
-                "SELECT body FROM events WHERE id=?",
-                params![e.event_id],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT body FROM events WHERE id=?")?
+            .query_row(params![e.event_id], |r| r.get(0))
             .optional()?;
         ensure!(
             original.as_deref() == Some(&body),
             "event identity conflict"
         );
-        return Ok(false);
+        return Ok((false, None));
     }
     if previous.is_none_or(|p| (e.epoch, e.seq) > p) {
         let mut s = load(tx, &e.source_id, &e.session_id)?;
@@ -210,29 +235,31 @@ fn record(tx: &rusqlite::Transaction, e: &Event) -> Result<bool> {
             s.apply(&gap);
         }
         s.apply(e);
-        save(tx, &s)?;
+        if persist_session {
+            save(tx, &s)?;
+        }
+        return Ok((true, Some(s)));
     }
-    Ok(true)
+    Ok((true, None))
 }
 fn load(db: &Connection, source: &str, id: &str) -> Result<Session> {
     let raw = db
-        .query_row(
+        .prepare_cached(
             "SELECT s.body,a.kind,a.mark_count,a.at,a.run_id,a.last_observed
              FROM sessions s
              LEFT JOIN issue_acknowledgements a ON a.source=s.source AND a.id=s.id
              WHERE s.source=? AND s.id=?",
-            params![source, id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, Option<i64>>(2)?,
-                    r.get::<_, Option<i64>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<i64>>(5)?,
-                ))
-            },
-        )
+        )?
+        .query_row(params![source, id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+            ))
+        })
         .optional()?;
     Ok(match raw {
         Some((body, kind, mark_count, at, run_id, last_observed)) => {
@@ -245,15 +272,13 @@ fn load(db: &Connection, source: &str, id: &str) -> Result<Session> {
     })
 }
 fn save(db: &Connection, s: &Session) -> Result<()> {
-    db.execute(
-        "INSERT OR REPLACE INTO sessions VALUES(?,?,?)",
-        params![s.source, s.id, serde_json::to_string(s)?],
-    )?;
+    db.prepare_cached("INSERT OR REPLACE INTO sessions VALUES(?,?,?)")?
+        .execute(params![s.source, s.id, serde_json::to_string(s)?])?;
     Ok(())
 }
 impl Store {
     pub(crate) fn codex_recovery_candidates(&self) -> Result<Vec<Session>> {
-        let mut q = self.0.prepare(
+        let mut q = self.0.prepare_cached(
             "SELECT body FROM sessions WHERE source='Codex'
             AND json_extract(body,'$.observers.local-discovery')=0
             AND json_extract(body,'$.agent_state') IN ('working','blocked')
@@ -319,11 +344,12 @@ impl Store {
     }
 
     pub fn next_seq(&self, source: &str, observer: &str, epoch: i64) -> Result<i64> {
-        Ok(self.0.query_row(
-            "SELECT coalesce(max(seq),0)+1 FROM events WHERE source=? AND observer=? AND epoch=?",
-            params![source, observer, epoch],
-            |r| r.get(0),
-        )?)
+        Ok(self
+            .0
+            .prepare_cached(
+                "SELECT coalesce(max(seq),0)+1 FROM events WHERE source=? AND observer=? AND epoch=?",
+            )?
+            .query_row(params![source, observer, epoch], |r| r.get(0))?)
     }
     pub fn disconnect(&mut self, s: &Session, id: &str, reason: &str) -> Result<()> {
         let mut session = self.session(&s.source, &s.id)?;
@@ -346,12 +372,18 @@ impl Store {
 impl Store {
     /// Hook-driven CLIs can stay silent for an entire turn. Only web observers have a heartbeat lease.
     pub fn expire_web(&mut self, now: i64) -> Result<()> {
-        for s in self.sessions()?.into_iter().filter(|s| {
-            ["ChatGPT · ", "Claude · ", "Gemini · ", "Grok · "]
-                .iter()
-                .any(|p| s.source.starts_with(p))
-                && !s.source.ends_with("예시")
-        }) {
+        let mut q = self.0.prepare_cached(
+            "SELECT body FROM sessions
+             WHERE instr(json_extract(body,'$.observers'),':true')>0
+               AND substr(source,1,instr(source,' · ')-1) IN ('ChatGPT','Claude','Gemini','Grok')
+               AND source NOT GLOB '*예시'",
+        )?;
+        let bodies = q
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(q);
+        for body in bodies {
+            let s: Session = serde_json::from_str(&body)?;
             for (id, live) in &s.observers {
                 if *live && now - s.observed.get(id).copied().unwrap_or(s.last) > 45000 {
                     self.disconnect(&s, id, "브라우저 관측 신호 만료")?;
@@ -364,14 +396,15 @@ impl Store {
 
 impl Store {
     pub fn service(&self, status: Service) -> Result<()> {
-        self.0.execute(
-            "INSERT OR REPLACE INTO services VALUES(?,?)",
-            params![status.name, serde_json::to_string(&status)?],
-        )?;
+        self.0
+            .prepare_cached("INSERT OR REPLACE INTO services VALUES(?,?)")?
+            .execute(params![status.name, serde_json::to_string(&status)?])?;
         Ok(())
     }
     pub fn services(&self) -> Result<Vec<Service>> {
-        let mut q = self.0.prepare("SELECT body FROM services ORDER BY name")?;
+        let mut q = self
+            .0
+            .prepare_cached("SELECT body FROM services ORDER BY name")?;
         q.query_map([], |r| r.get::<_, String>(0))?
             .map(|s| Ok(serde_json::from_str(&s?)?))
             .collect()
@@ -380,7 +413,13 @@ impl Store {
 
 impl Store {
     pub fn bound_sessions(&self) -> Result<Vec<(String, String, ProcessKey)>> {
-        let mut q=self.0.prepare("SELECT source,id,json_extract(binding,'$.pid'),json_extract(binding,'$.start') FROM (SELECT source,id,coalesce(json_extract(body,'$.process'),CASE WHEN json_extract(body,'$.observers.local-discovery')=1 THEN json_extract(body,'$.local.process') END) AS binding FROM sessions) WHERE binding IS NOT NULL")?;
+        let mut q = self.0.prepare_cached(
+            "SELECT source,id,
+                    json_extract(coalesce(json_extract(body,'$.process'),CASE WHEN json_extract(body,'$.observers.local-discovery')=1 THEN json_extract(body,'$.local.process') END),'$.pid'),
+                    json_extract(coalesce(json_extract(body,'$.process'),CASE WHEN json_extract(body,'$.observers.local-discovery')=1 THEN json_extract(body,'$.local.process') END),'$.start')
+             FROM sessions
+             WHERE coalesce(json_extract(body,'$.process'),CASE WHEN json_extract(body,'$.observers.local-discovery')=1 THEN json_extract(body,'$.local.process') END) IS NOT NULL",
+        )?;
         Ok(q.query_map([], |r| {
             Ok((
                 r.get(0)?,
@@ -398,31 +437,26 @@ impl Store {
 impl Store {
     pub fn is_paused(&self, source: &str) -> bool {
         self.0
-            .query_row(
-                "SELECT enabled FROM observation_settings WHERE source=?",
-                [source],
-                |r| r.get::<_, bool>(0),
-            )
-            .optional()
+            .prepare_cached("SELECT enabled FROM observation_settings WHERE source=?")
+            .and_then(|mut q| q.query_row([source], |r| r.get::<_, bool>(0)).optional())
             .ok()
             .flatten()
             == Some(false)
     }
     pub fn resolve_alias(&self, source: &str, host_id: &str) -> Option<String> {
         self.0
-            .query_row(
-                "SELECT native_id FROM discovery_aliases WHERE source=? AND host_id=?",
-                params![source, host_id],
-                |r| r.get(0),
-            )
-            .optional()
+            .prepare_cached("SELECT native_id FROM discovery_aliases WHERE source=? AND host_id=?")
+            .and_then(|mut q| {
+                q.query_row(params![source, host_id], |r| r.get(0))
+                    .optional()
+            })
             .ok()
             .flatten()
     }
     pub fn paused(&self) -> Result<Vec<String>> {
-        let mut q = self
-            .0
-            .prepare("SELECT source FROM observation_settings WHERE enabled=0 ORDER BY source")?;
+        let mut q = self.0.prepare_cached(
+            "SELECT source FROM observation_settings WHERE enabled=0 ORDER BY source",
+        )?;
         Ok(q.query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
@@ -556,28 +590,30 @@ impl Store {
             params![report.source, report.observer, report.epoch],
             |r| r.get(0),
         )?;
-        let mut emit = |id: &str, run: &str, change: Change| -> Result<()> {
-            seq += 1;
-            record(
-                &tx,
-                &Event {
-                    schema_version: 1,
-                    event_id: uuid::Uuid::new_v4().to_string(),
-                    source_id: report.source.clone(),
-                    session_id: id.into(),
-                    observer_id: report.observer.clone(),
-                    epoch: report.epoch,
-                    seq,
-                    observed_at: now,
-                    request_id: run.into(),
-                    run_id: run.into(),
-                    call_id: String::new(),
-                    evidence: report.evidence.clone(),
-                    change,
-                },
-            )?;
-            Ok(())
-        };
+        let mut emit =
+            |id: &str, run: &str, change: Change, persist: bool| -> Result<Option<Session>> {
+                seq += 1;
+                let (_, session) = record_inner(
+                    &tx,
+                    &Event {
+                        schema_version: 1,
+                        event_id: uuid::Uuid::new_v4().to_string(),
+                        source_id: report.source.clone(),
+                        session_id: id.into(),
+                        observer_id: report.observer.clone(),
+                        epoch: report.epoch,
+                        seq,
+                        observed_at: now,
+                        request_id: run.into(),
+                        run_id: run.into(),
+                        call_id: String::new(),
+                        evidence: report.evidence.clone(),
+                        change,
+                    },
+                    persist,
+                )?;
+                Ok(session)
+            };
         let mut seen = BTreeSet::new();
         let mut resolved = Vec::new();
         if let Some(rows) = &report.rows {
@@ -618,7 +654,7 @@ impl Store {
                     seen.insert(row.id.as_str()),
                     "duplicate session in source inventory"
                 );
-                let existing = load(&tx, &report.source, &row.id)?;
+                let mut existing = load(&tx, &report.source, &row.id)?;
                 let automatic = report.observer == "local-discovery";
                 let same_epoch = previous == Some(report.epoch);
                 let connected = existing.observers.get(&report.observer) == Some(&true);
@@ -633,41 +669,48 @@ impl Store {
                     && row
                         .state
                         .is_none_or(|state| existing.agent_state == Some(state));
-                if !unchanged {
+                let will_update = automatic || row.label.is_some() || row.details.is_some();
+                let mut emitted = if !unchanged {
                     emit(
                         &row.id,
                         "",
                         row.state
                             .map_or(Change::Heartbeat, |state| Change::AgentState { state }),
-                    )?;
-                }
-                if automatic || row.label.is_some() || row.details.is_some() {
-                    let mut updated = if unchanged {
-                        existing.clone()
+                        !will_update,
+                    )?
+                } else {
+                    None
+                };
+                if will_update {
+                    let prior_parent = existing.parent_id().map(str::to_owned);
+                    let prior_output = existing.local.as_ref().and_then(|l| l.output);
+                    let updated = if unchanged {
+                        &mut existing
+                    } else if let Some(session) = emitted.as_mut() {
+                        session
                     } else {
-                        load(&tx, &report.source, &row.id)?
+                        &mut existing
                     };
-                    if unchanged {
-                        updated
-                            .observed
-                            .insert(report.observer.clone(), now.timestamp_millis());
-                        updated.last = updated.last.max(now.timestamp_millis());
-                    }
+                    let mut changed = !unchanged;
                     if let Some(label) = &row.label {
-                        updated.discovered_name =
-                            Some(label.chars().filter(|c| !c.is_control()).take(96).collect());
+                        let next_name: String =
+                            label.chars().filter(|c| !c.is_control()).take(96).collect();
+                        if updated.discovered_name.as_deref() != Some(next_name.as_str()) {
+                            updated.discovered_name = Some(next_name);
+                            changed = true;
+                        }
                     }
                     if let Some(details) = &row.details {
                         let mut d = details.clone();
                         d.parent_session_id = d
                             .parent_session_id
                             .filter(|parent| parent != &row.id && discovery::valid_id(parent))
-                            .or_else(|| existing.parent_id().map(str::to_owned));
+                            .or(prior_parent);
                         let interval = now.timestamp_millis() - last;
                         if connected
                             && same_epoch
                             && (1_000..=30_000).contains(&interval)
-                            && let Some(before) = existing.local.as_ref().and_then(|l| l.output)
+                            && let Some(before) = prior_output
                             && let Some(after) = d.output
                             && after > before
                         {
@@ -678,18 +721,33 @@ impl Store {
                             if updated.speeds.len() > 240 {
                                 updated.speeds.drain(..updated.speeds.len() - 240);
                             }
+                            changed = true;
                         }
-                        updated.local = Some(d);
+                        if updated.local.as_ref() != Some(&d) {
+                            updated.local = Some(d);
+                            changed = true;
+                        }
                     } else if automatic {
-                        updated.local =
-                            existing
-                                .parent_id()
-                                .map(|parent| crate::telemetry::LocalDetails {
-                                    parent_session_id: Some(parent.to_owned()),
-                                    ..Default::default()
-                                });
+                        let next_local =
+                            prior_parent.map(|parent| crate::telemetry::LocalDetails {
+                                parent_session_id: Some(parent),
+                                ..Default::default()
+                            });
+                        if updated.local != next_local {
+                            updated.local = next_local;
+                            changed = true;
+                        }
                     }
-                    save(&tx, &updated)?;
+                    let lease_age = now.timestamp_millis() - last;
+                    if changed || !(0..12_000).contains(&lease_age) {
+                        if unchanged {
+                            updated
+                                .observed
+                                .insert(report.observer.clone(), now.timestamp_millis());
+                            updated.last = updated.last.max(now.timestamp_millis());
+                        }
+                        save(&tx, updated)?;
+                    }
                 }
                 if let Some(active) = &row.active_runs {
                     for run in active {
@@ -698,31 +756,46 @@ impl Store {
                             .get(run)
                             .is_none_or(|r| r.phase != Phase::Active)
                         {
-                            emit(&row.id, run, Change::Active)?;
+                            emit(&row.id, run, Change::Active, true)?;
                         }
                     }
                     for (run, r) in existing.runs {
                         if r.phase == Phase::Active && !active.contains(&run) {
-                            emit(&row.id, &run, Change::Inactive)?;
+                            emit(&row.id, &run, Change::Inactive, true)?;
                         }
                     }
                 }
             }
         }
         if report.complete || report.rows.is_none() {
-            let mut q = tx.prepare("SELECT body FROM sessions WHERE source=?")?;
-            let rows = q.query_map([&report.source], |r| r.get::<_, String>(0))?;
             let mut missing = vec![];
-            for body in rows {
-                let s: Session = serde_json::from_str(&body?)?;
-                if !seen.contains(s.id.as_str()) && s.observers.get(&report.observer) == Some(&true)
-                {
-                    missing.push(s.id);
+            if report.observer == "local-discovery" {
+                let mut q = tx.prepare_cached(
+                    "SELECT id FROM sessions WHERE source=?1 AND json_extract(body,'$.observers.local-discovery')=1",
+                )?;
+                let rows = q.query_map([&report.source], |r| r.get::<_, String>(0))?;
+                for id in rows {
+                    let id = id?;
+                    if !seen.contains(id.as_str()) {
+                        missing.push(id);
+                    }
+                }
+            } else {
+                let mut q = tx.prepare_cached(
+                    "SELECT id FROM sessions WHERE source=?1 AND EXISTS(SELECT 1 FROM json_each(body,'$.observers') WHERE key=?2 AND value=1)",
+                )?;
+                let rows = q.query_map(params![&report.source, &report.observer], |r| {
+                    r.get::<_, String>(0)
+                })?;
+                for id in rows {
+                    let id = id?;
+                    if !seen.contains(id.as_str()) {
+                        missing.push(id);
+                    }
                 }
             }
-            drop(q);
             for id in missing {
-                emit(&id, "", Change::Lost)?;
+                emit(&id, "", Change::Lost, true)?;
             }
         }
         let previous_count = tx
@@ -756,7 +829,7 @@ impl Store {
         Ok(())
     }
     pub fn expire_inventories(&mut self, now: i64) -> Result<()> {
-        let mut q=self.0.prepare("SELECT w.service,w.source,w.observer,w.epoch FROM inventory_watches w JOIN services s ON s.name=w.service WHERE json_extract(s.body,'$.connected')=1 AND json_extract(s.body,'$.at')<?")?;
+        let mut q = self.0.prepare_cached("SELECT w.service,w.source,w.observer,w.epoch FROM inventory_watches w JOIN services s ON s.name=w.service WHERE json_extract(s.body,'$.connected')=1 AND json_extract(s.body,'$.at')<?")?;
         let expired = q
             .query_map([now - 45000], |r| {
                 Ok(crate::inventory::Inventory {
@@ -774,7 +847,7 @@ impl Store {
         for report in expired {
             self.inventory(&report)?;
         }
-        let mut q=self.0.prepare("SELECT body FROM sessions WHERE json_extract(body,'$.observers.local-discovery')=1 AND json_extract(body,'$.observed.local-discovery')<?")?;
+        let mut q = self.0.prepare_cached("SELECT body FROM sessions WHERE json_extract(body,'$.observers.local-discovery')=1 AND json_extract(body,'$.observed.local-discovery')<?")?;
         let stale = q
             .query_map([now - 45000], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -791,23 +864,71 @@ impl Store {
 }
 
 impl Store {
+    pub(crate) fn max_revision(&self) -> Result<i64> {
+        Ok(self
+            .0
+            .prepare_cached("SELECT coalesce(max(revision),0) FROM session_revisions")?
+            .query_row([], |r| r.get(0))?)
+    }
+
+    pub(crate) fn changed_sessions_since(&self, after_revision: i64) -> Result<Vec<Session>> {
+        let mut q = self.0.prepare_cached(
+            "SELECT s.body,a.kind,a.mark_count,a.at,a.run_id,a.last_observed
+             FROM session_revisions r
+             JOIN sessions s ON s.id=r.id AND s.source=r.source
+             LEFT JOIN issue_acknowledgements a ON a.source=r.source AND a.id=r.id
+             WHERE r.revision>?
+             ORDER BY r.source,r.id",
+        )?;
+        let rows = q.query_map([after_revision], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+            ))
+        })?;
+        let sessions: Vec<Session> = rows
+            .map(|row| {
+                let (body, kind, mark_count, at, run_id, last_observed) = row?;
+                let mut session: Session = serde_json::from_str(&body)?;
+                session.acknowledged_issue =
+                    parse_issue_marker(kind, mark_count, at, run_id, last_observed);
+                Ok(session)
+            })
+            .collect::<Result<_>>()?;
+        Ok(sessions.into_iter().filter(visible_session).collect())
+    }
+
     pub fn session_changes(
         &mut self,
         instance: &str,
         after: Option<&Cursor>,
         snapshot: &mut Snapshot,
     ) -> Result<()> {
+        let current_revision = self.max_revision()?;
+        if let Some(cursor) = after
+            && cursor.instance == instance
+            && cursor.revision == current_revision
+        {
+            snapshot.sync = Some(SessionSync {
+                cursor: cursor.clone(),
+                full: false,
+                removed: Vec::new(),
+            });
+            return Ok(());
+        }
         let tx = self.0.transaction()?;
-        let revision: i64 = tx.query_row(
-            "SELECT coalesce(max(revision),0) FROM session_revisions",
-            [],
-            |r| r.get(0),
-        )?;
+        let revision: i64 = tx
+            .prepare_cached("SELECT coalesce(max(revision),0) FROM session_revisions")?
+            .query_row([], |r| r.get(0))?;
         let after =
             after.filter(|c| c.instance == instance && (0..=revision).contains(&c.revision));
         let mut removed = Vec::new();
         {
-            let mut q = tx.prepare(
+            let mut q = tx.prepare_cached(
                 "SELECT r.source,r.id,s.body,a.kind,a.mark_count,a.at,a.run_id,a.last_observed
                  FROM session_revisions r
                  LEFT JOIN sessions s ON s.id=r.id AND s.source=r.source
@@ -888,5 +1009,139 @@ mod tests {
             store.session("Hermes", "local-test").unwrap().local,
             session.local
         );
+    }
+
+    #[test]
+    fn hot_queries_use_partial_expression_indexes() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let plan = |sql: &str| -> String {
+            let mut stmt = store
+                .0
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(std::result::Result::unwrap)
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+
+        let bound = plan(
+            "SELECT source,id,
+                    json_extract(coalesce(json_extract(body,'$.process'),CASE WHEN json_extract(body,'$.observers.local-discovery')=1 THEN json_extract(body,'$.local.process') END),'$.pid'),
+                    json_extract(coalesce(json_extract(body,'$.process'),CASE WHEN json_extract(body,'$.observers.local-discovery')=1 THEN json_extract(body,'$.local.process') END),'$.start')
+             FROM sessions
+             WHERE coalesce(json_extract(body,'$.process'),CASE WHEN json_extract(body,'$.observers.local-discovery')=1 THEN json_extract(body,'$.local.process') END) IS NOT NULL",
+        );
+        assert!(
+            bound.contains("idx_sessions_bound"),
+            "bound_sessions query did not use idx_sessions_bound: {bound}"
+        );
+
+        let local_live = plan(
+            "SELECT id FROM sessions WHERE source='Codex' AND json_extract(body,'$.observers.local-discovery')=1",
+        );
+        assert!(
+            local_live.contains("idx_sessions_local_live"),
+            "inventory local-live query did not use idx_sessions_local_live: {local_live}"
+        );
+
+        let web_live = plan(
+            "SELECT body FROM sessions
+             WHERE instr(json_extract(body,'$.observers'),':true')>0
+               AND substr(source,1,instr(source,' · ')-1) IN ('ChatGPT','Claude','Gemini','Grok')
+               AND source NOT GLOB '*예시'",
+        );
+        assert!(
+            web_live.contains("idx_sessions_web_live"),
+            "expire_web query did not use idx_sessions_web_live: {web_live}"
+        );
+
+        let recovery = plan(
+            "SELECT body FROM sessions WHERE source='Codex'
+             AND json_extract(body,'$.observers.local-discovery')=0
+             AND json_extract(body,'$.agent_state') IN ('working','blocked')
+             AND NOT EXISTS (SELECT 1 FROM observation_settings WHERE source='Codex' AND enabled=0)",
+        );
+        assert!(
+            recovery.contains("idx_sessions_codex_recovery"),
+            "codex_recovery_candidates query did not use idx_sessions_codex_recovery: {recovery}"
+        );
+    }
+
+    #[test]
+    fn inventory_skips_unchanged_revision_within_lease_and_saves_immediately_on_change() {
+        use crate::inventory::{Inventory, InventoryRow};
+        use crate::telemetry::LocalDetails;
+
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let make_inv = |state, branch: &str| Inventory {
+            source: "Codex".into(),
+            observer: "local-discovery".into(),
+            service: "Codex · 자동 감지".into(),
+            evidence: "test".into(),
+            epoch: 1,
+            complete: true,
+            rows: Some(vec![InventoryRow {
+                id: "s-1".into(),
+                orca_id: None,
+                state: Some(state),
+                active_runs: None,
+                label: Some("repo · s-1".into()),
+                details: Some(LocalDetails {
+                    branch: Some(branch.into()),
+                    ..Default::default()
+                }),
+            }]),
+        };
+
+        store
+            .inventory(&make_inv(AgentState::Working, "main"))
+            .unwrap();
+        let rev1 = store.max_revision().unwrap();
+        let mut snap1 = Snapshot::default();
+        store.session_changes("inst", None, &mut snap1).unwrap();
+        let cursor1 = snap1.sync.unwrap().cursor;
+        assert_eq!(cursor1.revision, rev1);
+
+        // Identical inventory immediately after must NOT bump session revision.
+        store
+            .inventory(&make_inv(AgentState::Working, "main"))
+            .unwrap();
+        assert_eq!(store.max_revision().unwrap(), rev1);
+        let mut steady = Snapshot::default();
+        store
+            .session_changes("inst", Some(&cursor1), &mut steady)
+            .unwrap();
+        assert!(steady.sessions.is_empty());
+        assert!(!steady.sync.as_ref().unwrap().full);
+        assert!(steady.sync.as_ref().unwrap().removed.is_empty());
+
+        // Changing branch (details) or state must immediately persist and bump revision.
+        store
+            .inventory(&make_inv(AgentState::Working, "feat/perf"))
+            .unwrap();
+        let rev2 = store.max_revision().unwrap();
+        assert!(rev2 > rev1);
+        let mut delta = Snapshot::default();
+        store
+            .session_changes("inst", Some(&cursor1), &mut delta)
+            .unwrap();
+        assert_eq!(delta.sessions.len(), 1);
+        assert_eq!(
+            delta.sessions[0]
+                .local
+                .as_ref()
+                .and_then(|d| d.branch.as_deref()),
+            Some("feat/perf")
+        );
+
+        // Instance mismatch resets to full snapshot.
+        let mut full = Snapshot::default();
+        store
+            .session_changes("other-inst", Some(&cursor1), &mut full)
+            .unwrap();
+        assert!(full.sync.unwrap().full);
+        assert_eq!(full.sessions.len(), 1);
     }
 }

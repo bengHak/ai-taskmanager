@@ -83,14 +83,12 @@ pub fn session_label(s: &Session) -> String {
     }
 }
 
-pub fn parent_session<'a>(data: &'a Snapshot, session: &Session) -> Option<&'a Session> {
+pub fn parent_session<'a>(data: &'a feed::FeedSnapshot, session: &Session) -> Option<&'a Session> {
     let parent = session.parent_id()?;
-    data.sessions
-        .iter()
-        .find(|candidate| candidate.source == session.source && candidate.id == parent)
+    data.get_session(&session.source, parent)
 }
 
-pub fn parent_caption(data: &Snapshot, session: &Session) -> Option<String> {
+pub fn parent_caption(data: &feed::FeedSnapshot, session: &Session) -> Option<String> {
     let id = session.parent_id()?;
     let name = parent_session(data, session).map_or_else(
         || {
@@ -151,23 +149,30 @@ pub fn col() -> Div {
 // Repeated labels in an event list need distinct AccessKit nodes. Key them by
 // render site and occurrence so changing a metric updates its existing node.
 thread_local! {
-    static TEXT_SITES: std::cell::RefCell<BTreeMap<&'static std::panic::Location<'static>,u64>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+    static TEXT_SITES: std::cell::RefCell<std::collections::HashMap<&'static std::panic::Location<'static>, (SharedString, u64)>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    static ICON_PATHS: std::cell::RefCell<std::collections::HashMap<&'static str, SharedString>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 pub fn begin_text_frame() {
-    TEXT_SITES.with_borrow_mut(|sites| sites.clear());
+    TEXT_SITES.with_borrow_mut(|sites| {
+        for (_, count) in sites.values_mut() {
+            *count = 0;
+        }
+    });
 }
 #[track_caller]
 pub fn txt(t: impl Into<SharedString>, sz: f32, c: u32) -> Div {
     let site = std::panic::Location::caller();
-    let n = TEXT_SITES.with_borrow_mut(|sites| {
-        let n = sites.entry(site).or_default();
-        *n += 1;
-        *n
+    let (key, n) = TEXT_SITES.with_borrow_mut(|sites| {
+        let entry = sites.entry(site).or_insert_with(|| {
+            (
+                SharedString::from(format!("{}:{}:{}", site.file(), site.line(), site.column())),
+                0,
+            )
+        });
+        entry.1 += 1;
+        (entry.0.clone(), entry.1)
     });
-    let id = ElementId::NamedInteger(
-        format!("{}:{}:{}", site.file(), site.line(), site.column()).into(),
-        n,
-    );
+    let id = ElementId::NamedInteger(key, n);
     div()
         .flex_none()
         .text_size(px(sz))
@@ -219,11 +224,13 @@ pub fn tip(t: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyV
     move |w, c| gpui::component::tooltip::Tooltip::new(t.clone()).build(w, c)
 }
 pub fn glyph(name: &'static str, c: u32, s: f32) -> Svg {
-    svg()
-        .path(format!("icons/{name}.svg"))
-        .size(px(s))
-        .flex_none()
-        .text_color(rgb(c))
+    let path = ICON_PATHS.with_borrow_mut(|paths| {
+        paths
+            .entry(name)
+            .or_insert_with(|| SharedString::from(format!("icons/{name}.svg")))
+            .clone()
+    });
+    svg().path(path).size(px(s)).flex_none().text_color(rgb(c))
 }
 pub type Control = Stateful<Div>;
 pub fn button(

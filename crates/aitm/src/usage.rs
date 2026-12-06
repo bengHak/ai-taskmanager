@@ -193,7 +193,7 @@ impl Data {
                         ]
                         .into_iter()
                         .flatten()
-                        .any(|value| value.to_lowercase().contains(&search))
+                        .any(|value| crate::contains_lowercase(value, &search))
                 })
                 .collect();
             page.pages = entries.len().div_ceil(PAGE_SIZE);
@@ -213,7 +213,8 @@ impl Data {
                     if search.is_empty() {
                         client.rows > 0
                     } else {
-                        client.label.to_lowercase().contains(&search) || client.id.contains(&search)
+                        crate::contains_lowercase(&client.label, &search)
+                            || client.id.contains(&search)
                     }
                 })
                 .cloned()

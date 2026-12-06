@@ -272,32 +272,38 @@ impl Board {
                     .child(title("소스와 세션 성능")),
             )
             .child(line());
+        let resource_map: std::collections::HashMap<&str, &Resource> = self
+            .data
+            .resources
+            .iter()
+            .map(|r| (r.name.as_str(), r))
+            .collect();
         let res = self
             .resource
-            .as_ref()
-            .and_then(|id| self.data.resources.iter().find(|r| r.name == *id));
-        let sources: BTreeSet<_> = self
-            .data
-            .sessions
-            .iter()
-            .map(|s| &s.source)
-            .chain(self.data.resources.iter().map(|r| &r.name))
-            .collect();
+            .as_deref()
+            .and_then(|id| resource_map.get(id).copied());
         let query = self.query(c);
-        let mut sources: Vec<_> = sources
+        let mut by_source: BTreeMap<&str, Vec<&Session>> = BTreeMap::new();
+        for r in &self.data.resources {
+            by_source.entry(r.name.as_str()).or_default();
+        }
+        for s in self.data.sessions.iter() {
+            by_source
+                .entry(s.source.as_str())
+                .or_default()
+                .push(s.as_ref());
+        }
+        let mut sources: Vec<_> = by_source
             .into_iter()
-            .filter_map(|src| {
-                let source_matches = src.to_lowercase().contains(&query);
-                let sessions: Vec<_> = self
-                    .data
-                    .sessions
-                    .iter()
-                    .filter(|s| s.source == *src && (source_matches || s.matches_search(&query)))
-                    .collect();
+            .filter_map(|(src, mut sessions)| {
+                let source_matches = aitm::contains_lowercase(src, &query);
+                if !source_matches {
+                    sessions.retain(|s| s.matches_search(&query));
+                }
                 (source_matches || !sessions.is_empty()).then_some((src, sessions))
             })
             .collect();
-        sources.sort_by_key(|(src, sessions)| {
+        sources.sort_by_cached_key(|(src, sessions)| {
             (
                 !sessions.iter().any(|s| {
                     s.connected()
@@ -371,8 +377,8 @@ impl Board {
             );
         }
         for (src, ss) in sources {
-            let usage = self.data.resources.iter().find(|r| r.name == *src);
-            let src = src.clone();
+            let usage = resource_map.get(src).copied();
+            let src = src.to_owned();
             let expanded = self.expanded.contains(&src);
             let toggle = src.clone();
             let show = src.clone();

@@ -2,13 +2,17 @@ use aitm::{ipc::*, store::Store, *};
 use anyhow::{Context, Result, ensure};
 use interprocess::local_socket::{ListenerOptions, prelude::*};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ffi::OsStr,
     fs,
     sync::{Arc, Condvar, Mutex, mpsc},
     thread,
     time::Duration,
 };
-use sysinfo::System;
+use sysinfo::{
+    CpuRefreshKind, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind,
+    System, UpdateKind,
+};
 
 #[derive(Default)]
 struct RescanState {
@@ -139,6 +143,7 @@ fn main() -> Result<()> {
         thread::spawn(move || {
             let mut prompt = None;
             let mut session_prompts = None;
+            let mut prompt_revision = None;
             let mut usage_page = None;
             let reply = (|| -> Result<Option<Snapshot>> {
                 #[cfg(unix)]
@@ -227,7 +232,9 @@ fn main() -> Result<()> {
                             .unwrap_or_default()
                             .into_iter()
                             .collect();
-                        session_prompts = Some(prompts.lock().unwrap().query(&sessions, &paused));
+                        let store = prompts.lock().unwrap();
+                        prompt_revision = Some(store.revision());
+                        session_prompts = Some(store.query(&sessions, &paused));
                         return Ok(None);
                     }
                     Request::UpdatePrompt {
@@ -259,6 +266,7 @@ fn main() -> Result<()> {
                 }
                 let mut post_ingest_browser_fetch = None;
                 let mut nudge_rescan = false;
+                let want_prompt_revision = matches!(env.request, Request::Changes { .. });
                 let result = {
                     let mut db = db.lock().unwrap();
                     match env.request {
@@ -404,6 +412,9 @@ fn main() -> Result<()> {
                         }
                     }
                 };
+                if want_prompt_revision && result.is_ok() {
+                    prompt_revision = Some(prompts.lock().unwrap().revision());
+                }
                 if nudge_rescan {
                     rescan.nudge();
                 }
@@ -450,6 +461,7 @@ fn main() -> Result<()> {
                     error: None,
                     prompt,
                     prompts: session_prompts,
+                    prompt_revision,
                 },
                 Err(e) => Reply {
                     collector_version: None,
@@ -458,6 +470,7 @@ fn main() -> Result<()> {
                     error: Some(e.to_string()),
                     prompt: None,
                     prompts: None,
+                    prompt_revision: None,
                 },
             };
             let _ = write_json(&mut stream, &reply);
@@ -496,6 +509,48 @@ fn browser_target(session: &Session, require_live: bool) -> Result<(&str, u32)> 
         .map(|(_, _, profile, tab)| (profile, tab))
         .context("관측한 Chrome 탭 정보가 없습니다. 원래 대화를 열어 주세요.")
 }
+fn strip_exe_suffix(name: &str) -> &str {
+    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
+        &name[..name.len() - 4]
+    } else {
+        name
+    }
+}
+
+fn needs_script_inspection(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let base = strip_exe_suffix(name);
+    base.eq_ignore_ascii_case("node")
+        || base.eq_ignore_ascii_case("bun")
+        || base
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("python"))
+}
+
+fn classify_other_process(name: &OsStr) -> Option<&'static str> {
+    let text = name.to_string_lossy();
+    if aitm::contains_lowercase(&text, "google chrome") {
+        return Some("Chrome 전체");
+    }
+    let base = strip_exe_suffix(&text);
+    if base.eq_ignore_ascii_case("chrome") {
+        return Some("Chrome 전체");
+    }
+    if base.eq_ignore_ascii_case("claude") {
+        Some("Claude Code")
+    } else if base.eq_ignore_ascii_case("ollama") {
+        Some("Ollama")
+    } else if base.eq_ignore_ascii_case("openclaw") {
+        Some("OpenClaw")
+    } else if base.eq_ignore_ascii_case("orca") {
+        Some("Orca")
+    } else {
+        None
+    }
+}
+
 fn sample(
     out: Arc<Mutex<Snapshot>>,
     store: Arc<Mutex<Store>>,
@@ -504,32 +559,82 @@ fn sample(
 ) {
     let discovery = discovery::start(store.clone(), prompts);
     let mut sys = System::new();
+    let mut inspected = HashSet::<(Pid, u64)>::new();
+    let mut tracked_pids = Vec::<Pid>::new();
     let mut previous = false;
     let mut next_probe = std::time::Instant::now();
+    let mut next_full_scan = std::time::Instant::now();
+    let cpu_refresh = CpuRefreshKind::nothing().with_cpu_usage();
+    let mem_refresh = MemoryRefreshKind::nothing().with_ram();
+    let proc_metrics_refresh = ProcessRefreshKind::nothing().with_cpu().with_memory();
+    let base_refresh = RefreshKind::nothing()
+        .with_cpu(cpu_refresh)
+        .with_memory(mem_refresh)
+        .with_processes(proc_metrics_refresh);
+    let script_refresh = ProcessRefreshKind::nothing()
+        .with_cmd(UpdateKind::OnlyIfNotSet)
+        .with_exe(UpdateKind::OnlyIfNotSet);
+    let candidate_refresh = ProcessRefreshKind::nothing()
+        .with_cwd(UpdateKind::Always)
+        .with_environ(UpdateKind::OnlyIfNotSet);
     loop {
         let (forced, waiters) = rescan.take();
-        sys.refresh_all();
+        let now_instant = std::time::Instant::now();
+        let due = discovery.is_some() && (forced || now_instant >= next_probe);
+        let full_scan = !previous || forced || due || now_instant >= next_full_scan;
+        let bound = store.lock().unwrap().bound_sessions().unwrap_or_default();
+        if full_scan {
+            sys.refresh_specifics(base_refresh);
+            next_full_scan = now_instant + Duration::from_secs(8);
+            inspected
+                .retain(|(pid, start)| sys.process(*pid).is_some_and(|p| p.start_time() == *start));
+            let inspect_pids: Vec<Pid> = sys
+                .processes()
+                .iter()
+                .filter_map(|(&pid, p)| {
+                    let key = (pid, p.start_time());
+                    (needs_script_inspection(p.name()) && inspected.insert(key)).then_some(pid)
+                })
+                .collect();
+            if !inspect_pids.is_empty() {
+                sys.refresh_processes_specifics(
+                    ProcessesToUpdate::Some(&inspect_pids),
+                    false,
+                    script_refresh,
+                );
+            }
+        } else {
+            sys.refresh_cpu_specifics(cpu_refresh);
+            sys.refresh_memory_specifics(mem_refresh);
+            for (_, _, key) in &bound {
+                let pid = Pid::from_u32(key.pid);
+                if !tracked_pids.contains(&pid) {
+                    tracked_pids.push(pid);
+                }
+            }
+            if !tracked_pids.is_empty() {
+                sys.refresh_processes_specifics(
+                    ProcessesToUpdate::Some(&tracked_pids),
+                    true,
+                    proc_metrics_refresh,
+                );
+            }
+        }
         let mut groups = BTreeMap::new();
-        let due = discovery.is_some() && (forced || std::time::Instant::now() >= next_probe);
-        let mut candidates = Vec::new();
-        for p in sys.processes().values() {
-            let n = p.name().to_string_lossy().to_lowercase();
+        let mut candidate_targets = Vec::new();
+        let mut next_tracked = Vec::new();
+        for (&pid, p) in sys.processes() {
             let name = if let Some(source) = discovery::application(p) {
                 if due {
-                    candidates.push(discovery::Candidate::new(p, source));
+                    candidate_targets.push((pid, source));
                 }
                 source
-            } else if n.contains("google chrome") || n == "chrome" || n == "chrome.exe" {
-                "Chrome 전체"
+            } else if let Some(other) = classify_other_process(p.name()) {
+                other
             } else {
-                match n.trim_end_matches(".exe") {
-                    "claude" => "Claude Code",
-                    "ollama" => "Ollama",
-                    "openclaw" => "OpenClaw",
-                    "orca" => "Orca",
-                    _ => continue,
-                }
+                continue;
             };
+            next_tracked.push(pid);
             let r = groups.entry(name).or_insert_with(|| Resource {
                 name: name.into(),
                 cpu: previous.then_some(0.),
@@ -542,6 +647,21 @@ fn sample(
             }
             r.memory += p.memory();
             r.count += 1;
+        }
+        tracked_pids = next_tracked;
+        let mut candidates = Vec::with_capacity(candidate_targets.len());
+        if due && !candidate_targets.is_empty() {
+            let pids: Vec<Pid> = candidate_targets.iter().map(|(pid, _)| *pid).collect();
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&pids),
+                false,
+                candidate_refresh,
+            );
+            for (pid, source) in candidate_targets {
+                if let Some(p) = sys.process(pid) {
+                    candidates.push(discovery::Candidate::new(p, source));
+                }
+            }
         }
         let mut retry_soon = false;
         if due && let Some(tx) = &discovery {
@@ -569,9 +689,8 @@ fn sample(
                 let _ = waiter.try_send(());
             }
         }
-        let sessions = store.lock().unwrap().bound_sessions().unwrap_or_default();
         let mut owners: BTreeMap<ProcessKey, Vec<(String, String)>> = BTreeMap::new();
-        for (source, id, key) in sessions {
+        for (source, id, key) in bound {
             owners.entry(key).or_default().push((source, id));
         }
         let mut processes = vec![];
@@ -580,7 +699,7 @@ fn sample(
                 continue;
             }
             let Some(p) = sys
-                .process(sysinfo::Pid::from_u32(key.pid))
+                .process(Pid::from_u32(key.pid))
                 .filter(|p| p.start_time() == key.start)
             else {
                 continue;
@@ -601,13 +720,18 @@ fn sample(
         {
             let mut previous_snapshot = out.lock().unwrap();
             let at = chrono::Utc::now().timestamp_millis();
+            let mut old_processes: HashMap<_, _> = previous_snapshot
+                .processes
+                .drain(..)
+                .map(|old| ((old.source, old.session, old.usage.name), old.usage.history))
+                .collect();
             for item in &mut processes {
-                if let Some(old) = previous_snapshot.processes.iter_mut().find(|old| {
-                    old.session == item.session
-                        && old.source == item.source
-                        && old.usage.name == item.usage.name
-                }) {
-                    item.usage.history = std::mem::take(&mut old.usage.history);
+                if let Some(history) = old_processes.remove(&(
+                    item.source.clone(),
+                    item.session.clone(),
+                    item.usage.name.clone(),
+                )) {
+                    item.usage.history = history;
                 }
                 item.usage.history.retain(|(t, _, _)| *t >= at - 300_000);
                 if let Some(v) = item.usage.cpu {

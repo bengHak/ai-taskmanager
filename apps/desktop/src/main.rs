@@ -65,8 +65,9 @@ impl Page {
     }
 }
 struct Board {
-    data: Rc<Snapshot>,
-    prompts: Rc<BTreeMap<Key, aitm::prompt::PromptPreview>>,
+    data: Rc<feed::FeedSnapshot>,
+    prompts: Rc<feed::PromptMap>,
+    reconciled_sessions_rev: u64,
     status: Option<String>,
     received: Option<i64>,
     page: Page,
@@ -178,6 +179,7 @@ impl Board {
         Self {
             data: feed.data.clone(),
             prompts: feed.prompts.clone(),
+            reconciled_sessions_rev: 0,
             status: feed.status.clone(),
             received: feed.received,
             page: initial_page,
@@ -258,9 +260,7 @@ impl Board {
             },
             "관측을 재개했습니다.",
         ) {
-            self.edit_feed(c, |data| {
-                data.paused.retain(|s| s != &source);
-            });
+            self.set_feed_paused(c, &source, false);
             self.notice = format!("{source} · {}", self.notice);
             self.poll_collector(c);
         }
@@ -278,18 +278,12 @@ impl Board {
                 "관측 문제 확인을 되돌렸습니다."
             },
         ) {
-            self.edit_feed(c, |data| {
-                if let Some(s) = data
-                    .sessions
-                    .iter_mut()
-                    .find(|s| s.source == key.0 && s.id == key.1)
-                {
-                    s.acknowledged_issue = if acknowledged {
-                        s.current_issue()
-                    } else {
-                        None
-                    };
-                }
+            self.edit_feed_session(c, &key.0, &key.1, |s| {
+                s.acknowledged_issue = if acknowledged {
+                    s.current_issue()
+                } else {
+                    None
+                };
             });
             self.poll_collector(c);
         }
@@ -362,12 +356,7 @@ impl Board {
         .detach();
     }
     fn reopen_browser(&mut self, key: Key, c: &mut Context<Self>) {
-        let Some(session) = self
-            .data
-            .sessions
-            .iter()
-            .find(|s| s.source == key.0 && s.id == key.1)
-        else {
+        let Some(session) = self.data.get_session(&key.0, &key.1) else {
             self.notice = "세션을 찾을 수 없습니다.".into();
             return;
         };
@@ -453,16 +442,17 @@ impl Board {
     }
     fn chosen(&self) -> Option<&Session> {
         let k = self.selected.as_ref()?;
-        self.data
-            .sessions
-            .iter()
-            .find(|s| s.source == k.0 && s.id == k.1)
+        self.data.get_session(&k.0, &k.1)
+    }
+    fn chosen_rc(&self) -> Option<Rc<Session>> {
+        let k = self.selected.as_ref()?;
+        self.data.get_session_rc(&k.0, &k.1)
     }
     fn session_prompt(&self, s: &Session) -> Option<&aitm::prompt::PromptPreview> {
-        if !self.show_prompts || self.data.paused.contains(&s.source) {
+        if !self.show_prompts || self.data.is_paused(&s.source) {
             return None;
         }
-        self.prompts.get(&(s.source.clone(), s.id.clone()))
+        self.prompts.get(&s.source)?.get(&s.id)
     }
     fn select(&mut self, key: Key) {
         if self.selected.as_ref() != Some(&key) {
@@ -534,10 +524,27 @@ impl Board {
             }
         }
     }
-    fn edit_feed(&mut self, c: &mut Context<Self>, edit: impl FnOnce(&mut Snapshot)) {
+    fn edit_feed_session(
+        &mut self,
+        c: &mut Context<Self>,
+        source: &str,
+        id: &str,
+        edit: impl FnOnce(&mut Session),
+    ) {
         let feed = c.global::<Desktop>().feed.clone();
         feed.update(c, |feed, c| {
-            edit(Rc::make_mut(&mut feed.data));
+            feed.data = Rc::new(feed.data.edit_session(source, id, edit));
+            self.data = feed.data.clone();
+            c.notify();
+        });
+        #[cfg(target_os = "macos")]
+        top_bar::refresh(feed.read(c));
+    }
+
+    fn set_feed_paused(&mut self, c: &mut Context<Self>, source: &str, paused: bool) {
+        let feed = c.global::<Desktop>().feed.clone();
+        feed.update(c, |feed, c| {
+            feed.data = Rc::new(feed.data.set_paused(source, paused));
             self.data = feed.data.clone();
             c.notify();
         });
@@ -559,14 +566,8 @@ impl Board {
                 "미확인으로 되돌렸습니다."
             },
         ) {
-            self.edit_feed(c, |data| {
-                if let Some(s) = data
-                    .sessions
-                    .iter_mut()
-                    .find(|s| s.source == key.0 && s.id == key.1)
-                {
-                    s.results.insert(id, value);
-                }
+            self.edit_feed_session(c, &key.0, &key.1, |s| {
+                s.results.insert(id, value);
             });
         }
     }
@@ -784,7 +785,7 @@ impl Render for Board {
         }
         if self.detail
             && self.page != Page::Onboarding
-            && let Some(s) = self.chosen().cloned()
+            && let Some(s) = self.chosen_rc()
         {
             let side = self.inspector(&s, c);
             center = center.child(if compact {
@@ -886,12 +887,7 @@ impl Route {
             Self::Settings => board.open_settings(SettingsSection::General),
             #[cfg(target_os = "macos")]
             Self::Session(key) => {
-                if board
-                    .data
-                    .sessions
-                    .iter()
-                    .any(|s| s.source == key.0 && s.id == key.1)
-                {
+                if board.data.get_session(&key.0, &key.1).is_some() {
                     board.select(key);
                 } else {
                     board.notice = "세션을 더 이상 관측할 수 없습니다.".into();
@@ -1024,4 +1020,210 @@ fn main() {
             },
         );
     });
+}
+
+#[cfg(test)]
+mod perf_bench {
+    use super::*;
+    use aitm::{AgentState, Mark, telemetry::LocalDetails};
+
+    fn bench<F: FnMut()>(name: &str, iters: usize, mut f: F) {
+        f();
+        let start = Instant::now();
+        for _ in 0..iters {
+            f();
+        }
+        let total = start.elapsed();
+        println!(
+            "{name:<50} | {iters:>5} iters | total {:>8.2} ms | per-iter {:>9.2} us",
+            total.as_secs_f64() * 1e3,
+            total.as_secs_f64() * 1e6 / iters as f64
+        );
+    }
+
+    fn make_sessions(n: usize, marks_per: usize) -> Vec<Session> {
+        let base = 1_700_000_000_000i64;
+        (0..n)
+            .map(|i| {
+                let source = ["Codex", "Antigravity", "Claude Code", "Hermes"][i % 4];
+                let active = i < n / 4;
+                let marks = (0..marks_per)
+                    .map(|m| Mark {
+                        at: base + (m as i64) * 500,
+                        phase: if m.is_multiple_of(2) {
+                            Phase::Active
+                        } else {
+                            Phase::Tool
+                        },
+                        run: format!("run-{}", m / 5),
+                        call: format!("tool-{}", m % 4),
+                        evidence: "bench".into(),
+                    })
+                    .collect();
+                let parent_session_id =
+                    (!i.is_multiple_of(4) && i >= 4).then(|| format!("sess-{}", i - (i % 4)));
+                Session {
+                    source: source.into(),
+                    id: format!("sess-{i}"),
+                    discovered_name: Some(format!("workspace-{i} · sess-{i}")),
+                    agent_state: Some(if active {
+                        AgentState::Working
+                    } else {
+                        AgentState::Done
+                    }),
+                    agent_state_at: base + 50_000,
+                    observers: BTreeMap::from([("local-discovery".into(), active)]),
+                    observed: BTreeMap::from([("local-discovery".into(), base + 50_000)]),
+                    marks,
+                    last: base + 50_000,
+                    progress: base + 50_000 + i as i64,
+                    since: base,
+                    local: Some(LocalDetails {
+                        project: Some(format!("/Users/dev/projects/workspace-{i}")),
+                        branch: Some(format!("feat/branch-{i}")),
+                        model: Some("gpt-5.3-codex".into()),
+                        parent_session_id,
+                        context: Some(64_000),
+                        limit: Some(128_000),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+            })
+            .collect()
+    }
+
+    #[core::prelude::v1::test]
+    #[ignore]
+    fn desktop_hot_paths() {
+        println!("\n=== 6. Desktop Render-Prep Hot Paths (200 sessions x 200 marks) ===");
+        let sessions = make_sessions(200, 200);
+        let snap = Snapshot {
+            sessions: sessions.clone(),
+            ..Default::default()
+        };
+        let feed_snap = Rc::new(feed::FeedSnapshot::from_snapshot(snap.clone()));
+        let feed = Feed {
+            data: feed_snap.clone(),
+            prompts: Rc::default(),
+            status: None,
+            received: Some(1_700_000_060_000),
+        };
+        let collapsed = BTreeSet::new();
+
+        // Simulate Feed::receive with two Rc holders (Feed + Board) on an empty delta
+        let empty_delta = Snapshot {
+            sync: Some(aitm::SessionSync {
+                cursor: aitm::Cursor {
+                    instance: "bench".into(),
+                    revision: 1,
+                },
+                full: false,
+                removed: vec![],
+            }),
+            ..Default::default()
+        };
+        let single_delta = Snapshot {
+            sessions: vec![sessions[0].clone()],
+            sync: Some(aitm::SessionSync {
+                cursor: aitm::Cursor {
+                    instance: "bench".into(),
+                    revision: 2,
+                },
+                full: false,
+                removed: vec![],
+            }),
+            ..Default::default()
+        };
+        bench(
+            "desktop: FeedSnapshot::merge_delta(empty, 2 Rcs)",
+            5000,
+            || {
+                let (merged, changed) = feed.data.merge_delta(empty_delta.clone());
+                assert!(!changed);
+                assert_eq!(merged.sessions.len(), 200);
+            },
+        );
+        bench(
+            "desktop: FeedSnapshot::merge_delta(1 sess, 2 Rcs)",
+            2000,
+            || {
+                let (merged, changed) = feed.data.merge_delta(single_delta.clone());
+                assert!(changed);
+                assert_eq!(merged.sessions.len(), 200);
+            },
+        );
+
+        bench("desktop: parent_caption x 200 sessions", 500, || {
+            let mut found = 0usize;
+            for s in feed.data.sessions.iter() {
+                if parent_caption(&feed.data, s).is_some() {
+                    found += 1;
+                }
+            }
+            assert!(found > 0);
+        });
+
+        bench(
+            "desktop: monitor groups + outline_indexed (200)",
+            500,
+            || {
+                let mut groups: [Vec<&Session>; 5] = Default::default();
+                for s in feed.data.sessions.iter() {
+                    if s.matches_search("") {
+                        groups[monitor::category(s)].push(s.as_ref());
+                    }
+                }
+                for g in &mut groups {
+                    monitor::sort_sessions(g);
+                }
+                let rows = explorer::outline_indexed(
+                    &feed.data,
+                    monitor::GROUP_ORDER
+                        .into_iter()
+                        .flat_map(|g| groups[g].iter().copied()),
+                    &collapsed,
+                    false,
+                    |s| s.has_unacknowledged_issue() || matches!(monitor::category(s), 0 | 2 | 3),
+                );
+                assert_eq!(rows.len(), 200);
+            },
+        );
+
+        #[cfg(target_os = "macos")]
+        bench("desktop: top_bar::summarize (200 sessions)", 500, || {
+            let v = top_bar::summarize(&feed);
+            assert!(v["groups"].is_array());
+        });
+
+        let dag: Vec<graph::Node> = (0usize..200)
+            .map(|i| graph::Node {
+                id: format!("n-{i}"),
+                name: format!("node-{i}"),
+                phase: Phase::Tool,
+                start: i as i64 * 100,
+                end: Some(i as i64 * 100 + 50),
+                parents: if i == 0 {
+                    vec![]
+                } else if i.is_multiple_of(5) {
+                    vec![format!("n-{}", i - 1), format!("n-{}", i - 2)]
+                } else {
+                    vec![format!("n-{}", i - 1)]
+                },
+            })
+            .collect();
+        bench("desktop: graph::layers + family (200 nodes)", 500, || {
+            let cols = graph::layers(&dag);
+            let fam = graph::family(&dag, "n-100");
+            assert_eq!(cols.len(), 200);
+            assert!(!fam.is_empty());
+        });
+
+        bench("desktop: style::txt x 2000 elements/frame", 500, || {
+            begin_text_frame();
+            for _ in 0..2000 {
+                let _ = txt("label", 12., TEXT);
+            }
+        });
+    }
 }

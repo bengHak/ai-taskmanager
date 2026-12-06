@@ -49,12 +49,26 @@ thread_local! {
 
 struct Bar {
     mode: Mode,
+    hover: bool,
+    reduced: bool,
+    closed: bool,
     last: Option<Value>,
 }
 
 enum Action {
     Open(Route),
     Quit,
+}
+
+fn read_hover_preference() -> bool {
+    preference_path("top-bar-hover")
+        .and_then(std::fs::read_to_string)
+        .is_ok_and(|value| value.trim() == "on")
+}
+
+fn read_reduced_preference() -> bool {
+    std::env::var_os("AITM_REDUCED_MOTION").is_some()
+        || aitm::ipc::dir().is_ok_and(|path| path.join("reduce-motion").is_file())
 }
 
 impl Bar {
@@ -67,6 +81,9 @@ impl Bar {
                 .into_iter()
                 .find(|mode| mode.value() == value.trim())
                 .unwrap_or_default(),
+            hover: read_hover_preference(),
+            reduced: read_reduced_preference(),
+            closed: false,
             last: None,
         }
     }
@@ -96,6 +113,14 @@ extern "C" fn action(kind: u8, source: *const c_char, session: *const c_char) {
         _ => return,
     };
     ACTIONS.with_borrow_mut(|queue| queue.push(action));
+}
+
+pub(super) fn has_pending_actions() -> bool {
+    ACTIONS.with_borrow(|queue| !queue.is_empty())
+}
+
+pub(super) fn needs_periodic_refresh() -> bool {
+    BAR.with_borrow(|bar| bar.mode.enabled())
 }
 
 pub(super) fn dispatch(c: &mut App) {
@@ -134,24 +159,39 @@ fn write_preference(name: &str, value: &str) -> std::io::Result<()> {
 }
 
 pub(super) fn hover_enabled() -> bool {
-    preference_path("top-bar-hover")
-        .and_then(std::fs::read_to_string)
-        .is_ok_and(|value| value.trim() == "on")
+    BAR.with_borrow(|bar| bar.hover)
 }
 
 pub(super) fn set_hover(enabled: bool, c: &App) -> std::io::Result<()> {
     write_preference("top-bar-hover", if enabled { "on" } else { "off" })?;
+    BAR.with_borrow_mut(|bar| {
+        bar.hover = enabled;
+        bar.last = None;
+    });
     refresh(c.global::<Desktop>().feed.read(c));
     Ok(())
+}
+
+pub(super) fn set_reduced(enabled: bool, c: &App) {
+    let reduced = enabled || std::env::var_os("AITM_REDUCED_MOTION").is_some();
+    BAR.with_borrow_mut(|bar| {
+        bar.reduced = reduced;
+        bar.last = None;
+    });
+    refresh(c.global::<Desktop>().feed.read(c));
 }
 
 pub(super) fn refresh(feed: &Feed) {
     BAR.with_borrow_mut(|bar| {
         if !bar.mode.enabled() {
-            unsafe { aitm_top_bar_close() };
+            if !bar.closed {
+                unsafe { aitm_top_bar_close() };
+                bar.closed = true;
+            }
             return;
         }
-        let next = summarize(feed);
+        bar.closed = false;
+        let next = summarize_with(feed, bar.hover, bar.reduced);
         if bar.last.as_ref() == Some(&next) {
             return;
         }
@@ -207,13 +247,19 @@ fn row_metric(s: &Session, at: i64) -> (Option<String>, bool) {
     )
 }
 
-fn summarize(feed: &Feed) -> Value {
+#[cfg(test)]
+pub(super) fn summarize(feed: &Feed) -> Value {
+    let (hover, reduced) = BAR.with_borrow(|bar| (bar.hover, bar.reduced));
+    summarize_with(feed, hover, reduced)
+}
+
+fn summarize_with(feed: &Feed, hover: bool, reduced: bool) -> Value {
     let at = now();
     let mut groups: [Vec<&Session>; 5] = Default::default();
     if feed.status.is_none() {
-        for s in &feed.data.sessions {
-            if !feed.data.paused.contains(&s.source) {
-                groups[monitor::category(s)].push(s);
+        for s in feed.data.sessions.iter() {
+            if !feed.data.is_paused(&s.source) {
+                groups[monitor::category(s)].push(s.as_ref());
             }
         }
     }
@@ -270,29 +316,30 @@ fn summarize(feed: &Feed) -> Value {
     {
         group.clone()
     } else if !feed.data.paused.is_empty()
-        && feed.data.services.iter().all(|service| {
-            feed.data
-                .paused
-                .iter()
-                .any(|source| source == service.source_name())
-        })
+        && feed
+            .data
+            .services
+            .iter()
+            .all(|service| feed.data.is_paused(service.source_name()))
     {
         json!({"kind": "idle", "label": "관측 일시 정지", "icon": "pause.circle", "count": 0})
     } else {
         json!({"kind": "idle", "label": "진행 중인 작업 없음", "icon": "waveform", "count": 0, "empty": true})
     };
-    json!({"lead": lead, "groups": groups_info, "rows": rows, "rowLimit": ROW_LIMIT, "hover": hover_enabled(),
-        "reduced": std::env::var_os("AITM_REDUCED_MOTION").is_some()
-            || aitm::ipc::dir().is_ok_and(|path| path.join("reduce-motion").is_file())})
+    json!({"lead": lead, "groups": groups_info, "rows": rows, "rowLimit": ROW_LIMIT, "hover": hover, "reduced": reduced})
 }
 
 pub(super) fn stop() {
+    BAR.with_borrow_mut(|bar| {
+        bar.closed = true;
+        bar.last = None;
+    });
     unsafe { aitm_top_bar_close() };
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Feed, Session, Snapshot, summarize};
+    use super::{Feed, Session, Snapshot, feed::FeedSnapshot, summarize};
     use aitm::AgentState;
     use serde_json::json;
     use std::{collections::BTreeMap, rc::Rc};
@@ -312,7 +359,7 @@ mod tests {
         let mut result = session("result", AgentState::Done, true);
         result.results.insert("reply".into(), false);
         let feed = Feed {
-            data: Rc::new(Snapshot {
+            data: Rc::new(FeedSnapshot::from_snapshot(Snapshot {
                 sessions: vec![
                     session("paused", AgentState::Working, true),
                     session("active", AgentState::Working, true),
@@ -322,7 +369,7 @@ mod tests {
                 ],
                 paused: vec!["paused".into()],
                 ..Snapshot::default()
-            }),
+            })),
             prompts: Rc::default(),
             status: None,
             received: Some(1),
@@ -341,10 +388,10 @@ mod tests {
     #[test]
     fn disconnected_collector_does_not_report_cached_work_as_live() {
         let feed = Feed {
-            data: Rc::new(Snapshot {
+            data: Rc::new(FeedSnapshot::from_snapshot(Snapshot {
                 sessions: vec![session("cached", AgentState::Working, true)],
                 ..Snapshot::default()
-            }),
+            })),
             prompts: Rc::default(),
             status: Some("transport failure".into()),
             received: Some(1),
@@ -372,10 +419,10 @@ mod tests {
             })
             .collect();
         let feed = Feed {
-            data: Rc::new(Snapshot {
+            data: Rc::new(FeedSnapshot::from_snapshot(Snapshot {
                 sessions,
                 ..Snapshot::default()
-            }),
+            })),
             prompts: Rc::default(),
             status: None,
             received: Some(1),
@@ -393,7 +440,7 @@ mod tests {
     #[test]
     fn paused_uses_the_service_source() {
         let feed = Feed {
-            data: Rc::new(Snapshot {
+            data: Rc::new(FeedSnapshot::from_snapshot(Snapshot {
                 services: vec![aitm::Service {
                     source: None,
                     name: "Codex · 자동 감지".into(),
@@ -403,7 +450,7 @@ mod tests {
                 }],
                 paused: vec!["Codex".into()],
                 ..Snapshot::default()
-            }),
+            })),
             prompts: Rc::default(),
             status: None,
             received: Some(1),
@@ -423,10 +470,10 @@ mod tests {
             ..Default::default()
         });
         let feed = Feed {
-            data: Rc::new(Snapshot {
+            data: Rc::new(FeedSnapshot::from_snapshot(Snapshot {
                 sessions: vec![s],
                 ..Snapshot::default()
-            }),
+            })),
             prompts: Rc::default(),
             status: None,
             received: Some(1),
@@ -449,10 +496,10 @@ mod tests {
         acked_with_result.results.insert("ans".into(), false);
 
         let feed = Feed {
-            data: Rc::new(Snapshot {
+            data: Rc::new(FeedSnapshot::from_snapshot(Snapshot {
                 sessions: vec![acked_lost, acked_with_result],
                 ..Snapshot::default()
-            }),
+            })),
             prompts: Rc::default(),
             status: None,
             received: Some(1),

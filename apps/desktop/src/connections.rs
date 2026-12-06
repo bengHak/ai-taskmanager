@@ -240,8 +240,9 @@ impl Board {
             .filter(|s| {
                 s.browser_site() == Some("ChatGPT")
                     && s.connected()
-                    && !self.data.paused.contains(&s.source)
+                    && !self.data.is_paused(&s.source)
             })
+            .map(Rc::as_ref)
             .max_by_key(|s| {
                 s.observers
                     .iter()
@@ -596,12 +597,12 @@ impl Board {
                 .services
                 .push(service);
         }
-        for session in &self.data.sessions {
+        for session in self.data.sessions.iter() {
             sources
                 .entry(&session.source)
                 .or_default()
                 .sessions
-                .push(session);
+                .push(session.as_ref());
         }
         for source in &self.data.paused {
             sources.entry(source).or_default().paused = true;
@@ -664,7 +665,7 @@ impl Board {
             .into_iter()
             .filter(|(src, _)| {
                 scoped.map_or_else(
-                    || src.to_lowercase().contains(&query),
+                    || aitm::contains_lowercase(src, &query),
                     |current| current == *src,
                 )
             })
@@ -840,12 +841,7 @@ impl Board {
                                 "관측을 일시 정지했습니다."
                             },
                         ) {
-                            b.edit_feed(c, |data| {
-                                data.paused.retain(|s| s != &source);
-                                if !paused {
-                                    data.paused.push(source.clone());
-                                }
-                            });
+                            b.set_feed_paused(c, &source, !paused);
                             b.notice = format!("{source} · {}", b.notice);
                             b.poll_collector(c);
                         }

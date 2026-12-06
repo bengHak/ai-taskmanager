@@ -88,17 +88,28 @@ fn in_memory_prompts_survive_completion_clear_on_pause_and_never_hit_sqlite_or_s
         })
         .unwrap();
 
-        let prompts = send(Request::Prompts {
+        let reply = send(Request::Prompts {
             sessions: vec![("Claude Code".into(), "claude-s1".into())],
         })
-        .unwrap()
-        .prompts
         .unwrap();
+        let rev_after_first = reply.prompt_revision.expect("prompt_revision on Prompts");
+        let prompts = reply.prompts.unwrap();
         assert_eq!(prompts.len(), 1);
         assert_eq!(prompts[0].text, "SECRET_CLAUDE_PROMPT_1\n둘째 줄");
         assert!(!prompts[0].truncated);
 
-        // 2. Second UserPromptSubmit replaces the retained prompt.
+        // Request::Changes exposes the exact same prompt_revision and keeps it steady when unchanged.
+        let changes1 = send(Request::Changes { after: None }).unwrap();
+        assert_eq!(changes1.prompt_revision, Some(rev_after_first));
+        let cursor = changes1.snapshot.unwrap().sync.unwrap().cursor;
+        let changes_steady = send(Request::Changes {
+            after: Some(cursor.clone()),
+        })
+        .unwrap();
+        assert_eq!(changes_steady.prompt_revision, Some(rev_after_first));
+        assert!(changes_steady.snapshot.unwrap().sessions.is_empty());
+
+        // 2. Second UserPromptSubmit replaces the retained prompt and increments prompt_revision.
         send(Request::Hook {
             hook: Hook {
                 process: None,
@@ -111,6 +122,14 @@ fn in_memory_prompts_survive_completion_clear_on_pause_and_never_hit_sqlite_or_s
             },
         })
         .unwrap();
+        let changes_after_second = send(Request::Changes {
+            after: Some(cursor),
+        })
+        .unwrap();
+        let rev_after_second = changes_after_second
+            .prompt_revision
+            .expect("prompt_revision on Changes");
+        assert!(rev_after_second > rev_after_first);
         let prompts = send(Request::Prompts {
             sessions: vec![("Claude Code".into(), "claude-s1".into())],
         })
@@ -243,12 +262,22 @@ fn in_memory_prompts_survive_completion_clear_on_pause_and_never_hit_sqlite_or_s
         }
         drop(browser_thread);
 
-        // 6. Pausing a source clears its in-memory prompts and ignores further prompt updates.
+        // 6. Pausing a source clears its in-memory prompts, bumps prompt_revision,
+        // and ignores further prompt updates.
+        let rev_before_pause = send(Request::Changes { after: None })
+            .unwrap()
+            .prompt_revision
+            .unwrap();
         send(Request::Observe {
             source: "Antigravity".into(),
             enabled: false,
         })
         .unwrap();
+        let rev_after_pause = send(Request::Changes { after: None })
+            .unwrap()
+            .prompt_revision
+            .unwrap();
+        assert!(rev_after_pause > rev_before_pause);
         assert!(
             send(Request::Prompts {
                 sessions: vec![("Antigravity".into(), "agy-s1".into())],

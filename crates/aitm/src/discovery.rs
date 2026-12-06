@@ -10,7 +10,6 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use directories::BaseDirs;
-use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -382,74 +381,31 @@ fn label(workspace: Option<&str>, id: &str) -> Option<String> {
 
 // Hermes maintains a current routing index distinct from its transcript archive.
 // A gateway route is connected, but is not evidence of an active generation.
-fn hermes_routes(home: &Path) -> Result<Rows> {
-    let path = home.join("state.db");
+fn hermes_routes_with_cache(home: &Path, cache: &mut Cache) -> Result<Rows> {
+    let entries = cache.hermes_routes_cached(home)?;
+    let now = chrono::Utc::now().timestamp() as f64;
     let mut rows = Rows::new();
-    if path.is_file() {
-        let db = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        db.busy_timeout(Duration::from_millis(300))?;
-        let has_routes:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='gateway_routing')",[],|r|r.get(0))?;
-        if has_routes {
-            // Older Hermes indices have routing data without session lifecycle columns.
-            let mut closed = db.prepare("SELECT ended_at IS NOT NULL OR coalesce(archived,0)!=0 OR coalesce(hidden,0)!=0 FROM sessions WHERE id=?").ok();
-            let mut q=db.prepare("SELECT json_extract(entry_json,'$.session_id'),json_extract(entry_json,'$.platform') FROM gateway_routing WHERE json_valid(entry_json) AND coalesce(json_extract(entry_json,'$.expiry_finalized'),0)=0 AND coalesce(json_extract(entry_json,'$.suspended'),0)=0")?;
-            for pair in q.query_map([], |r| {
-                Ok((
-                    r.get::<_, Option<String>>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                ))
-            })? {
-                let (id, platform) = pair?;
-                if let Some(id) = id.filter(|s| valid_id(s)) {
-                    if closed
-                        .as_mut()
-                        .and_then(|q| q.query_row([&id], |r| r.get::<_, bool>(0)).ok())
-                        == Some(true)
-                    {
-                        continue;
-                    }
-                    let title = label(platform.as_deref(), &id);
-                    let mut captured = row(id.clone(), Some(AgentState::Unknown), title);
-                    let lease:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM session_turn_leases WHERE conversation_id=? AND expires_at>?)",rusqlite::params![id,chrono::Utc::now().timestamp() as f64],|r|r.get(0)).unwrap_or(false);
-                    if lease {
-                        captured.state = Some(AgentState::Working);
-                    }
-                    captured.details = crate::telemetry::hermes(&db, &id).ok().flatten();
-                    rows.insert(id, captured);
-                }
+    for entry in entries {
+        let title = label(entry.platform.as_deref(), &entry.id);
+        let state = if entry.from_db {
+            if entry.lease_expires_at.is_some_and(|exp| exp > now) {
+                Some(AgentState::Working)
+            } else {
+                Some(AgentState::Unknown)
             }
-            return Ok(rows);
-        }
-    }
-    #[derive(Deserialize)]
-    struct Route {
-        session_id: Option<String>,
-        platform: Option<String>,
-        #[serde(default)]
-        suspended: bool,
-        #[serde(default)]
-        expiry_finalized: bool,
-    }
-    let path = home.join("sessions/sessions.json");
-    if !path.is_file() {
-        anyhow::bail!("Hermes routing index unavailable");
-    }
-    let routes: BTreeMap<String, serde_json::Value> =
-        serde_json::from_reader(std::fs::File::open(path)?.take(16 * 1024 * 1024))?;
-    for v in routes.into_values().filter(|v| v.is_object()) {
-        let route: Route = serde_json::from_value(v)?;
-        if route.suspended || route.expiry_finalized {
-            continue;
-        }
-        if let Some(id) = route.session_id.filter(|id| valid_id(id)) {
-            let title = label(route.platform.as_deref(), &id);
-            rows.insert(id.clone(), row(id, None, title));
-        }
+        } else {
+            None
+        };
+        let mut captured = row(entry.id.clone(), state, title);
+        captured.details = entry.details;
+        rows.insert(entry.id, captured);
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+fn hermes_routes(home: &Path) -> Result<Rows> {
+    hermes_routes_with_cache(home, &mut Cache::default())
 }
 
 #[derive(Default)]
@@ -472,6 +428,15 @@ fn collect(
     let mut managed = BTreeSet::new();
     let mut orca_sources = BTreeSet::new();
     let listed = orca.and_then(|r| r.as_ref().ok());
+    let orca_index: BTreeMap<(&'static str, String), &OrcaRow> = listed
+        .into_iter()
+        .flat_map(|l| &l.agents)
+        .filter_map(|r| {
+            let src = r.agent.as_deref().and_then(provider)?;
+            let id = r.orca_session_id.as_deref().and_then(uuid)?;
+            Some(((src, id), r))
+        })
+        .collect();
     let mut homes = BTreeSet::new();
     for p in candidates {
         if p.source == "Hermes" && p.cwd.as_deref().is_some_and(hermes_model_probe) {
@@ -479,13 +444,10 @@ fn collect(
         }
         let group = out.entry(p.source).or_insert_with(ProviderRows::default);
         group.present |= SOURCES.contains(&p.source);
-        let meta = listed.and_then(|l| {
-            l.agents.iter().find(|r| {
-                p.managed.is_some()
-                    && r.orca_session_id.as_deref().and_then(uuid) == p.managed
-                    && r.agent.as_deref().and_then(provider) == Some(p.source)
-            })
-        });
+        let meta = p
+            .managed
+            .as_ref()
+            .and_then(|id| orca_index.get(&(p.source, id.clone())).copied());
         // Tools started inside an Orca terminal inherit its environment. Use the ID
         // for a new client only when Orca confirms that the session belongs to it.
         let orca_id = p
@@ -534,50 +496,33 @@ fn collect(
             if p.source == "Codex" {
                 details.codex_home.clone_from(&p.home);
             }
-            if p.source == "OpenCode" {
-                details.parent_session_id = p
-                    .home
-                    .as_deref()
-                    .and_then(|home| crate::telemetry::opencode_parent(home, &id));
+            if p.source == "OpenCode"
+                && let Some(home) = p.home.as_deref()
+            {
+                let (parent, prompt) = cache.opencode(home, &id);
+                details.parent_session_id = parent;
                 if details.last_prompt.is_none() {
-                    details.last_prompt = p
-                        .home
-                        .as_deref()
-                        .and_then(|home| crate::telemetry::opencode_last_prompt(home, &id));
+                    details.last_prompt = prompt;
                 }
             }
             if p.source == "Antigravity IDE Extension"
                 && details.last_prompt.is_none()
                 && let Some(home) = &p.home
             {
-                details.last_prompt = crate::telemetry::antigravity_prompt_from_path(
-                    &home.join("conversations").join(format!("{id}.db")),
-                );
+                details.last_prompt =
+                    cache.antigravity_prompt(&home.join("conversations").join(format!("{id}.db")));
             }
             if p.source == "Hermes"
                 && details.last_prompt.is_none()
                 && let Some(home) = &p.home
             {
-                details.last_prompt = crate::telemetry::hermes_prompt_from_home(home, &id);
+                details.last_prompt = cache.hermes_prompt(home, &id);
             }
             if p.source == "Antigravity"
                 && let Some(home) = &p.home
-                && let Ok(db) = crate::telemetry::read_db(&home.join("conversation_summaries.db"))
-                && let Ok((status, killed)) = db.query_row(
-                    "SELECT status,killed FROM conversation_summaries WHERE conversation_id=?",
-                    [&id],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
-                )
+                && let Some(summary_state) = cache.antigravity_summary(home, &id)
             {
-                details.state = if killed {
-                    Some(AgentState::Done)
-                } else {
-                    match status.as_str() {
-                        "CASCADE_RUN_STATUS_IDLE" => Some(AgentState::Done),
-                        "CASCADE_RUN_STATUS_RUNNING" => Some(AgentState::Working),
-                        _ => None,
-                    }
-                };
+                details.state = Some(summary_state);
             }
             if details.project.is_none() {
                 details.project = p.cwd.clone();
@@ -586,11 +531,8 @@ fn collect(
                 && details.last_prompt.is_none()
                 && let Some(home) = &p.home
             {
-                details.last_prompt = crate::telemetry::claude_code_last_prompt(
-                    home,
-                    details.project.as_deref(),
-                    &id,
-                );
+                details.last_prompt =
+                    cache.claude_code_prompt(home, details.project.as_deref(), &id);
             }
             if single && !p.gateway {
                 details.process = Some(ProcessKey {
@@ -613,16 +555,7 @@ fn collect(
             if details.branch.is_none()
                 && let Some(project) = &details.project
             {
-                let head = Path::new(project).join(".git/HEAD");
-                if let Ok(file) = std::fs::File::open(head) {
-                    let mut text = String::new();
-                    if file.take(256).read_to_string(&mut text).is_ok() {
-                        details.branch = text
-                            .trim()
-                            .strip_prefix("ref: refs/heads/")
-                            .map(str::to_owned);
-                    }
-                }
+                details.branch = cache.git_branch(project);
             }
             let title = label(
                 meta.and_then(|r| r.workspace.as_deref())
@@ -642,7 +575,7 @@ fn collect(
             && let Some(home) = &p.home
             && homes.insert(home)
         {
-            match hermes_routes(home) {
+            match hermes_routes_with_cache(home, cache) {
                 Ok(r) => group.rows.extend(r),
                 Err(_) => {
                     group.failed = true;
@@ -836,21 +769,56 @@ pub fn recover_codex_now(db: &Mutex<Store>) -> Result<()> {
     recover_codex(db, &mut cache, &homes)
 }
 
+#[derive(Default)]
+struct HydrationState {
+    checked: BTreeMap<(String, String), i64>,
+    last_revision: Option<i64>,
+    last_paused: BTreeSet<String>,
+}
+
 fn hydrate_stored_prompts(
     db: &Mutex<Store>,
     prompts: &Mutex<crate::prompt::PromptStore>,
     cache: &mut Cache,
     codex_homes: &[PathBuf],
-    checked: &mut BTreeMap<(String, String), i64>,
+    state: &mut HydrationState,
+    forced: bool,
 ) {
-    let (sessions, paused) = {
+    let (sessions, paused, current_revision) = {
         let store = db.lock().unwrap();
-        let Ok(sessions) = store.sessions() else {
+        let Ok(current_revision) = store.max_revision() else {
             return;
         };
         let paused: BTreeSet<String> = store.paused().unwrap_or_default().into_iter().collect();
-        (sessions, paused)
+        let resumed_sources: Vec<String> = state.last_paused.difference(&paused).cloned().collect();
+        if !forced && resumed_sources.is_empty() && state.last_revision == Some(current_revision) {
+            state.last_paused = paused;
+            return;
+        }
+        let sessions = if forced || state.last_revision.is_none() || !resumed_sources.is_empty() {
+            let Ok(all) = store.sessions() else {
+                return;
+            };
+            all
+        } else {
+            let after = state.last_revision.unwrap_or(0);
+            let Ok(changed) = store.changed_sessions_since(after) else {
+                return;
+            };
+            changed
+        };
+        (sessions, paused, current_revision)
     };
+    if forced {
+        cache.clear();
+        state.checked.clear();
+    } else {
+        for source in state.last_paused.difference(&paused) {
+            state.checked.retain(|(src, _), _| src != source);
+        }
+    }
+    state.last_revision = Some(current_revision);
+    state.last_paused = paused.clone();
     let agy_home = std::env::var_os("GEMINI_CLI_HOME")
         .map(PathBuf::from)
         .or_else(|| base_home().map(|h| h.join(".gemini")))
@@ -876,22 +844,20 @@ fn hydrate_stored_prompts(
         }
         let key = (s.source.clone(), s.id.clone());
         let stamp = s.progress.max(s.last);
-        if checked.get(&key).is_some_and(|prev| *prev >= stamp) {
+        if state.checked.get(&key).is_some_and(|prev| *prev >= stamp) {
             continue;
         }
         if prompts.lock().unwrap().get(&s.source, &s.id).is_some() {
-            checked.insert(key, stamp);
+            state.checked.insert(key, stamp);
             continue;
         }
         let found = match s.source.as_str() {
             "Antigravity" if uuid(&s.id).is_some() => agy_home.as_deref().and_then(|home| {
-                crate::telemetry::antigravity_prompt_from_path(
-                    &home.join("conversations").join(format!("{}.db", s.id)),
-                )
+                cache.antigravity_prompt(&home.join("conversations").join(format!("{}.db", s.id)))
             }),
             "Antigravity IDE Extension" if uuid(&s.id).is_some() => {
                 agy_ext_home.as_deref().and_then(|home| {
-                    crate::telemetry::antigravity_prompt_from_path(
+                    cache.antigravity_prompt(
                         &home.join("conversations").join(format!("{}.db", s.id)),
                     )
                 })
@@ -905,12 +871,12 @@ fn hydrate_stored_prompts(
             }
             "Hermes" => hermes_home
                 .as_deref()
-                .and_then(|home| crate::telemetry::hermes_prompt_from_home(home, &s.id)),
+                .and_then(|home| cache.hermes_prompt(home, &s.id)),
             "OpenCode" => opencode_home
                 .as_deref()
-                .and_then(|home| crate::telemetry::opencode_last_prompt(home, &s.id)),
+                .and_then(|home| cache.opencode(home, &s.id).1),
             "Claude Code" => claude_home.as_deref().and_then(|home| {
-                crate::telemetry::claude_code_last_prompt(
+                cache.claude_code_prompt(
                     home,
                     s.local.as_ref().and_then(|d| d.project.as_deref()),
                     &s.id,
@@ -918,7 +884,7 @@ fn hydrate_stored_prompts(
             }),
             _ => None,
         };
-        checked.insert(key, stamp);
+        state.checked.insert(key, stamp);
         if let Some(preview) = found {
             let paused = db.lock().unwrap().is_paused(&s.source);
             if !paused {
@@ -940,13 +906,16 @@ pub fn start(
     }
     let (tx, rx) = mpsc::sync_channel::<Probe>(1);
     let (recover_tx, recover_rx) =
-        mpsc::sync_channel::<(Vec<PathBuf>, Option<mpsc::SyncSender<()>>)>(1);
+        mpsc::sync_channel::<(Vec<PathBuf>, bool, Option<mpsc::SyncSender<()>>)>(1);
     let recovery_db = db.clone();
     let hydration_prompts = prompts.clone();
     thread::spawn(move || {
         let mut cache = Cache::default();
-        let mut checked = BTreeMap::new();
-        for (homes, done) in recover_rx {
+        let mut hydration = HydrationState::default();
+        for (homes, forced, done) in recover_rx {
+            if forced {
+                cache.clear();
+            }
             if let Err(e) = recover_codex(&recovery_db, &mut cache, &homes) {
                 eprintln!("Codex recovery: {e}");
             }
@@ -955,7 +924,8 @@ pub fn start(
                 &hydration_prompts,
                 &mut cache,
                 &homes,
-                &mut checked,
+                &mut hydration,
+                forced,
             );
             if let Some(done) = done {
                 let _ = done.try_send(());
@@ -969,7 +939,7 @@ pub fn start(
         let mut cache = Cache::default();
         let mut next_recovery = Instant::now();
         let codex_homes = default_codex_homes();
-        let _ = recover_tx.try_send((codex_homes.clone(), None));
+        let _ = recover_tx.try_send((codex_homes.clone(), false, None));
         for Probe {
             candidates,
             orca_running,
@@ -977,6 +947,9 @@ pub fn start(
             waiters,
         } in rx
         {
+            if force_recovery {
+                cache.clear();
+            }
             let orca = (orca_running || candidates.iter().any(|p| p.managed.is_some()))
                 .then(orca_executable)
                 .flatten()
@@ -991,7 +964,7 @@ pub fn start(
                 ports.as_ref(),
                 &mut orca_seen,
             );
-            if let Err(e) = abtop::supplement(&candidates, &mut found) {
+            if let Err(e) = abtop::supplement(&candidates, &mut found, &mut cache) {
                 for name in ["Claude Code", "OpenCode"] {
                     if let Some(g) = found.get_mut(name) {
                         g.partial = true;
@@ -1101,11 +1074,11 @@ pub fn start(
                 }
                 if force_recovery {
                     let (done_tx, done_rx) = mpsc::sync_channel(1);
-                    match recover_tx.try_send((homes, Some(done_tx))) {
+                    match recover_tx.try_send((homes, true, Some(done_tx))) {
                         Ok(()) => {
                             let _ = done_rx.recv_timeout(Duration::from_secs(2));
                         }
-                        Err(mpsc::TrySendError::Full((homes, _))) => {
+                        Err(mpsc::TrySendError::Full((homes, _, _))) => {
                             let mut direct_cache = Cache::default();
                             if let Err(e) = recover_codex(&db, &mut direct_cache, &homes) {
                                 eprintln!("Codex recovery: {e}");
@@ -1115,7 +1088,7 @@ pub fn start(
                     }
                 } else {
                     // A slow provider log should not delay live discovery or its lease renewals.
-                    let _ = recover_tx.try_send((homes, None));
+                    let _ = recover_tx.try_send((homes, false, None));
                 }
                 next_recovery = Instant::now() + Duration::from_secs(30);
             }
@@ -1132,6 +1105,7 @@ mod tests {
     use super::*;
     use crate::{Change, Event, Phase};
     use chrono::{Duration, Utc};
+    use rusqlite::Connection;
 
     #[test]
     fn codex_recovery_uses_a_newer_terminal_record_without_reconnecting() {

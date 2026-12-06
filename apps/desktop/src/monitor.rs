@@ -286,45 +286,49 @@ impl Board {
     }
 
     pub(super) fn issue_cause(&self, s: &Session) -> Option<IssueCause> {
-        issue_cause_for(
-            s,
-            self.status.is_some(),
-            self.data.paused.contains(&s.source),
-        )
+        issue_cause_for(s, self.status.is_some(), self.data.is_paused(&s.source))
     }
 
     pub(super) fn observation_issue(&self, s: &Session) -> &'static str {
         if self.status.is_some() {
             "수집기 연결 끊김"
-        } else if self.data.paused.contains(&s.source) {
+        } else if self.data.is_paused(&s.source) {
             "관측 일시 정지"
         } else {
             "관측 연결 끊김"
         }
     }
 
-    pub(super) fn groups_of(&self, c: &App) -> [Vec<&Session>; 5] {
-        let query = self.query(c);
-        let mut groups: [Vec<&Session>; 5] = Default::default();
-        for s in &self.data.sessions {
+    pub(super) fn groups_for<'a>(
+        &self,
+        data: &'a feed::FeedSnapshot,
+        query: &str,
+    ) -> [Vec<&'a Session>; 5] {
+        let mut groups: [Vec<&'a Session>; 5] = Default::default();
+        for s in data.sessions.iter() {
             if self
                 .source
                 .as_ref()
                 .is_none_or(|source| *source == s.source)
-                && s.matches_search(&query)
+                && s.matches_search(query)
             {
                 let group = if self.collector_lost(s) {
                     3
                 } else {
                     category(s)
                 };
-                groups[group].push(s);
+                groups[group].push(s.as_ref());
             }
         }
         for group in &mut groups {
             sort_sessions(group);
         }
         groups
+    }
+
+    pub(super) fn groups_of(&self, c: &App) -> [Vec<&Session>; 5] {
+        let query = self.query(c);
+        self.groups_for(&self.data, &query)
     }
     pub(super) fn enabled(&self, i: usize) -> bool {
         !self.groups.contains(&true) || self.groups[i]
@@ -345,7 +349,7 @@ impl Board {
             return self
                 .explorer_rows(c)
                 .iter()
-                .position(|r| r.key() == *key)
+                .position(|r| r.matches_key(key))
                 .unwrap_or(0);
         }
         let mut n = 0;
@@ -369,22 +373,23 @@ impl Board {
         0
     }
     pub(super) fn monitor(&mut self, compact: bool, w: &mut Window, c: &mut Context<Self>) -> Div {
-        let groups = self
-            .groups_of(c)
-            .map(|ss| ss.iter().map(|s| (*s).clone()).collect::<Vec<_>>());
-        let present: BTreeSet<_> = self
-            .data
-            .sessions
-            .iter()
-            .map(|s| (s.source.clone(), s.id.clone()))
-            .collect();
-        self.row_focus.retain(|k, _| present.contains(k));
-        self.collapsed_parents.retain(|k| present.contains(k));
-        for k in present {
+        if self.reconciled_sessions_rev != self.data.sessions_rev {
+            self.reconciled_sessions_rev = self.data.sessions_rev;
+            let data = &self.data;
             self.row_focus
-                .entry(k)
-                .or_insert_with(|| c.focus_handle().tab_stop(true));
+                .retain(|(src, id), _| data.get_session(src, id).is_some());
+            self.collapsed_parents
+                .retain(|(src, id)| data.get_session(src, id).is_some());
+            for s in data.sessions.iter() {
+                let key = (s.source.clone(), s.id.clone());
+                self.row_focus
+                    .entry(key)
+                    .or_insert_with(|| c.focus_handle().tab_stop(true));
+            }
         }
+        let data = self.data.clone();
+        let query = self.query(c);
+        let groups = self.groups_for(&data, &query);
         let mut top = row()
             .flex_wrap()
             .flex_none()
@@ -530,7 +535,7 @@ impl Board {
             .enumerate()
             .any(|(i, ss)| self.enabled(i) && !ss.is_empty());
         if !self.timeline && has_rows {
-            return self.explorer(board, width, w, c);
+            return self.explorer(board, &data, &groups, &query, width, w, c);
         }
         let session_width = (width * 0.32).clamp(224., 384.);
         let gutter = session_width + TPS_WIDTH;
@@ -828,9 +833,10 @@ impl Board {
         let acked_issue = !self.collector_lost(s) && s.issue_acknowledged();
         let phase = s.phase();
         let issue = lost.then(|| self.observation_issue(s));
+        let paused = self.data.is_paused(&s.source);
         let color = if acked_issue {
             SUB
-        } else if self.status.is_none() && self.data.paused.contains(&s.source) && lost {
+        } else if self.status.is_none() && paused && lost {
             AMBER
         } else {
             tone(if lost { Phase::Gap } else { phase })
@@ -856,18 +862,15 @@ impl Board {
         }
         let source = s.browser_site().unwrap_or(&s.source);
         let parent = parent_caption(&self.data, s);
-        let tps = RowTps::read(
-            s,
-            at,
-            self.status.is_none() && !self.data.paused.contains(&s.source),
-        );
+        let tps = RowTps::read(s, at, self.status.is_none() && !paused);
         let tps_label = tps.map_or("미측정".into(), RowTps::description);
+        let ctx = context(s);
         let mut label = format!(
             "{} · {} · {} · 컨텍스트 {} · {} · TPS {}",
             display_name,
             source,
             observation,
-            context(s),
+            ctx,
             if s.unread() {
                 "미확인 결과"
             } else {
@@ -914,7 +917,7 @@ impl Board {
                         "{} · TPS {} · 컨텍스트 {}",
                         observation_time(s),
                         tps_label,
-                        context(s)
+                        ctx
                     )
                 }
             )))
@@ -981,14 +984,9 @@ impl Board {
         } else if let Some(reason) = reason {
             (phase.label().into(), reason.into(), SUB)
         } else {
-            let context = context(s);
             (
                 phase.label().into(),
-                if warning {
-                    format!("! {context}")
-                } else {
-                    context
-                },
+                if warning { format!("! {ctx}") } else { ctx },
                 if warning { AMBER } else { MUTED },
             )
         };

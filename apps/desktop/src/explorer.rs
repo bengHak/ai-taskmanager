@@ -19,25 +19,25 @@ impl ExplorerRow<'_> {
     pub(super) fn key(&self) -> Key {
         (self.session.source.clone(), self.session.id.clone())
     }
+
+    pub(super) fn matches_key(&self, key: &Key) -> bool {
+        self.session.source == key.0 && self.session.id == key.1
+    }
 }
 
-fn outline<'a>(
-    sessions: &'a [Session],
+fn outline_core<'a, T: std::borrow::Borrow<Session>>(
+    sessions: &'a [T],
+    lookup: impl Fn(&str, &str) -> Option<usize>,
     matching: impl IntoIterator<Item = &'a Session>,
     collapsed: &BTreeSet<Key>,
     reveal: bool,
     attention: impl Fn(&Session) -> bool,
 ) -> Vec<ExplorerRow<'a>> {
-    let index: BTreeMap<_, _> = sessions
-        .iter()
-        .enumerate()
-        .map(|(i, s)| ((s.source.as_str(), s.id.as_str()), i))
-        .collect();
     let mut parents: Vec<_> = sessions
         .iter()
         .map(|s| {
-            s.parent_id()
-                .and_then(|id| index.get(&(s.source.as_str(), id)).copied())
+            let s = s.borrow();
+            s.parent_id().and_then(|id| lookup(&s.source, id))
         })
         .collect();
     let mut roots = vec![None; sessions.len()];
@@ -68,15 +68,17 @@ fn outline<'a>(
 
     let mut included = vec![false; sessions.len()];
     let mut matches = vec![false; sessions.len()];
+    let mut included_roots = vec![false; sessions.len()];
     let mut order = Vec::new();
     let mut root_order = Vec::new();
-    let mut included_roots = BTreeSet::new();
     for s in matching {
-        let i = index[&(s.source.as_str(), s.id.as_str())];
+        let Some(i) = lookup(&s.source, &s.id) else {
+            continue;
+        };
         matches[i] = true;
         order.push(i);
         if let Some(root) = roots[i]
-            && included_roots.insert(root)
+            && !std::mem::replace(&mut included_roots[root], true)
         {
             root_order.push(root);
         }
@@ -101,7 +103,7 @@ fn outline<'a>(
     }
 
     // Traverse every included node once so collapsed parents can report pending descendants.
-    let mut all = Vec::new();
+    let mut all = Vec::with_capacity(sessions.len());
     let mut stack: Vec<_> = root_order
         .into_iter()
         .rev()
@@ -120,7 +122,8 @@ fn outline<'a>(
     let mut pending = vec![0; sessions.len()];
     for &(i, _, _) in all.iter().rev() {
         if let Some(parent) = parents[i] {
-            pending[parent] += pending[i] + usize::from(matches[i] && attention(&sessions[i]));
+            pending[parent] +=
+                pending[i] + usize::from(matches[i] && attention(sessions[i].borrow()));
         }
     }
     let mut hidden_below = None;
@@ -129,8 +132,11 @@ fn outline<'a>(
             if hidden_below.is_some_and(|parent_depth| depth > parent_depth) {
                 return None;
             }
-            let s = &sessions[i];
-            let open = reveal || !collapsed.contains(&(s.source.clone(), s.id.clone()));
+            let s = sessions[i].borrow();
+            let open = reveal
+                || collapsed.is_empty()
+                || children[i].is_empty()
+                || !collapsed.contains(&(s.source.clone(), s.id.clone()));
             hidden_below = (!open).then_some(depth);
             Some(ExplorerRow {
                 session: s,
@@ -144,6 +150,51 @@ fn outline<'a>(
             })
         })
         .collect()
+}
+
+pub(super) fn outline_indexed<'a>(
+    data: &'a feed::FeedSnapshot,
+    matching: impl IntoIterator<Item = &'a Session>,
+    collapsed: &BTreeSet<Key>,
+    reveal: bool,
+    attention: impl Fn(&Session) -> bool,
+) -> Vec<ExplorerRow<'a>> {
+    outline_core(
+        data.sessions.as_slice(),
+        |source, id| {
+            data.session_index
+                .get(source)
+                .and_then(|m| m.get(id))
+                .copied()
+        },
+        matching,
+        collapsed,
+        reveal,
+        attention,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn outline<'a>(
+    sessions: &'a [Session],
+    matching: impl IntoIterator<Item = &'a Session>,
+    collapsed: &BTreeSet<Key>,
+    reveal: bool,
+    attention: impl Fn(&Session) -> bool,
+) -> Vec<ExplorerRow<'a>> {
+    let index: std::collections::HashMap<(&str, &str), usize> = sessions
+        .iter()
+        .enumerate()
+        .map(|(i, s)| ((s.source.as_str(), s.id.as_str()), i))
+        .collect();
+    outline_core(
+        sessions,
+        |source, id| index.get(&(source, id)).copied(),
+        matching,
+        collapsed,
+        reveal,
+        attention,
+    )
 }
 
 struct Columns {
@@ -177,21 +228,35 @@ pub(super) fn explorer_heading(width: f32) -> Div {
 }
 
 impl Board {
-    fn reveal_parents(&self, c: &App) -> bool {
-        self.groups.contains(&true) || !self.query(c).is_empty() || self.source.is_some()
+    fn reveal_parents_for(&self, has_query: bool) -> bool {
+        self.groups.contains(&true) || has_query || self.source.is_some()
     }
 
-    pub(super) fn explorer_rows(&self, c: &App) -> Vec<ExplorerRow<'_>> {
-        let groups = self.groups_of(c);
-        outline(
-            &self.data.sessions,
+    fn explorer_rows_from<'a>(
+        &self,
+        data: &'a feed::FeedSnapshot,
+        groups: &[Vec<&'a Session>; 5],
+        reveal: bool,
+    ) -> Vec<ExplorerRow<'a>> {
+        outline_indexed(
+            data,
             GROUP_ORDER
                 .into_iter()
                 .filter(|&group| self.enabled(group))
                 .flat_map(|group| groups[group].iter().copied()),
             &self.collapsed_parents,
-            self.reveal_parents(c),
+            reveal,
             |s| self.has_active_issue(s) || matches!(category(s), 0 | 2 | 3),
+        )
+    }
+
+    pub(super) fn explorer_rows(&self, c: &App) -> Vec<ExplorerRow<'_>> {
+        let query = self.query(c);
+        let groups = self.groups_for(&self.data, &query);
+        self.explorer_rows_from(
+            &self.data,
+            &groups,
+            self.reveal_parents_for(!query.is_empty()),
         )
     }
 
@@ -202,14 +267,26 @@ impl Board {
             .map(|r| r.key())
     }
 
-    pub(super) fn explorer(&self, board: Div, width: f32, w: &Window, c: &Context<Self>) -> Div {
-        let rows = self.explorer_rows(c);
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn explorer(
+        &self,
+        board: Div,
+        data: &feed::FeedSnapshot,
+        groups: &[Vec<&Session>; 5],
+        query: &str,
+        width: f32,
+        w: &Window,
+        c: &Context<Self>,
+    ) -> Div {
+        let reveal = self.reveal_parents_for(!query.is_empty());
+        let rows = self.explorer_rows_from(data, groups, reveal);
         let current = rows
             .iter()
             .find(|r| self.row_focus[&r.key()].is_focused(w))
             .or_else(|| {
-                rows.iter()
-                    .find(|r| self.selected.as_ref().is_some_and(|k| *k == r.key()))
+                self.selected
+                    .as_ref()
+                    .and_then(|k| rows.iter().find(|r| r.matches_key(k)))
             })
             .or_else(|| {
                 rows.iter().find(|r| {
@@ -229,7 +306,14 @@ impl Board {
             .overflow_y_scroll()
             .track_scroll(&self.board_scroll)
             .children(rows.iter().map(|r| {
-                self.explorer_row(r, &columns, at, selected.as_ref() == Some(&r.key()), c)
+                self.explorer_row(
+                    r,
+                    &columns,
+                    at,
+                    selected.as_ref().is_some_and(|k| r.matches_key(k)),
+                    reveal,
+                    c,
+                )
             }));
         board
             .child(columns.heading())
@@ -243,6 +327,7 @@ impl Board {
         columns: &Columns,
         at: i64,
         selected: bool,
+        reveal: bool,
         c: &Context<Self>,
     ) -> Div {
         let s = node.session;
@@ -252,12 +337,13 @@ impl Board {
         let branch = branch_label(s);
         let lost = self.observation_lost(s);
         let acked_issue = !self.collector_lost(s) && s.issue_acknowledged();
+        let paused = self.data.is_paused(&s.source);
         let unread = unread_count(s);
         let reason = waiting_reason(s);
         let (status, color) = if lost {
             (
                 self.observation_issue(s).to_owned(),
-                if self.status.is_none() && self.data.paused.contains(&s.source) {
+                if self.status.is_none() && paused {
                     AMBER
                 } else {
                     RED
@@ -273,12 +359,9 @@ impl Board {
             (s.phase().label().to_owned(), tone(s.phase()))
         };
         let parent = parent_caption(&self.data, s);
-        let tps = RowTps::read(
-            s,
-            at,
-            self.status.is_none() && !self.data.paused.contains(&s.source),
-        )
-        .map_or_else(|| "미측정".into(), RowTps::description);
+        let tps = RowTps::read(s, at, self.status.is_none() && !paused)
+            .map_or_else(|| "미측정".into(), RowTps::description);
+        let ctx = context(s);
         let activity_at = s
             .local
             .as_ref()
@@ -292,7 +375,7 @@ impl Board {
             format!("{} 전", elapsed(at - activity_at))
         };
         let row_label = format!(
-            "{} · {source} · {status}{}{}{} · 컨텍스트 {} · TPS {tps}",
+            "{} · {source} · {status}{}{}{} · 컨텍스트 {ctx} · TPS {tps}",
             session_label(s),
             branch.map_or_else(String::new, |branch| format!(" · {branch}")),
             parent
@@ -303,7 +386,6 @@ impl Board {
             } else {
                 ""
             },
-            context(s),
         );
         let color = if node.context_only { MUTED } else { color };
 
@@ -424,7 +506,7 @@ impl Board {
                             .child(txt(status, 12., color).flex_1().min_w_0().truncate()),
                     )
                     .when(monitor::percent(s).is_some_and(|n| n >= 80.), |p| {
-                        p.child(txt(format!("컨텍스트 {}", context(s)), 11., AMBER).pl(px(13.)))
+                        p.child(txt(format!("컨텍스트 {ctx}"), 11., AMBER).pl(px(13.)))
                     }),
             )
             .child(
@@ -442,7 +524,7 @@ impl Board {
         let glyph_color = if selected { ACCENT } else { MUTED };
         let icon = session_glyph(s, node.total_children > 0);
         let action = key.clone();
-        let disclose = if node.child_count == 0 || self.reveal_parents(c) {
+        let disclose = if node.child_count == 0 || reveal {
             div()
                 .w(px(23.))
                 .flex_none()

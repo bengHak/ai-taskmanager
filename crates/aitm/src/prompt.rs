@@ -51,17 +51,53 @@ fn is_disruptive_char(ch: char) -> bool {
 /// characters, trim outer whitespace, and truncate safely on Unicode grapheme boundaries
 /// within `MAX_GRAPHEMES` clusters and `MAX_BYTES` UTF-8 bytes.
 pub fn sanitize(raw: &str) -> Option<PromptPreview> {
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let cleaned: String = normalized
-        .chars()
-        .filter(|ch| !is_disruptive_char(*ch))
-        .collect();
-    let trimmed = cleaned.trim();
+    const BUFFER_CAP: usize = MAX_BYTES + 256;
+    let mut cleaned = String::with_capacity(raw.len().min(BUFFER_CAP));
+    let mut started = false;
+    let mut prev_cr = false;
+    let mut has_more_non_ws = false;
+
+    for ch in raw.chars() {
+        let ch = if ch == '\r' {
+            prev_cr = true;
+            '\n'
+        } else if prev_cr && ch == '\n' {
+            prev_cr = false;
+            continue;
+        } else {
+            prev_cr = false;
+            ch
+        };
+        if is_disruptive_char(ch) {
+            continue;
+        }
+        if !started {
+            if ch.is_whitespace() {
+                continue;
+            }
+            started = true;
+        }
+        if cleaned.len() < BUFFER_CAP {
+            cleaned.push(ch);
+        } else if !ch.is_whitespace() {
+            has_more_non_ws = true;
+            break;
+        }
+    }
+
+    if cleaned.is_empty() {
+        return None;
+    }
+    let trimmed = if has_more_non_ws {
+        cleaned.as_str()
+    } else {
+        cleaned.trim_end()
+    };
     if trimmed.is_empty() {
         return None;
     }
 
-    let mut preview = String::new();
+    let mut preview = String::with_capacity(trimmed.len().min(MAX_BYTES));
     let mut clipped = false;
     for (graphemes, cluster) in trimmed.graphemes(true).enumerate() {
         if graphemes >= MAX_GRAPHEMES || preview.len() + cluster.len() > MAX_BYTES {
@@ -75,7 +111,7 @@ pub fn sanitize(raw: &str) -> Option<PromptPreview> {
         return None;
     }
     Some(PromptPreview {
-        truncated: clipped || final_text.len() < trimmed.len(),
+        truncated: clipped || has_more_non_ws || final_text.len() < trimmed.len(),
         text: final_text,
     })
 }
@@ -214,10 +250,16 @@ struct StoredPrompt {
 
 #[derive(Default, Debug)]
 pub struct PromptStore {
-    entries: BTreeMap<(String, String), StoredPrompt>,
+    entries: BTreeMap<String, BTreeMap<String, StoredPrompt>>,
+    count: usize,
+    revision: u64,
 }
 
 impl PromptStore {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn set(
         &mut self,
         source: impl Into<String>,
@@ -229,7 +271,7 @@ impl PromptStore {
         let Some(preview) = extract_user_prompt(raw) else {
             return false;
         };
-        self.set_preview(source, session, request_id, preview, now_ms)
+        self.insert_sanitized(source.into(), session.into(), request_id, preview, now_ms)
     }
 
     pub fn set_preview(
@@ -244,55 +286,106 @@ impl PromptStore {
             return false;
         };
         sanitized.truncated |= preview.truncated;
-        let key = (source.into(), session.into());
-        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_STORE_ENTRIES {
+        self.insert_sanitized(source.into(), session.into(), request_id, sanitized, now_ms)
+    }
+
+    fn insert_sanitized(
+        &mut self,
+        source: String,
+        session: String,
+        request_id: Option<String>,
+        sanitized: PromptPreview,
+        now_ms: i64,
+    ) -> bool {
+        let request_id = request_id.filter(|id| !id.is_empty());
+        if let Some(existing) = self
+            .entries
+            .get_mut(&source)
+            .and_then(|by_session| by_session.get_mut(&session))
+        {
+            existing.updated_at = now_ms;
+            if existing.preview != sanitized || existing.request_id != request_id {
+                existing.preview = sanitized;
+                existing.request_id = request_id;
+                self.revision = self.revision.wrapping_add(1);
+            }
+            return true;
+        }
+        if self.count >= MAX_STORE_ENTRIES {
             self.evict_oldest();
         }
-        self.entries.insert(
-            key,
+        self.entries.entry(source).or_default().insert(
+            session,
             StoredPrompt {
                 preview: sanitized,
-                request_id: request_id.filter(|id| !id.is_empty()),
+                request_id,
                 updated_at: now_ms,
             },
         );
+        self.count += 1;
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
     pub fn get(&self, source: &str, session: &str) -> Option<PromptPreview> {
         self.entries
-            .get(&(source.to_owned(), session.to_owned()))
+            .get(source)
+            .and_then(|by_session| by_session.get(session))
             .map(|entry| entry.preview.clone())
     }
 
     pub fn request_id(&self, source: &str, session: &str) -> Option<&str> {
         self.entries
-            .get(&(source.to_owned(), session.to_owned()))
+            .get(source)
+            .and_then(|by_session| by_session.get(session))
             .and_then(|entry| entry.request_id.as_deref())
     }
 
     pub fn remove(&mut self, source: &str, session: &str) {
-        self.entries
-            .remove(&(source.to_owned(), session.to_owned()));
+        let removed = if let Some(by_session) = self.entries.get_mut(source) {
+            let removed = by_session.remove(session).is_some();
+            if by_session.is_empty() {
+                self.entries.remove(source);
+            }
+            removed
+        } else {
+            false
+        };
+        if removed {
+            self.count -= 1;
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     pub fn clear_source(&mut self, source: &str) {
-        self.entries.retain(|(src, _), _| src != source);
+        if let Some(removed) = self.entries.remove(source)
+            && !removed.is_empty()
+        {
+            self.count -= removed.len();
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     pub fn migrate(&mut self, source: &str, from_session: &str, to_session: &str) {
         if from_session == to_session {
             return;
         }
-        let from_key = (source.to_owned(), from_session.to_owned());
-        let to_key = (source.to_owned(), to_session.to_owned());
-        if let Some(entry) = self.entries.remove(&from_key) {
-            match self.entries.get(&to_key) {
+        let Some(by_session) = self.entries.get_mut(source) else {
+            return;
+        };
+        if let Some(entry) = by_session.remove(from_session) {
+            self.count -= 1;
+            match by_session.get(to_session) {
                 Some(existing) if existing.updated_at >= entry.updated_at => {}
-                _ => {
-                    self.entries.insert(to_key, entry);
+                Some(_) => {
+                    by_session.insert(to_session.to_owned(), entry);
+                }
+                None => {
+                    by_session.insert(to_session.to_owned(), entry);
+                    self.count += 1;
                 }
             }
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -301,12 +394,16 @@ impl PromptStore {
         sessions: &[(String, String)],
         paused: &BTreeSet<String>,
     ) -> Vec<SessionPrompt> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(sessions.len().min(self.count));
         for (source, session) in sessions {
-            if paused.contains(source) {
+            if paused.contains(source.as_str()) {
                 continue;
             }
-            if let Some(entry) = self.entries.get(&(source.clone(), session.clone())) {
+            if let Some(entry) = self
+                .entries
+                .get(source.as_str())
+                .and_then(|by_session| by_session.get(session.as_str()))
+            {
                 out.push(SessionPrompt {
                     source: source.clone(),
                     session: session.clone(),
@@ -319,13 +416,24 @@ impl PromptStore {
     }
 
     fn evict_oldest(&mut self) {
-        if let Some(oldest) = self
+        if let Some((source, session)) = self
             .entries
             .iter()
-            .min_by_key(|(_, entry)| entry.updated_at)
-            .map(|(k, _)| k.clone())
+            .flat_map(|(src, by_session)| {
+                by_session
+                    .iter()
+                    .map(move |(sess, entry)| (entry.updated_at, src, sess))
+            })
+            .min_by_key(|(updated_at, _, _)| *updated_at)
+            .map(|(_, src, sess)| (src.clone(), sess.clone()))
+            && let Some(by_session) = self.entries.get_mut(&source)
         {
-            self.entries.remove(&oldest);
+            if by_session.remove(&session).is_some() {
+                self.count -= 1;
+            }
+            if by_session.is_empty() {
+                self.entries.remove(&source);
+            }
         }
     }
 }
@@ -467,5 +575,67 @@ mod tests {
                 .text,
             "프롬프트"
         );
+    }
+
+    #[test]
+    fn sanitize_single_pass_handles_huge_and_disruptive_edge_cases() {
+        // Leading/trailing whitespace interspersed with bidi/control chars.
+        let tricky = "\u{200E} \t\u{FEFF}\r\n  실제 본문\r\n둘째 줄  \u{202E}\u{0000}\n\t ";
+        let p = sanitize(tricky).unwrap();
+        assert_eq!(p.text, "실제 본문\n둘째 줄");
+        assert!(!p.truncated);
+
+        // Only disruptive chars and whitespace -> None.
+        assert_eq!(sanitize(" \t\r\n\u{FEFF}\u{200E}\u{0007}\u{202E} "), None);
+
+        // Trailing spaces after the 512th grapheme must not count as truncation.
+        let exact = format!("{}   \r\n\t", "a".repeat(MAX_GRAPHEMES));
+        let p = sanitize(&exact).unwrap();
+        assert_eq!(p.text.len(), MAX_GRAPHEMES);
+        assert!(!p.truncated);
+
+        // Huge 120 KiB input truncates cleanly at MAX_GRAPHEMES without extra trailing spaces.
+        let huge = format!("  {}   tail", "한글 ab ".repeat(10_000));
+        let p = sanitize(&huge).unwrap();
+        assert!(p.truncated);
+        assert!(p.text.len() <= MAX_BYTES);
+        assert!(p.text.graphemes(true).count() <= MAX_GRAPHEMES);
+        assert!(!p.text.ends_with(char::is_whitespace));
+    }
+
+    #[test]
+    fn store_revision_tracks_real_changes_only() {
+        let mut store = PromptStore::default();
+        let r0 = store.revision();
+
+        assert!(store.set("Codex", "s1", Some("req-1".into()), "hello", 10));
+        let r1 = store.revision();
+        assert!(r1 > r0);
+
+        // Identical text + request_id updates timestamp without bumping revision.
+        assert!(store.set("Codex", "s1", Some("req-1".into()), "hello", 20));
+        assert_eq!(store.revision(), r1);
+
+        // Changed text bumps revision.
+        assert!(store.set("Codex", "s1", Some("req-2".into()), "world", 30));
+        let r2 = store.revision();
+        assert!(r2 > r1);
+
+        // Removing a missing session does not bump revision.
+        store.remove("Codex", "missing");
+        assert_eq!(store.revision(), r2);
+
+        // Migrating an existing prompt bumps revision and keeps count consistent.
+        store.migrate("Codex", "s1", "s2");
+        let r3 = store.revision();
+        assert!(r3 > r2);
+        assert_eq!(store.get("Codex", "s2").unwrap().text, "world");
+
+        // Clearing a populated source bumps revision; clearing again is a no-op.
+        store.clear_source("Codex");
+        let r4 = store.revision();
+        assert!(r4 > r3);
+        store.clear_source("Codex");
+        assert_eq!(store.revision(), r4);
     }
 }

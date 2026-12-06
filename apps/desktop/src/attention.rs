@@ -66,6 +66,10 @@ pub(super) fn set_enabled(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn has_pending_press() -> bool {
+    PRESSED.get()
+}
+
 pub(super) fn dispatch(c: &mut App) {
     if !PRESSED.replace(false) || !registered() {
         return;
@@ -171,10 +175,11 @@ fn entries(feed: &Feed) -> Vec<(Group, &Session)> {
         return Vec::new();
     }
     let (mut responses, mut recovery, mut results) = (Vec::new(), Vec::new(), Vec::new());
-    for s in &feed.data.sessions {
-        if feed.data.paused.contains(&s.source) {
+    for s in feed.data.sessions.iter() {
+        if feed.data.is_paused(&s.source) {
             continue;
         }
+        let s = s.as_ref();
         if s.connected() && monitor::category(s) == 0 {
             responses.push(s);
         } else if monitor::category(s) == 3 {
@@ -411,16 +416,13 @@ impl Attention {
                 match reply {
                     Ok(()) => {
                         let remaining = view.feed.update(c, |feed, c| {
-                            let remaining = Rc::make_mut(&mut feed.data)
-                                .sessions
-                                .iter_mut()
-                                .find(|s| s.source == source && s.id == session)
-                                .map_or(0, |s| {
-                                    if let Some(checked) = s.results.get_mut(&result_id) {
-                                        *checked = true;
-                                    }
-                                    unread_count(s)
-                                });
+                            let mut remaining = 0;
+                            feed.data = Rc::new(feed.data.edit_session(&source, &session, |s| {
+                                if let Some(checked) = s.results.get_mut(&result_id) {
+                                    *checked = true;
+                                }
+                                remaining = unread_count(s);
+                            }));
                             c.notify();
                             remaining
                         });
@@ -487,13 +489,9 @@ impl Attention {
                 match reply {
                     Ok(()) => {
                         view.feed.update(c, |feed, c| {
-                            if let Some(s) = Rc::make_mut(&mut feed.data)
-                                .sessions
-                                .iter_mut()
-                                .find(|s| s.source == source && s.id == session)
-                            {
+                            feed.data = Rc::new(feed.data.edit_session(&source, &session, |s| {
                                 s.acknowledged_issue = s.current_issue();
-                            }
+                            }));
                             c.notify();
                         });
                         c.global::<Desktop>().collector.poll_now();
@@ -910,7 +908,7 @@ impl Render for Attention {
 
 #[cfg(test)]
 mod tests {
-    use super::{Feed, entries, latest_unread};
+    use super::{Feed, entries, feed::FeedSnapshot, latest_unread};
     use aitm::{AgentState, Session, Snapshot};
     use std::{collections::BTreeMap, rc::Rc};
 
@@ -922,7 +920,7 @@ mod tests {
             observers: BTreeMap::from([("local-discovery".into(), connected)]),
             ..Default::default()
         };
-        let data = Rc::new(Snapshot {
+        let data = Rc::new(FeedSnapshot::from_snapshot(Snapshot {
             paused: vec!["paused".into()],
             sessions: vec![
                 session("approval", AgentState::Blocked, true),
@@ -943,7 +941,7 @@ mod tests {
                 },
             ],
             ..Default::default()
-        });
+        }));
         let mut feed = Feed {
             data,
             prompts: Rc::default(),
@@ -1032,10 +1030,10 @@ mod tests {
         });
 
         let feed = Feed {
-            data: Rc::new(Snapshot {
+            data: Rc::new(FeedSnapshot::from_snapshot(Snapshot {
                 sessions: vec![acked_gap, acked_gap_with_unread, resurfaced_fail],
                 ..Default::default()
-            }),
+            })),
             prompts: Rc::default(),
             status: None,
             received: Some(1),
