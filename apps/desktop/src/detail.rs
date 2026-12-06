@@ -524,7 +524,7 @@ impl Board {
         let offline = self.status.is_some();
         let lost = self.observation_lost(s);
         let acked_issue = !self.collector_lost(s) && s.issue_acknowledged();
-        let paused = self.data.paused.contains(&s.source);
+        let paused = self.data.is_paused(&s.source);
         let cause = self.issue_cause(s);
         let status = if lost {
             self.observation_issue(s)
@@ -1286,12 +1286,17 @@ impl Board {
     }
     pub(super) fn history(&self, c: &Context<Self>) -> Div {
         let query = self.query(c);
-        let mut marks: Vec<_> = self
+        let matching: Vec<(&Session, String)> = self
             .data
             .sessions
             .iter()
             .filter(|s| s.matches_search(&query))
-            .flat_map(|s| s.activity_marks().map(move |(index, m)| (s, index, m)))
+            .map(|s| (s.as_ref(), session_label(s)))
+            .collect();
+        let mut marks: Vec<_> = matching
+            .iter()
+            .enumerate()
+            .flat_map(|(si, (s, _))| s.activity_marks().map(move |(index, m)| (si, index, m)))
             .filter(|(_, _, mark)| self.history_filter.is_none_or(|f| f.includes(mark.phase)))
             .collect();
         marks.sort_by_key(|(_, _, m)| std::cmp::Reverse(m.at));
@@ -1337,12 +1342,16 @@ impl Board {
             );
         }
         let mut date = String::new();
-        for (s, index, m) in marks {
-            let day = chrono::DateTime::from_timestamp_millis(m.at).map_or(String::new(), |t| {
-                t.with_timezone(&chrono::Local)
-                    .format("%Y-%m-%d")
-                    .to_string()
-            });
+        for (si, index, m) in marks {
+            let (s, n) = &matching[si];
+            let local_dt = chrono::DateTime::from_timestamp_millis(m.at)
+                .map(|t| t.with_timezone(&chrono::Local));
+            let day = local_dt
+                .as_ref()
+                .map_or_else(String::new, |t| t.format("%Y-%m-%d").to_string());
+            let time = local_dt
+                .as_ref()
+                .map_or_else(String::new, |t| t.format("%H:%M:%S").to_string());
             if day != date {
                 date = day;
                 body = body.child(
@@ -1356,14 +1365,13 @@ impl Board {
                 );
             }
             let k = (s.source.clone(), s.id.clone());
-            let n = session_label(s);
             body = body.child(
                 control(
                     format!("event-{}-{}-{index}", s.source, s.id),
                     format!(
                         "{} · {} · {} · {} · {}",
                         n,
-                        clock(m.at),
+                        time,
                         m.phase.label(),
                         s.source,
                         m.evidence
@@ -1377,9 +1385,9 @@ impl Board {
                 .border_0()
                 .border_b_1()
                 .px(px(8.))
-                .child(txt(clock(m.at), 12., MUTED).w(px(68.)))
+                .child(txt(time, 12., MUTED).w(px(68.)))
                 .child(txt(m.phase.label(), 12., tone(m.phase)).w(px(86.)))
-                .child(txt(n, 13., TEXT).flex_1().truncate())
+                .child(txt(n.clone(), 13., TEXT).flex_1().truncate())
                 .child(txt(s.source.clone(), 12., SUB).w(px(120.)).truncate())
                 .child(
                     txt(format!("{} {}", m.evidence, m.call), 12., MUTED)

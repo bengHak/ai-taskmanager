@@ -77,6 +77,7 @@ fn source(name: &str) -> Option<&'static str> {
 pub(super) fn supplement(
     candidates: &[Candidate],
     out: &mut BTreeMap<&'static str, ProviderRows>,
+    cache: &mut Cache,
 ) -> Result<()> {
     if !candidates
         .iter()
@@ -136,19 +137,21 @@ pub(super) fn supplement(
             match source {
                 "Codex" if d.codex_home.is_none() => {
                     d.codex_home = Some(home.clone());
-                    d.parent_session_id = crate::telemetry::codex_parent_from_home(home, &id);
+                    d.parent_session_id = cache.codex_parent(home, &id);
                 }
                 "OpenCode" => {
-                    if d.parent_session_id.is_none() {
-                        d.parent_session_id = crate::telemetry::opencode_parent(home, &id);
-                    }
-                    if d.last_prompt.is_none() {
-                        d.last_prompt = crate::telemetry::opencode_last_prompt(home, &id);
+                    if d.parent_session_id.is_none() || d.last_prompt.is_none() {
+                        let (parent, prompt) = cache.opencode(home, &id);
+                        if d.parent_session_id.is_none() {
+                            d.parent_session_id = parent;
+                        }
+                        if d.last_prompt.is_none() {
+                            d.last_prompt = prompt;
+                        }
                     }
                 }
                 "Claude Code" if d.last_prompt.is_none() => {
-                    d.last_prompt =
-                        crate::telemetry::claude_code_last_prompt(home, d.project.as_deref(), &id);
+                    d.last_prompt = cache.claude_code_prompt(home, d.project.as_deref(), &id);
                 }
                 _ => {}
             }

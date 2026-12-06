@@ -1284,9 +1284,9 @@ impl Board {
                 "움직임 줄이기",
                 self.reduced,
                 c,
-                |b, _, _| {
+                |b, _, c| {
                     let on = !b.reduced;
-                    b.set_reduced_motion(on);
+                    b.set_reduced_motion(on, c);
                 },
             ));
 

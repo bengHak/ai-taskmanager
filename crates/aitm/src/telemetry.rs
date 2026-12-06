@@ -99,15 +99,6 @@ fn codex_parent(db: &Connection, id: &str) -> Option<String> {
         )
     })
 }
-
-pub(crate) fn codex_parent_from_home(home: &Path, id: &str) -> Option<String> {
-    codex_parent(&read_db(&home.join("state_5.sqlite")).ok()?, id)
-}
-
-pub(crate) fn opencode_parent(home: &Path, id: &str) -> Option<String> {
-    let db = read_db(&home.join("opencode.db")).ok()?;
-    session_parent(&db, "SELECT parent_id FROM session WHERE id=?", id)
-}
 #[derive(Default, Deserialize)]
 struct Count {
     input_tokens: Option<u64>,
@@ -193,13 +184,12 @@ fn extract_codex_user_prompt(env: &Envelope) -> Option<crate::prompt::PromptPrev
 }
 
 fn line_has_codex_prompt_tag(line: &[u8]) -> bool {
-    [
-        b"\"user_message\"".as_slice(),
-        b"\"role\":\"user\"",
-        b"\"role\": \"user\"",
-    ]
-    .iter()
-    .any(|tag| line.windows(tag.len()).any(|w| w == *tag))
+    let Ok(text) = std::str::from_utf8(line) else {
+        return false;
+    };
+    text.contains("\"user_message\"")
+        || text.contains("\"role\":\"user\"")
+        || text.contains("\"role\": \"user\"")
 }
 
 fn codex_prompt_from_line(line: &[u8]) -> Option<crate::prompt::PromptPreview> {
@@ -216,13 +206,14 @@ fn codex_backscan_prompt(file: &mut File, before: u64) -> Option<crate::prompt::
     let floor = before.saturating_sub(MAX_SCAN);
     let mut cursor = before;
     let mut carry = Vec::new();
+    let mut buf = Vec::new();
     while cursor > floor {
         let start = cursor.saturating_sub(CHUNK).max(floor);
         let len = (cursor - start) as usize;
         if file.seek(SeekFrom::Start(start)).is_err() {
             return None;
         }
-        let mut buf = vec![0u8; len];
+        buf.resize(len, 0);
         if file.read_exact(&mut buf).is_err() {
             return None;
         }
@@ -274,18 +265,20 @@ fn codex_db_fallback_prompt(db: &Connection, id: &str) -> Option<crate::prompt::
 
 fn codex_line(line: &[u8], d: &mut LocalDetails) {
     // Cheap discriminator before parsing: large messages and tool results are never decoded.
-    let maybe_prompt = line.len() <= MAX_CODEX_PROMPT_LINE_BYTES && line_has_codex_prompt_tag(line);
+    let Ok(text) = std::str::from_utf8(line) else {
+        return;
+    };
+    let maybe_prompt = line.len() <= MAX_CODEX_PROMPT_LINE_BYTES
+        && (text.contains("\"user_message\"")
+            || text.contains("\"role\":\"user\"")
+            || text.contains("\"role\": \"user\""));
     if !maybe_prompt
-        && ![
-            b"\"token_count\"".as_slice(),
-            b"\"turn_context\"",
-            b"\"function_call\"",
-            b"\"task_started\"",
-            b"\"task_complete\"",
-            b"\"turn_aborted\"",
-        ]
-        .iter()
-        .any(|tag| line.windows(tag.len()).any(|w| w == *tag))
+        && !text.contains("\"token_count\"")
+        && !text.contains("\"turn_context\"")
+        && !text.contains("\"function_call\"")
+        && !text.contains("\"task_started\"")
+        && !text.contains("\"task_complete\"")
+        && !text.contains("\"turn_aborted\"")
     {
         return;
     }
@@ -375,23 +368,175 @@ fn codex_line(line: &[u8], d: &mut LocalDetails) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DbStamp {
+    db: Option<FileStamp>,
+    wal: Option<FileStamp>,
+    journal: Option<FileStamp>,
+    db_change_counter: Option<[u8; 4]>,
+    wal_salt: Option<[u8; 8]>,
+}
+
+fn file_stamp(p: &Path) -> Option<FileStamp> {
+    let m = p.metadata().ok()?;
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        m.ino()
+    };
+    Some(FileStamp {
+        len: m.len(),
+        modified: m.modified().ok()?,
+        #[cfg(unix)]
+        ino,
+    })
+}
+
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn read_bytes_at<const N: usize>(path: &Path, offset: u64) -> Option<[u8; N]> {
+    let mut f = File::open(path).ok()?;
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = [0u8; N];
+    f.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn is_recent(stamp: Option<FileStamp>, now: SystemTime) -> bool {
+    stamp.is_some_and(|s| {
+        now.duration_since(s.modified)
+            .map_or(true, |age| age < Duration::from_secs(2))
+    })
+}
+
+fn db_stamp(path: &Path) -> DbStamp {
+    let wal_path = sidecar_path(path, "-wal");
+    let journal_path = sidecar_path(path, "-journal");
+    let db = file_stamp(path);
+    let wal = file_stamp(&wal_path);
+    let journal = file_stamp(&journal_path);
+    let now = SystemTime::now();
+    // For recently modified DBs (within 2s), also verify SQLite's 4-byte file change counter
+    // and 8-byte WAL header salt so rapid in-place same-size writes on coarse-mtime filesystems
+    // are never missed. Idle DBs (>2s old) skip file opens completely.
+    let db_change_counter = if is_recent(db, now) {
+        read_bytes_at::<4>(path, 24)
+    } else {
+        None
+    };
+    let wal_salt = if is_recent(wal, now) {
+        read_bytes_at::<8>(&wal_path, 16)
+    } else {
+        None
+    };
+    DbStamp {
+        db,
+        wal,
+        journal,
+        db_change_counter,
+        wal_salt,
+    }
+}
+
 struct Tail {
     path: PathBuf,
     offset: u64,
-    updated: SystemTime,
+    stamp: FileStamp,
+    prompt_backscanned: bool,
     details: LocalDetails,
 }
+
+#[derive(Clone)]
+struct CodexThreadMeta {
+    rollout_path: PathBuf,
+    project: String,
+    model: Option<String>,
+    branch: Option<String>,
+    total: Option<u64>,
+    parent_session_id: Option<String>,
+    fallback_prompt: Option<Option<crate::prompt::PromptPreview>>,
+}
+
+struct CodexDbCache {
+    stamp: DbStamp,
+    threads: BTreeMap<String, Option<CodexThreadMeta>>,
+}
+
+struct OpenCodeDbCache {
+    stamp: DbStamp,
+    sessions: BTreeMap<String, (Option<String>, Option<crate::prompt::PromptPreview>)>,
+}
+
+struct HermesDbCache {
+    stamp: DbStamp,
+    prompts: BTreeMap<String, Option<crate::prompt::PromptPreview>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct HermesRouteEntry {
+    pub id: String,
+    pub platform: Option<String>,
+    pub lease_expires_at: Option<f64>,
+    pub details: Option<LocalDetails>,
+    pub from_db: bool,
+}
+
+enum HermesRoutesStamp {
+    Db(DbStamp),
+    Json(Option<FileStamp>),
+}
+
+struct HermesRoutesCache {
+    stamp: HermesRoutesStamp,
+    entries: Vec<HermesRouteEntry>,
+}
+
+struct ClaudePromptCache {
+    path: PathBuf,
+    stamp: FileStamp,
+    prompt: Option<crate::prompt::PromptPreview>,
+}
+
 #[derive(Default)]
 pub struct Cache {
     codex: BTreeMap<String, Tail>,
-    agy: BTreeMap<PathBuf, (Stamp, LocalDetails)>,
+    codex_dbs: BTreeMap<PathBuf, CodexDbCache>,
+    agy: BTreeMap<PathBuf, (DbStamp, LocalDetails)>,
+    agy_prompts: BTreeMap<PathBuf, (DbStamp, Option<crate::prompt::PromptPreview>)>,
+    agy_summaries: BTreeMap<PathBuf, (DbStamp, BTreeMap<String, Option<crate::AgentState>>)>,
+    opencode_dbs: BTreeMap<PathBuf, OpenCodeDbCache>,
+    hermes_dbs: BTreeMap<PathBuf, HermesDbCache>,
+    hermes_routes: BTreeMap<PathBuf, HermesRoutesCache>,
+    claude_prompts: BTreeMap<(PathBuf, String), ClaudePromptCache>,
+    git_branches: BTreeMap<PathBuf, (Option<FileStamp>, Option<String>)>,
 }
-type Stamp = (Option<(u64, SystemTime)>, Option<(u64, SystemTime)>);
-fn stamp(p: &Path) -> Option<(u64, SystemTime)> {
-    let m = p.metadata().ok()?;
-    Some((m.len(), m.modified().ok()?))
-}
+
 impl Cache {
+    pub fn clear(&mut self) {
+        self.codex.clear();
+        self.codex_dbs.clear();
+        self.agy.clear();
+        self.agy_prompts.clear();
+        self.agy_summaries.clear();
+        self.opencode_dbs.clear();
+        self.hermes_dbs.clear();
+        self.hermes_routes.clear();
+        self.claude_prompts.clear();
+        self.git_branches.clear();
+    }
+
     pub fn retain_live(&mut self, ids: &BTreeSet<String>) {
         self.codex.retain(|id, _| ids.contains(id));
         self.agy.retain(|p, _| {
@@ -399,84 +544,202 @@ impl Cache {
                 .and_then(|s| s.to_str())
                 .is_some_and(|id| ids.contains(id))
         });
+        self.agy_prompts.retain(|p, _| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|id| ids.contains(id))
+        });
+        for db in self.codex_dbs.values_mut() {
+            db.threads.retain(|id, _| ids.contains(id));
+        }
+        for db in self.opencode_dbs.values_mut() {
+            db.sessions.retain(|id, _| ids.contains(id));
+        }
+        for db in self.hermes_dbs.values_mut() {
+            db.prompts.retain(|id, _| ids.contains(id));
+        }
+        self.claude_prompts.retain(|(_, id), _| ids.contains(id));
+        if self.git_branches.len() > 256 {
+            self.git_branches.clear();
+        }
     }
+
+    fn codex_meta(&mut self, home: &Path, id: &str) -> Result<Option<CodexThreadMeta>> {
+        let db_path = home.join("state_5.sqlite");
+        let ver = db_stamp(&db_path);
+        if ver.db.is_none() {
+            self.codex_dbs.remove(home);
+            anyhow::bail!("missing Codex state database");
+        }
+        let db_cache = self
+            .codex_dbs
+            .entry(home.to_path_buf())
+            .or_insert_with(|| CodexDbCache {
+                stamp: ver,
+                threads: BTreeMap::new(),
+            });
+        if db_cache.stamp != ver {
+            db_cache.stamp = ver;
+            db_cache.threads.clear();
+        }
+        if let Some(cached) = db_cache.threads.get(id) {
+            return Ok(cached.clone());
+        }
+        let db = read_db(&db_path)?;
+        let meta = db
+            .query_row(
+                "SELECT rollout_path,cwd,model,git_branch,tokens_used FROM threads WHERE id=?",
+                [id],
+                |r| {
+                    Ok(CodexThreadMeta {
+                        rollout_path: PathBuf::from(r.get::<_, String>(0)?),
+                        project: r.get(1)?,
+                        model: r.get(2)?,
+                        branch: r.get(3)?,
+                        total: unsigned(r, 4)?,
+                        parent_session_id: codex_parent(&db, id),
+                        fallback_prompt: None,
+                    })
+                },
+            )
+            .optional()?;
+        db_cache.threads.insert(id.to_owned(), meta.clone());
+        Ok(meta)
+    }
+
+    fn codex_fallback_prompt_cached(
+        &mut self,
+        home: &Path,
+        id: &str,
+    ) -> Option<crate::prompt::PromptPreview> {
+        if let Some(Some(meta)) = self
+            .codex_dbs
+            .get(home)
+            .and_then(|db_cache| db_cache.threads.get(id))
+            && let Some(cached) = &meta.fallback_prompt
+        {
+            return cached.clone();
+        }
+        let db = read_db(&home.join("state_5.sqlite")).ok()?;
+        let prompt = codex_db_fallback_prompt(&db, id);
+        if let Some(Some(meta)) = self
+            .codex_dbs
+            .get_mut(home)
+            .and_then(|db_cache| db_cache.threads.get_mut(id))
+        {
+            meta.fallback_prompt = Some(prompt.clone());
+        }
+        prompt
+    }
+
+    pub fn codex_parent(&mut self, home: &Path, id: &str) -> Option<String> {
+        self.codex_meta(home, id)
+            .ok()
+            .flatten()
+            .and_then(|meta| meta.parent_session_id)
+    }
+
     pub fn codex(&mut self, home: &Path, id: &str) -> Result<LocalDetails> {
-        let db = read_db(&home.join("state_5.sqlite"))?;
-        let (path, project, model, branch, total): (
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<u64>,
-        ) = db.query_row(
-            "SELECT rollout_path,cwd,model,git_branch,tokens_used FROM threads WHERE id=?",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, unsigned(r, 4)?)),
-        )?;
+        let Some(meta) = self.codex_meta(home, id)? else {
+            anyhow::bail!("unknown Codex thread");
+        };
         let d = LocalDetails {
-            project: Some(project),
-            model,
-            branch,
-            total,
-            parent_session_id: codex_parent(&db, id),
+            project: Some(meta.project),
+            model: meta.model,
+            branch: meta.branch,
+            total: meta.total,
+            parent_session_id: meta.parent_session_id,
             codex_home: Some(home.to_path_buf()),
             ..Default::default()
         };
-        let path = PathBuf::from(path);
+        let path = meta.rollout_path;
         if !(path.starts_with(home.join("sessions"))
             || path.starts_with(home.join("archived_sessions")))
             || path.extension().and_then(|s| s.to_str()) != Some("jsonl")
         {
             return Ok(d);
         }
-        let Ok(mut f) = File::open(&path) else {
+        let Some(current_stamp) = file_stamp(&path) else {
             return Ok(d);
         };
-        let meta = f.metadata()?;
-        let len = meta.len();
-        let modified = meta.modified()?;
-        let entry = self.codex.entry(id.into()).or_insert_with(|| Tail {
-            path: path.clone(),
-            offset: 0,
-            updated: SystemTime::UNIX_EPOCH,
-            details: d.clone(),
+        let len = current_stamp.len;
+        let unchanged = self.codex.get(id).is_some_and(|entry| {
+            entry.path == path && entry.stamp == current_stamp && entry.offset == len
         });
-        if entry.path != path
-            || len < entry.offset
-            || (len == entry.offset && modified != entry.updated)
-        {
-            entry.offset = 0;
-            entry.path = path;
-            entry.details = d.clone();
-        }
-        if entry.updated != modified || entry.offset < len {
-            // Bound first attachment and catch-up after a long absence. Keep partial lines for the next tick.
-            let from = entry.offset.max(len.saturating_sub(2 * 1024 * 1024));
-            f.seek(SeekFrom::Start(from))?;
-            let mut bytes = Vec::new();
-            f.by_ref().take(len - from).read_to_end(&mut bytes)?;
-            let mut end = from;
-            for line in bytes.split_inclusive(|c| *c == b'\n') {
-                if !line.ends_with(b"\n") {
-                    break;
+        if !unchanged {
+            let Ok(mut f) = File::open(&path) else {
+                return Ok(d);
+            };
+            let entry = self.codex.entry(id.into()).or_insert_with(|| Tail {
+                path: path.clone(),
+                offset: 0,
+                stamp: FileStamp {
+                    len: 0,
+                    modified: SystemTime::UNIX_EPOCH,
+                    #[cfg(unix)]
+                    ino: 0,
+                },
+                prompt_backscanned: false,
+                details: d.clone(),
+            });
+            let reset = entry.path != path
+                || len < entry.offset
+                || (len == entry.offset && current_stamp != entry.stamp)
+                || {
+                    #[cfg(unix)]
+                    {
+                        entry.stamp.ino != 0 && entry.stamp.ino != current_stamp.ino
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        false
+                    }
+                };
+            if reset {
+                entry.offset = 0;
+                entry.path = path;
+                entry.prompt_backscanned = false;
+                entry.details = d.clone();
+            }
+            if entry.stamp != current_stamp || entry.offset < len {
+                // Bound first attachment and catch-up after a long absence. Keep partial lines for the next tick.
+                let from = entry.offset.max(len.saturating_sub(2 * 1024 * 1024));
+                let skipped_gap = from > entry.offset;
+                f.seek(SeekFrom::Start(from))?;
+                let mut bytes = Vec::with_capacity((len - from) as usize);
+                f.by_ref().take(len - from).read_to_end(&mut bytes)?;
+                let mut end = from;
+                for line in bytes.split_inclusive(|c| *c == b'\n') {
+                    if !line.ends_with(b"\n") {
+                        break;
+                    }
+                    let partial = end == from && skipped_gap;
+                    end += line.len() as u64;
+                    if !partial {
+                        codex_line(line, &mut entry.details);
+                    }
                 }
-                let partial = end == from && from > entry.offset;
-                end += line.len() as u64;
-                if !partial {
-                    codex_line(line, &mut entry.details);
+                entry.offset = end;
+                entry.stamp = current_stamp;
+                if entry.details.last_prompt.is_none()
+                    && from > 0
+                    && (!entry.prompt_backscanned || skipped_gap)
+                {
+                    entry.details.last_prompt = codex_backscan_prompt(&mut f, from);
+                    entry.prompt_backscanned = true;
+                } else if from == 0 {
+                    entry.prompt_backscanned = true;
                 }
             }
-            entry.offset = end;
-            entry.updated = modified;
-            if entry.details.last_prompt.is_none() && from > 0 {
-                entry.details.last_prompt = codex_backscan_prompt(&mut f, from);
-            }
         }
-        let mut recorded = entry.details.clone();
+        let (mut recorded, incomplete) = {
+            let entry = &self.codex[id];
+            (entry.details.clone(), entry.offset < len)
+        };
         if recorded.last_prompt.is_none() {
-            recorded.last_prompt = codex_db_fallback_prompt(&db, id);
+            recorded.last_prompt = self.codex_fallback_prompt_cached(home, id);
         }
-        if entry.offset < len {
+        if incomplete {
             recorded.codex_turn_end = None;
         }
         recorded.project = d.project;
@@ -486,14 +749,13 @@ impl Cache {
         recorded.parent_session_id = d.parent_session_id;
         Ok(recorded)
     }
+
     pub fn codex_prompt(&mut self, home: &Path, id: &str) -> Option<crate::prompt::PromptPreview> {
         self.codex(home, id).ok().and_then(|d| d.last_prompt)
     }
+
     pub fn antigravity(&mut self, path: &Path) -> Result<LocalDetails> {
-        let ver = (
-            stamp(path),
-            stamp(&PathBuf::from(format!("{}-wal", path.display()))),
-        );
+        let ver = db_stamp(path);
         if let Some((prev, d)) = self.agy.get(path)
             && *prev == ver
         {
@@ -538,6 +800,306 @@ impl Cache {
         d.last_prompt = antigravity_last_prompt(&db);
         self.agy.insert(path.to_owned(), (ver, d.clone()));
         Ok(d)
+    }
+
+    pub fn antigravity_prompt(&mut self, path: &Path) -> Option<crate::prompt::PromptPreview> {
+        let ver = db_stamp(path);
+        if ver.db.is_none() {
+            self.agy_prompts.remove(path);
+            return None;
+        }
+        if let Some((prev, cached)) = self.agy_prompts.get(path)
+            && *prev == ver
+        {
+            return cached.clone();
+        }
+        let db = read_db(path).ok()?;
+        let prompt = antigravity_last_prompt(&db);
+        self.agy_prompts
+            .insert(path.to_owned(), (ver, prompt.clone()));
+        prompt
+    }
+
+    pub fn antigravity_summary(&mut self, home: &Path, id: &str) -> Option<crate::AgentState> {
+        let db_path = home.join("conversation_summaries.db");
+        let ver = db_stamp(&db_path);
+        if ver.db.is_none() {
+            self.agy_summaries.remove(home);
+            return None;
+        }
+        let needs_reload = self
+            .agy_summaries
+            .get(home)
+            .is_none_or(|(prev, _)| *prev != ver);
+        if needs_reload {
+            let db = read_db(&db_path).ok()?;
+            let mut q = db
+                .prepare("SELECT conversation_id,status,killed FROM conversation_summaries")
+                .ok()?;
+            let mut map = BTreeMap::new();
+            let mut rows = q.query([]).ok()?;
+            while let Ok(Some(r)) = rows.next() {
+                let Ok(conv_id) = r.get::<_, String>(0) else {
+                    continue;
+                };
+                let Ok(status) = r.get::<_, String>(1) else {
+                    continue;
+                };
+                let Ok(killed) = r.get::<_, bool>(2) else {
+                    continue;
+                };
+                let state = if killed {
+                    Some(crate::AgentState::Done)
+                } else {
+                    match status.as_str() {
+                        "CASCADE_RUN_STATUS_IDLE" => Some(crate::AgentState::Done),
+                        "CASCADE_RUN_STATUS_RUNNING" => Some(crate::AgentState::Working),
+                        _ => None,
+                    }
+                };
+                map.insert(conv_id, state);
+            }
+            self.agy_summaries.insert(home.to_path_buf(), (ver, map));
+        }
+        self.agy_summaries
+            .get(home)
+            .and_then(|(_, map)| map.get(id).copied().flatten())
+    }
+
+    pub fn opencode(
+        &mut self,
+        home: &Path,
+        id: &str,
+    ) -> (Option<String>, Option<crate::prompt::PromptPreview>) {
+        let db_path = home.join("opencode.db");
+        let ver = db_stamp(&db_path);
+        if ver.db.is_none() {
+            self.opencode_dbs.remove(home);
+            return (None, None);
+        }
+        let db_cache = self
+            .opencode_dbs
+            .entry(home.to_path_buf())
+            .or_insert_with(|| OpenCodeDbCache {
+                stamp: ver,
+                sessions: BTreeMap::new(),
+            });
+        if db_cache.stamp != ver {
+            db_cache.stamp = ver;
+            db_cache.sessions.clear();
+        }
+        if let Some(cached) = db_cache.sessions.get(id) {
+            return cached.clone();
+        }
+        let Ok(db) = read_db(&db_path) else {
+            return (None, None);
+        };
+        let parent = session_parent(&db, "SELECT parent_id FROM session WHERE id=?", id);
+        let prompt = opencode_last_prompt_db(&db, id);
+        let result = (parent, prompt);
+        db_cache.sessions.insert(id.to_owned(), result.clone());
+        result
+    }
+
+    pub fn hermes_prompt(&mut self, home: &Path, id: &str) -> Option<crate::prompt::PromptPreview> {
+        let db_path = home.join("state.db");
+        let ver = db_stamp(&db_path);
+        if ver.db.is_none() {
+            self.hermes_dbs.remove(home);
+            return None;
+        }
+        let db_cache = self
+            .hermes_dbs
+            .entry(home.to_path_buf())
+            .or_insert_with(|| HermesDbCache {
+                stamp: ver,
+                prompts: BTreeMap::new(),
+            });
+        if db_cache.stamp != ver {
+            db_cache.stamp = ver;
+            db_cache.prompts.clear();
+        }
+        if let Some(cached) = db_cache.prompts.get(id) {
+            return cached.clone();
+        }
+        let db = read_db(&db_path).ok()?;
+        let prompt = hermes_last_prompt(&db, id);
+        db_cache.prompts.insert(id.to_owned(), prompt.clone());
+        prompt
+    }
+
+    pub(crate) fn hermes_routes_cached(&mut self, home: &Path) -> Result<Vec<HermesRouteEntry>> {
+        let db_path = home.join("state.db");
+        let ver = db_stamp(&db_path);
+        if ver.db.is_some() {
+            if let Some(cached) = self.hermes_routes.get(home)
+                && matches!(cached.stamp, HermesRoutesStamp::Db(prev) if prev == ver)
+            {
+                return Ok(cached.entries.clone());
+            }
+            let db = read_db(&db_path)?;
+            let has_routes: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='gateway_routing')",
+                [],
+                |r| r.get(0),
+            )?;
+            if has_routes {
+                let mut closed = db
+                    .prepare("SELECT ended_at IS NOT NULL OR coalesce(archived,0)!=0 OR coalesce(hidden,0)!=0 FROM sessions WHERE id=?")
+                    .ok();
+                let mut lease_q = db
+                    .prepare(
+                        "SELECT max(expires_at) FROM session_turn_leases WHERE conversation_id=?",
+                    )
+                    .ok();
+                let mut q = db.prepare(
+                    "SELECT json_extract(entry_json,'$.session_id'),json_extract(entry_json,'$.platform') FROM gateway_routing WHERE json_valid(entry_json) AND coalesce(json_extract(entry_json,'$.expiry_finalized'),0)=0 AND coalesce(json_extract(entry_json,'$.suspended'),0)=0",
+                )?;
+                let mut entries = Vec::new();
+                for pair in q.query_map([], |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                    ))
+                })? {
+                    let (id, platform) = pair?;
+                    if let Some(id) = id.filter(|s| crate::discovery::valid_id(s)) {
+                        if closed
+                            .as_mut()
+                            .and_then(|q| q.query_row([&id], |r| r.get::<_, bool>(0)).ok())
+                            == Some(true)
+                        {
+                            continue;
+                        }
+                        let lease_expires_at = lease_q
+                            .as_mut()
+                            .and_then(|q| q.query_row([&id], |r| r.get::<_, Option<f64>>(0)).ok())
+                            .flatten();
+                        let details = hermes(&db, &id).ok().flatten();
+                        entries.push(HermesRouteEntry {
+                            id,
+                            platform,
+                            lease_expires_at,
+                            details,
+                            from_db: true,
+                        });
+                    }
+                }
+                self.hermes_routes.insert(
+                    home.to_path_buf(),
+                    HermesRoutesCache {
+                        stamp: HermesRoutesStamp::Db(ver),
+                        entries: entries.clone(),
+                    },
+                );
+                return Ok(entries);
+            }
+        }
+        let json_path = home.join("sessions/sessions.json");
+        let json_stamp = file_stamp(&json_path);
+        if json_stamp.is_none() {
+            self.hermes_routes.remove(home);
+            anyhow::bail!("Hermes routing index unavailable");
+        }
+        if let Some(cached) = self.hermes_routes.get(home)
+            && matches!(cached.stamp, HermesRoutesStamp::Json(prev) if prev == json_stamp)
+        {
+            return Ok(cached.entries.clone());
+        }
+        #[derive(Deserialize)]
+        struct Route {
+            session_id: Option<String>,
+            platform: Option<String>,
+            #[serde(default)]
+            suspended: bool,
+            #[serde(default)]
+            expiry_finalized: bool,
+        }
+        let routes: BTreeMap<String, serde_json::Value> =
+            serde_json::from_reader(File::open(&json_path)?.take(16 * 1024 * 1024))?;
+        let mut entries = Vec::new();
+        for v in routes.into_values().filter(|v| v.is_object()) {
+            let route: Route = serde_json::from_value(v)?;
+            if route.suspended || route.expiry_finalized {
+                continue;
+            }
+            if let Some(id) = route.session_id.filter(|id| crate::discovery::valid_id(id)) {
+                entries.push(HermesRouteEntry {
+                    id,
+                    platform: route.platform,
+                    lease_expires_at: None,
+                    details: None,
+                    from_db: false,
+                });
+            }
+        }
+        self.hermes_routes.insert(
+            home.to_path_buf(),
+            HermesRoutesCache {
+                stamp: HermesRoutesStamp::Json(json_stamp),
+                entries: entries.clone(),
+            },
+        );
+        Ok(entries)
+    }
+
+    pub fn claude_code_prompt(
+        &mut self,
+        home: &Path,
+        project: Option<&str>,
+        id: &str,
+    ) -> Option<crate::prompt::PromptPreview> {
+        if !crate::discovery::valid_id(id) || id.contains("..") {
+            return None;
+        }
+        let key = (home.to_path_buf(), id.to_owned());
+        if let Some(cached) = self.claude_prompts.get(&key)
+            && let Some(current) = file_stamp(&cached.path)
+            && current == cached.stamp
+        {
+            return cached.prompt.clone();
+        }
+        let path = self
+            .claude_prompts
+            .get(&key)
+            .map(|cached| cached.path.clone())
+            .filter(|path| path.is_file())
+            .or_else(|| resolve_claude_transcript(home, project, id))?;
+        let stamp = file_stamp(&path)?;
+        let prompt = claude_prompt_from_file(&path);
+        self.claude_prompts.insert(
+            key,
+            ClaudePromptCache {
+                path,
+                stamp,
+                prompt: prompt.clone(),
+            },
+        );
+        prompt
+    }
+
+    pub fn git_branch(&mut self, project: &str) -> Option<String> {
+        let head = Path::new(project).join(".git/HEAD");
+        let stamp = file_stamp(&head);
+        if let Some((prev, cached)) = self.git_branches.get(&head)
+            && *prev == stamp
+        {
+            return cached.clone();
+        }
+        let branch = if stamp.is_some()
+            && let Ok(file) = File::open(&head)
+        {
+            let mut text = String::new();
+            file.take(256).read_to_string(&mut text).ok().and_then(|_| {
+                text.trim()
+                    .strip_prefix("ref: refs/heads/")
+                    .map(str::to_owned)
+            })
+        } else {
+            None
+        };
+        self.git_branches.insert(head, (stamp, branch.clone()));
+        branch
     }
 }
 // GeneratorMetadata field numbers documented by Tokscale's Antigravity CLI format notes.
@@ -664,12 +1226,7 @@ pub fn hermes_prompt_from_home(home: &Path, id: &str) -> Option<crate::prompt::P
     hermes_last_prompt(&db, id)
 }
 
-pub fn opencode_last_prompt(home: &Path, id: &str) -> Option<crate::prompt::PromptPreview> {
-    let path = home.join("opencode.db");
-    if !path.is_file() {
-        return None;
-    }
-    let db = read_db(&path).ok()?;
+fn opencode_last_prompt_db(db: &Connection, id: &str) -> Option<crate::prompt::PromptPreview> {
     let mut q = db
         .prepare(
             "SELECT json_extract(p.data,'$.text') FROM message m JOIN part p ON p.message_id=m.id WHERE m.session_id=? AND json_extract(m.data,'$.role')='user' AND json_extract(p.data,'$.type')='text' AND coalesce(json_extract(p.data,'$.synthetic'),0)=0 ORDER BY m.time_created DESC, p.time_created DESC LIMIT 5",
@@ -687,6 +1244,15 @@ pub fn opencode_last_prompt(home: &Path, id: &str) -> Option<crate::prompt::Prom
     None
 }
 
+pub fn opencode_last_prompt(home: &Path, id: &str) -> Option<crate::prompt::PromptPreview> {
+    let path = home.join("opencode.db");
+    if !path.is_file() {
+        return None;
+    }
+    let db = read_db(&path).ok()?;
+    opencode_last_prompt_db(&db, id)
+}
+
 fn claude_project_slug(project: &str) -> String {
     project
         .chars()
@@ -701,9 +1267,13 @@ fn claude_project_slug(project: &str) -> String {
 }
 
 fn claude_prompt_from_line(line: &[u8]) -> Option<crate::prompt::PromptPreview> {
-    if line.len() > MAX_CODEX_PROMPT_LINE_BYTES
-        || !line.windows(b"\"user\"".len()).any(|w| w == b"\"user\"")
-    {
+    if line.len() > MAX_CODEX_PROMPT_LINE_BYTES {
+        return None;
+    }
+    let Ok(text) = std::str::from_utf8(line) else {
+        return None;
+    };
+    if !text.contains("\"user\"") {
         return None;
     }
     #[derive(Deserialize)]
@@ -758,43 +1328,40 @@ fn claude_prompt_from_line(line: &[u8]) -> Option<crate::prompt::PromptPreview> 
     }
 }
 
-pub fn claude_code_last_prompt(
-    home: &Path,
-    project: Option<&str>,
-    id: &str,
-) -> Option<crate::prompt::PromptPreview> {
-    if !crate::discovery::valid_id(id) || id.contains("..") {
-        return None;
-    }
+fn resolve_claude_transcript(home: &Path, project: Option<&str>, id: &str) -> Option<PathBuf> {
     let projects = home.join("projects");
     let filename = format!("{id}.jsonl");
-    let mut candidate = project
+    if let Some(path) = project
         .map(|dir| projects.join(claude_project_slug(dir)).join(&filename))
-        .filter(|path| path.is_file());
-    if candidate.is_none()
-        && let Ok(entries) = std::fs::read_dir(&projects)
+        .filter(|path| path.is_file())
     {
+        return Some(path);
+    }
+    if let Ok(entries) = std::fs::read_dir(&projects) {
         for entry in entries.take(200).flatten() {
             let path = entry.path().join(&filename);
             if path.is_file() {
-                candidate = Some(path);
-                break;
+                return Some(path);
             }
         }
     }
-    let path = candidate?;
-    let mut file = File::open(&path).ok()?;
+    None
+}
+
+fn claude_prompt_from_file(path: &Path) -> Option<crate::prompt::PromptPreview> {
+    let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     const CHUNK: u64 = 2 * 1024 * 1024;
     const MAX_SCAN: u64 = 8 * 1024 * 1024;
     let floor = len.saturating_sub(MAX_SCAN);
     let mut cursor = len;
     let mut carry = Vec::new();
+    let mut buf = Vec::new();
     while cursor > floor {
         let start = cursor.saturating_sub(CHUNK).max(floor);
         let size = (cursor - start) as usize;
         file.seek(SeekFrom::Start(start)).ok()?;
-        let mut buf = vec![0u8; size];
+        buf.resize(size, 0);
         file.read_exact(&mut buf).ok()?;
         if !carry.is_empty() {
             buf.extend_from_slice(&carry);
@@ -823,6 +1390,18 @@ pub fn claude_code_last_prompt(
         return claude_prompt_from_line(&carry);
     }
     None
+}
+
+pub fn claude_code_last_prompt(
+    home: &Path,
+    project: Option<&str>,
+    id: &str,
+) -> Option<crate::prompt::PromptPreview> {
+    if !crate::discovery::valid_id(id) || id.contains("..") {
+        return None;
+    }
+    let path = resolve_claude_transcript(home, project, id)?;
+    claude_prompt_from_file(&path)
 }
 
 pub fn hermes(db: &Connection, id: &str) -> Result<Option<LocalDetails>> {
@@ -1158,6 +1737,223 @@ mod tests {
                 .as_ref()
                 .map(|p| p.text.as_str()),
             Some("최신 Claude 블록 프롬프트")
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cache_invalidates_on_db_wal_file_git_branch_and_clear() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("cache-inval-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cache = Cache::default();
+
+        // 1. Antigravity conversation DB in WAL mode + in-place step append within same second.
+        let agy_db_path = dir.join("conv-1.db");
+        let agy_db = Connection::open(&agy_db_path).unwrap();
+        agy_db
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE gen_metadata(idx INTEGER, data BLOB);
+                 CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER, step_payload BLOB);",
+            )
+            .unwrap();
+        let step1 = AntigravityStep {
+            user_input: Some(AntigravityUserInput {
+                user_response: Some("첫 번째 WAL 프롬프트".into()),
+                items: vec![],
+            }),
+        }
+        .encode_to_vec();
+        agy_db
+            .execute("INSERT INTO steps VALUES(1, 14, 0, ?1)", [&step1])
+            .unwrap();
+        assert_eq!(
+            cache
+                .antigravity_prompt(&agy_db_path)
+                .as_ref()
+                .map(|p| p.text.as_str()),
+            Some("첫 번째 WAL 프롬프트")
+        );
+        // Immediate update in WAL mode must invalidate cache even within same mtime second.
+        let step2 = AntigravityStep {
+            user_input: Some(AntigravityUserInput {
+                user_response: Some("두 번째 WAL 프롬프트".into()),
+                items: vec![],
+            }),
+        }
+        .encode_to_vec();
+        agy_db
+            .execute("INSERT INTO steps VALUES(2, 14, 0, ?1)", [&step2])
+            .unwrap();
+        assert_eq!(
+            cache
+                .antigravity_prompt(&agy_db_path)
+                .as_ref()
+                .map(|p| p.text.as_str()),
+            Some("두 번째 WAL 프롬프트")
+        );
+        drop(agy_db);
+
+        // 2. Antigravity conversation_summaries.db status transition invalidation.
+        let agy_home = dir.join("agy-home");
+        std::fs::create_dir_all(&agy_home).unwrap();
+        let sum_db = Connection::open(agy_home.join("conversation_summaries.db")).unwrap();
+        sum_db
+            .execute_batch(
+                "CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, status TEXT, killed INTEGER);
+                 INSERT INTO conversation_summaries VALUES('c1', 'CASCADE_RUN_STATUS_RUNNING', 0);",
+            )
+            .unwrap();
+        assert_eq!(
+            cache.antigravity_summary(&agy_home, "c1"),
+            Some(crate::AgentState::Working)
+        );
+        sum_db
+            .execute(
+                "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE' WHERE conversation_id='c1'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            cache.antigravity_summary(&agy_home, "c1"),
+            Some(crate::AgentState::Done)
+        );
+        drop(sum_db);
+
+        // 3. OpenCode DB update invalidation.
+        let oc_home = dir.join("opencode");
+        std::fs::create_dir_all(&oc_home).unwrap();
+        let odb = Connection::open(oc_home.join("opencode.db")).unwrap();
+        odb.execute_batch(
+            "CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT);
+             CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+             CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+             INSERT INTO session VALUES('oc1', NULL);
+             INSERT INTO message VALUES('m1', 'oc1', 100, '{\"role\":\"user\"}');
+             INSERT INTO part VALUES('p1', 'm1', 'oc1', 100, '{\"type\":\"text\",\"text\":\"초기 OpenCode\"}');",
+        )
+        .unwrap();
+        assert_eq!(
+            cache.opencode(&oc_home, "oc1").1.map(|p| p.text),
+            Some("초기 OpenCode".into())
+        );
+        odb.execute(
+            "INSERT INTO message VALUES('m2', 'oc1', 200, '{\"role\":\"user\"}')",
+            [],
+        )
+        .unwrap();
+        odb.execute(
+            "INSERT INTO part VALUES('p2', 'm2', 'oc1', 200, '{\"type\":\"text\",\"text\":\"갱신된 OpenCode\"}')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            cache.opencode(&oc_home, "oc1").1.map(|p| p.text),
+            Some("갱신된 OpenCode".into())
+        );
+        drop(odb);
+
+        // 4. Hermes state.db update + cached route entries with expires_at evaluated dynamically.
+        let hermes_home = dir.join("hermes");
+        std::fs::create_dir_all(&hermes_home).unwrap();
+        let hdb = Connection::open(hermes_home.join("state.db")).unwrap();
+        hdb.execute_batch(
+            "CREATE TABLE sessions(id TEXT PRIMARY KEY, model TEXT, cwd TEXT, git_branch TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, last_activity_at REAL, ended_at INTEGER, archived INTEGER, hidden INTEGER, parent_session_id TEXT, source TEXT);
+             CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, active INTEGER, display_kind TEXT);
+             CREATE TABLE gateway_routing(entry_json TEXT);
+             CREATE TABLE session_turn_leases(conversation_id TEXT, expires_at REAL);
+             INSERT INTO sessions VALUES('h1','claude','/repo','main',10,5,0,1700000000.0,NULL,0,0,NULL,'cli');
+             INSERT INTO messages(session_id, role, content, active, display_kind) VALUES('h1','user','Hermes 1',1,NULL);
+             INSERT INTO gateway_routing VALUES('{\"session_id\":\"h1\",\"platform\":\"telegram\",\"expiry_finalized\":0,\"suspended\":0}');
+             INSERT INTO session_turn_leases VALUES('h1', 1700000100.0);",
+        )
+        .unwrap();
+        assert_eq!(
+            cache
+                .hermes_prompt(&hermes_home, "h1")
+                .as_ref()
+                .map(|p| p.text.as_str()),
+            Some("Hermes 1")
+        );
+        let routes = cache.hermes_routes_cached(&hermes_home).unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].id, "h1");
+        assert_eq!(routes[0].lease_expires_at, Some(1700000100.0));
+        // Update message & lease in DB -> cache invalidates and reads updated values.
+        hdb.execute(
+            "INSERT INTO messages(session_id, role, content, active, display_kind) VALUES('h1','user','Hermes 2',1,NULL)",
+            [],
+        )
+        .unwrap();
+        hdb.execute(
+            "UPDATE session_turn_leases SET expires_at=1700000500.0 WHERE conversation_id='h1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            cache
+                .hermes_prompt(&hermes_home, "h1")
+                .as_ref()
+                .map(|p| p.text.as_str()),
+            Some("Hermes 2")
+        );
+        let routes2 = cache.hermes_routes_cached(&hermes_home).unwrap();
+        assert_eq!(routes2[0].lease_expires_at, Some(1700000500.0));
+        drop(hdb);
+
+        // 5. Claude Code JSONL append invalidation.
+        let claude_home = dir.join("claude");
+        let proj_dir = claude_home.join("projects/-tmp-cache");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let transcript = proj_dir.join("sess-c.jsonl");
+        std::fs::write(
+            &transcript,
+            "{\"type\":\"user\",\"isMeta\":false,\"message\":{\"role\":\"user\",\"content\":\"Claude 1\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cache
+                .claude_code_prompt(&claude_home, Some("/tmp/cache"), "sess-c")
+                .as_ref()
+                .map(|p| p.text.as_str()),
+            Some("Claude 1")
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap()
+            .write_all(
+                b"{\"type\":\"user\",\"isMeta\":false,\"message\":{\"role\":\"user\",\"content\":\"Claude 2\"}}\n",
+            )
+            .unwrap();
+        assert_eq!(
+            cache
+                .claude_code_prompt(&claude_home, Some("/tmp/cache"), "sess-c")
+                .as_ref()
+                .map(|p| p.text.as_str()),
+            Some("Claude 2")
+        );
+
+        // 6. Git HEAD branch switch invalidation + Cache::clear().
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(
+            cache.git_branch(repo.to_str().unwrap()).as_deref(),
+            Some("main")
+        );
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/perf\n").unwrap();
+        assert_eq!(
+            cache.git_branch(repo.to_str().unwrap()).as_deref(),
+            Some("feat/perf")
+        );
+
+        cache.clear();
+        assert_eq!(
+            cache.git_branch(repo.to_str().unwrap()).as_deref(),
+            Some("feat/perf")
         );
 
         std::fs::remove_dir_all(dir).unwrap();

@@ -141,7 +141,7 @@ fn poll_once<F, L, S>(
     fetch: &mut F,
     launch: &mut L,
     sleep: &mut S,
-) -> Result<Snapshot, String>
+) -> Result<(Snapshot, Option<u64>), String>
 where
     F: FnMut(Option<aitm::Cursor>) -> anyhow::Result<Option<aitm::ipc::Reply>>,
     L: FnMut() -> std::io::Result<()>,
@@ -179,13 +179,17 @@ where
     }
     let r = response
         .and_then(|r| match r {
-            Some(reply) => reply
-                .snapshot
-                .ok_or_else(|| anyhow::anyhow!("missing snapshot")),
+            Some(reply) => {
+                let prompt_revision = reply.prompt_revision;
+                let snapshot = reply
+                    .snapshot
+                    .ok_or_else(|| anyhow::anyhow!("missing snapshot"))?;
+                Ok((snapshot, prompt_revision))
+            }
             None => Err(anyhow::anyhow!("수집기를 업데이트하는 중입니다.")),
         })
         .map_err(|e| format!("{e:#}"));
-    if let Ok(s) = &r {
+    if let Ok((s, _)) = &r {
         *cursor = s.sync.as_ref().map(|sync| sync.cursor.clone());
     }
     r
@@ -193,13 +197,26 @@ where
 
 pub(super) struct CollectorUpdate {
     pub snapshot: Snapshot,
-    pub prompts: Option<BTreeMap<Key, aitm::prompt::PromptPreview>>,
+    pub prompts: Option<feed::PromptMap>,
+}
+
+fn should_fetch_prompts(
+    prompt_revision: Option<u64>,
+    last_prompt_revision: Option<u64>,
+    sessions_changed: bool,
+    paused: &[String],
+    last_paused: &[String],
+) -> bool {
+    match prompt_revision {
+        None => true,
+        Some(rev) => last_prompt_revision != Some(rev) || sessions_changed || paused != last_paused,
+    }
 }
 
 fn fetch_prompts(
     sessions: &BTreeSet<Key>,
     paused: &[String],
-) -> Option<BTreeMap<Key, aitm::prompt::PromptPreview>> {
+) -> Option<(feed::PromptMap, Option<u64>)> {
     let keys: Vec<Key> = sessions
         .iter()
         .filter(|(source, _)| !paused.contains(source))
@@ -207,18 +224,19 @@ fn fetch_prompts(
         .cloned()
         .collect();
     if keys.is_empty() {
-        return Some(BTreeMap::new());
+        return Some((feed::PromptMap::new(), None));
     }
     let reply = send(Request::Prompts { sessions: keys }).ok()?;
+    let rev = reply.prompt_revision;
     let list = reply.prompts?;
-    Some(
-        list.into_iter()
-            .map(|entry| {
-                let preview = entry.preview();
-                ((entry.source, entry.session), preview)
-            })
-            .collect(),
-    )
+    let mut map = feed::PromptMap::new();
+    for entry in list {
+        let preview = entry.preview();
+        map.entry(entry.source)
+            .or_default()
+            .insert(entry.session, preview);
+    }
+    Some((map, rev))
 }
 
 pub fn subscribe() -> (mpsc::Receiver<Result<CollectorUpdate, String>>, Handle) {
@@ -227,12 +245,16 @@ pub fn subscribe() -> (mpsc::Receiver<Result<CollectorUpdate, String>>, Handle) 
     thread::spawn(move || {
         let mut cursor = None;
         let mut known_sessions = BTreeSet::<Key>::new();
+        let mut last_prompt_revision = None;
+        let mut last_paused = Vec::<String>::new();
         let mut next_launch = Instant::now();
         let mut pending_restart = false;
         loop {
             let force_restart = std::mem::take(&mut pending_restart);
             if force_restart {
                 known_sessions.clear();
+                last_prompt_revision = None;
+                last_paused.clear();
             }
             let r = poll_once(
                 &mut cursor,
@@ -244,28 +266,56 @@ pub fn subscribe() -> (mpsc::Receiver<Result<CollectorUpdate, String>>, Handle) 
                 &mut thread::sleep,
             );
             let update = match r {
-                Ok(snapshot) => {
+                Ok((snapshot, prompt_revision)) => {
+                    let mut sessions_changed = false;
                     match &snapshot.sync {
                         Some(sync) if !sync.full => {
                             for s in &snapshot.sessions {
-                                known_sessions.insert((s.source.clone(), s.id.clone()));
+                                if known_sessions.insert((s.source.clone(), s.id.clone())) {
+                                    sessions_changed = true;
+                                }
                             }
                             for removed in &sync.removed {
-                                known_sessions.remove(removed);
+                                if known_sessions.remove(removed) {
+                                    sessions_changed = true;
+                                }
                             }
                         }
                         _ => {
-                            known_sessions = snapshot
+                            let next_known: BTreeSet<Key> = snapshot
                                 .sessions
                                 .iter()
                                 .map(|s| (s.source.clone(), s.id.clone()))
                                 .collect();
+                            sessions_changed = next_known != known_sessions;
+                            known_sessions = next_known;
+                            last_prompt_revision = None;
                         }
                     }
-                    let prompts = fetch_prompts(&known_sessions, &snapshot.paused);
+                    let prompts = if should_fetch_prompts(
+                        prompt_revision,
+                        last_prompt_revision,
+                        sessions_changed,
+                        &snapshot.paused,
+                        &last_paused,
+                    ) {
+                        match fetch_prompts(&known_sessions, &snapshot.paused) {
+                            Some((map, fetched_rev)) => {
+                                last_prompt_revision = fetched_rev.or(prompt_revision);
+                                last_paused.clone_from(&snapshot.paused);
+                                Some(map)
+                            }
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
                     Ok(CollectorUpdate { snapshot, prompts })
                 }
-                Err(err) => Err(err),
+                Err(err) => {
+                    last_prompt_revision = None;
+                    Err(err)
+                }
             };
             if tx.send(update).is_err() {
                 break;
@@ -287,7 +337,7 @@ pub fn subscribe() -> (mpsc::Receiver<Result<CollectorUpdate, String>>, Handle) 
 
 #[cfg(test)]
 mod tests {
-    use super::poll_once;
+    use super::{poll_once, should_fetch_prompts};
     use aitm::Snapshot;
     use std::time::{Duration, Instant};
 
@@ -329,6 +379,7 @@ mod tests {
                     usage: None,
                     prompt: None,
                     prompts: None,
+                    prompt_revision: None,
                     collector_version: Some("0.1.1".into()),
                 }))
             }
@@ -370,7 +421,7 @@ mod tests {
         assert_eq!(launches.get(), 1);
 
         // User-triggered restart 2s later resets cursor, relaunches immediately, and resyncs.
-        let snapshot = poll_once(
+        let (snapshot, _) = poll_once(
             &mut cursor,
             &mut next_launch,
             base + Duration::from_secs(2),
@@ -386,5 +437,35 @@ mod tests {
         assert_eq!(cursor.as_ref().unwrap().instance, "new");
         // The restart request cleared the old cursor before calling fetch.
         assert_eq!(seen_cursors[2], None);
+    }
+
+    #[test]
+    fn should_fetch_prompts_skips_unchanged_revision_and_handles_changes_and_legacy() {
+        let none: Vec<String> = vec![];
+        let paused = vec!["Codex".to_string()];
+
+        // Legacy daemon without prompt_revision always fetches.
+        assert!(should_fetch_prompts(None, Some(5), false, &none, &none));
+
+        // First poll with revision fetches.
+        assert!(should_fetch_prompts(Some(1), None, false, &none, &none));
+
+        // Steady state with same revision, no session change, same paused -> skips!
+        assert!(!should_fetch_prompts(Some(1), Some(1), false, &none, &none));
+
+        // Revision changed -> fetches.
+        assert!(should_fetch_prompts(Some(2), Some(1), false, &none, &none));
+
+        // Session list changed (new/removed session) -> fetches even if revision unchanged.
+        assert!(should_fetch_prompts(Some(1), Some(1), true, &none, &none));
+
+        // Paused sources changed -> fetches.
+        assert!(should_fetch_prompts(
+            Some(1),
+            Some(1),
+            false,
+            &paused,
+            &none
+        ));
     }
 }

@@ -108,11 +108,15 @@ pub(super) fn save_toggle(name: &str, on: bool) -> std::io::Result<()> {
 }
 
 impl Board {
-    pub(super) fn set_reduced_motion(&mut self, on: bool) {
+    pub(super) fn set_reduced_motion(&mut self, on: bool, c: &App) {
         match save_toggle("reduce-motion", on) {
             Ok(()) => {
                 self.reduced = on;
                 self.notice.clear();
+                #[cfg(target_os = "macos")]
+                top_bar::set_reduced(on, c);
+                #[cfg(not(target_os = "macos"))]
+                let _ = c;
             }
             Err(e) => self.notice = format!("움직임 설정을 저장하지 못했습니다. {e}"),
         }
@@ -342,9 +346,9 @@ impl Board {
                         "움직임 줄이기",
                         self.reduced,
                         c,
-                        |b, _, _| {
+                        |b, _, c| {
                             let on = !b.reduced;
-                            b.set_reduced_motion(on);
+                            b.set_reduced_motion(on, c);
                         },
                     )),
             );

@@ -98,6 +98,8 @@ pub struct Reply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompts: Option<Vec<crate::prompt::SessionPrompt>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collector_version: Option<String>,
 }
 pub fn dir() -> Result<PathBuf> {
@@ -150,8 +152,9 @@ pub fn name() -> Result<Name<'static>> {
     }
 }
 pub fn read_json<T: DeserializeOwned>(rd: impl Read, limit: u64) -> Result<T> {
+    let cap = (limit.min(64 * 1024) as usize).max(8 * 1024);
     let mut buf = Vec::new();
-    BufReader::new(rd.take(limit + 1)).read_until(b'\n', &mut buf)?;
+    BufReader::with_capacity(cap, rd.take(limit + 1)).read_until(b'\n', &mut buf)?;
     ensure!(
         buf.len() as u64 <= limit && buf.last() == Some(&b'\n'),
         "invalid frame"
@@ -159,8 +162,10 @@ pub fn read_json<T: DeserializeOwned>(rd: impl Read, limit: u64) -> Result<T> {
     Ok(serde_json::from_slice(&buf)?)
 }
 pub fn write_json(w: &mut impl Write, v: &impl Serialize) -> Result<()> {
-    serde_json::to_writer(&mut *w, v)?;
-    w.write_all(b"\n")?;
+    let mut buf = Vec::with_capacity(512);
+    serde_json::to_writer(&mut buf, v)?;
+    buf.push(b'\n');
+    w.write_all(&buf)?;
     w.flush()?;
     Ok(())
 }

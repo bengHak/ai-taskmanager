@@ -342,6 +342,32 @@ pub struct IssueMarker {
     #[serde(default)]
     pub last_observed: i64,
 }
+/// Case-insensitive substring check where `lowercase_needle` is already lowercased.
+/// Avoids heap allocations when both inputs are ASCII.
+pub fn contains_lowercase(haystack: &str, lowercase_needle: &str) -> bool {
+    if lowercase_needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && lowercase_needle.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = lowercase_needle.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        let first = n[0];
+        let limit = h.len() - n.len();
+        let mut i = 0;
+        while i <= limit {
+            if h[i].to_ascii_lowercase() == first && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+    haystack.to_lowercase().contains(lowercase_needle)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -398,6 +424,9 @@ impl Session {
         .then_some(site)
     }
     pub fn matches_search(&self, lowercase: &str) -> bool {
+        if lowercase.is_empty() {
+            return true;
+        }
         [
             Some(self.name()),
             Some(self.id.as_str()),
@@ -408,7 +437,7 @@ impl Session {
         ]
         .into_iter()
         .flatten()
-        .any(|s| s.to_lowercase().contains(lowercase))
+        .any(|s| contains_lowercase(s, lowercase))
     }
     pub fn connected(&self) -> bool {
         self.observers.values().any(|v| *v)
@@ -421,13 +450,14 @@ impl Session {
     }
     pub fn current_issue(&self) -> Option<IssueMarker> {
         if self.observation_lost() {
-            let mark_count = self.marks.iter().filter(|m| m.phase == Phase::Gap).count();
-            let at = self
-                .marks
-                .iter()
-                .rev()
-                .find(|m| m.phase == Phase::Gap)
-                .map_or(self.last, |m| m.at);
+            let mut mark_count = 0usize;
+            let mut at = self.last;
+            for m in &self.marks {
+                if m.phase == Phase::Gap {
+                    mark_count += 1;
+                    at = m.at;
+                }
+            }
             return Some(IssueMarker {
                 kind: IssueKind::ObservationLost,
                 mark_count,
@@ -437,26 +467,21 @@ impl Session {
             });
         }
         if self.phase() == Phase::Failed {
-            let mark_count = self
-                .marks
-                .iter()
-                .filter(|m| m.phase == Phase::Failed)
-                .count();
+            let mut mark_count = 0usize;
+            let mut last_failed_at = None;
+            for m in &self.marks {
+                if m.phase == Phase::Failed {
+                    mark_count += 1;
+                    last_failed_at = Some(m.at);
+                }
+            }
             let (run_id, at) = self
                 .runs
                 .iter()
                 .max_by_key(|(_, r)| (!r.phase.ended(), r.phase == Phase::Waiting, r.at))
                 .filter(|(_, r)| r.phase == Phase::Failed)
                 .map_or_else(
-                    || {
-                        let at = self
-                            .marks
-                            .iter()
-                            .rev()
-                            .find(|m| m.phase == Phase::Failed)
-                            .map_or(self.agent_state_at, |m| m.at);
-                        (String::new(), at)
-                    },
+                    || (String::new(), last_failed_at.unwrap_or(self.agent_state_at)),
                     |(id, r)| (id.clone(), r.at),
                 );
             return Some(IssueMarker {
@@ -470,10 +495,22 @@ impl Session {
         None
     }
     pub fn issue_acknowledged(&self) -> bool {
-        self.current_issue()
-            .is_some_and(|issue| self.acknowledged_issue.as_ref() == Some(&issue))
+        let Some(ack) = self.acknowledged_issue.as_ref() else {
+            return false;
+        };
+        match ack.kind {
+            IssueKind::ObservationLost if !self.observation_lost() => return false,
+            IssueKind::Failed if self.observation_lost() || self.phase() != Phase::Failed => {
+                return false;
+            }
+            _ => {}
+        }
+        self.current_issue().as_ref() == Some(ack)
     }
     pub fn has_unacknowledged_issue(&self) -> bool {
+        if self.acknowledged_issue.is_none() {
+            return self.observation_lost() || self.phase() == Phase::Failed;
+        }
         self.current_issue()
             .is_some_and(|issue| self.acknowledged_issue.as_ref() != Some(&issue))
     }
