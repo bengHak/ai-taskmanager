@@ -16,6 +16,10 @@ pub(super) struct SetupFiles {
 }
 
 impl SetupFiles {
+    pub(super) fn binary_path(&self) -> &Path {
+        &self.binary
+    }
+
     pub(super) fn locate() -> Option<Self> {
         let exe = std::env::current_exe().ok()?;
         let binary = exe.with_file_name(format!("aitm{}", std::env::consts::EXE_SUFFIX));
@@ -113,7 +117,11 @@ impl ObservedSource<'_> {
         if offline {
             return ObservationState::Offline;
         }
-        if self.sessions.iter().any(|s| s.observation_lost()) {
+        if self
+            .sessions
+            .iter()
+            .any(|s| s.observation_lost() && !s.issue_acknowledged())
+        {
             return ObservationState::Lost;
         }
         if self.services.iter().any(|s| s.connected) || self.sessions.iter().any(|s| s.connected())
@@ -311,6 +319,9 @@ impl Board {
             ),
         };
         let registered = self.chrome_host.is_ready();
+        let needs_repair = !registered
+            && self.chrome_host.extension_id().is_some()
+            && self.aitm_binary_path().is_some();
         col()
             .px(px(12.))
             .py(px(10.))
@@ -319,24 +330,41 @@ impl Board {
             .border_1()
             .border_color(rgb(LINE))
             .bg(rgb(BG))
-            .child(row().gap(px(8.)).child(glyph(icon, color, 16.)).child(
-                col()
-                    .flex_1()
-                    .gap(px(2.))
-                    .child(txt(title_text, 13., color).font_weight(FontWeight::SEMIBOLD))
-                    .when(!detail_text.is_empty(), |col| col.child(txt(detail_text, 12., SUB))),
-            ).child(button(
-                "refresh-chrome-host",
-                "상태 확인",
-                false,
-                c,
-                |b, _, _| {
-                    b.refresh_chrome_host();
-                    if !matches!(b.chrome_check, ChromeCheck::Checking) {
-                        b.chrome_check = ChromeCheck::Idle;
-                    }
-                },
-            )))
+            .child(
+                row()
+                    .gap(px(8.))
+                    .child(glyph(icon, color, 16.))
+                    .child(
+                        col()
+                            .flex_1()
+                            .gap(px(2.))
+                            .child(txt(title_text, 13., color).font_weight(FontWeight::SEMIBOLD))
+                            .when(!detail_text.is_empty(), |col| {
+                                col.child(txt(detail_text, 12., SUB))
+                            }),
+                    )
+                    .when(needs_repair, |r| {
+                        r.child(button(
+                            "repair-chrome-host-banner",
+                            "바로 재등록",
+                            true,
+                            c,
+                            |b, _, _| b.repair_chrome_host(),
+                        ))
+                    })
+                    .child(button(
+                        "refresh-chrome-host",
+                        "상태 확인",
+                        false,
+                        c,
+                        |b, _, _| {
+                            b.refresh_chrome_host();
+                            if !matches!(b.chrome_check, ChromeCheck::Checking) {
+                                b.chrome_check = ChromeCheck::Idle;
+                            }
+                        },
+                    )),
+            )
             .when(registered, |banner| {
                 let (status, color) = match &self.chrome_check {
                     ChromeCheck::Checking => ("ChatGPT 원본 탭을 여는 중입니다.".into(), SUB),
@@ -582,11 +610,28 @@ impl Board {
             sources.entry(source).or_default();
         }
         if offline {
-            body = body.child(txt(
-                "수집기 연결을 기다리는 중입니다. 마지막 수신 기록을 표시합니다.",
-                13.,
-                AMBER,
-            ));
+            body = body.child(
+                row()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .child(
+                        txt(
+                            "수집기 연결을 기다리는 중입니다. 마지막 수신 기록을 표시합니다.",
+                            13.,
+                            AMBER,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal(),
+                    )
+                    .child(button(
+                        "observation-restart-collector",
+                        "수집기 재시작",
+                        true,
+                        c,
+                        |b, _, c| b.restart_collector(c),
+                    )),
+            );
         }
         if sources.is_empty() {
             return body
@@ -645,8 +690,40 @@ impl Board {
                         },
                         12.,
                         SUB,
-                    )),
+                    ))
+                    .when(!offline, |r| {
+                        r.child(div().flex_1()).child(button(
+                            "observation-rescan",
+                            if self.rescanning {
+                                "다시 스캔 중…"
+                            } else {
+                                "로컬 다시 스캔"
+                            },
+                            false,
+                            c,
+                            |b, _, c| b.rescan_local(c),
+                        ))
+                    }),
             );
+        } else if !offline {
+            let scoped_browser = sources
+                .iter()
+                .any(|(_, info)| info.sessions.iter().any(|s| s.browser_site().is_some()));
+            if scoped_browser && !self.chrome_host.is_ready() {
+                body = body.child(self.chrome_host_banner(c));
+            } else if !scoped_browser {
+                body = body.child(row().child(button(
+                    "observation-rescan",
+                    if self.rescanning {
+                        "다시 스캔 중…"
+                    } else {
+                        "로컬 다시 스캔"
+                    },
+                    false,
+                    c,
+                    |b, _, c| b.rescan_local(c),
+                )));
+            }
         }
         if sources.is_empty() {
             return body.child(txt("검색과 일치하는 소스가 없습니다.", 13., SUB));
@@ -770,6 +847,7 @@ impl Board {
                                 }
                             });
                             b.notice = format!("{source} · {}", b.notice);
+                            b.poll_collector(c);
                         }
                     }
                 })
@@ -842,18 +920,19 @@ impl Board {
         info.sessions
             .sort_by_key(|session| std::cmp::Reverse(session.last));
         for session in info.sessions {
-            let state = if info.paused {
-                ObservationState::Paused
+            let (status, color) = if info.paused {
+                ObservationState::Paused.display()
             } else if offline {
-                ObservationState::Offline
+                ObservationState::Offline.display()
+            } else if session.observation_lost() && session.issue_acknowledged() {
+                ("관측 끊김 · 확인됨", SUB)
             } else if session.observation_lost() {
-                ObservationState::Lost
+                ObservationState::Lost.display()
             } else if session.connected() {
-                ObservationState::Connected
+                ObservationState::Connected.display()
             } else {
-                ObservationState::History
+                ObservationState::History.display()
             };
-            let (status, color) = state.display();
             let observers = session
                 .observers
                 .iter()
@@ -932,5 +1011,11 @@ mod tests {
         assert!(source.state(true) == ObservationState::Offline);
         source.paused = true;
         assert!(source.state(true) == ObservationState::Paused);
+
+        let mut acked = working.clone();
+        acked.acknowledged_issue = acked.current_issue();
+        source.paused = false;
+        source.sessions = vec![&acked];
+        assert!(source.state(false) == ObservationState::History);
     }
 }

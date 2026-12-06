@@ -17,7 +17,14 @@ DAEMON = BIN / ("aitm-daemon.exe" if os.name == "nt" else "aitm-daemon")
 
 
 def exercise(home):
-    env = {**os.environ, "AITM_HOME": home, "AITM_AUTO_DISCOVERY":"0"}
+    codex_home = Path(home) / "codex-home"
+    (codex_home / "sessions").mkdir(parents=True, exist_ok=True)
+    env = {
+        **os.environ,
+        "AITM_HOME": home,
+        "AITM_AUTO_DISCOVERY": "0",
+        "CODEX_HOME": str(codex_home),
+    }
 
     def cli(*args, stdin=None, check=True):
         return subprocess.run([CLI, *args], env=env, input=stdin, capture_output=True,
@@ -72,6 +79,60 @@ def exercise(home):
         assert run["context"] == 91 and run["limit"] is None
         cli("codex", stdin=b'{"type":"thread.started","thread_id":"test-codex"}\n{"type":"turn.started"}\n{"type":"turn.failed"}\n')
         assert next(iter(find("test-codex")["runs"].values()))["phase"] == "Failed"
+        cli("ack-issue", "Codex", "test-codex")
+        acked_codex = find("test-codex")
+        assert acked_codex["acknowledged_issue"]["kind"] == "failed"
+        assert any(m["phase"] == "Failed" for m in acked_codex["marks"])
+        # Verify Request::Rescan triggers immediate Codex rollout recovery across IPC.
+        codex_id = "01a2228c-e6df-7c11-a505-d43547f5dae5"
+        rollout = codex_home / "sessions" / "rollout.jsonl"
+        now = dt.datetime.now(dt.timezone.utc)
+        started = now - dt.timedelta(seconds=30)
+        finished = now - dt.timedelta(seconds=5)
+        with closing(sqlite3.connect(codex_home / "state_5.sqlite")) as cdb, cdb:
+            cdb.execute(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, model TEXT, git_branch TEXT, tokens_used INTEGER)"
+            )
+            cdb.execute(
+                "INSERT INTO threads VALUES (?, ?, '/project', NULL, NULL, NULL)",
+                (codex_id, str(rollout)),
+            )
+        rollout.write_text(
+            json.dumps({"timestamp": started.isoformat(), "type": "event_msg", "payload": {"type": "task_started"}})
+            + "\n"
+            + json.dumps({"timestamp": finished.isoformat(), "type": "event_msg", "payload": {"type": "task_complete"}})
+            + "\n",
+            encoding="utf-8",
+        )
+        for seq, kind, payload, observed_at in [
+            (1, "agent.state", {"state": "working"}, started),
+            (2, "observer.lost", None, started + dt.timedelta(seconds=5)),
+        ]:
+            ev = dict(
+                schema_version=1,
+                event_id=f"codex-rescan-{seq}",
+                source_id="Codex",
+                session_id=codex_id,
+                observer_id="local-discovery",
+                epoch=1,
+                seq=seq,
+                observed_at=observed_at.isoformat(),
+                request_id="",
+                run_id="",
+                kind=kind,
+                evidence="fixture",
+            )
+            if payload is not None:
+                ev["payload"] = payload
+            cli("replay", stdin=(json.dumps(ev) + "\n").encode())
+        before_rescan = find(codex_id)
+        assert before_rescan["agent_state"] == "working"
+        assert not before_rescan["observers"]["local-discovery"]
+        cli("rescan")
+        after_rescan = find(codex_id)
+        assert after_rescan["recovered_outcome"] == "completed"
+        assert any(m["phase"] == "Gap" for m in after_rescan["marks"])
+        assert any(m["phase"] == "Completed" for m in after_rescan["marks"])
         clients = json.loads(cli("monitor-clients").stdout)
         assert set(clients) == set(json.loads((ROOT / "adapters/tokscale/clients.json").read_text()))
         assert len(set(clients.values())) == len(clients) == 64
@@ -103,6 +164,13 @@ def exercise(home):
         daemon=start()
         assert find("test-web")["results"] == {"answer": True}
         assert not any(find("test-cli")["observers"].values())
+        assert find("test-codex")["acknowledged_issue"]["kind"] == "failed"
+        cli("ack-issue", "Claude Code", "test-cli")
+        acked_cli = find("test-cli")
+        assert acked_cli["acknowledged_issue"]["kind"] == "observation_lost"
+        assert any(m["phase"] == "Gap" for m in acked_cli["marks"])
+        cli("undo-issue", "Claude Code", "test-cli")
+        assert "acknowledged_issue" not in find("test-cli")
         cli("undo", e["source_id"], "test-web", "answer")
         assert find("test-web")["results"] == {"answer": False}
     finally:

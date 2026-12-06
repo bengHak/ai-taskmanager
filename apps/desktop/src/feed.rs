@@ -38,8 +38,11 @@ impl Feed {
     }
 }
 
-pub(super) fn subscribe(c: &mut App, feed: Entity<Feed>) {
-    let rx = collector::subscribe();
+pub(super) fn subscribe(
+    c: &mut App,
+    feed: Entity<Feed>,
+    rx: mpsc::Receiver<Result<Snapshot, String>>,
+) {
     #[cfg(all(target_os = "macos", feature = "visual-tests"))]
     let capture_dir = std::env::var_os("AITM_QA_CAPTURE")
         .filter(|_| {

@@ -130,6 +130,7 @@
         if (sender.id !== chrome.runtime.id)
             return;
         if (message.type === "aitm.refresh") {
+            suspended = false;
             scan(true);
             respond({ observing: true });
         }

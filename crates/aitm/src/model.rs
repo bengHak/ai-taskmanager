@@ -311,6 +311,37 @@ pub struct ResultObservation {
     pub at: i64,
     pub evidence: String,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueKind {
+    ObservationLost,
+    Failed,
+}
+impl IssueKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::ObservationLost => "observation_lost",
+            Self::Failed => "failed",
+        }
+    }
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "observation_lost" => Some(Self::ObservationLost),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueMarker {
+    pub kind: IssueKind,
+    pub mark_count: usize,
+    pub at: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub run_id: String,
+    #[serde(default)]
+    pub last_observed: i64,
+}
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -325,6 +356,8 @@ pub struct Session {
     pub agent_state_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovered_outcome: Option<Outcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledged_issue: Option<IssueMarker>,
     #[serde(default)]
     pub process: Option<ProcessKey>,
     pub source: String,
@@ -385,6 +418,64 @@ impl Session {
     }
     pub fn has_unsettled_work(&self) -> bool {
         self.phase().work_in_progress() || self.runs.values().any(|r| r.phase.work_in_progress())
+    }
+    pub fn current_issue(&self) -> Option<IssueMarker> {
+        if self.observation_lost() {
+            let mark_count = self.marks.iter().filter(|m| m.phase == Phase::Gap).count();
+            let at = self
+                .marks
+                .iter()
+                .rev()
+                .find(|m| m.phase == Phase::Gap)
+                .map_or(self.last, |m| m.at);
+            return Some(IssueMarker {
+                kind: IssueKind::ObservationLost,
+                mark_count,
+                at,
+                run_id: String::new(),
+                last_observed: self.since.max(self.progress),
+            });
+        }
+        if self.phase() == Phase::Failed {
+            let mark_count = self
+                .marks
+                .iter()
+                .filter(|m| m.phase == Phase::Failed)
+                .count();
+            let (run_id, at) = self
+                .runs
+                .iter()
+                .max_by_key(|(_, r)| (!r.phase.ended(), r.phase == Phase::Waiting, r.at))
+                .filter(|(_, r)| r.phase == Phase::Failed)
+                .map_or_else(
+                    || {
+                        let at = self
+                            .marks
+                            .iter()
+                            .rev()
+                            .find(|m| m.phase == Phase::Failed)
+                            .map_or(self.agent_state_at, |m| m.at);
+                        (String::new(), at)
+                    },
+                    |(id, r)| (id.clone(), r.at),
+                );
+            return Some(IssueMarker {
+                kind: IssueKind::Failed,
+                mark_count,
+                at,
+                run_id,
+                last_observed: 0,
+            });
+        }
+        None
+    }
+    pub fn issue_acknowledged(&self) -> bool {
+        self.current_issue()
+            .is_some_and(|issue| self.acknowledged_issue.as_ref() == Some(&issue))
+    }
+    pub fn has_unacknowledged_issue(&self) -> bool {
+        self.current_issue()
+            .is_some_and(|issue| self.acknowledged_issue.as_ref() != Some(&issue))
     }
     pub fn activity_marks(&self) -> impl DoubleEndedIterator<Item = (usize, &Mark)> {
         // Hide legacy automatic gaps that followed no known active work.

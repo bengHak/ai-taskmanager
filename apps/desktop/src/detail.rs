@@ -260,22 +260,7 @@ impl Board {
     }
 
     pub(super) fn original(s: &Session) -> Option<String> {
-        if s.id.is_empty()
-            || !s
-                .id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        {
-            return None;
-        }
-        let base = match s.browser_site()? {
-            "ChatGPT" => "https://chatgpt.com/c/",
-            "Claude" => "https://claude.ai/chat/",
-            "Gemini" => "https://gemini.google.com/app/",
-            "Grok" => "https://grok.com/c/",
-            _ => return None,
-        };
-        Some(format!("{base}{}", s.id))
+        aitm::navigation::verified_conversation_url(s)
     }
     pub(super) fn open_original(&mut self, key: Key, c: &mut Context<Self>) {
         let probe = key.clone();
@@ -495,20 +480,41 @@ impl Board {
         review
     }
 
+    fn chrome_host_summary(&self) -> String {
+        match &self.chrome_host {
+            aitm::setup::ChromeHostStatus::Registered {
+                binary_exists: true,
+                ..
+            } => "등록됨 (정상)".into(),
+            aitm::setup::ChromeHostStatus::Registered {
+                binary_exists: false,
+                ..
+            } => "실행 파일 재등록 필요".into(),
+            aitm::setup::ChromeHostStatus::Invalid(reason) => format!("설정 오류 · {reason}"),
+            aitm::setup::ChromeHostStatus::NotRegistered => "미등록".into(),
+        }
+    }
+
     fn session_status(&self, s: &Session, c: &Context<Self>) -> Div {
         let phase = s.phase();
         let offline = self.status.is_some();
         let lost = self.observation_lost(s);
+        let acked_issue = !self.collector_lost(s) && s.issue_acknowledged();
         let paused = self.data.paused.contains(&s.source);
+        let cause = self.issue_cause(s);
         let status = if lost {
             self.observation_issue(s)
+        } else if acked_issue {
+            monitor::acknowledged_issue_label(s)
         } else if phase == Phase::Discovered {
             "작업 상태 미확인"
         } else {
             phase.label()
         };
         let color = if lost {
-            if paused { AMBER } else { RED }
+            if !offline && paused { AMBER } else { RED }
+        } else if acked_issue {
+            SUB
         } else {
             tone(phase)
         };
@@ -524,12 +530,13 @@ impl Board {
                             && s.agent_state.is_some_and(|state| state.phase() == phase))
                 })
         });
-        let timing = if lost && !offline {
+        let has_gap_state = lost || (acked_issue && s.observation_lost());
+        let timing = if has_gap_state && !offline {
             monitor::last_signal(s, at)
-        } else if !lost && !s.connected() && s.last > 0 {
+        } else if !has_gap_state && !s.connected() && s.last > 0 {
             Some(format!("마지막 관측 {}", clock(s.last)))
         } else if let Some(mark) =
-            mark.filter(|_| !lost && !offline && s.connected() && timed_phase(phase))
+            mark.filter(|_| !has_gap_state && !offline && s.connected() && timed_phase(phase))
             && mark.at > 0
             && mark.at <= at
         {
@@ -545,10 +552,10 @@ impl Board {
                 },
                 elapsed(at - mark.at)
             ))
-        } else if let Some(mark) = mark.filter(|_| phase.settled() && !lost && !offline) {
+        } else if let Some(mark) = mark.filter(|_| phase.settled() && !has_gap_state && !offline) {
             Some(clock(mark.at))
         } else if phase == Phase::Discovered
-            && !lost
+            && !has_gap_state
             && !offline
             && let Some(activity) = s.local.as_ref().and_then(|d| d.activity_at)
         {
@@ -578,7 +585,7 @@ impl Board {
                     )
                     .when_some(timing, |r, timing| r.child(txt(timing, 11., SUB))),
             );
-        if lost {
+        if has_gap_state {
             card = card.child(pair("마지막 작업 상태", phase.label()));
             if s.last > 0 && !offline {
                 card = card.child(pair("마지막 수신", clock(s.last)));
@@ -586,31 +593,215 @@ impl Board {
         }
         if let Some(reason) = monitor::waiting_reason(s) {
             card = card.child(pair("입력 대기 사유", reason.to_owned()).whitespace_normal());
-        } else if !lost
+        } else if !has_gap_state
             && let Some(operation) = s.local.as_ref().and_then(|d| d.last_operation.as_ref())
         {
             card = card.child(pair("마지막 동작", operation.clone()).whitespace_normal());
         }
-        if lost {
-            if s.observation_lost()
-                && let Some((_, mark)) = s
-                    .activity_marks()
-                    .rev()
-                    .find(|(_, m)| m.phase == Phase::Gap)
-            {
-                card = card.child(
-                    pair("연결 경로", format!("{} · {}", s.source, mark.evidence))
-                        .whitespace_normal(),
-                );
+        if has_gap_state
+            && s.observation_lost()
+            && let Some((_, mark)) = s
+                .activity_marks()
+                .rev()
+                .find(|(_, m)| m.phase == Phase::Gap)
+        {
+            card = card.child(
+                pair("연결 경로", format!("{} · {}", s.source, mark.evidence)).whitespace_normal(),
+            );
+        }
+        if cause == Some(monitor::IssueCause::BrowserLost) {
+            card =
+                card.child(pair("Chrome 브리지", self.chrome_host_summary()).whitespace_normal());
+        }
+        if acked_issue {
+            card = card.child(
+                txt(
+                    "이 문제는 확인 처리되어 관측 문제 목록에서 제외되었습니다. 새 끊김이나 실패가 발생하면 다시 표시됩니다.",
+                    11.,
+                    MUTED,
+                )
+                .whitespace_normal(),
+            );
+        }
+        if let Some(cause) = cause {
+            let key = (s.source.clone(), s.id.clone());
+            let mut actions = row().mt(px(5.)).flex_wrap().gap(px(6.));
+            match cause {
+                monitor::IssueCause::CollectorOffline => {
+                    actions = actions.child(button(
+                        "detail-restart-collector",
+                        "수집기 재시작",
+                        true,
+                        c,
+                        |b, _, c| b.restart_collector(c),
+                    ));
+                }
+                monitor::IssueCause::Paused => {
+                    let resume_source = s.source.clone();
+                    let review_source = s.source.clone();
+                    let ack_key = key.clone();
+                    actions = actions
+                        .child(button(
+                            "detail-resume-observe",
+                            "관측 재개",
+                            true,
+                            c,
+                            move |b, _, c| b.resume_observation(resume_source.clone(), c),
+                        ))
+                        .child(button(
+                            "detail-ack-issue",
+                            if acked_issue {
+                                "문제 확인 되돌리기"
+                            } else {
+                                "문제 확인함"
+                            },
+                            false,
+                            c,
+                            move |b, _, c| b.ack_issue(&ack_key, !acked_issue, c),
+                        ))
+                        .child(button(
+                            "review-source",
+                            "연결 확인",
+                            false,
+                            c,
+                            move |b, _, _| b.recovery(review_source.clone()),
+                        ));
+                }
+                monitor::IssueCause::BrowserLost => {
+                    let host_ready = self.chrome_host.is_ready();
+                    let can_repair = self.chrome_host.extension_id().is_some()
+                        && self.aitm_binary_path().is_some();
+                    if !host_ready {
+                        if can_repair {
+                            actions = actions.child(button(
+                                "detail-repair-chrome-host",
+                                "브리지 다시 등록",
+                                true,
+                                c,
+                                |b, _, _| b.repair_chrome_host(),
+                            ));
+                        } else {
+                            actions = actions.child(button(
+                                "detail-chrome-setup",
+                                "Chrome 연결 설정",
+                                true,
+                                c,
+                                |b, _, _| {
+                                    b.open_settings(SettingsSection::Connections);
+                                    b.expanded.insert("chrome".into());
+                                },
+                            ));
+                        }
+                    }
+                    let sync_key = key.clone();
+                    let reopen_key = key.clone();
+                    let ack_key = key.clone();
+                    let review_source = s.source.clone();
+                    actions = actions
+                        .child(button(
+                            "detail-resync-browser",
+                            if self.browser_syncing.as_ref() == Some(&key) {
+                                "스냅샷 요청 중…"
+                            } else {
+                                "스냅샷 다시 받기"
+                            },
+                            host_ready && !acked_issue,
+                            c,
+                            move |b, _, c| b.resync_browser(sync_key.clone(), c),
+                        ))
+                        .when(Self::original(s).is_some(), |r| {
+                            r.child(button(
+                                "detail-reopen-browser",
+                                "대화 다시 열기",
+                                false,
+                                c,
+                                move |b, _, c| b.reopen_browser(reopen_key.clone(), c),
+                            ))
+                        })
+                        .child(button(
+                            "detail-ack-issue",
+                            if acked_issue {
+                                "문제 확인 되돌리기"
+                            } else {
+                                "문제 확인함"
+                            },
+                            false,
+                            c,
+                            move |b, _, c| b.ack_issue(&ack_key, !acked_issue, c),
+                        ))
+                        .child(button(
+                            "review-source",
+                            "연결 확인",
+                            false,
+                            c,
+                            move |b, _, _| b.recovery(review_source.clone()),
+                        ));
+                }
+                monitor::IssueCause::LocalLost => {
+                    let ack_key = key.clone();
+                    let review_source = s.source.clone();
+                    actions = actions
+                        .child(button(
+                            "detail-rescan-local",
+                            if self.rescanning {
+                                "다시 스캔 중…"
+                            } else {
+                                "다시 스캔"
+                            },
+                            !acked_issue,
+                            c,
+                            |b, _, c| b.rescan_local(c),
+                        ))
+                        .child(button(
+                            "detail-ack-issue",
+                            if acked_issue {
+                                "문제 확인 되돌리기"
+                            } else {
+                                "문제 확인함"
+                            },
+                            false,
+                            c,
+                            move |b, _, c| b.ack_issue(&ack_key, !acked_issue, c),
+                        ))
+                        .child(button(
+                            "review-source",
+                            "연결 확인",
+                            false,
+                            c,
+                            move |b, _, _| b.recovery(review_source.clone()),
+                        ));
+                }
+                monitor::IssueCause::Failed => {
+                    if !offline {
+                        let ack_key = key.clone();
+                        actions = actions.child(button(
+                            "detail-ack-issue",
+                            if acked_issue {
+                                "문제 확인 되돌리기"
+                            } else {
+                                "문제 확인함"
+                            },
+                            !acked_issue,
+                            c,
+                            move |b, _, c| b.ack_issue(&ack_key, !acked_issue, c),
+                        ));
+                        if s.browser_site().is_none() {
+                            actions = actions.child(button(
+                                "detail-rescan-local",
+                                if self.rescanning {
+                                    "다시 스캔 중…"
+                                } else {
+                                    "다시 스캔"
+                                },
+                                false,
+                                c,
+                                |b, _, c| b.rescan_local(c),
+                            ));
+                        }
+                    }
+                }
             }
-            let source = s.source.clone();
-            card = card.child(row().mt(px(5.)).child(button(
-                "review-source",
-                "연결 확인",
-                true,
-                c,
-                move |b, _, _| b.recovery(source.clone()),
-            )));
+            card = card.child(actions);
         }
         if !s.results.is_empty() {
             card = card.child(self.result_review(s, c));
@@ -891,6 +1082,7 @@ impl Board {
         let online = self.status.is_none();
         let connected = online && s.connected();
         let lost = self.observation_lost(s);
+        let acked_issue = !self.collector_lost(s) && s.issue_acknowledged();
         let phase_color = if connected { tone(s.phase()) } else { MUTED };
         let speed = if online {
             monitor::speed(s)
@@ -952,6 +1144,8 @@ impl Board {
                     .child(txt(
                         if lost {
                             self.observation_issue(s)
+                        } else if acked_issue {
+                            monitor::acknowledged_issue_label(s)
                         } else if connected {
                             "관측 정상"
                         } else {

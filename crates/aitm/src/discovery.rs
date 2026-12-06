@@ -678,6 +678,8 @@ fn orca_partial(orca: Option<&Result<Listing>>) -> bool {
 pub struct Probe {
     candidates: Vec<Candidate>,
     orca_running: bool,
+    force_recovery: bool,
+    waiters: Vec<mpsc::SyncSender<()>>,
 }
 impl Probe {
     pub fn new(mut candidates: Vec<Candidate>, sys: &System, orca_running: bool) -> Self {
@@ -709,7 +711,19 @@ impl Probe {
         Self {
             candidates,
             orca_running,
+            force_recovery: false,
+            waiters: Vec::new(),
         }
+    }
+
+    pub fn with_rescan(mut self, waiters: Vec<mpsc::SyncSender<()>>) -> Self {
+        self.force_recovery = true;
+        self.waiters = waiters;
+        self
+    }
+
+    pub fn into_waiters(self) -> Vec<mpsc::SyncSender<()>> {
+        self.waiters
     }
 }
 #[cfg(target_os = "macos")]
@@ -766,18 +780,41 @@ fn recover_codex(db: &Mutex<Store>, cache: &mut Cache, homes: &[PathBuf]) -> Res
     Ok(())
 }
 
+fn default_codex_homes() -> Vec<PathBuf> {
+    let mut codex_homes: Vec<_> = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .into_iter()
+        .collect();
+    if let Some(home) = base_home().map(|home| home.join(".codex"))
+        && !codex_homes.contains(&home)
+    {
+        codex_homes.push(home);
+    }
+    codex_homes
+}
+
+pub fn recover_codex_now(db: &Mutex<Store>) -> Result<()> {
+    let homes = default_codex_homes();
+    let mut cache = Cache::default();
+    recover_codex(db, &mut cache, &homes)
+}
+
 pub fn start(db: Arc<Mutex<Store>>) -> Option<mpsc::SyncSender<Probe>> {
     if std::env::var_os("AITM_AUTO_DISCOVERY").as_deref() == Some(OsStr::new("0")) {
         return None;
     }
     let (tx, rx) = mpsc::sync_channel::<Probe>(1);
-    let (recover_tx, recover_rx) = mpsc::sync_channel::<Vec<PathBuf>>(1);
+    let (recover_tx, recover_rx) =
+        mpsc::sync_channel::<(Vec<PathBuf>, Option<mpsc::SyncSender<()>>)>(1);
     let recovery_db = db.clone();
     thread::spawn(move || {
         let mut cache = Cache::default();
-        for homes in recover_rx {
+        for (homes, done) in recover_rx {
             if let Err(e) = recover_codex(&recovery_db, &mut cache, &homes) {
                 eprintln!("Codex recovery: {e}");
+            }
+            if let Some(done) = done {
+                let _ = done.try_send(());
             }
         }
     });
@@ -787,18 +824,12 @@ pub fn start(db: Arc<Mutex<Store>>) -> Option<mpsc::SyncSender<Probe>> {
         let mut orca_seen = OrcaSessions::new();
         let mut cache = Cache::default();
         let mut next_recovery = Instant::now();
-        let mut codex_homes: Vec<_> = std::env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .into_iter()
-            .collect();
-        if let Some(home) = base_home().map(|home| home.join(".codex"))
-            && !codex_homes.contains(&home)
-        {
-            codex_homes.push(home);
-        }
+        let codex_homes = default_codex_homes();
         for Probe {
             candidates,
             orca_running,
+            force_recovery,
+            waiters,
         } in rx
         {
             let orca = (orca_running || candidates.iter().any(|p| p.managed.is_some()))
@@ -864,7 +895,7 @@ pub fn start(db: Arc<Mutex<Store>>) -> Option<mpsc::SyncSender<Probe>> {
                     eprintln!("{source} discovery: {e}");
                 }
             }
-            if Instant::now() >= next_recovery {
+            if force_recovery || Instant::now() >= next_recovery {
                 let mut homes = codex_homes.clone();
                 for home in candidates
                     .iter()
@@ -875,9 +906,28 @@ pub fn start(db: Arc<Mutex<Store>>) -> Option<mpsc::SyncSender<Probe>> {
                         homes.push(home.clone());
                     }
                 }
-                // A slow provider log should not delay live discovery or its lease renewals.
-                let _ = recover_tx.try_send(homes);
+                if force_recovery {
+                    let (done_tx, done_rx) = mpsc::sync_channel(1);
+                    match recover_tx.try_send((homes, Some(done_tx))) {
+                        Ok(()) => {
+                            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+                        }
+                        Err(mpsc::TrySendError::Full((homes, _))) => {
+                            let mut direct_cache = Cache::default();
+                            if let Err(e) = recover_codex(&db, &mut direct_cache, &homes) {
+                                eprintln!("Codex recovery: {e}");
+                            }
+                        }
+                        Err(mpsc::TrySendError::Disconnected(_)) => {}
+                    }
+                } else {
+                    // A slow provider log should not delay live discovery or its lease renewals.
+                    let _ = recover_tx.try_send((homes, None));
+                }
                 next_recovery = Instant::now() + Duration::from_secs(30);
+            }
+            for waiter in waiters {
+                let _ = waiter.try_send(());
             }
         }
     });

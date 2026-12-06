@@ -33,6 +33,42 @@ pub enum BrowserCommand {
         request: String,
         expires_at: i64,
     },
+    Refresh {
+        source: String,
+        session: String,
+        expires_at: i64,
+    },
+    Reopen {
+        source: String,
+        session: String,
+        url: String,
+        expires_at: i64,
+    },
+}
+
+pub fn verified_conversation_url(session: &crate::Session) -> Option<String> {
+    verified_browser_url(session.browser_site()?, &session.id)
+}
+
+pub fn verified_browser_url(site: &str, session_id: &str) -> Option<String> {
+    if session_id.is_empty() || session_id.len() > 128 {
+        return None;
+    }
+    let (base, allow_underscore) = match site {
+        "ChatGPT" => ("https://chatgpt.com/c/", false),
+        "Claude" => ("https://claude.ai/chat/", false),
+        "Gemini" => ("https://gemini.google.com/app/", true),
+        "Grok" => ("https://grok.com/c/", false),
+        _ => return None,
+    };
+    let valid = session_id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || (allow_underscore && c == '_'));
+    valid.then(|| format!("{base}{session_id}"))
+}
+
+pub fn is_verified_browser_url(site: &str, session_id: &str, url: &str) -> bool {
+    verified_browser_url(site, session_id).as_deref() == Some(url)
 }
 #[derive(Serialize, Deserialize)]
 pub struct BrowserAck {
@@ -47,8 +83,11 @@ pub struct BrowserAck {
 #[serde(rename_all = "snake_case")]
 pub enum FocusIssue {
     TabMissing,
+    TabDiscarded,
     ConversationChanged,
     WindowUnavailable,
+    #[serde(other)]
+    Unknown,
 }
 #[derive(Serialize, Deserialize)]
 pub struct BrowserPrompt {
@@ -79,11 +118,69 @@ impl Browsers {
             match ack.focus_issue {
                 Some(FocusIssue::TabMissing) =>
                     "관측한 Chrome 탭이 닫혔습니다. 해당 대화를 다시 열어 주세요.",
+                Some(FocusIssue::TabDiscarded) =>
+                    "Chrome 탭이 절전(비활성) 상태입니다. 대화 다시 열기로 탭을 깨워 주세요.",
                 Some(FocusIssue::ConversationChanged) =>
                     "관측한 탭이 다른 대화로 바뀌었습니다. 원래 대화를 열어 주세요.",
                 Some(FocusIssue::WindowUnavailable) =>
                     "Chrome 창을 활성화하지 못했습니다. 창을 열어 둔 상태에서 다시 시도해 주세요.",
-                None => "Chrome 탭을 열지 못했습니다. AITM 확장을 새로고침하고 다시 시도해 주세요.",
+                Some(FocusIssue::Unknown) | None =>
+                    "Chrome 탭을 열지 못했습니다. AITM 확장을 새로고침하고 다시 시도해 주세요.",
+            }
+        );
+        Ok(())
+    }
+
+    pub fn refresh(&self, profile: &str, source: String, session: String) -> Result<()> {
+        let ack = self.command(profile, |expires_at| BrowserCommand::Refresh {
+            source,
+            session,
+            expires_at,
+        })?;
+        ensure!(
+            ack.ok,
+            "{}",
+            match ack.focus_issue {
+                Some(FocusIssue::TabMissing) =>
+                    "열려 있는 Chrome 대화 탭을 찾지 못했습니다. 대화 다시 열기로 탭을 복구해 주세요.",
+                Some(FocusIssue::TabDiscarded) =>
+                    "Chrome 탭이 절전(비활성) 상태입니다. 대화 다시 열기로 탭을 깨워 주세요.",
+                Some(FocusIssue::ConversationChanged) =>
+                    "관측한 탭이 다른 대화로 바뀌었습니다. 대화 다시 열기로 원래 대화를 열어 주세요.",
+                Some(FocusIssue::WindowUnavailable) =>
+                    "Chrome 창과 통신하지 못했습니다. 확장 상태를 확인해 주세요.",
+                Some(FocusIssue::Unknown) | None =>
+                    "Chrome 스냅샷을 다시 받지 못했습니다. 확장 프로그램을 새로고침하거나 대화를 다시 열어 주세요.",
+            }
+        );
+        Ok(())
+    }
+
+    pub fn reopen(
+        &self,
+        profile: &str,
+        site: &str,
+        source: String,
+        session: String,
+        url: String,
+    ) -> Result<()> {
+        ensure!(
+            is_verified_browser_url(site, &session, &url),
+            "등록된 웹 소스의 검증된 대화 주소만 열 수 있습니다."
+        );
+        let ack = self.command(profile, |expires_at| BrowserCommand::Reopen {
+            source,
+            session,
+            url,
+            expires_at,
+        })?;
+        ensure!(
+            ack.ok,
+            "{}",
+            match ack.focus_issue {
+                Some(FocusIssue::WindowUnavailable) =>
+                    "Chrome 창을 활성화하지 못했습니다. 창을 열어 둔 상태에서 다시 시도해 주세요.",
+                _ => "Chrome에서 대화를 다시 열지 못했습니다. 기본 브라우저로 열어 주세요.",
             }
         );
         Ok(())
@@ -172,5 +269,94 @@ impl Browsers {
             profiles.remove(&profile);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn browser_session(source: &str, id: &str) -> crate::Session {
+        crate::Session {
+            source: source.into(),
+            id: id.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn verified_browser_url_restricts_to_registered_origins_and_valid_ids() {
+        assert_eq!(
+            verified_conversation_url(&browser_session("ChatGPT · 1234abcd", "conv-123"))
+                .as_deref(),
+            Some("https://chatgpt.com/c/conv-123")
+        );
+        assert_eq!(
+            verified_conversation_url(&browser_session("Claude · deadbeef", "chat-9")).as_deref(),
+            Some("https://claude.ai/chat/chat-9")
+        );
+        assert_eq!(
+            verified_conversation_url(&browser_session("Gemini · 01234567", "gem_id-1")).as_deref(),
+            Some("https://gemini.google.com/app/gem_id-1")
+        );
+        assert_eq!(
+            verified_conversation_url(&browser_session("Grok · abcdef01", "grok-42")).as_deref(),
+            Some("https://grok.com/c/grok-42")
+        );
+
+        // Reject demo/non-browser sources, path traversal, queries, fragments, and invalid characters.
+        assert_eq!(
+            verified_conversation_url(&browser_session("ChatGPT · 예시", "conv-1")),
+            None
+        );
+        assert_eq!(
+            verified_conversation_url(&browser_session("Codex", "conv-1")),
+            None
+        );
+        assert_eq!(
+            verified_conversation_url(&browser_session("ChatGPT · 1234abcd", "")),
+            None
+        );
+        assert_eq!(
+            verified_conversation_url(&browser_session("ChatGPT · 1234abcd", "../admin")),
+            None
+        );
+        assert_eq!(
+            verified_conversation_url(&browser_session("ChatGPT · 1234abcd", "abc?redirect=evil")),
+            None
+        );
+        assert_eq!(
+            verified_conversation_url(&browser_session("ChatGPT · 1234abcd", "abc#frag")),
+            None
+        );
+        assert_eq!(
+            verified_conversation_url(&browser_session("ChatGPT · 1234abcd", "bad_underscore")),
+            None
+        );
+        assert_eq!(
+            verified_conversation_url(&browser_session("ChatGPT · 1234abcd", &"a".repeat(129))),
+            None
+        );
+
+        assert!(is_verified_browser_url(
+            "ChatGPT",
+            "conv-1",
+            "https://chatgpt.com/c/conv-1"
+        ));
+        assert!(!is_verified_browser_url(
+            "ChatGPT",
+            "conv-1",
+            "http://chatgpt.com/c/conv-1"
+        ));
+        assert!(!is_verified_browser_url(
+            "ChatGPT",
+            "conv-1",
+            "https://evil.example/c/conv-1"
+        ));
+        assert!(!is_verified_browser_url(
+            "ChatGPT",
+            "conv-1",
+            "https://chatgpt.com/c/other"
+        ));
     }
 }

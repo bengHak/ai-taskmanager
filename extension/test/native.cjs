@@ -391,6 +391,16 @@ async function test() {
     await eventually("resumed observer", () =>
       Object.values(read("test-chat").observers).includes(true),
     );
+    // Remote browser snapshot resync recovers a suspended tab without manual resume.
+    await page.evaluate(() => document.dispatchEvent(new Event("freeze")));
+    await eventually(
+      "suspended observer before remote refresh",
+      () => !Object.values(read("test-chat").observers).includes(true),
+    );
+    cli("refresh-browser", source, "test-chat");
+    await eventually("remote refresh resumed observer", () =>
+      Object.values(read("test-chat").observers).includes(true),
+    );
 
     const extensionPage = await ctx.newPage();
     await extensionPage.goto("chrome://extensions/");
@@ -448,6 +458,22 @@ async function test() {
     await eventually("one observer remains", () => observers() === 1);
     await second.close();
     await eventually("last tab closed", () => observers() === 0);
+    // Reopen a closed conversation tab for a verified registered site via the extension.
+    const anchorURL = "https://chatgpt.com/c/anchor-chat";
+    await ctx.route(anchorURL, (r) =>
+      r.fulfill({ contentType: "text/html; charset=UTF-8", body: conversationHtml(chatTurn(1, true)) }),
+    );
+    const anchor = await ctx.newPage();
+    await anchor.goto(anchorURL);
+    await eventually("anchor tab connected", () =>
+      Object.values(read("anchor-chat")?.observers || {}).includes(true),
+    );
+    cli("reopen-browser", source, "test-chat");
+    await eventually("reopened closed ChatGPT tab", () => observers() === 1);
+    for (const p of ctx.pages()) {
+      if (p.url() === chatURL || p.url() === anchorURL) await p.close();
+    }
+    await eventually("reopened tabs closed", () => observers() === 0);
     assert.deepEqual(Object.keys(read("test-chat").results).sort(), [
       "answer-1",
       "answer-2",

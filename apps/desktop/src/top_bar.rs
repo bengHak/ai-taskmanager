@@ -252,7 +252,7 @@ fn summarize(feed: &Feed) -> Value {
                 "meta": meta,
                 "source": s.source,
                 "session": s.id,
-                "status": if s.observation_lost() { "관측 끊김".into() } else if index == 2 { format!("미확인 {}건", unread_count(s)) } else { monitor::waiting_reason(s).unwrap_or(s.phase().label()).into() },
+                "status": if index == 2 { format!("미확인 {}건", unread_count(s)) } else if s.observation_lost() { "관측 끊김".into() } else { monitor::waiting_reason(s).unwrap_or(s.phase().label()).into() },
                 "metric": metric,
                 "warn": warn,
             }));
@@ -432,5 +432,35 @@ mod tests {
             data["rows"][0]["meta"],
             format!("Codex · {branch} · gpt-6.2")
         );
+    }
+
+    #[test]
+    fn acknowledged_issues_leave_top_bar_lost_group_and_preserve_unread_results() {
+        let mut acked_lost = session("acked-lost", AgentState::Working, false);
+        acked_lost.acknowledged_issue = acked_lost.current_issue();
+
+        let mut acked_with_result = session("acked-result", AgentState::Working, false);
+        acked_with_result.acknowledged_issue = acked_with_result.current_issue();
+        acked_with_result.results.insert("ans".into(), false);
+
+        let feed = Feed {
+            data: Rc::new(Snapshot {
+                sessions: vec![acked_lost, acked_with_result],
+                ..Snapshot::default()
+            }),
+            status: None,
+            received: Some(1),
+        };
+        let data = summarize(&feed);
+        // GROUPS order in top_bar is: 0=waiting, 1=lost, 2=result, 3=running.
+        assert_eq!(data["groups"][1]["kind"], "lost");
+        assert_eq!(data["groups"][1]["count"], 0);
+        assert_eq!(data["groups"][2]["kind"], "result");
+        assert_eq!(data["groups"][2]["count"], 1);
+        assert_eq!(data["lead"]["kind"], "result");
+        let rows = data["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["session"], "acked-result");
+        assert_eq!(rows[0]["status"], "미확인 1건");
     }
 }

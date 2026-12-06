@@ -4,11 +4,62 @@ use interprocess::local_socket::{ListenerOptions, prelude::*};
 use std::{
     collections::BTreeMap,
     fs,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex, mpsc},
     thread,
     time::Duration,
 };
 use sysinfo::System;
+
+#[derive(Default)]
+struct RescanState {
+    requested: bool,
+    waiters: Vec<mpsc::SyncSender<()>>,
+}
+
+#[derive(Default)]
+struct RescanTrigger {
+    state: Mutex<RescanState>,
+    wake: Condvar,
+}
+
+impl RescanTrigger {
+    fn nudge(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.requested = true;
+        self.wake.notify_all();
+    }
+
+    fn rescan_now(&self, timeout: Duration) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut state = self.state.lock().unwrap();
+            state.requested = true;
+            state.waiters.push(tx);
+            self.wake.notify_all();
+        }
+        let _ = rx.recv_timeout(timeout);
+    }
+
+    fn take(&self) -> (bool, Vec<mpsc::SyncSender<()>>) {
+        let mut state = self.state.lock().unwrap();
+        let requested = std::mem::replace(&mut state.requested, false);
+        let waiters = std::mem::take(&mut state.waiters);
+        (requested, waiters)
+    }
+
+    fn restore(&self, waiters: Vec<mpsc::SyncSender<()>>) {
+        let mut state = self.state.lock().unwrap();
+        state.requested = true;
+        state.waiters.extend(waiters);
+    }
+
+    fn wait(&self, timeout: Duration) {
+        let state = self.state.lock().unwrap();
+        if !state.requested {
+            let _ = self.wake.wait_timeout(state, timeout);
+        }
+    }
+}
 
 fn main() -> Result<()> {
     let path = dir()?;
@@ -65,7 +116,9 @@ fn main() -> Result<()> {
     });
     let output = metrics.clone();
     let bindings = db.clone();
-    thread::spawn(move || sample(output, bindings));
+    let rescan = Arc::new(RescanTrigger::default());
+    let sample_rescan = rescan.clone();
+    thread::spawn(move || sample(output, bindings, sample_rescan));
     eprintln!("AITM collecting in {}", path.display());
     let browsers = Arc::new(navigation::Browsers::default());
     let usage = Arc::new(usage::Collector::new());
@@ -77,6 +130,7 @@ fn main() -> Result<()> {
         let key = key.clone();
         let instance = instance.clone();
         let usage = usage.clone();
+        let rescan = rescan.clone();
         thread::spawn(move || {
             let mut prompt = None;
             let mut usage_page = None;
@@ -98,6 +152,25 @@ fn main() -> Result<()> {
                         let tracked = db.lock().unwrap().session(&source, &session)?;
                         let (profile, tab) = browser_target(&tracked, false)?;
                         browsers.focus(profile, tab, source, session)?;
+                        return Ok(None);
+                    }
+                    Request::RefreshBrowser { source, session } => {
+                        let tracked = db.lock().unwrap().session(&source, &session)?;
+                        let (profile, _) = browser_target(&tracked, false)?;
+                        browsers.refresh(profile, source, session)?;
+                        return Ok(None);
+                    }
+                    Request::ReopenBrowser { source, session } => {
+                        let tracked = db.lock().unwrap().session(&source, &session)?;
+                        let site = tracked.browser_site().context("Chrome 대화가 아닙니다")?;
+                        let url = navigation::verified_conversation_url(&tracked)
+                            .context("등록된 웹 소스의 검증된 대화 주소를 확인할 수 없습니다")?;
+                        let (profile, _) = browser_target(&tracked, false)?;
+                        browsers.reopen(profile, site, source, session, url)?;
+                        return Ok(None);
+                    }
+                    Request::Rescan => {
+                        rescan.rescan_now(Duration::from_secs(3));
                         return Ok(None);
                     }
                     Request::Prompt {
@@ -131,6 +204,9 @@ fn main() -> Result<()> {
                 match env.request {
                     Request::ListenBrowser { .. }
                     | Request::Focus { .. }
+                    | Request::RefreshBrowser { .. }
+                    | Request::ReopenBrowser { .. }
+                    | Request::Rescan
                     | Request::Prompt { .. }
                     | Request::Usage { .. } => unreachable!(),
                     request @ (Request::Snapshot | Request::Changes { .. }) => {
@@ -166,6 +242,10 @@ fn main() -> Result<()> {
                     }
                     Request::Observe { source, enabled } => {
                         db.observe(&source, enabled)?;
+                        drop(db);
+                        if enabled {
+                            rescan.nudge();
+                        }
                         Ok(None)
                     }
                     Request::Inventory { report } => {
@@ -183,6 +263,14 @@ fn main() -> Result<()> {
                         value,
                     } => {
                         db.ack(&source, &session, &result, value)?;
+                        Ok(None)
+                    }
+                    Request::AckIssue {
+                        source,
+                        session,
+                        acknowledged,
+                    } => {
+                        db.ack_issue(&source, &session, acknowledged)?;
                         Ok(None)
                     }
                 }
@@ -239,15 +327,16 @@ fn browser_target(session: &Session, require_live: bool) -> Result<(&str, u32)> 
         .map(|(_, _, profile, tab)| (profile, tab))
         .context("관측한 Chrome 탭 정보가 없습니다. 원래 대화를 열어 주세요.")
 }
-fn sample(out: Arc<Mutex<Snapshot>>, store: Arc<Mutex<Store>>) {
+fn sample(out: Arc<Mutex<Snapshot>>, store: Arc<Mutex<Store>>, rescan: Arc<RescanTrigger>) {
     let discovery = discovery::start(store.clone());
     let mut sys = System::new();
     let mut previous = false;
     let mut next_probe = std::time::Instant::now();
     loop {
+        let (forced, waiters) = rescan.take();
         sys.refresh_all();
         let mut groups = BTreeMap::new();
-        let due = discovery.is_some() && std::time::Instant::now() >= next_probe;
+        let due = discovery.is_some() && (forced || std::time::Instant::now() >= next_probe);
         let mut candidates = Vec::new();
         for p in sys.processes().values() {
             let n = p.name().to_string_lossy().to_lowercase();
@@ -280,13 +369,31 @@ fn sample(out: Arc<Mutex<Snapshot>>, store: Arc<Mutex<Store>>) {
             r.memory += p.memory();
             r.count += 1;
         }
+        let mut retry_soon = false;
         if due && let Some(tx) = &discovery {
-            let _ = tx.try_send(discovery::Probe::new(
-                candidates,
-                &sys,
-                groups.contains_key("Orca"),
-            ));
-            next_probe = std::time::Instant::now() + Duration::from_secs(8);
+            let probe = discovery::Probe::new(candidates, &sys, groups.contains_key("Orca"));
+            let probe = if forced {
+                probe.with_rescan(waiters)
+            } else {
+                probe
+            };
+            match tx.try_send(probe) {
+                Ok(()) => {
+                    next_probe = std::time::Instant::now() + Duration::from_secs(8);
+                }
+                Err(mpsc::TrySendError::Full(probe)) if forced => {
+                    rescan.restore(probe.into_waiters());
+                    retry_soon = true;
+                }
+                Err(_) => {}
+            }
+        } else if forced {
+            if let Err(e) = discovery::recover_codex_now(&store) {
+                eprintln!("Codex recovery: {e}");
+            }
+            for waiter in waiters {
+                let _ = waiter.try_send(());
+            }
         }
         let sessions = store.lock().unwrap().bound_sessions().unwrap_or_default();
         let mut owners: BTreeMap<ProcessKey, Vec<(String, String)>> = BTreeMap::new();
@@ -357,6 +464,10 @@ fn sample(out: Arc<Mutex<Snapshot>>, store: Arc<Mutex<Store>>) {
             };
         }
         previous = true;
-        thread::sleep(Duration::from_secs(2));
+        rescan.wait(if retry_soon {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(2)
+        });
     }
 }

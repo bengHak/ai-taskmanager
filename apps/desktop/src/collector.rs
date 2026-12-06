@@ -103,48 +103,229 @@ fn changes(after: Option<aitm::Cursor>) -> anyhow::Result<Option<aitm::ipc::Repl
     send(request).map(Some)
 }
 
-pub fn subscribe() -> mpsc::Receiver<Result<Snapshot, String>> {
-    let (tx, recv) = mpsc::sync_channel(1);
-    thread::spawn(move || {
-        let mut cursor = None;
-        let mut next_launch = std::time::Instant::now();
-        loop {
-            let mut response = changes(cursor.clone());
-            if matches!(response, Ok(None)) {
-                next_launch = std::time::Instant::now();
-                cursor = None;
-            }
-            if let Err(error) = &response
-                && error.downcast_ref::<std::io::Error>().is_some_and(|err| {
-                    matches!(
-                        err.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                    )
-                })
-                && std::time::Instant::now() >= next_launch
-            {
-                next_launch = std::time::Instant::now() + Duration::from_secs(30);
-                if let Err(err) = start_collector() {
-                    response = Err(err.into());
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    PollNow,
+    Restart,
+}
+
+#[derive(Clone)]
+pub struct Handle {
+    tx: mpsc::SyncSender<Command>,
+}
+
+impl Handle {
+    pub fn poll_now(&self) {
+        let _ = self.tx.try_send(Command::PollNow);
+    }
+
+    pub fn restart(&self) {
+        let _ = self.tx.try_send(Command::Restart);
+    }
+}
+
+fn is_collector_absent(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<std::io::Error>().is_some_and(|err| {
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+        )
+    })
+}
+
+fn poll_once<F, L, S>(
+    cursor: &mut Option<aitm::Cursor>,
+    next_launch: &mut Instant,
+    now: Instant,
+    force_restart: bool,
+    fetch: &mut F,
+    launch: &mut L,
+    sleep: &mut S,
+) -> Result<Snapshot, String>
+where
+    F: FnMut(Option<aitm::Cursor>) -> anyhow::Result<Option<aitm::ipc::Reply>>,
+    L: FnMut() -> std::io::Result<()>,
+    S: FnMut(Duration),
+{
+    if force_restart {
+        *cursor = None;
+        *next_launch = now;
+    }
+    let mut response = fetch(cursor.clone());
+    if matches!(response, Ok(None)) {
+        *next_launch = now;
+        *cursor = None;
+    }
+    if let Err(error) = &response
+        && (force_restart || is_collector_absent(error))
+        && now >= *next_launch
+    {
+        *next_launch = now + Duration::from_secs(30);
+        if let Err(err) = launch() {
+            response = Err(err.into());
+        } else if force_restart {
+            for _ in 0..16 {
+                sleep(Duration::from_millis(150));
+                let retry = fetch(None);
+                if matches!(retry, Ok(Some(_))) {
+                    response = retry;
+                    break;
+                }
+                if retry.is_err() {
+                    response = retry;
                 }
             }
-            let r = response
-                .and_then(|r| match r {
-                    Some(reply) => reply
-                        .snapshot
-                        .ok_or_else(|| anyhow::anyhow!("missing snapshot")),
-                    None => Err(anyhow::anyhow!("수집기를 업데이트하는 중입니다.")),
-                })
-                .map_err(|e| format!("{e:#}"));
-            if let Ok(s) = &r {
-                cursor = s.sync.as_ref().map(|sync| sync.cursor.clone());
-            }
+        }
+    }
+    let r = response
+        .and_then(|r| match r {
+            Some(reply) => reply
+                .snapshot
+                .ok_or_else(|| anyhow::anyhow!("missing snapshot")),
+            None => Err(anyhow::anyhow!("수집기를 업데이트하는 중입니다.")),
+        })
+        .map_err(|e| format!("{e:#}"));
+    if let Ok(s) = &r {
+        *cursor = s.sync.as_ref().map(|sync| sync.cursor.clone());
+    }
+    r
+}
+
+pub fn subscribe() -> (mpsc::Receiver<Result<Snapshot, String>>, Handle) {
+    let (tx, recv) = mpsc::sync_channel(1);
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel(4);
+    thread::spawn(move || {
+        let mut cursor = None;
+        let mut next_launch = Instant::now();
+        let mut pending_restart = false;
+        loop {
+            let force_restart = std::mem::take(&mut pending_restart);
+            let r = poll_once(
+                &mut cursor,
+                &mut next_launch,
+                Instant::now(),
+                force_restart,
+                &mut changes,
+                &mut start_collector,
+                &mut thread::sleep,
+            );
             if tx.send(r).is_err() {
                 break;
             }
-
-            thread::sleep(Duration::from_secs(1));
+            match cmd_rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(Command::Restart) => pending_restart = true,
+                Ok(Command::PollNow) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                if cmd == Command::Restart {
+                    pending_restart = true;
+                }
+            }
         }
     });
-    recv
+    (recv, Handle { tx: cmd_tx })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::poll_once;
+    use aitm::Snapshot;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn force_restart_bypasses_retry_timer_resets_cursor_and_resyncs() {
+        let base = Instant::now();
+        let mut cursor = Some(aitm::Cursor {
+            instance: "old".into(),
+            revision: 7,
+        });
+        let mut next_launch = base;
+        let launches = std::cell::Cell::new(0usize);
+        let mut seen_cursors = Vec::new();
+        let mut fetch_attempt = 0;
+
+        // First poll fails with ConnectionRefused -> launches daemon and starts 30s backoff.
+        let mut fetch = |after: Option<aitm::Cursor>| {
+            seen_cursors.push(after.map(|c| (c.instance, c.revision)));
+            fetch_attempt += 1;
+            if fetch_attempt <= 3 {
+                Err(anyhow::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "collector offline",
+                )))
+            } else {
+                Ok(Some(aitm::ipc::Reply {
+                    error: None,
+                    snapshot: Some(Snapshot {
+                        sync: Some(aitm::SessionSync {
+                            cursor: aitm::Cursor {
+                                instance: "new".into(),
+                                revision: 1,
+                            },
+                            full: true,
+                            removed: vec![],
+                        }),
+                        ..Snapshot::default()
+                    }),
+                    usage: None,
+                    prompt: None,
+                    collector_version: Some("0.1.1".into()),
+                }))
+            }
+        };
+        let mut launch = || {
+            launches.set(launches.get() + 1);
+            Ok(())
+        };
+        let sleeps = std::cell::Cell::new(0usize);
+        let mut sleep = |_: Duration| sleeps.set(sleeps.get() + 1);
+
+        assert!(
+            poll_once(
+                &mut cursor,
+                &mut next_launch,
+                base,
+                false,
+                &mut fetch,
+                &mut launch,
+                &mut sleep,
+            )
+            .is_err()
+        );
+        assert_eq!(launches.get(), 1);
+
+        // Normal poll 1s later respects the 30s retry timer and does NOT relaunch.
+        assert!(
+            poll_once(
+                &mut cursor,
+                &mut next_launch,
+                base + Duration::from_secs(1),
+                false,
+                &mut fetch,
+                &mut launch,
+                &mut sleep,
+            )
+            .is_err()
+        );
+        assert_eq!(launches.get(), 1);
+
+        // User-triggered restart 2s later resets cursor, relaunches immediately, and resyncs.
+        let snapshot = poll_once(
+            &mut cursor,
+            &mut next_launch,
+            base + Duration::from_secs(2),
+            true,
+            &mut fetch,
+            &mut launch,
+            &mut sleep,
+        )
+        .unwrap();
+        assert_eq!(launches.get(), 2);
+        assert!(sleeps.get() >= 1);
+        assert!(snapshot.sync.as_ref().unwrap().full);
+        assert_eq!(cursor.as_ref().unwrap().instance, "new");
+        // The restart request cleared the old cursor before calling fetch.
+        assert_eq!(seen_cursors[2], None);
+    }
 }
