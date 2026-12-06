@@ -66,6 +66,7 @@ impl Page {
 }
 struct Board {
     data: Rc<Snapshot>,
+    prompts: Rc<BTreeMap<Key, aitm::prompt::PromptPreview>>,
     status: Option<String>,
     received: Option<i64>,
     page: Page,
@@ -88,6 +89,7 @@ struct Board {
     collapsed_parents: BTreeSet<Key>,
     source: Option<String>,
     display: bool,
+    show_prompts: bool,
     timeline: bool,
     span: i64,
     end: Option<i64>,
@@ -133,6 +135,7 @@ impl Board {
                 let feed = feed.read(c);
                 let reconnected = b.status.is_some() && feed.status.is_none();
                 b.data = feed.data.clone();
+                b.prompts = feed.prompts.clone();
                 b.status = feed.status.clone();
                 b.received = feed.received;
                 if reconnected && b.notice.contains("수집기") {
@@ -174,6 +177,7 @@ impl Board {
         };
         Self {
             data: feed.data.clone(),
+            prompts: feed.prompts.clone(),
             status: feed.status.clone(),
             received: feed.received,
             page: initial_page,
@@ -196,6 +200,7 @@ impl Board {
             collapsed_parents: BTreeSet::new(),
             source: None,
             display: false,
+            show_prompts: settings::prompts_enabled(),
             timeline: settings::timeline_enabled(),
             span: 900000,
             end: None,
@@ -452,6 +457,12 @@ impl Board {
             .sessions
             .iter()
             .find(|s| s.source == k.0 && s.id == k.1)
+    }
+    fn session_prompt(&self, s: &Session) -> Option<&aitm::prompt::PromptPreview> {
+        if !self.show_prompts || self.data.paused.contains(&s.source) {
+            return None;
+        }
+        self.prompts.get(&(s.source.clone(), s.id.clone()))
     }
     fn select(&mut self, key: Key) {
         if self.selected.as_ref() != Some(&key) {

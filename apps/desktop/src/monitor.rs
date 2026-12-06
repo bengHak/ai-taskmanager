@@ -210,6 +210,44 @@ const GROUPS: [(&str, &str, u32); 5] = [
 pub(super) const GROUP_ORDER: [usize; 5] = [0, 2, 3, 1, 4];
 const ACTION_WIDTH: f32 = 94.;
 const TPS_WIDTH: f32 = 104.;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct RowLayout {
+    pub height: f32,
+    pub bar_top: f32,
+    pub bar_height: f32,
+    pub dot_top: f32,
+    pub dot_height: f32,
+    pub accent_top: f32,
+}
+
+impl RowLayout {
+    pub(super) fn for_lines(has_prompt: bool, has_parent: bool) -> Self {
+        let height: f32 = match (has_prompt, has_parent) {
+            (false, false) => 52.,
+            (true, false) | (false, true) => 66.,
+            (true, true) => 80.,
+        };
+        let bar_height: f32 = 16.;
+        let dot_height: f32 = 10.;
+        let bar_top = ((height - bar_height) / 2. - 1.).round();
+        let dot_top = bar_top + (bar_height - dot_height) / 2.;
+        let accent_top = bar_top + bar_height + 3.;
+        Self {
+            height,
+            bar_top,
+            bar_height,
+            dot_top,
+            dot_height,
+            accent_top,
+        }
+    }
+}
+
+pub(super) fn row_prompt_text(preview: Option<&aitm::prompt::PromptPreview>) -> Option<String> {
+    let text = aitm::prompt::single_line_preview(preview?);
+    (!text.is_empty()).then_some(text)
+}
 fn tps_column() -> Div {
     row().w(px(TPS_WIDTH)).pr(px(12.)).flex_none().justify_end()
 }
@@ -439,13 +477,25 @@ impl Board {
         }
         let mut board = panel().flex_1().child(top);
         if self.display {
-            let mut display = row().flex_wrap().px(px(14.)).pb(px(9.)).child(button(
-                "all-sources",
-                "모든 소스",
-                self.source.is_none(),
-                c,
-                |b, _, _| b.source = None,
-            ));
+            let mut display = row()
+                .flex_wrap()
+                .px(px(14.))
+                .pb(px(9.))
+                .child(button(
+                    "display-prompts",
+                    "프롬프트 표시",
+                    self.show_prompts,
+                    c,
+                    |b, _, _| b.set_show_prompts(!b.show_prompts),
+                ))
+                .child(div().h(px(18.)).w(px(1.)).bg(rgb(LINE)))
+                .child(button(
+                    "all-sources",
+                    "모든 소스",
+                    self.source.is_none(),
+                    c,
+                    |b, _, _| b.source = None,
+                ));
             for src in self
                 .data
                 .sessions
@@ -876,6 +926,9 @@ impl Board {
                 b.select(k.clone());
                 c.notify();
             }));
+        let prompt = row_prompt_text(self.session_prompt(s));
+        let layout = RowLayout::for_lines(prompt.is_some(), parent.is_some());
+        let compact_gap = prompt.is_some() || parent.is_some();
         let metadata = s
             .local
             .as_ref()
@@ -885,7 +938,7 @@ impl Board {
         let identity = col()
             .flex_1()
             .min_w_0()
-            .gap(px(3.))
+            .gap(px(if compact_gap { 2. } else { 3. }))
             .child(
                 row()
                     .min_w_0()
@@ -906,8 +959,11 @@ impl Board {
                             .truncate(),
                     ),
             )
-            .children(parent.map(|p| txt(p, 10., SUB).truncate()))
-            .child(txt(metadata, 10., MUTED).truncate());
+            .when_some(prompt, |col, text| {
+                col.child(txt(text, 11., SUB).min_w_0().w_full().truncate())
+            })
+            .children(parent.map(|p| txt(p, 10., SUB).min_w_0().truncate()))
+            .child(txt(metadata, 10., MUTED).min_w_0().truncate());
         let warning = percent(s).is_some_and(|n| n >= 80.);
         let (status, secondary, secondary_color) = if let Some(issue) = issue {
             let headline = if let Some(last) = last {
@@ -939,7 +995,7 @@ impl Board {
         let mut r = row()
             .id(format!("row-{}-{}", s.source, s.id))
             .px(px(14.))
-            .h(px(52.))
+            .h(px(layout.height))
             .w_full()
             .flex_none()
             .gap_0()
@@ -999,8 +1055,8 @@ impl Board {
                         .absolute()
                         .left(relative(x(begin)))
                         .w(relative((x(last) - x(begin)).max(0.)))
-                        .top(px(17.))
-                        .h(px(16.))
+                        .top(px(layout.bar_top))
+                        .h(px(layout.bar_height))
                         .rounded(px(6.))
                         .bg(rgb(RAISED)),
                 );
@@ -1021,8 +1077,8 @@ impl Board {
                 let k = key.clone();
                 let label = m.phase.label();
                 let mut pill = segment(left, frac, color)
-                    .top(px(17.))
-                    .h(px(16.))
+                    .top(px(layout.bar_top))
+                    .h(px(layout.bar_height))
                     .overflow_hidden()
                     .id(format!("bar-{}-{}-{n}", s.source, s.id))
                     .role(Role::Button)
@@ -1051,8 +1107,8 @@ impl Board {
                 if ended {
                     pill = pill
                         .w(px(6.))
-                        .h(px(10.))
-                        .top(px(20.))
+                        .h(px(layout.dot_height))
+                        .top(px(layout.dot_top))
                         .rounded_full()
                         .bg(rgb(color))
                         .aria_label(format!("{label} · {}", clock(m.at)));
@@ -1107,7 +1163,7 @@ impl Board {
                         div()
                             .absolute()
                             .left(relative(left))
-                            .top(px(36.))
+                            .top(px(layout.accent_top))
                             .h(px(2.))
                             .w(relative(frac))
                             .bg(rgb(color))
@@ -1178,8 +1234,8 @@ impl Board {
 
 #[cfg(test)]
 mod tests {
-    use super::{RowTps, Session};
-    use aitm::{Phase, Run, Sample};
+    use super::{RowLayout, RowTps, Session, row_prompt_text};
+    use aitm::{Phase, Run, Sample, prompt::PromptPreview};
 
     #[test]
     fn tps_column_distinguishes_live_stale_and_previous_readings() {
@@ -1327,5 +1383,57 @@ mod tests {
             evidence: "stream".into(),
         });
         assert_eq!(category(&failed), 3);
+    }
+
+    #[test]
+    fn row_layout_keeps_timeline_elements_synchronized_with_session_row_heights() {
+        let base = RowLayout::for_lines(false, false);
+        assert_eq!(base.height, 52.);
+        assert_eq!(base.bar_top, 17.);
+        assert_eq!(base.dot_top, 20.);
+        assert_eq!(base.accent_top, 36.);
+
+        let with_prompt = RowLayout::for_lines(true, false);
+        assert_eq!(with_prompt.height, 66.);
+        assert_eq!(with_prompt, RowLayout::for_lines(false, true));
+        assert!(with_prompt.bar_top > base.bar_top);
+        assert!(with_prompt.accent_top + 2. < with_prompt.height);
+        assert_eq!(
+            with_prompt.dot_top + with_prompt.dot_height / 2.,
+            with_prompt.bar_top + with_prompt.bar_height / 2.
+        );
+
+        let with_both = RowLayout::for_lines(true, true);
+        assert_eq!(with_both.height, 80.);
+        assert!(with_both.bar_top > with_prompt.bar_top);
+        assert!(with_both.accent_top + 2. < with_both.height);
+    }
+
+    #[test]
+    fn row_prompt_text_normalizes_multiline_and_handles_empty() {
+        assert_eq!(row_prompt_text(None), None);
+        assert_eq!(
+            row_prompt_text(Some(&PromptPreview {
+                text: "   \n\t ".into(),
+                truncated: false,
+            })),
+            None
+        );
+        assert_eq!(
+            row_prompt_text(Some(&PromptPreview {
+                text: "첫 줄 프롬프트\n  둘째 줄   정리".into(),
+                truncated: false,
+            }))
+            .as_deref(),
+            Some("첫 줄 프롬프트 둘째 줄 정리")
+        );
+        assert_eq!(
+            row_prompt_text(Some(&PromptPreview {
+                text: "잘린 프롬프트".into(),
+                truncated: true,
+            }))
+            .as_deref(),
+            Some("잘린 프롬프트…")
+        );
     }
 }

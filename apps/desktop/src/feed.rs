@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) struct Feed {
     pub data: Rc<Snapshot>,
+    pub prompts: Rc<BTreeMap<Key, aitm::prompt::PromptPreview>>,
     pub status: Option<String>,
     pub received: Option<i64>,
 }
@@ -10,16 +11,18 @@ impl Feed {
     pub fn new() -> Self {
         Self {
             data: Rc::default(),
+            prompts: Rc::default(),
             status: Some("수집기 연결 중".into()),
             received: None,
         }
     }
 
-    fn receive(&mut self, update: Result<Snapshot, String>) -> bool {
-        let Ok(data) = update else {
+    fn receive(&mut self, update: Result<collector::CollectorUpdate, String>) -> bool {
+        let Ok(update) = update else {
             self.status = update.err();
             return false;
         };
+        let data = update.snapshot;
         let attention = self.status.is_none()
             && data.sessions.iter().any(|next| {
                 let prior = self
@@ -32,6 +35,11 @@ impl Feed {
                     .any(|(id, ack)| !*ack && prior.is_none_or(|s| !s.results.contains_key(id)))
             });
         Rc::make_mut(&mut self.data).merge(data);
+        if let Some(mut prompts) = update.prompts {
+            let paused = &self.data.paused;
+            prompts.retain(|(source, _), _| !paused.contains(source));
+            self.prompts = Rc::new(prompts);
+        }
         self.received = Some(now());
         self.status = None;
         attention
@@ -41,7 +49,7 @@ impl Feed {
 pub(super) fn subscribe(
     c: &mut App,
     feed: Entity<Feed>,
-    rx: mpsc::Receiver<Result<Snapshot, String>>,
+    rx: mpsc::Receiver<Result<collector::CollectorUpdate, String>>,
 ) {
     #[cfg(all(target_os = "macos", feature = "visual-tests"))]
     let capture_dir = std::env::var_os("AITM_QA_CAPTURE")

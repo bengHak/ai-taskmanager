@@ -147,10 +147,16 @@ def exercise(home):
             session = monitored[f"client-{client}"]
             assert session["source"] == label and session["runs"]["job"]["phase"] == "Active"
         assert not native({**e, "schema_version":99})
+        assert b"NEVER_PERSIST_TEST_TEXT" not in cli("snapshot").stdout
         with closing(sqlite3.connect(Path(home)/"events.sqlite3")) as db, db:
             assert all("NEVER_PERSIST_TEST_TEXT" not in row[0] for row in db.execute("select body from events"))
+            assert all("NEVER_PERSIST_TEST_TEXT" not in row[0] for row in db.execute("select body from sessions"))
             db.execute("CREATE TRIGGER fail_write BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT,'disk fault'); END")
             db.execute("CREATE TRIGGER fail_insert BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT,'disk fault'); END")
+        for name in ("events.sqlite3", "events.sqlite3-wal"):
+            path = Path(home) / name
+            if path.is_file():
+                assert b"NEVER_PERSIST_TEST_TEXT" not in path.read_bytes()
         retry = {**e, "event_id":"retry", "seq":2, "kind":"observer.lost"}
         retry.pop("payload")
         assert not native(retry)

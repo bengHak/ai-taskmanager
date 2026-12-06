@@ -4,7 +4,8 @@ use chrono::Utc;
 use serde::Deserialize;
 use uuid::Uuid;
 
-// Unknown fields (including prompts, transcripts and tool arguments) are discarded at stdin.
+// Unknown fields (including transcripts and tool arguments) are discarded at stdin.
+// `prompt` is kept strictly in memory by the daemon on `UserPromptSubmit` and never enters SQLite.
 #[derive(Deserialize, serde::Serialize)]
 pub struct Hook {
     #[serde(default)]
@@ -14,6 +15,8 @@ pub struct Hook {
     pub tool_use_id: Option<String>,
     pub turn_id: Option<String>,
     pub notification_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
 }
 pub fn normalize(h: Hook, s: &Session) -> Result<Vec<Event>> {
     ensure!(!h.session_id.is_empty(), "missing Claude session");

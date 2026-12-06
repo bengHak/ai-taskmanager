@@ -149,6 +149,7 @@ dependencies = [
  "serde_json",
  "sysinfo 0.36.1",
  "tiktoken-rs",
+ "unicode-segmentation",
  "uuid",
  "widestring",
 ]

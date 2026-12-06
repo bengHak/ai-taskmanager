@@ -323,6 +323,7 @@ mod tests {
                 paused: vec!["paused".into()],
                 ..Snapshot::default()
             }),
+            prompts: Rc::default(),
             status: None,
             received: Some(1),
         };
@@ -344,6 +345,7 @@ mod tests {
                 sessions: vec![session("cached", AgentState::Working, true)],
                 ..Snapshot::default()
             }),
+            prompts: Rc::default(),
             status: Some("transport failure".into()),
             received: Some(1),
         };
@@ -374,6 +376,7 @@ mod tests {
                 sessions,
                 ..Snapshot::default()
             }),
+            prompts: Rc::default(),
             status: None,
             received: Some(1),
         };
@@ -401,6 +404,7 @@ mod tests {
                 paused: vec!["Codex".into()],
                 ..Snapshot::default()
             }),
+            prompts: Rc::default(),
             status: None,
             received: Some(1),
         };
@@ -423,6 +427,7 @@ mod tests {
                 sessions: vec![s],
                 ..Snapshot::default()
             }),
+            prompts: Rc::default(),
             status: None,
             received: Some(1),
         };
@@ -448,6 +453,7 @@ mod tests {
                 sessions: vec![acked_lost, acked_with_result],
                 ..Snapshot::default()
             }),
+            prompts: Rc::default(),
             status: None,
             received: Some(1),
         };
