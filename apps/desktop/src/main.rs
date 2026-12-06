@@ -19,6 +19,7 @@ mod settings;
 mod style;
 #[cfg(target_os = "macos")]
 mod top_bar;
+mod update;
 mod usage;
 
 use aitm::{
@@ -116,10 +117,17 @@ struct Board {
     rescanning: bool,
     browser_syncing: Option<Key>,
     chrome_prompt: Option<detail::ChromePrompt>,
+    update_status: update::Status,
+    auto_update_check: bool,
     _watch: Vec<Subscription>,
 }
 impl Board {
-    fn new(w: &mut Window, c: &mut Context<Self>, feed: &Entity<Feed>) -> Self {
+    fn new(
+        w: &mut Window,
+        c: &mut Context<Self>,
+        feed: &Entity<Feed>,
+        updater: &Entity<update::Updater>,
+    ) -> Self {
         let search = c.new(|c| {
             InputState::new(w, c).placeholder(if cfg!(target_os = "macos") {
                 "세션 검색    ⌘K"
@@ -142,6 +150,10 @@ impl Board {
                 if reconnected && b.notice.contains("수집기") {
                     b.notice = "수집기에 다시 연결했습니다.".into();
                 }
+                c.notify();
+            }),
+            c.observe_in(updater, w, |b, updater, _, c| {
+                b.update_status = updater.read(c).status.clone();
                 c.notify();
             }),
             c.subscribe(&search, |b, _, e: &InputEvent, c| {
@@ -171,6 +183,7 @@ impl Board {
         let root = c.focus_handle();
         root.focus(w, c);
         let feed = feed.read(c);
+        let update_status = updater.read(c).status.clone();
         let initial_page = if onboarding::should_show_on_launch() {
             Page::Onboarding
         } else {
@@ -229,7 +242,38 @@ impl Board {
             rescanning: false,
             browser_syncing: None,
             chrome_prompt: None,
+            update_status,
+            auto_update_check: update::auto_update_check_enabled(),
             _watch: watches,
+        }
+    }
+    fn check_for_updates(&mut self, c: &mut Context<Self>) {
+        let updater = c.global::<Desktop>().updater.clone();
+        update::Updater::check_now(updater, c);
+    }
+    fn start_self_update(&mut self, c: &mut Context<Self>) {
+        let updater = c.global::<Desktop>().updater.clone();
+        update::Updater::install_now(updater, c);
+    }
+    fn open_release_page(&mut self, url: String) {
+        let validated = update::configured_api_endpoint()
+            .ok()
+            .and_then(|(_, policy)| policy.validate_release_page_url(&url))
+            .unwrap_or_else(|| update::RELEASES_FALLBACK_URL.to_owned());
+        match open::that(&validated) {
+            Ok(()) => self.notice = "릴리즈 페이지를 기본 브라우저에서 열었습니다.".into(),
+            Err(err) => self.notice = format!("릴리즈 페이지를 열지 못했습니다. {err}"),
+        }
+    }
+    fn set_auto_update_check(&mut self, on: bool) {
+        match update::save_auto_update_check(on) {
+            Ok(()) => {
+                self.auto_update_check = on;
+                self.notice.clear();
+            }
+            Err(err) => {
+                self.notice = format!("업데이트 자동 확인 설정을 저장하지 못했습니다. {err}");
+            }
         }
     }
     fn refresh_chrome_host(&mut self) {
@@ -709,6 +753,8 @@ impl Board {
             (Page::Settings, "settings"),
         ] {
             let active = self.page == page || (self.page == Page::Flow && self.back.0 == page);
+            let show_update_dot =
+                page == Page::Settings && self.update_status.has_available_update();
             bar = bar.child(
                 control(page.name(), page.name(), active, c, move |b, _, _| {
                     b.go(page)
@@ -722,7 +768,8 @@ impl Board {
                     "세션 탐색기"
                 } else {
                     page.name()
-                }),
+                })
+                .when(show_update_dot, |tab| tab.child(dot(ACCENT))),
             );
         }
         bar.child(div().flex_1())
@@ -864,6 +911,7 @@ fn panel() -> Div {
 }
 struct Desktop {
     feed: Entity<Feed>,
+    updater: Entity<update::Updater>,
     collector: collector::Handle,
     board: Option<(AnyWindowHandle, Entity<Board>)>,
 }
@@ -922,7 +970,9 @@ fn open_board(c: &mut App, route: Option<Route>) {
 }
 
 fn open_new_board(c: &mut App, route: Option<Route>) {
-    let feed = c.global::<Desktop>().feed.clone();
+    let desktop = c.global::<Desktop>();
+    let feed = desktop.feed.clone();
+    let updater = desktop.updater.clone();
     let dimensions = size(px(1440.), px(900.));
     #[cfg(all(target_os = "macos", feature = "visual-tests"))]
     let dimensions = if std::env::var_os("AITM_QA_CAPTURE").is_some()
@@ -947,7 +997,7 @@ fn open_new_board(c: &mut App, route: Option<Route>) {
         c,
         |w, c| {
             c.new(|c| {
-                let mut board = Board::new(w, c, &feed);
+                let mut board = Board::new(w, c, &feed, &updater);
                 if let Some(route) = route {
                     route.apply(&mut board);
                 }
@@ -992,12 +1042,15 @@ fn main() {
         theme.colors.selection = rgb(SELECTED).into();
         c.set_window_appearance(Some(WindowAppearance::Dark));
         let feed = c.new(|_| Feed::new());
+        let updater = c.new(|_| update::Updater::new());
         let (rx, collector) = collector::subscribe();
         c.set_global(Desktop {
             feed: feed.clone(),
+            updater: updater.clone(),
             collector,
             board: None,
         });
+        update::Updater::start_auto_check_if_enabled(updater, c);
         #[cfg(target_os = "macos")]
         top_bar::refresh(feed.read(c));
         #[cfg(target_os = "macos")]
