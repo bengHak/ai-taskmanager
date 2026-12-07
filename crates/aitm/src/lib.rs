@@ -14,4 +14,5 @@ pub mod prompt;
 pub mod setup;
 pub mod streams;
 pub mod telemetry;
+pub mod update;
 pub mod usage;

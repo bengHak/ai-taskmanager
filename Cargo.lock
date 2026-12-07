@@ -144,14 +144,20 @@ dependencies = [
  "libc",
  "prost",
  "rusqlite",
+ "rustls",
  "schemars",
+ "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sysinfo 0.36.1",
  "tiktoken-rs",
  "unicode-segmentation",
+ "ureq",
+ "url",
  "uuid",
  "widestring",
+ "zip",
 ]
 
 [[package]]
@@ -166,16 +172,10 @@ dependencies = [
  "gpui-kit",
  "gpui-pre-macos",
  "open",
- "rustls",
- "semver",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "sysinfo 0.36.1",
- "ureq",
- "url",
  "uuid",
- "zip",
 ]
 
 [[package]]

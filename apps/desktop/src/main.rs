@@ -119,6 +119,7 @@ struct Board {
     chrome_prompt: Option<detail::ChromePrompt>,
     update_status: update::Status,
     auto_update_check: bool,
+    dismissed_update_version: Option<String>,
     _watch: Vec<Subscription>,
 }
 impl Board {
@@ -244,6 +245,7 @@ impl Board {
             chrome_prompt: None,
             update_status,
             auto_update_check: update::auto_update_check_enabled(),
+            dismissed_update_version: update::load_dismissed_banner_version(),
             _watch: watches,
         }
     }
@@ -252,8 +254,149 @@ impl Board {
         update::Updater::check_now(updater, c);
     }
     fn start_self_update(&mut self, c: &mut Context<Self>) {
+        if let Some(installable) = self.update_status.installable_update()
+            && update::is_version_dismissed(
+                &installable.tag_name,
+                self.dismissed_update_version.as_deref(),
+            )
+        {
+            self.dismissed_update_version = None;
+            let _ = update::save_dismissed_banner_version(None);
+        }
         let updater = c.global::<Desktop>().updater.clone();
         update::Updater::install_now(updater, c);
+    }
+    fn dismiss_update_banner(&mut self, tag_name: String) {
+        self.dismissed_update_version = Some(tag_name.clone());
+        let _ = update::save_dismissed_banner_version(Some(&tag_name));
+    }
+    fn home_update_banner(&self, compact: bool, c: &Context<Self>) -> Option<Div> {
+        let model = update::home_banner_model(
+            &self.update_status,
+            self.dismissed_update_version.as_deref(),
+        )?;
+        let (accent, border) = match model.tone {
+            update::BannerTone::Accent => (ACCENT, CONTROL_BORDER),
+            update::BannerTone::Progress => (BLUE, CONTROL_BORDER),
+            update::BannerTone::Success => (GREEN, GREEN),
+            update::BannerTone::Warning => (AMBER, AMBER),
+        };
+        let headline_color = if model.tone == update::BannerTone::Warning {
+            AMBER
+        } else {
+            TEXT
+        };
+        let has_detail = model.detail.is_some();
+        let mut content = row().flex_1().min_w_0().gap(px(8.)).child(
+            txt(model.headline, 12., headline_color)
+                .font_weight(FontWeight::SEMIBOLD)
+                .when(!has_detail, |label| {
+                    label.flex_shrink_1().min_w_0().truncate()
+                }),
+        );
+        if let Some(pct) = model.progress_pct {
+            let ratio = (f32::from(pct) / 100.0).clamp(0.02, 1.0);
+            content = content.child(
+                div()
+                    .w(px(if compact { 72. } else { 116. }))
+                    .h(px(5.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(rgb(BG))
+                    .overflow_hidden()
+                    .child(div().h_full().w(relative(ratio)).bg(rgb(ACCENT))),
+            );
+        } else if let Some(detail) = model.detail {
+            let tooltip_text = detail.clone();
+            content = content.child(
+                txt(detail, 12., SUB)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .id("home-update-banner-detail")
+                    .tooltip(tip(tooltip_text)),
+            );
+        }
+
+        let mut actions = row().flex_none().gap(px(6.));
+        if let Some(action) = model.primary_action {
+            actions = actions.child(match action {
+                update::BannerPrimaryAction::Install => button(
+                    "update-banner-install",
+                    "지금 업데이트",
+                    true,
+                    c,
+                    |b, _, c| b.start_self_update(c),
+                )
+                .h(px(28.))
+                .border_color(rgb(ACCENT))
+                .bg(wash(ACCENT))
+                .text_color(rgb(TEXT)),
+                update::BannerPrimaryAction::OpenRelease(url) => button(
+                    "update-banner-release",
+                    "릴리즈 페이지 열기",
+                    true,
+                    c,
+                    move |b, _, _| b.open_release_page(url.clone()),
+                )
+                .h(px(28.))
+                .border_color(rgb(ACCENT))
+                .bg(wash(ACCENT))
+                .text_color(rgb(TEXT)),
+            });
+        }
+        actions = actions.child(
+            control(
+                "update-banner-details",
+                "업데이트 자세히 보기",
+                false,
+                c,
+                |b, _, _| b.open_settings(SettingsSection::General),
+            )
+            .h(px(28.))
+            .px(px(9.))
+            .child("자세히"),
+        );
+        if model.can_dismiss {
+            let dismiss_tag = model.tag_name;
+            actions = actions.child(
+                control(
+                    "update-banner-dismiss",
+                    "업데이트 배너 닫기",
+                    false,
+                    c,
+                    move |b, _, _| b.dismiss_update_banner(dismiss_tag.clone()),
+                )
+                .h(px(28.))
+                .px(px(9.))
+                .child("닫기"),
+            );
+        }
+
+        Some(
+            row()
+                .h(px(40.))
+                .flex_none()
+                .mx(px(12.))
+                .mb(px(8.))
+                .px(px(12.))
+                .gap(px(8.))
+                .rounded(px(8.))
+                .bg(rgb(RAISED))
+                .border_1()
+                .border_color(rgb(border))
+                .child(
+                    div()
+                        .w(px(3.))
+                        .h(px(18.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(rgb(accent)),
+                )
+                .child(glyph(model.icon, accent, 14.))
+                .child(content)
+                .child(actions),
+        )
     }
     fn open_release_page(&mut self, url: String) {
         let validated = update::configured_api_endpoint()
@@ -960,6 +1103,12 @@ impl Render for Board {
                         |b, _, c| b.restart_collector(c),
                     )),
             );
+        }
+        if self.page == Page::Monitor
+            && (!compact || !self.detail)
+            && let Some(banner) = self.home_update_banner(compact, c)
+        {
+            root = root.child(banner);
         }
         root.child(center.mx(px(12.))).child(
             row()

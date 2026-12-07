@@ -163,10 +163,12 @@ fn main() -> Result<()> {
             ensure!(args.next().is_none(), "unexpected ack-all-issues argument");
             send(Request::AckAllIssues { sessions: None })?;
         }
+        Some("update") => run_update(args)?,
+        Some("--version" | "-V") => println!("aitm {}", env!("CARGO_PKG_VERSION")),
         None => native()?,
         Some(origin) if origin.starts_with("chrome-extension://") => native()?,
         _ => anyhow::bail!(
-            "usage: aitm snapshot | rescan | monitor-clients | usage [--client ID] [--search TEXT] [--page N] [--refresh] | replay [--client ID] < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT | ack-issue/undo-issue SOURCE SESSION | ack-all-issues | focus/refresh-browser/reopen-browser SOURCE SESSION"
+            "usage: aitm snapshot | rescan | monitor-clients | usage [--client ID] [--search TEXT] [--page N] [--refresh] | replay [--client ID] < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT | ack-issue/undo-issue SOURCE SESSION | ack-all-issues | focus/refresh-browser/reopen-browser SOURCE SESSION | update [--check] [--json] [--yes]"
         ),
     }
     Ok(())
@@ -456,5 +458,328 @@ fn demo_metric(tick: i64, tenths: i64) -> Change {
         output_total: None,
         engine_tps: None,
         response_tps: None,
+    }
+}
+
+#[derive(serde::Serialize)]
+struct UpdateTargetJson {
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<aitm::update::UnsupportedReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason_message: Option<&'static str>,
+}
+
+impl UpdateTargetJson {
+    fn from_target(target: &aitm::update::InstallTarget) -> Self {
+        match target {
+            aitm::update::InstallTarget::MacosAppBundle { app_path } => Self {
+                kind: "macos_app_bundle",
+                path: Some(app_path.display().to_string()),
+                reason: None,
+                reason_message: None,
+            },
+            aitm::update::InstallTarget::WindowsPortableDir { install_dir } => Self {
+                kind: "windows_portable_dir",
+                path: Some(install_dir.display().to_string()),
+                reason: None,
+                reason_message: None,
+            },
+            aitm::update::InstallTarget::Unsupported(reason) => Self {
+                kind: "unsupported",
+                path: None,
+                reason: Some(*reason),
+                reason_message: Some(reason.message()),
+            },
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct UpdateReportJson {
+    status: &'static str,
+    applied: bool,
+    current_version: String,
+    latest_version: String,
+    tag_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    release_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    published_at: Option<String>,
+    release_url: String,
+    notes: String,
+    notes_truncated: bool,
+    can_self_update: bool,
+    install_target: UpdateTargetJson,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asset: Option<aitm::update::ReleaseAsset>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    digest_verified: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+fn print_release_notes(notes: &str, truncated: bool) {
+    if !notes.is_empty() {
+        println!("릴리즈 노트 요약:");
+        for line in notes.lines() {
+            println!("  {line}");
+        }
+        if truncated {
+            println!("  (전체 변경 내역은 릴리즈 페이지에서 확인하세요.)");
+        }
+    }
+}
+
+fn run_update(args: impl Iterator<Item = String>) -> Result<()> {
+    let mut check_only = false;
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--check" => check_only = true,
+            "--json" => json = true,
+            "--yes" | "-y" => {}
+            "--help" | "-h" => {
+                println!("usage: aitm update [--check] [--json] [--yes]");
+                println!("  --check   GitHub 최신 릴리즈만 확인하고 다운로드·설치를 건너뜁니다.");
+                println!("  --json    결과를 JSON 형식으로 출력합니다.");
+                println!("  --yes     비대화형 업데이트 확인 플래그(기본 동작과 동일).");
+                return Ok(());
+            }
+            _ => anyhow::bail!("usage: aitm update [--check] [--json] [--yes]"),
+        }
+    }
+
+    let (api_url, policy) = aitm::update::configured_api_endpoint()?;
+    let install_target = aitm::update::detect_install_target();
+    let outcome = aitm::update::check_latest_release_with(
+        &api_url,
+        &policy,
+        env!("CARGO_PKG_VERSION"),
+        aitm::update::Platform::current(),
+        install_target.clone(),
+    )?;
+
+    match outcome {
+        aitm::update::CheckOutcome::UpToDate {
+            current_version,
+            latest_version,
+            latest_tag,
+            html_url,
+            notes,
+            notes_truncated,
+        } => {
+            if json {
+                let report = UpdateReportJson {
+                    status: "up_to_date",
+                    applied: false,
+                    current_version,
+                    latest_version,
+                    tag_name: latest_tag,
+                    release_name: None,
+                    published_at: None,
+                    release_url: html_url,
+                    notes,
+                    notes_truncated,
+                    can_self_update: false,
+                    install_target: UpdateTargetJson::from_target(&install_target),
+                    asset: None,
+                    sha256: None,
+                    digest_verified: None,
+                    message: Some("이미 최신 버전입니다.".into()),
+                };
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("현재 버전: v{current_version}");
+                println!("최신 버전: v{latest_version} ({latest_tag})");
+                println!("상태: 최신 버전입니다 (up-to-date)");
+                println!("릴리즈: {html_url}");
+                print_release_notes(&notes, notes_truncated);
+            }
+            Ok(())
+        }
+        aitm::update::CheckOutcome::UpdateAvailable(update) => {
+            if check_only {
+                if json {
+                    let report = UpdateReportJson {
+                        status: "update_available",
+                        applied: false,
+                        current_version: update.current_version.clone(),
+                        latest_version: update.latest_version.clone(),
+                        tag_name: update.tag_name.clone(),
+                        release_name: update.release_name.clone(),
+                        published_at: update.published_at.clone(),
+                        release_url: update.html_url.clone(),
+                        notes: update.notes.clone(),
+                        notes_truncated: update.notes_truncated,
+                        can_self_update: update.can_self_update(),
+                        install_target: UpdateTargetJson::from_target(&update.install_target),
+                        asset: update.asset.clone(),
+                        sha256: None,
+                        digest_verified: None,
+                        message: None,
+                    };
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!("현재 버전: v{}", update.current_version);
+                    println!(
+                        "최신 버전: v{} ({})",
+                        update.latest_version, update.tag_name
+                    );
+                    println!("상태: 새 버전 사용 가능 (update-available)");
+                    println!("릴리즈: {}", update.html_url);
+                    if let Some(asset) = &update.asset {
+                        let size_text = asset
+                            .size
+                            .map(|s| format!(" ({})", aitm::update::format_bytes(s)))
+                            .unwrap_or_default();
+                        let digest_text = if asset.sha256.is_some() {
+                            ", SHA-256 검증 가능"
+                        } else {
+                            ""
+                        };
+                        println!("패키지: {}{size_text}{digest_text}", asset.name);
+                    }
+                    if let Some(path) = update.install_target.install_path() {
+                        println!("설치 경로: {}", path.display());
+                    } else if let Some(reason) = update.install_target.unsupported_reason() {
+                        println!("안내: {}", reason.message());
+                    }
+                    print_release_notes(&update.notes, update.notes_truncated);
+                }
+                return Ok(());
+            }
+
+            if !update.can_self_update() {
+                let explanation = if let Some(reason) = update.install_target.unsupported_reason() {
+                    reason.message().to_owned()
+                } else {
+                    let expected = aitm::update::Platform::current()
+                        .expected_asset_name()
+                        .unwrap_or("플랫폼 패키지");
+                    format!(
+                        "이 릴리즈에 현재 플랫폼용 자동 업데이트 파일({expected})이 없습니다. 릴리즈 페이지에서 직접 받아 주세요."
+                    )
+                };
+                if json {
+                    let report = UpdateReportJson {
+                        status: "manual_update_required",
+                        applied: false,
+                        current_version: update.current_version.clone(),
+                        latest_version: update.latest_version.clone(),
+                        tag_name: update.tag_name.clone(),
+                        release_name: update.release_name.clone(),
+                        published_at: update.published_at.clone(),
+                        release_url: update.html_url.clone(),
+                        notes: update.notes.clone(),
+                        notes_truncated: update.notes_truncated,
+                        can_self_update: false,
+                        install_target: UpdateTargetJson::from_target(&update.install_target),
+                        asset: update.asset.clone(),
+                        sha256: None,
+                        digest_verified: None,
+                        message: Some(explanation),
+                    };
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!("현재 버전: v{}", update.current_version);
+                    println!(
+                        "최신 버전: v{} ({})",
+                        update.latest_version, update.tag_name
+                    );
+                    println!("상태: 수동 업데이트 필요 (manual-update-required)");
+                    println!("사유: {explanation}");
+                    println!("릴리즈: {}", update.html_url);
+                    print_release_notes(&update.notes, update.notes_truncated);
+                }
+                return Ok(());
+            }
+
+            let mut announced_download = false;
+            let staged = aitm::update::download_and_stage_update(
+                &update,
+                &policy,
+                &std::env::temp_dir(),
+                |progress| {
+                    if json {
+                        return;
+                    }
+                    match progress {
+                        aitm::update::StageProgress::Downloading { .. } => {
+                            if !announced_download {
+                                announced_download = true;
+                                if let Some(asset) = &update.asset {
+                                    eprintln!("업데이트 패키지 다운로드 중: {}", asset.name);
+                                }
+                            }
+                        }
+                        aitm::update::StageProgress::Verifying => {
+                            eprintln!("SHA-256 무결성 검증 중…");
+                        }
+                        aitm::update::StageProgress::Extracting => {
+                            eprintln!("업데이트 패키지 압축 해제 중…");
+                        }
+                        aitm::update::StageProgress::Validating => {
+                            eprintln!("번들 및 실행 파일 구조 검증 중…");
+                        }
+                    }
+                },
+            )?;
+
+            if let Err(err) = aitm::update::spawn_detached_installer(&staged, false) {
+                let _ = std::fs::remove_dir_all(&staged.staging_root);
+                return Err(err);
+            }
+
+            if json {
+                let report = UpdateReportJson {
+                    status: "applying",
+                    applied: true,
+                    current_version: update.current_version.clone(),
+                    latest_version: update.latest_version.clone(),
+                    tag_name: update.tag_name.clone(),
+                    release_name: update.release_name.clone(),
+                    published_at: update.published_at.clone(),
+                    release_url: update.html_url.clone(),
+                    notes: update.notes.clone(),
+                    notes_truncated: update.notes_truncated,
+                    can_self_update: true,
+                    install_target: UpdateTargetJson::from_target(&update.install_target),
+                    asset: update.asset.clone(),
+                    sha256: Some(staged.sha256),
+                    digest_verified: Some(staged.digest_verified),
+                    message: Some(
+                        "백그라운드 교체를 시작했습니다. 잠시 후 새 버전이 적용됩니다.".into(),
+                    ),
+                };
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("현재 버전: v{}", update.current_version);
+                println!(
+                    "최신 버전: v{} ({})",
+                    update.latest_version, update.tag_name
+                );
+                println!("상태: 업데이트 적용 중 (applying)");
+                if let Some(path) = staged.target.install_path() {
+                    println!("설치 경로: {}", path.display());
+                }
+                println!(
+                    "SHA-256: {} ({})",
+                    staged.sha256,
+                    if staged.digest_verified {
+                        "무결성 검증 완료"
+                    } else {
+                        "압축 구조 검증 완료"
+                    }
+                );
+                println!("릴리즈: {}", update.html_url);
+                println!("백그라운드 교체를 시작했습니다. 잠시 후 새 버전이 적용됩니다.");
+            }
+            Ok(())
+        }
     }
 }

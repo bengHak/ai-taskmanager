@@ -1,6 +1,7 @@
 """Exercise the actual CLI, daemon, native-messaging framing and a fresh SQLite database."""
 import datetime as dt
 from contextlib import closing
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import sqlite3
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -257,6 +259,51 @@ def exercise(home):
         assert "acknowledged_issue" not in find("test-cli")
         cli("undo", e["source_id"], "test-web", "answer")
         assert find("test-web")["results"] == {"answer": False}
+
+        # Verify `aitm update --check --json` and dev-path guard offline against a local mock HTTP server.
+        payload = json.dumps({
+            "tag_name": "v9.9.9",
+            "name": "AITM v9.9.9",
+            "body": "## 변경 사항\n- 오프라인 통합 검증",
+            "html_url": "https://github.com/bengHak/ai-taskmanager/releases/tag/v9.9.9",
+            "draft": False,
+            "prerelease": False,
+            "assets": [],
+        }).encode("utf-8")
+
+        class ReleaseHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format, *args):
+                pass
+
+        httpd = HTTPServer(("127.0.0.1", 0), ReleaseHandler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            mock_env = {**env, "AITM_UPDATE_API_URL": f"http://127.0.0.1:{httpd.server_port}/releases/latest"}
+            upd_check = subprocess.run([CLI, "update", "--check", "--json"], env=mock_env,
+                                       capture_output=True, timeout=10, check=True)
+            check_data = json.loads(upd_check.stdout)
+            assert check_data["status"] == "update_available"
+            assert check_data["latest_version"] == "9.9.9"
+            assert check_data["install_target"]["reason"] == "development_build"
+            assert "오프라인 통합 검증" in check_data["notes"]
+
+            upd_apply = subprocess.run([CLI, "update", "--json"], env=mock_env,
+                                       capture_output=True, timeout=10, check=True)
+            apply_data = json.loads(upd_apply.stdout)
+            assert apply_data["status"] == "manual_update_required"
+            assert apply_data["applied"] is False
+            assert apply_data["release_url"] == "https://github.com/bengHak/ai-taskmanager/releases/tag/v9.9.9"
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
     finally:
         daemon.terminate()
         daemon.wait(timeout=8)

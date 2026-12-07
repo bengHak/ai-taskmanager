@@ -302,6 +302,12 @@ impl Board {
     }
 
     fn general_settings(&self, body: Div, c: &Context<Self>) -> Div {
+        let prioritize_update = self.update_status.has_available_update();
+        let body = if prioritize_update {
+            body.child(self.update_settings(c)).child(line())
+        } else {
+            body
+        };
         let body = body
             .child(
                 row()
@@ -411,8 +417,9 @@ impl Board {
                         |b, _, _| b.open_onboarding(true),
                     )),
             )
-            .child(line())
-            .child(self.update_settings(c))
+            .when(!prioritize_update, |body| {
+                body.child(line()).child(self.update_settings(c))
+            })
     }
 
     fn update_settings(&self, c: &Context<Self>) -> Div {
