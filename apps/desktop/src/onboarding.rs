@@ -315,19 +315,24 @@ impl Board {
             t("나중에 하기", "Skip for now")
         };
         row()
-            .h(px(52.))
-            .px(px(16.))
-            .gap(px(8.))
+            .h(px(56.))
+            .px(px(20.))
+            .gap(px(10.))
             .flex_none()
-            .child(glyph("activity", GREEN, 20.))
-            .child(txt("AITM", 17., TEXT).font_weight(FontWeight::BOLD))
+            .bg(rgb(SURFACE))
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .child(aitm_logo(26.))
+            .child(txt("AITM", 17.5, TEXT).font_weight(FontWeight::BOLD))
             .child(
-                txt(t("시작 가이드", "Getting Started"), 11., ACCENT)
-                    .font_weight(FontWeight::MEDIUM)
-                    .px(px(8.))
+                txt(t("시작 가이드", "Getting Started"), 11.5, ACCENT)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .px(px(9.))
                     .py(px(3.))
                     .rounded(px(6.))
-                    .bg(rgb(SELECTED)),
+                    .bg(rgb(SELECTED))
+                    .border_1()
+                    .border_color(tint(ACCENT, 0.30)),
             )
             .child(div().flex_1())
             .child(

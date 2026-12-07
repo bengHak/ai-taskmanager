@@ -108,6 +108,38 @@ fn focus_tab(tty: &str) -> Result<()> {
     Ok(())
 }
 
+/// Best-effort read-only description of a verified terminal/tmux origin.
+pub fn describe(key: ProcessKey) -> Option<String> {
+    let pid = Pid::from_u32(key.pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().with_environ(UpdateKind::OnlyIfNotSet),
+    );
+    let ancestors = ancestry(&mut system, pid);
+    let process = system.process(pid)?;
+    if process.start_time() != key.start {
+        return None;
+    }
+    let env = |name: &str| {
+        process
+            .environ()
+            .iter()
+            .filter_map(|entry| entry.to_str())
+            .find_map(|entry| entry.strip_prefix(name))
+    };
+    if let Some((address, pane)) = env("TMUX=").zip(env("TMUX_PANE="))
+        && let Some((socket, server)) = tmux_address(address)
+        && id(pane, '%')
+        && ancestors.contains(&server)
+        && socket.metadata().is_ok_and(|m| m.file_type().is_socket())
+    {
+        return Some(format!("Terminal.app · tmux {pane}"));
+    }
+    includes_terminal(&system, &ancestors).then(|| "Terminal.app".into())
+}
+
 pub fn focus(key: ProcessKey) -> Result<()> {
     let pid = Pid::from_u32(key.pid);
     let mut system = System::new();

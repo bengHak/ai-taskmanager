@@ -135,6 +135,8 @@ struct Board {
     update_status: update::Status,
     auto_update_check: bool,
     dismissed_update_version: Option<String>,
+    #[cfg(target_os = "macos")]
+    terminal_origins: BTreeMap<aitm::ProcessKey, Option<String>>,
     _watch: Vec<Subscription>,
 }
 impl Board {
@@ -144,13 +146,8 @@ impl Board {
         feed: &Entity<Feed>,
         updater: &Entity<update::Updater>,
     ) -> Self {
-        let search = c.new(|c| {
-            InputState::new(w, c).placeholder(if cfg!(target_os = "macos") {
-                t("세션 검색    ⌘K", "Search sessions    ⌘K")
-            } else {
-                t("세션 검색    Ctrl+K", "Search sessions    Ctrl+K")
-            })
-        });
+        let search =
+            c.new(|c| InputState::new(w, c).placeholder(t("세션 검색", "Search sessions")));
         let rename = c.new(|c| InputState::new(w, c).placeholder(t("세션 이름", "Session name")));
         let usage_search =
             c.new(|c| InputState::new(w, c).placeholder(t("클라이언트 검색", "Search clients")));
@@ -269,8 +266,54 @@ impl Board {
             update_status,
             auto_update_check: update::auto_update_check_enabled(),
             dismissed_update_version: update::load_dismissed_banner_version(),
+            #[cfg(target_os = "macos")]
+            terminal_origins: BTreeMap::new(),
             _watch: watches,
         }
+    }
+    #[cfg(target_os = "macos")]
+    fn ensure_terminal_origin(&mut self, c: &mut Context<Self>) {
+        let Some(process) = self.chosen().and_then(Self::terminal_target) else {
+            return;
+        };
+        if self.terminal_origins.contains_key(&process) {
+            return;
+        }
+        // Keep the cache bounded so long-lived desktop runs don't grow unbounded.
+        if self.terminal_origins.len() >= 128 {
+            self.terminal_origins.clear();
+        }
+        self.terminal_origins.insert(process, None);
+        c.spawn(async move |this, c| {
+            let label = c
+                .background_executor()
+                .spawn(async move { aitm::process::terminal::describe(process) })
+                .await;
+            let _ = this.update(c, |b, c| {
+                if let Some(slot) = b.terminal_origins.get_mut(&process) {
+                    *slot = label;
+                    c.notify();
+                }
+            });
+        })
+        .detach();
+    }
+    fn origin_badge(&self, s: &Session) -> Option<(&'static str, u32, String)> {
+        if let Some(browser) = verified_browser_origin(s) {
+            return Some(("globe", BLUE, browser));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(process) = Self::terminal_target(s) {
+            let label = self
+                .terminal_origins
+                .get(&process)
+                .and_then(|v| v.clone())
+                .unwrap_or_else(|| format!("Terminal · PID {}", process.pid));
+            return Some(("terminal", ACCENT, label));
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = self;
+        None
     }
     fn check_for_updates(&mut self, c: &mut Context<Self>) {
         let updater = c.global::<Desktop>().updater.clone();
@@ -463,15 +506,7 @@ impl Board {
             Ok(()) => {
                 self.notice.clear();
                 self.search.update(c, |input, c| {
-                    input.set_placeholder(
-                        if cfg!(target_os = "macos") {
-                            t("세션 검색    ⌘K", "Search sessions    ⌘K")
-                        } else {
-                            t("세션 검색    Ctrl+K", "Search sessions    Ctrl+K")
-                        },
-                        w,
-                        c,
-                    );
+                    input.set_placeholder(t("세션 검색", "Search sessions"), w, c);
                 });
                 self.rename.update(c, |input, c| {
                     input.set_placeholder(t("세션 이름", "Session name"), w, c);
@@ -1118,35 +1153,64 @@ impl Board {
     }
     fn top(&self, compact: bool, c: &Context<Self>) -> Div {
         let mut bar = row()
-            .h(px(54.))
-            .px(px(16.))
-            .gap(px(5.))
+            .h(px(56.))
+            .px(px(if compact { 12. } else { 20. }))
+            .gap(px(if compact { 4. } else { 6. }))
             .flex_none()
-            .child(glyph("activity", GREEN, 20.))
+            .bg(rgb(SURFACE))
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .child(aitm_logo(if compact { 24. } else { 28. }))
             .child(
-                txt("AITM", 17., TEXT)
+                txt("AITM", if compact { 16. } else { 17.5 }, TEXT)
                     .font_weight(FontWeight::BOLD)
-                    .mr(px(if compact { 4. } else { 10. })),
-            )
-            .child(div().h(px(21.)).w(px(1.)).bg(rgb(LINE)).mr(px(4.)));
+                    .mr(px(if compact { 6. } else { 16. })),
+            );
         for (page, name) in [
-            (Page::Monitor, "panels-top-left"),
-            (Page::Performance, "chart-no-axes-combined"),
+            (Page::Monitor, "activity"),
+            (Page::Performance, "gauge"),
             (Page::Usage, "database"),
             (Page::History, "clock-3"),
-            (Page::Settings, "settings"),
+            (Page::Settings, "sliders-vertical"),
         ] {
             let active = self.page == page || (self.page == Page::Flow && self.back.0 == page);
             let show_update_dot =
                 page == Page::Settings && self.update_status.has_available_update();
             bar = bar.child(
-                control(page.name(), page.name(), active, c, move |b, _, _| {
+                raw_control(page.name(), page.name(), active, c, move |b, _, _| {
                     b.go(page)
                 })
                 .aria_selected(active)
-                .px(px(if compact { 7. } else { 10. }))
+                .h(px(34.))
+                .rounded(px(9.))
+                .px(px(if compact { 8. } else { 12. }))
+                .gap(px(7.))
+                .bg(if active {
+                    rgb(SELECTED)
+                } else {
+                    gpui::transparent_black().into()
+                })
+                .border_color(if active {
+                    tint(ACCENT, 0.30)
+                } else {
+                    gpui::transparent_black().into()
+                })
+                .text_size(px(if compact { 12. } else { 13.5 }))
+                .text_color(rgb(if active { ACCENT } else { MUTED }))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .hover(move |s| {
+                    if active {
+                        s.bg(tint(ACCENT, 0.22)).text_color(rgb(ACCENT))
+                    } else {
+                        s.bg(rgb(RAISED)).text_color(rgb(TEXT))
+                    }
+                })
                 .when(!compact || page == Page::Monitor, |tab| {
-                    tab.child(glyph(name, if active { ACCENT } else { MUTED }, 14.))
+                    tab.child(glyph(name, if active { ACCENT } else { MUTED }, 14.5))
                 })
                 .child(if page == Page::Monitor {
                     t("세션 탐색기", "Explorer")
@@ -1156,6 +1220,7 @@ impl Board {
                 .when(show_update_dot, |tab| tab.child(dot(ACCENT))),
             );
         }
+        let search_empty = self.active_search().read(c).value().is_empty();
         bar.child(div().flex_1())
             .when(
                 matches!(
@@ -1164,28 +1229,52 @@ impl Board {
                 ),
                 |bar| {
                     let search_w = if compact {
-                        if locale().is_en() { 176. } else { 148. }
+                        if locale().is_en() { 164. } else { 146. }
                     } else {
-                        225.
+                        224.
                     };
+                    let mut input = Input::new(self.active_search())
+                        .small()
+                        .appearance(false)
+                        .bordered(false)
+                        .aria_label(if self.page == Page::Usage {
+                            t("사용량 검색", "Search usage")
+                        } else {
+                            t("세션 검색", "Search sessions")
+                        })
+                        .prefix(glyph("search", MUTED, 14.))
+                        .cleanable(true);
+                    if !compact && search_empty {
+                        input = input.suffix(kbd(if cfg!(target_os = "macos") {
+                            "⌘K"
+                        } else {
+                            "Ctrl+K"
+                        }));
+                    }
                     bar.child(
-                        div().w(px(search_w)).child(
-                            Input::new(self.active_search())
-                                .small()
-                                .aria_label(if self.page == Page::Usage {
-                                    t("사용량 검색", "Search usage")
-                                } else {
-                                    t("세션 검색", "Search sessions")
-                                })
-                                .cleanable(true),
-                        ),
+                        row()
+                            .h(px(34.))
+                            .w(px(search_w))
+                            .px(px(8.))
+                            .rounded(px(9.))
+                            .bg(rgb(BG))
+                            .border_1()
+                            .border_color(rgb(BORDER_NODE))
+                            .child(div().flex_1().min_w_0().child(input)),
                     )
                 },
             )
             .child(
                 row()
-                    .ml(px(5.))
-                    .child(dot(if self.status.is_none() { GREEN } else { AMBER }))
+                    .ml(px(if compact { 4. } else { 8. }))
+                    .gap(px(7.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(8.))
+                            .rounded_full()
+                            .bg(rgb(if self.status.is_none() { GREEN } else { AMBER })),
+                    )
                     .child(
                         txt(
                             if self.status.is_none() {
@@ -1199,10 +1288,10 @@ impl Board {
                             } else {
                                 t("수집기 연결 대기", "Waiting for collector")
                             },
-                            12.,
+                            if compact { 11.5 } else { 12.5 },
                             SUB,
                         )
-                        .when(compact, |label| label.text_size(px(11.))),
+                        .font_weight(FontWeight::MEDIUM),
                     ),
             )
     }
@@ -1211,11 +1300,15 @@ impl Render for Board {
     fn render(&mut self, w: &mut Window, c: &mut Context<Self>) -> impl IntoElement {
         begin_text_frame();
         self.update_chrome_prompt(c);
+        #[cfg(target_os = "macos")]
+        if self.detail || self.page == Page::Flow {
+            self.ensure_terminal_origin(c);
+        }
         let compact = f32::from(w.viewport_size().width) < 1020.;
         if compact && self.detail && self.row_focus.values().any(|f| f.is_focused(w)) {
             self.root.focus(w, c);
         }
-        let mut center = row().items_stretch().gap(px(8.)).flex_1().min_h_0();
+        let mut center = row().items_stretch().gap_0().flex_1().min_h_0();
         if !compact || !self.detail {
             let content = match self.page {
                 Page::Onboarding => self.onboarding_page(compact, c),
@@ -1228,15 +1321,20 @@ impl Render for Board {
             };
             center = center.child(content);
         }
+        // On wide Monitor, monitor() itself renders the split [Compact Session Rail | Rich Detail].
         if self.detail
             && self.page != Page::Onboarding
+            && (compact || self.page != Page::Monitor)
             && let Some(s) = self.chosen_rc()
         {
-            let side = self.inspector(&s, c);
             center = center.child(if compact {
-                side.flex_1()
+                self.detail_workspace(&s, true, c).flex_1()
             } else {
-                side.w(px(346.)).flex_none()
+                self.inspector(&s, c)
+                    .w(px(400.))
+                    .flex_none()
+                    .border_l_1()
+                    .border_color(rgb(LINE))
             });
         }
         let mut root = col()
@@ -1258,8 +1356,11 @@ impl Render for Board {
             root = root.child(
                 row()
                     .px(px(18.))
-                    .py(px(4.))
+                    .py(px(6.))
                     .gap(px(10.))
+                    .bg(rgb(SURFACE_DIM))
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SUBTLE))
                     .child(
                         txt(e.clone(), 12., AMBER)
                             .flex_1()
@@ -1279,50 +1380,78 @@ impl Render for Board {
             && (!compact || !self.detail)
             && let Some(banner) = self.home_update_banner(compact, c)
         {
-            root = root.child(banner);
+            root = root.child(banner.mt(px(8.)));
         }
-        root.child(center.mx(px(12.))).child(
-            row()
-                .h(px(29.))
-                .px(px(18.))
-                .child(dot(MUTED))
-                .child(txt(
-                    format!(
-                        "CPU {:.0}%   ·   RAM {:.1} / {:.1} GiB",
-                        self.data.cpu,
-                        self.data.memory as f64 / 1073741824.,
-                        self.data.total as f64 / 1073741824.
-                    ),
-                    11.,
-                    MUTED,
-                ))
-                .child(div().flex_1())
-                .child(txt(
-                    {
-                        let n = self.data.sessions.len();
-                        if locale().is_en() {
-                            if n == 1 {
-                                "1 session".into()
-                            } else {
-                                format!("{n} sessions")
-                            }
-                        } else {
-                            format!("{n}개 세션")
-                        }
-                    },
-                    11.,
-                    SUB,
-                )),
-        )
+        let show_timeline_legend =
+            self.page == Page::Monitor && self.timeline && (!self.detail || !compact);
+        let session_count = {
+            let n = self.data.sessions.len();
+            if locale().is_en() {
+                if n == 1 {
+                    "1 session".into()
+                } else {
+                    format!("{n} sessions")
+                }
+            } else {
+                format!("{n}개 세션")
+            }
+        };
+        let mut footer = row()
+            .h(px(36.))
+            .flex_none()
+            .px(px(if compact { 12. } else { 20. }))
+            .gap(px(if compact { 10. } else { 16. }))
+            .bg(rgb(SURFACE_DIM))
+            .border_t_1()
+            .border_color(rgb(BORDER_SUBTLE));
+        if show_timeline_legend {
+            footer = footer.children(
+                [
+                    (t("실행", "Running"), GREEN),
+                    (t("도구", "Tool"), VIOLET),
+                    (t("응답 필요", "Needs Response"), AMBER),
+                    (t("미확인 결과", "Unread Result"), BLUE),
+                    (t("관측 공백", "Observation Gap"), RED),
+                ]
+                .map(|(v, col)| {
+                    row()
+                        .gap(px(6.))
+                        .child(div().flex_none().size(px(8.)).rounded_full().bg(rgb(col)))
+                        .child(txt(v, if compact { 11. } else { 12. }, PROMPT))
+                }),
+            );
+        } else {
+            footer = footer.child(dot(DIM)).child(mono(
+                format!(
+                    "CPU {:.0}% · RAM {:.1} / {:.1} GiB",
+                    self.data.cpu,
+                    self.data.memory as f64 / 1073741824.,
+                    self.data.total as f64 / 1073741824.
+                ),
+                11.5,
+                DIM,
+            ));
+        }
+        footer = footer.child(div().flex_1());
+        if show_timeline_legend && !compact {
+            footer = footer.child(mono(
+                format!(
+                    "CPU {:.0}% · RAM {:.1}/{:.1} GiB · {session_count}",
+                    self.data.cpu,
+                    self.data.memory as f64 / 1073741824.,
+                    self.data.total as f64 / 1073741824.
+                ),
+                11.5,
+                DIM,
+            ));
+        } else {
+            footer = footer.child(mono(session_count, 11.5, SUB));
+        }
+        root.child(center).child(footer)
     }
 }
 fn panel() -> Div {
-    col()
-        .bg(rgb(SURFACE))
-        .border_1()
-        .border_color(rgb(LINE))
-        .rounded(px(8.))
-        .overflow_hidden()
+    col().bg(rgb(BG)).overflow_hidden()
 }
 struct Desktop {
     feed: Entity<Feed>,

@@ -148,15 +148,49 @@ pub(super) fn family(nodes: &[Node], focus: &str) -> BTreeSet<String> {
     result
 }
 impl Board {
-    pub(super) fn graph(&self, s: &Session, id: &str, r: &Run, c: &Context<Self>) -> Div {
+    pub(super) fn graph(
+        &self,
+        s: &Session,
+        id: &str,
+        r: &Run,
+        embedded: bool,
+        c: &Context<Self>,
+    ) -> Div {
         let nodes = nodes(s, id, r);
         let columns = layers(&nodes);
-        let mut ranks = BTreeMap::new();
+        let max_col = columns.iter().max().copied().unwrap_or(0);
+        let compact_dag = embedded && max_col >= 5;
+        let node_w: f32 = if compact_dag { 132. } else { 144. };
+        let node_h: f32 = 62.;
+        let col_pitch: f32 = if compact_dag { 158. } else { 180. };
+        let row_pitch: f32 = 78.;
+        let pad_x: f32 = if compact_dag { 12. } else { 16. };
+        let pad_y: f32 = 16.;
+
+        let mut col_counts: BTreeMap<usize, usize> = BTreeMap::new();
+        for &col in &columns {
+            *col_counts.entry(col).or_insert(0) += 1;
+        }
+        let max_rows = col_counts.values().max().copied().unwrap_or(1);
+        let row_gap = row_pitch - node_h;
+        let height =
+            max_rows as f32 * node_h + max_rows.saturating_sub(1) as f32 * row_gap + pad_y * 2.;
+        let width = columns.iter().max().map_or(node_w + pad_x * 2., |i| {
+            pad_x * 2. + *i as f32 * col_pitch + node_w
+        });
+
+        let mut ranks: BTreeMap<usize, usize> = BTreeMap::new();
         let mut positions = Vec::with_capacity(nodes.len());
         let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
-        for (i, (n, col)) in nodes.iter().zip(columns.iter()).enumerate() {
-            let row = ranks.entry(*col).or_insert(0);
-            positions.push((12. + *col as f32 * 170., 16. + *row as f32 * 75.));
+        for (i, (n, &col)) in nodes.iter().zip(columns.iter()).enumerate() {
+            let count = col_counts[&col];
+            let col_h = count as f32 * node_h + count.saturating_sub(1) as f32 * row_gap;
+            let y_offset = ((height - col_h) / 2.).max(pad_y);
+            let row = ranks.entry(col).or_insert(0);
+            positions.push((
+                pad_x + col as f32 * col_pitch,
+                y_offset + *row as f32 * row_pitch,
+            ));
             id_to_idx.entry(n.id.as_str()).or_insert(i);
             *row += 1;
         }
@@ -167,27 +201,58 @@ impl Board {
             .filter(|(run, _)| run == id)
             .map(|(_, n)| n);
         let active = focus.map(|n| family(&nodes, n));
-        let width = columns
-            .iter()
-            .max()
-            .map_or(160., |i| (*i + 1) as f32 * 170. + 10.);
-        let height = *ranks.values().max().unwrap_or(&1) as f32 * 75. + 25.;
         let mut edges = Vec::new();
         for (i, n) in nodes.iter().enumerate() {
             let (x, y) = positions[i];
             for parent in &n.parents {
                 if let Some(&pi) = id_to_idx.get(parent.as_str()) {
                     let (a, b) = positions[pi];
+                    let color = if let Some(ref f) = active {
+                        if f.contains(&n.id) && f.contains(parent) {
+                            ACCENT
+                        } else {
+                            BORDER_SUBTLE
+                        }
+                    } else if matches!(n.phase, Phase::Waiting | Phase::Blocked) {
+                        AMBER
+                    } else if matches!(n.phase, Phase::Failed | Phase::Gap | Phase::Interrupted) {
+                        RED
+                    } else {
+                        EDGE_IDLE
+                    };
+                    let width_px = if color == AMBER || color == ACCENT || color == RED {
+                        2.2
+                    } else {
+                        1.9
+                    };
                     edges.push((
-                        a + 140.,
-                        b + 25.,
+                        a + node_w,
+                        b + node_h / 2.,
                         x,
-                        y + 25.,
-                        active
-                            .as_ref()
-                            .is_none_or(|f| f.contains(&n.id) && f.contains(parent)),
+                        y + node_h / 2.,
+                        color,
+                        width_px,
                     ));
                 }
+            }
+        }
+        // When a run only has observed phase marks (no causal span parent IDs),
+        // draw subtle chronological connectors between consecutive observed phases.
+        if edges.is_empty() && nodes.len() > 1 {
+            for i in 1..nodes.len() {
+                let (a, b) = positions[i - 1];
+                let (x, y) = positions[i];
+                let color = if matches!(nodes[i].phase, Phase::Waiting | Phase::Blocked) {
+                    AMBER
+                } else if matches!(
+                    nodes[i].phase,
+                    Phase::Failed | Phase::Gap | Phase::Interrupted
+                ) {
+                    RED
+                } else {
+                    BORDER_NODE
+                };
+                edges.push((a + node_w, b + node_h / 2., x, y + node_h / 2., color, 1.6));
             }
         }
         let mut drawing = div()
@@ -199,16 +264,13 @@ impl Board {
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, w, _| {
-                        for &(a, b, x, y, lit) in &edges {
+                        for &(a, b, x, y, color, stroke_w) in &edges {
                             let p = |x, y| point(bounds.left() + px(x), bounds.top() + px(y));
-                            let mut path = PathBuilder::stroke(px(1.5));
+                            let mut path = PathBuilder::stroke(px(stroke_w));
                             path.move_to(p(a, b));
                             path.cubic_bezier_to(p(x, y), p((x + a) / 2., b), p((x + a) / 2., y));
-                            path.move_to(p(x - 5., y - 3.));
-                            path.line_to(p(x, y));
-                            path.line_to(p(x - 5., y + 3.));
                             if let Ok(path) = path.build() {
-                                w.paint_path(path, rgb(if lit { ACCENT } else { LINE }));
+                                w.paint_path(path, rgb(color));
                             }
                         }
                     },
@@ -222,21 +284,28 @@ impl Board {
             .iter()
             .filter_map(|n| n.end.map(|end| (end - n.start, n)))
             .max_by_key(|(duration, _)| *duration);
-        let scale = nodes
-            .iter()
-            .map(|n| n.end.unwrap_or(sampled) - n.start)
-            .max()
-            .unwrap_or(1)
-            .max(1);
         for (i, n) in nodes.iter().enumerate() {
             let (x, y) = positions[i];
             let k = (id.to_string(), n.id.clone());
             let hover = k.clone();
             let lit = active.as_ref().is_none_or(|f| f.contains(&n.id));
             let selected = focus == Some(&n.id);
-            let color = if lit { tone(n.phase) } else { MUTED };
+            let is_waiting = matches!(n.phase, Phase::Waiting | Phase::Blocked);
+            let is_failed = matches!(n.phase, Phase::Failed | Phase::Gap | Phase::Interrupted);
+            let accent_color = if lit { tone(n.phase) } else { DIM };
+            let (node_bg, node_border, title_color, sub_color) = if selected {
+                (rgb(SELECTED), rgb(ACCENT), TEXT, ACCENT)
+            } else if !lit {
+                (rgb(SURFACE_DIM), rgb(BORDER_SUBTLE), MUTED, DIM)
+            } else if is_waiting {
+                (tint(AMBER, 0.13), rgb(AMBER), AMBER_SOFT, AMBER)
+            } else if is_failed {
+                (tint(RED, 0.13), rgb(RED), RED_SOFT, RED)
+            } else {
+                (rgb(BG), rgb(BORDER_NODE), TEXT, PROMPT)
+            };
             drawing = drawing.child(
-                control(
+                raw_control(
                     format!("node-{id}-{}", n.id),
                     n.name.clone(),
                     selected,
@@ -249,56 +318,67 @@ impl Board {
                         };
                     },
                 )
+                .relative()
                 .absolute()
                 .left(px(x))
                 .top(px(y))
-                .w(px(140.))
-                .h(px(50.))
-                .px(px(8.))
+                .w(px(node_w))
+                .h(px(node_h))
+                .px(px(if compact_dag { 10. } else { 12. }))
+                .py(px(9.))
+                .pb(px(11.))
+                .rounded(px(10.))
+                .overflow_hidden()
                 .items_start()
                 .justify_center()
                 .flex_col()
                 .gap(px(3.))
-                .border_color(rgb(if selected { ACCENT } else { LINE }))
-                .bg(if selected {
-                    rgb(SELECTED)
-                } else if lit {
-                    wash(color)
-                } else {
-                    rgb(SURFACE)
+                .border_1()
+                .border_color(node_border)
+                .bg(node_bg)
+                .when(!lit, |el| el.opacity(0.5))
+                .hover(move |el| {
+                    if selected {
+                        el.bg(rgb(SELECTED)).border_color(rgb(ACCENT))
+                    } else {
+                        el.border_color(rgb(accent_color))
+                    }
                 })
                 .child(
-                    row()
-                        .w_full()
-                        .gap(px(5.))
-                        .child(glyph(
-                            if matches!(n.phase, Phase::Failed | Phase::Interrupted) {
-                                "circle-x"
-                            } else if n.end.is_some() {
-                                "circle-check"
-                            } else {
-                                "activity"
-                            },
-                            color,
-                            12.,
-                        ))
-                        .child(
-                            txt(n.name.clone(), 13., if lit { TEXT } else { SUB })
-                                .flex_1()
-                                .truncate(),
-                        ),
+                    txt(
+                        n.name.clone(),
+                        if compact_dag { 12.5 } else { 13. },
+                        title_color,
+                    )
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w_full()
+                    .min_w_0()
+                    .truncate(),
                 )
-                .child(txt(elapsed(n.end.unwrap_or(sampled) - n.start), 11., color))
                 .child(
-                    div().w_full().h(px(2.)).bg(rgb(LINE)).child(
-                        div()
-                            .h_full()
-                            .w(relative(
-                                ((n.end.unwrap_or(sampled) - n.start) as f32 / scale as f32)
-                                    .clamp(0., 1.),
-                            ))
-                            .bg(rgb(color)),
-                    ),
+                    mono(
+                        {
+                            let dur = n.end.unwrap_or(sampled) - n.start;
+                            if dur > 0 {
+                                elapsed(dur)
+                            } else {
+                                clock(n.start)
+                            }
+                        },
+                        11.5,
+                        sub_color,
+                    )
+                    .w_full()
+                    .truncate(),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(px(3.))
+                        .bg(rgb(accent_color)),
                 )
                 .on_hover(c.listener(move |b, on: &bool, _, c| {
                     if *on {
@@ -311,51 +391,75 @@ impl Board {
                 .tooltip(tip(n.name.clone())),
             );
         }
-        let mut panel = col()
-            .child(
-                row()
-                    .flex_wrap()
-                    .child(txt(
-                        format!("{} {}", t("요청", "Request"), r.request),
-                        12.,
-                        SUB,
-                    ))
-                    .when_some(longest, |bar, (ms, n)| {
-                        bar.child(txt(
-                            format!(
-                                "{}   {} · {}",
-                                t("가장 긴 완료 단계", "Longest completed step"),
-                                n.name,
-                                elapsed(ms)
-                            ),
-                            12.,
-                            VIOLET,
-                        ))
-                    })
-                    .when(width > 720., |bar| {
-                        bar.child(div().flex_1())
-                            .child(glyph("chevron-right", MUTED, 13.))
-                            .child(txt(t("가로로 이동", "Scroll horizontally"), 11., MUTED))
-                    }),
-            )
-            .child(
-                div()
-                    .id(format!("graph-{id}"))
-                    .overflow_x_scroll()
-                    .bg(rgb(BG))
-                    .rounded(px(8.))
-                    .w_full()
-                    .child(drawing),
-            );
+        let mut container = col().gap(px(10.));
+        if !embedded {
+            container = container
+                .p(px(16.))
+                .rounded(px(14.))
+                .bg(rgb(SURFACE))
+                .border_1()
+                .border_color(rgb(BORDER_CARD))
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap(px(10.))
+                        .child(glyph("git-branch", ACCENT, 15.))
+                        .child(
+                            mono(format!("{} {}", t("요청", "Request"), r.request), 12., SUB)
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .when_some(longest, |bar, (ms, n)| {
+                            bar.child(
+                                row()
+                                    .px(px(8.))
+                                    .py(px(2.))
+                                    .rounded(px(6.))
+                                    .bg(tint(VIOLET, 0.14))
+                                    .child(mono(
+                                        format!(
+                                            "{} · {} ({})",
+                                            t("가장 긴 완료 단계", "Longest step"),
+                                            n.name,
+                                            elapsed(ms)
+                                        ),
+                                        11.5,
+                                        VIOLET_SOFT,
+                                    )),
+                            )
+                        })
+                        .when(width > 720., |bar| {
+                            bar.child(div().flex_1())
+                                .child(glyph("chevron-right", MUTED, 13.))
+                                .child(txt(t("가로로 이동", "Scroll horizontally"), 11., MUTED))
+                        }),
+                );
+        }
+        container = container.child(
+            div()
+                .id(format!("graph-{id}"))
+                .overflow_x_scroll()
+                .bg(rgb(if embedded { SURFACE } else { BG }))
+                .when(!embedded, |d| {
+                    d.rounded(px(10.))
+                        .border_1()
+                        .border_color(rgb(BORDER_SUBTLE))
+                })
+                .w_full()
+                .child(drawing),
+        );
         if let Some(n) = nodes.iter().find(|n| focus == Some(&n.id)) {
-            panel = panel.child(
+            container = container.child(
                 row()
                     .flex_wrap()
-                    .bg(rgb(RAISED))
-                    .rounded(px(7.))
-                    .p(px(9.))
-                    .child(txt(n.name.clone(), 13., TEXT))
-                    .child(txt(
+                    .gap(px(10.))
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .rounded(px(9.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .child(txt(n.name.clone(), 12.5, TEXT).font_weight(FontWeight::SEMIBOLD))
+                    .child(mono(
                         format!(
                             "{} {}  ·  {} {}  ·  {} {}",
                             t("시작", "Start"),
@@ -372,19 +476,22 @@ impl Board {
                             t("경과", "Elapsed"),
                             elapsed(n.end.unwrap_or(sampled) - n.start)
                         ),
-                        12.,
+                        11.5,
                         SUB,
                     ))
                     .when(self.pinned.is_some(), |p| {
-                        p.child(txt(
-                            t("고정됨 · Esc 해제", "Pinned · Esc to clear"),
-                            12.,
-                            VIOLET,
-                        ))
+                        p.child(div().flex_1()).child(
+                            txt(
+                                t("고정됨 · Esc 해제", "Pinned · Esc to clear"),
+                                11.5,
+                                ACCENT,
+                            )
+                            .font_weight(FontWeight::SEMIBOLD),
+                        )
                     }),
             );
         }
-        panel
+        container
     }
 }
 

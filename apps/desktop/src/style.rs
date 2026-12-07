@@ -207,21 +207,41 @@ pub fn clock(t: i64) -> String {
 }
 use super::*;
 pub const BG: u32 = 0x10141a;
+pub const SURFACE_DIM: u32 = 0x12171e;
 pub const SURFACE: u32 = 0x141920;
+#[cfg(target_os = "macos")]
+pub const ELEVATED: u32 = 0x181f28;
+#[cfg(target_os = "macos")]
+pub const HEADER_ELEVATED: u32 = 0x182029;
 pub const RAISED: u32 = 0x1b222b;
+pub const KBD_BG: u32 = 0x1c242e;
+pub const TRACK: u32 = 0x202934;
 pub const HOVER: u32 = 0x202a33;
 pub const SELECTED: u32 = 0x1c3439;
-pub const LINE: u32 = 0x303943;
-pub const CONTROL_BORDER: u32 = 0x475561;
+pub const BORDER_SUBTLE: u32 = 0x242e39;
+pub const LINE: u32 = 0x26303c;
+pub const BORDER_CARD: u32 = 0x28323f;
+pub const BORDER_NODE: u32 = 0x2d3845;
+pub const CONTROL_BORDER: u32 = 0x354352;
+pub const EDGE_IDLE: u32 = 0x4c5c6e;
 pub const ACCENT: u32 = 0x78ddd1;
+#[cfg(target_os = "macos")]
+pub const ACCENT_INK: u32 = 0x0d1419;
 pub const TEXT: u32 = 0xeaf0f4;
-pub const SUB: u32 = 0xb7c4ce;
-pub const MUTED: u32 = 0x96a6b4;
+pub const TEXT_SOFT: u32 = 0xdce6ee;
+pub const SUB: u32 = 0xc2cfd9;
+pub const PROMPT: u32 = 0x97a8b6;
+pub const MUTED: u32 = 0x8697a7;
+pub const DIM: u32 = 0x738494;
 pub const GREEN: u32 = 0x57d49a;
+pub const GREEN_SOFT: u32 = 0x85e8ba;
 pub const BLUE: u32 = 0x57d3f5;
 pub const VIOLET: u32 = 0xb3b8f9;
+pub const VIOLET_SOFT: u32 = 0xced2fc;
 pub const AMBER: u32 = 0xf0b24a;
+pub const AMBER_SOFT: u32 = 0xf7cc7d;
 pub const RED: u32 = 0xef7379;
+pub const RED_SOFT: u32 = 0xf9a8ac;
 
 pub fn session_folder_prefix(s: &Session) -> Option<&str> {
     let project = s.local.as_ref()?.project.as_deref()?;
@@ -302,6 +322,28 @@ pub fn tone(p: Phase) -> u32 {
         _ => MUTED,
     }
 }
+pub fn soft_color(c: u32) -> u32 {
+    match c {
+        GREEN => GREEN_SOFT,
+        VIOLET => VIOLET_SOFT,
+        AMBER => AMBER_SOFT,
+        RED => RED_SOFT,
+        BLUE => BLUE,
+        _ => SUB,
+    }
+}
+pub fn soft_tone(p: Phase) -> u32 {
+    soft_color(tone(p))
+}
+pub fn tint(c: u32, alpha: f32) -> Rgba {
+    let base = rgb(c);
+    Rgba {
+        r: base.r,
+        g: base.g,
+        b: base.b,
+        a: alpha,
+    }
+}
 pub fn wash(c: u32) -> Rgba {
     let c = rgb(c);
     Rgba {
@@ -310,6 +352,18 @@ pub fn wash(c: u32) -> Rgba {
         b: c.b * 0.13 + 0.13,
         a: 1.,
     }
+}
+pub fn mono_font() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Consolas"
+    } else {
+        "Menlo"
+    }
+}
+pub fn tabular() -> FontFeatures {
+    static TABULAR: std::sync::LazyLock<FontFeatures> =
+        std::sync::LazyLock::new(|| FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])));
+    TABULAR.clone()
 }
 pub fn row() -> Div {
     div().flex().flex_row().items_center().gap(px(8.))
@@ -350,6 +404,12 @@ pub fn txt(t: impl Into<SharedString>, sz: f32, c: u32) -> Div {
         .text_color(rgb(c))
         .child(Text::new(id, t.into()))
 }
+#[track_caller]
+pub fn mono(t: impl Into<SharedString>, sz: f32, c: u32) -> Div {
+    txt(t, sz, c)
+        .font_family(mono_font())
+        .font_features(tabular())
+}
 pub fn title(t: impl Into<SharedString>) -> Div {
     txt(t, 18., TEXT).font_weight(FontWeight::SEMIBOLD)
 }
@@ -359,21 +419,138 @@ pub fn dot(c: u32) -> Div {
 pub fn line() -> Div {
     div().h(px(1.)).w_full().flex_none().bg(rgb(LINE))
 }
+pub fn kbd(text: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .min_w(px(22.))
+        .h(px(22.))
+        .px(px(6.))
+        .rounded(px(5.))
+        .bg(rgb(KBD_BG))
+        .border_1()
+        .border_color(rgb(CONTROL_BORDER))
+        .child(mono(text, 11., SUB).font_weight(FontWeight::SEMIBOLD))
+}
+fn aitm_logo_image() -> std::sync::Arc<Image> {
+    static LOGO: std::sync::LazyLock<std::sync::Arc<Image>> = std::sync::LazyLock::new(|| {
+        std::sync::Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../assets/icon/preview.png").to_vec(),
+        ))
+    });
+    LOGO.clone()
+}
+pub fn aitm_logo(size: f32) -> Div {
+    // preview.png carries ~10% macOS Dock icon padding around the squircle;
+    // scaling 1.24x inside an overflow-clipped square renders it edge-to-edge.
+    div()
+        .size(px(size))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(px((size * 0.25).round()))
+        .overflow_hidden()
+        .child(
+            img(ImageSource::Image(aitm_logo_image()))
+                .size(px(size * 1.24))
+                .flex_none(),
+        )
+}
+pub fn icon_badge(icon: &'static str, color: u32, box_size: f32, icon_size: f32) -> Div {
+    div()
+        .size(px(box_size))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.))
+        .bg(tint(color, 0.14))
+        .child(glyph(icon, color, icon_size))
+}
+pub fn phase_icon(phase: Phase, lost: bool, unread: bool, s: &Session) -> &'static str {
+    if lost || matches!(phase, Phase::Gap | Phase::Failed | Phase::Interrupted) {
+        "unplug"
+    } else if matches!(phase, Phase::Waiting | Phase::Blocked) {
+        "circle-alert"
+    } else if unread {
+        "inbox"
+    } else if phase == Phase::Tool {
+        "cpu"
+    } else if matches!(phase, Phase::Active | Phase::Generating | Phase::Submitted) {
+        "activity"
+    } else if s.browser_site().is_some() {
+        "globe"
+    } else {
+        "terminal"
+    }
+}
+pub fn status_pill(label: impl Into<SharedString>, color: u32, with_dot: bool) -> Div {
+    row()
+        .flex_none()
+        .px(px(10.))
+        .py(px(4.))
+        .gap(px(6.))
+        .rounded_full()
+        .bg(tint(color, 0.16))
+        .border_1()
+        .border_color(tint(color, 0.40))
+        .when(with_dot, |pill| pill.child(dot(color)))
+        .child(txt(label, 12., color).font_weight(FontWeight::SEMIBOLD))
+}
+pub fn source_badge(text: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .px(px(10.))
+        .py(px(4.))
+        .rounded(px(7.))
+        .bg(rgb(HEADER_ELEVATED))
+        .border_1()
+        .border_color(rgb(CONTROL_BORDER))
+        .child(mono(text, 12., SUB).font_weight(FontWeight::SEMIBOLD))
+}
+pub fn origin_pill(icon: &'static str, icon_color: u32, text: impl Into<SharedString>) -> Div {
+    row()
+        .flex_none()
+        .h(px(26.))
+        .px(px(9.))
+        .gap(px(6.))
+        .rounded(px(7.))
+        .bg(rgb(BG))
+        .border_1()
+        .border_color(rgb(CONTROL_BORDER))
+        .child(glyph(icon, icon_color, 13.))
+        .child(mono(text, 11.5, SUB).max_w(px(260.)).truncate())
+}
+pub fn verified_browser_origin(s: &Session) -> Option<String> {
+    let url = aitm::navigation::verified_conversation_url(s)?;
+    let host = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?
+        .split('/')
+        .next()?;
+    Some(format!("Chrome · {host}"))
+}
 pub fn table_heading() -> Div {
     row()
         .flex_none()
-        .h(px(38.))
-        .bg(rgb(RAISED))
+        .h(px(34.))
+        .bg(rgb(SURFACE_DIM))
         .border_b_1()
-        .border_color(rgb(LINE))
+        .border_color(rgb(BORDER_SUBTLE))
 }
 
 pub fn tag(text: impl Into<SharedString>, color: u32) -> Div {
     txt(text, 11., color)
         .px(px(6.))
         .py(px(2.))
-        .rounded(px(4.))
-        .bg(wash(color))
+        .rounded(px(5.))
+        .bg(tint(color, 0.14))
 }
 pub fn pair(k: impl Into<SharedString>, v: impl Into<SharedString>) -> Div {
     let key_width = if locale().is_en() { 108. } else { 92. };
@@ -413,9 +590,34 @@ pub fn button(
     f: impl Fn(&mut Board, &mut Window, &mut Context<Board>) + 'static,
 ) -> Control {
     let label = label.into();
-    control(id, label.clone(), on, c, f).px(px(9.)).child(label)
+    control(id, label.clone(), on, c, f)
+        .px(px(11.))
+        .child(label)
 }
-pub fn control(
+pub fn primary_cta(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    icon: Option<&'static str>,
+    c: &Context<Board>,
+    f: impl Fn(&mut Board, &mut Window, &mut Context<Board>) + 'static,
+) -> Control {
+    let label = label.into();
+    raw_control(id, label.clone(), true, c, f)
+        .h(px(34.))
+        .px(px(13.))
+        .gap(px(7.))
+        .rounded(px(9.))
+        .bg(rgb(SELECTED))
+        .border_1()
+        .border_color(rgb(ACCENT))
+        .text_size(px(13.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(ACCENT))
+        .hover(|s| s.bg(tint(ACCENT, 0.24)).text_color(rgb(ACCENT)))
+        .when_some(icon, |btn, name| btn.child(glyph(name, ACCENT, 14.)))
+        .child(label)
+}
+pub fn raw_control(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     on: bool,
@@ -436,14 +638,22 @@ pub fn control(
         .focus_visible(|s| s.border_color(rgb(ACCENT)))
         .h(px(30.))
         .flex_none()
-        .rounded(px(6.))
+        .rounded(px(8.))
         .border_1()
-        .border_color(rgb(if on { CONTROL_BORDER } else { LINE }))
-        .bg(rgb(if on { SELECTED } else { SURFACE }))
+        .border_color(if on {
+            tint(ACCENT, 0.55)
+        } else {
+            rgb(CONTROL_BORDER)
+        })
+        .bg(rgb(if on { SELECTED } else { RAISED }))
         .text_size(px(12.))
-        .text_color(rgb(if on { ACCENT } else { SUB }))
+        .font_weight(if on {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(rgb(if on { ACCENT } else { TEXT_SOFT }))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
         .on_a11y_action(AccessibleAction::Click, move |_, w, c| {
             let _ = entity.update(c, |b, c| {
                 accessible(b, w, c);
@@ -454,6 +664,21 @@ pub fn control(
             handler(b, w, c);
             c.notify();
         }))
+}
+pub fn control(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    on: bool,
+    c: &Context<Board>,
+    f: impl Fn(&mut Board, &mut Window, &mut Context<Board>) + 'static,
+) -> Control {
+    raw_control(id, label, on, c, f).hover(move |s| {
+        if on {
+            s.bg(tint(ACCENT, 0.22)).text_color(rgb(ACCENT))
+        } else {
+            s.bg(rgb(HOVER)).text_color(rgb(TEXT))
+        }
+    })
 }
 pub fn scroll_content() -> Div {
     col().w_full().gap(px(5.)).px(px(18.)).py(px(12.))

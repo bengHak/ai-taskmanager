@@ -109,14 +109,10 @@ pub(super) fn show(c: &mut App) {
     }
     let feed = c.global::<Desktop>().feed.clone();
     let items = entries(feed.read(c));
-    let rows = items.len().clamp(2, 5) as f32;
-    let headings = 1 + items
-        .windows(2)
-        .filter(|pair| pair[0].0 != pair[1].0)
-        .count();
+    let rows = items.len().clamp(2, 4) as f32;
     let bounds = Bounds::centered(
         None,
-        size(px(548.), px(106. + 66. * rows + 25. * headings as f32)),
+        size(px(748.), px((134. + 92. * rows).clamp(260., 530.))),
         c,
     );
     c.activate(true);
@@ -156,15 +152,25 @@ enum Group {
 }
 
 impl Group {
+    #[cfg(test)]
     fn label(self) -> &'static str {
         self.label_for(locale())
     }
 
+    #[cfg(test)]
     fn label_for(self, loc: Locale) -> &'static str {
         match self {
             Self::Response => loc.pick("응답 필요", "Needs Response"),
             Self::Recovery => loc.pick("관측 문제", "Observation Issues"),
             Self::Result => loc.pick("미확인 결과", "Unread Results"),
+        }
+    }
+
+    fn badge_label(self) -> &'static str {
+        match self {
+            Self::Response => t("응답 필요", "Needs Response"),
+            Self::Recovery => t("관측 문제", "Observation Issue"),
+            Self::Result => t("미확인 결과", "Unread Result"),
         }
     }
 }
@@ -215,14 +221,6 @@ fn selected_entry<'a>(feed: &'a Feed, id: &Key) -> Option<(Group, &'a Session)> 
     entries(feed).into_iter().find(|(_, s)| matches_key(s, id))
 }
 
-fn item_index(sessions: &[(Group, &Session)], row: usize) -> usize {
-    row + 1
-        + sessions[..=row]
-            .windows(2)
-            .filter(|pair| pair[0].0 != pair[1].0)
-            .count()
-}
-
 enum Destination {
     Browser(Key),
     Terminal(aitm::ProcessKey),
@@ -267,6 +265,8 @@ struct Attention {
     pending: bool,
     error: Option<String>,
     feedback: Option<String>,
+    #[cfg(target_os = "macos")]
+    terminal_origins: BTreeMap<aitm::ProcessKey, Option<String>>,
     focus: FocusHandle,
     scroll: ScrollHandle,
     _watch: [Subscription; 2],
@@ -288,10 +288,7 @@ impl Attention {
                 this.selected = sessions.first().map(|(_, s)| key(s));
                 this.error = None;
             }
-            let item = this
-                .selected
-                .as_ref()
-                .map(|_| item_index(&sessions, row.unwrap_or(0)));
+            let item = this.selected.as_ref().map(|_| row.unwrap_or(0));
             if let Some(index) = item.filter(|_| item != this.selected_item) {
                 this.scroll.scroll_to_item(index);
             }
@@ -305,15 +302,56 @@ impl Attention {
         });
         Self {
             feed,
-            selected_item: selected.as_ref().map(|_| 1),
+            selected_item: selected.as_ref().map(|_| 0),
             selected,
             pending: false,
             error: None,
             feedback: None,
+            #[cfg(target_os = "macos")]
+            terminal_origins: BTreeMap::new(),
             focus,
             scroll: ScrollHandle::new(),
             _watch: [watch, activation],
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ensure_terminal_origin(&mut self, key: aitm::ProcessKey, c: &mut Context<Self>) {
+        if self.terminal_origins.contains_key(&key) {
+            return;
+        }
+        self.terminal_origins.insert(key, None);
+        let task = c
+            .background_executor()
+            .spawn(async move { aitm::process::terminal::describe(key) });
+        c.spawn(async move |view, c| {
+            let label = task.await;
+            let _ = view.update(c, |view, c| {
+                view.terminal_origins.insert(key, label);
+                c.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn origin_badge(
+        &mut self,
+        s: &Session,
+        c: &mut Context<Self>,
+    ) -> Option<(&'static str, String)> {
+        if let Some(origin) = verified_browser_origin(s) {
+            return Some(("globe", origin));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(target) = Board::terminal_target(s) {
+            self.ensure_terminal_origin(target, c);
+            if let Some(Some(label)) = self.terminal_origins.get(&target) {
+                return Some(("terminal", label.clone()));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = c;
+        None
     }
 
     fn select_nearby(&mut self, forward: bool, c: &mut Context<Self>) {
@@ -333,9 +371,8 @@ impl Attention {
             self.selected = Some(key(s));
             self.error = None;
             self.feedback = None;
-            let item = item_index(&sessions, next);
-            self.selected_item = Some(item);
-            self.scroll.scroll_to_item(item);
+            self.selected_item = Some(next);
+            self.scroll.scroll_to_item(next);
             c.notify();
         }
     }
@@ -391,9 +428,12 @@ impl Attention {
     }
 
     fn confirm_result(&mut self, c: &mut Context<Self>) {
-        let Some(id) = self.selected.clone() else {
-            return;
-        };
+        if let Some(id) = self.selected.clone() {
+            self.confirm_result_for(id, c);
+        }
+    }
+
+    fn confirm_result_for(&mut self, id: Key, c: &mut Context<Self>) {
         let Some((Group::Result, s)) = selected_entry(self.feed.read(c), &id) else {
             return;
         };
@@ -405,6 +445,7 @@ impl Attention {
         if self.pending {
             return;
         }
+        self.selected = Some(id.clone());
         self.pending = true;
         self.error = None;
         self.feedback = None;
@@ -475,9 +516,12 @@ impl Attention {
     }
 
     fn confirm_issue(&mut self, c: &mut Context<Self>) {
-        let Some(id) = self.selected.clone() else {
-            return;
-        };
+        if let Some(id) = self.selected.clone() {
+            self.confirm_issue_for(id, c);
+        }
+    }
+
+    fn confirm_issue_for(&mut self, id: Key, c: &mut Context<Self>) {
         let Some((Group::Recovery, s)) = selected_entry(self.feed.read(c), &id) else {
             return;
         };
@@ -485,6 +529,7 @@ impl Attention {
         if self.pending {
             return;
         }
+        self.selected = Some(id.clone());
         self.pending = true;
         self.error = None;
         self.feedback = None;
@@ -615,69 +660,47 @@ impl Attention {
 impl Render for Attention {
     fn render(&mut self, _: &mut Window, c: &mut Context<Self>) -> impl IntoElement {
         begin_text_frame();
-        let feed = self.feed.read(c);
-        let sessions = entries(feed);
+        let (feed_data, feed_status, entry_keys) = {
+            let feed = self.feed.read(c);
+            let keys: Vec<(Group, Key)> = entries(feed)
+                .into_iter()
+                .map(|(g, s)| (g, key(s)))
+                .collect();
+            (feed.data.clone(), feed.status.clone(), keys)
+        };
         let mut list = col()
             .id("attention-list")
-            .p(px(8.))
-            .gap(px(2.))
+            .pl(px(16.))
+            .pr(px(20.))
+            .py(px(16.))
+            .gap(px(11.))
             .flex_1()
             .overflow_y_scroll()
             .track_scroll(&self.scroll);
-        let recovery_keys: Vec<Key> = sessions
+        let recovery_keys: Vec<Key> = entry_keys
             .iter()
-            .filter(|(group, s)| *group == Group::Recovery && s.has_unacknowledged_issue())
-            .map(|(_, s)| key(s))
+            .filter(|(group, id)| {
+                *group == Group::Recovery
+                    && feed_data
+                        .sessions
+                        .iter()
+                        .find(|s| matches_key(s, id))
+                        .is_some_and(|s| s.has_unacknowledged_issue())
+            })
+            .map(|(_, id)| id.clone())
             .collect();
         let at = now();
-        let mut last_group = None;
-        for &(group, s) in &sessions {
+        for (group, id) in &entry_keys {
+            let Some(s) = feed_data.sessions.iter().find(|s| matches_key(s, id)) else {
+                continue;
+            };
+            let group = *group;
             let color = match group {
                 Group::Response => AMBER,
                 Group::Recovery => RED,
                 Group::Result => BLUE,
             };
-            if last_group != Some(group) {
-                let mut group_header = row()
-                    .h(px(23.))
-                    .flex_none()
-                    .px(px(11.))
-                    .child(txt(group.label(), 12., SUB).font_weight(FontWeight::SEMIBOLD));
-                if group == Group::Recovery && !recovery_keys.is_empty() {
-                    let click_keys = recovery_keys.clone();
-                    let ax_keys = recovery_keys.clone();
-                    let view = c.weak_entity();
-                    group_header = group_header.child(div().flex_1()).child(
-                        div()
-                            .id("attention-ack-all-issues")
-                            .role(Role::Button)
-                            .aria_label(t("모두 확인함", "Acknowledge all"))
-                            .px(px(7.))
-                            .py(px(1.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(rgb(CONTROL_BORDER))
-                            .bg(rgb(SURFACE))
-                            .text_size(px(11.))
-                            .text_color(rgb(SUB))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
-                            .on_click(c.listener(move |this, _, _, c| {
-                                this.confirm_all_issues(click_keys.clone(), c);
-                            }))
-                            .on_a11y_action(AccessibleAction::Click, move |_, _, c| {
-                                let _ = view.update(c, |this, c| {
-                                    this.confirm_all_issues(ax_keys.clone(), c);
-                                });
-                            })
-                            .child(t("모두 확인함", "Acknowledge all")),
-                    );
-                }
-                list = list.child(group_header);
-                last_group = Some(group);
-            }
-            let id = key(s);
-            let active = self.selected.as_ref() == Some(&id);
+            let active = self.selected.as_ref() == Some(id);
             let name = s.name().to_owned();
             let source = source_label(s);
             let branch = branch_label(s);
@@ -710,56 +733,335 @@ impl Render for Attention {
                 || source.to_owned(),
                 |branch| format!("{source} · {branch}"),
             );
-            let parent = parent_caption(&feed.data, s);
+            let parent = parent_caption(&feed_data, s);
             let context = parent
                 .as_ref()
                 .map_or_else(|| meta.clone(), |p| format!("{meta}\n{p}"));
-            let parent = parent_session(&feed.data, s)
+            let parent = parent_session(&feed_data, s)
                 .map(|p| format!("{} · {}", t("상위", "Parent"), p.name()))
                 .or(parent);
-            let action = Destination::for_session(s).label();
+            let dest = Destination::for_session(s);
+            let action = dest.label();
             let age = (since > 0 && since <= at).then(|| elapsed(at - since));
+            let origin = if group != Group::Recovery {
+                self.origin_badge(s, c)
+            } else {
+                None
+            };
+            let detail_line = match group {
+                Group::Recovery => {
+                    if s.observation_lost() {
+                        if let Some(ref age) = age {
+                            format!(
+                                "{} ({age}) · {}",
+                                t("관측 공백", "Observation gap"),
+                                t("다시 연결하거나 기록 확인", "Reconnect or inspect history")
+                            )
+                        } else {
+                            t(
+                                "관측 연결 끊김 · 다시 연결하거나 기록 확인",
+                                "Observation lost · Reconnect or inspect history",
+                            )
+                            .into()
+                        }
+                    } else if let Some(ref age) = age {
+                        format!("{state} ({age}) · {}", t("기록 확인", "Inspect history"))
+                    } else {
+                        state.clone()
+                    }
+                }
+                Group::Response => {
+                    let mut parts = vec![state.clone()];
+                    if let Some(pct) = monitor::percent(s) {
+                        parts.push(if locale().is_en() {
+                            format!("{pct:.0}% ctx")
+                        } else {
+                            format!("컨텍스트 {pct:.0}%")
+                        });
+                    }
+                    if let Some(ref age) = age {
+                        parts.push(age.clone());
+                    }
+                    parts.join(" · ")
+                }
+                Group::Result => {
+                    let mut parts = Vec::new();
+                    if let Some(ref age) = age {
+                        if locale().is_en() {
+                            parts.push(format!("Completed {age} ago"));
+                        } else {
+                            parts.push(format!("{age} 전 완료"));
+                        }
+                    }
+                    if unread_count(s) > 1 || parts.is_empty() {
+                        parts.push(state.clone());
+                    }
+                    if origin.is_none()
+                        && let Some(branch) = branch
+                    {
+                        parts.push(branch.to_owned());
+                    }
+                    parts.join(" · ")
+                }
+            };
             let click = id.clone();
             let accessible = id.clone();
             let view = c.weak_entity();
+            let row_border: gpui::Hsla = if active {
+                tint(ACCENT, 0.65).into()
+            } else {
+                rgb(BORDER_NODE).into()
+            };
+            let row_bg: gpui::Hsla = rgb(if active { SELECTED } else { ELEVATED }).into();
+
+            let mut right_actions = row().gap(px(8.)).flex_shrink_0();
+            if group == Group::Result && !self.pending {
+                let ack_id = id.clone();
+                let ax_ack_id = id.clone();
+                let ack_view = c.weak_entity();
+                right_actions = right_actions.child(
+                    row()
+                        .id(SharedString::from(format!("att-ack:{}:{}", id.0, id.1)))
+                        .role(Role::Button)
+                        .aria_label(t("최근 결과 확인함", "Acknowledge result"))
+                        .h(px(34.))
+                        .px(px(12.))
+                        .gap(px(7.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(CONTROL_BORDER))
+                        .bg(rgb(SURFACE_DIM))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(HOVER)).border_color(rgb(EDGE_IDLE)))
+                        .on_click(c.listener(move |this, _, _, c| {
+                            c.stop_propagation();
+                            this.confirm_result_for(ack_id.clone(), c);
+                        }))
+                        .on_a11y_action(AccessibleAction::Click, move |_, _, c| {
+                            let _ = ack_view
+                                .update(c, |this, c| this.confirm_result_for(ax_ack_id.clone(), c));
+                        })
+                        .child(
+                            txt(t("확인함", "Acknowledge"), 12.5, TEXT)
+                                .font_weight(FontWeight::MEDIUM),
+                        )
+                        .child(kbd("R")),
+                );
+            } else if group == Group::Recovery && active && !self.pending {
+                let ack_id = id.clone();
+                let ax_ack_id = id.clone();
+                let ack_view = c.weak_entity();
+                right_actions = right_actions.child(
+                    row()
+                        .id(SharedString::from(format!(
+                            "att-ack-issue:{}:{}",
+                            id.0, id.1
+                        )))
+                        .role(Role::Button)
+                        .aria_label(t("문제 확인함", "Acknowledge issue"))
+                        .h(px(34.))
+                        .px(px(11.))
+                        .gap(px(6.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(tint(RED, 0.35))
+                        .bg(tint(RED, 0.10))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(tint(RED, 0.18)))
+                        .on_click(c.listener(move |this, _, _, c| {
+                            c.stop_propagation();
+                            this.confirm_issue_for(ack_id.clone(), c);
+                        }))
+                        .on_a11y_action(AccessibleAction::Click, move |_, _, c| {
+                            let _ = ack_view
+                                .update(c, |this, c| this.confirm_issue_for(ax_ack_id.clone(), c));
+                        })
+                        .child(
+                            txt(t("확인함", "Ack"), 12., RED_SOFT).font_weight(FontWeight::MEDIUM),
+                        )
+                        .child(kbd("R")),
+                );
+            }
+
+            if active {
+                let go_id = id.clone();
+                let ax_go_id = id.clone();
+                let go_view = c.weak_entity();
+                let cta_label = if group == Group::Recovery {
+                    t("상세 보기 ↵", "Inspect ↵").to_owned()
+                } else {
+                    format!("{action} ↵")
+                };
+                right_actions = right_actions.child(
+                    row()
+                        .id("attention-return")
+                        .role(Role::Button)
+                        .aria_label(action)
+                        .h(px(36.))
+                        .px(px(15.))
+                        .rounded(px(9.))
+                        .bg(rgb(ACCENT))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0x9ff0df)))
+                        .on_click(c.listener(move |this, _, w, c| {
+                            c.stop_propagation();
+                            this.open_session(go_id.clone(), w, c);
+                        }))
+                        .on_a11y_action(AccessibleAction::Click, move |_, w, c| {
+                            let _ = go_view.update(c, |this, c| {
+                                this.open_session(ax_go_id.clone(), w, c);
+                            });
+                        })
+                        .child(txt(cta_label, 13., ACCENT_INK).font_weight(FontWeight::BOLD)),
+                );
+            } else if group == Group::Recovery {
+                let insp_id = id.clone();
+                let ax_insp_id = id.clone();
+                let insp_view = c.weak_entity();
+                right_actions = right_actions.child(
+                    row()
+                        .id(SharedString::from(format!("att-inspect:{}:{}", id.0, id.1)))
+                        .role(Role::Button)
+                        .aria_label(t("상세 보기", "Inspect"))
+                        .h(px(34.))
+                        .px(px(14.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(CONTROL_BORDER))
+                        .bg(rgb(SURFACE_DIM))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(HOVER)).border_color(rgb(EDGE_IDLE)))
+                        .on_click(c.listener(move |_, _, w, c| {
+                            c.stop_propagation();
+                            Self::open_details(insp_id.clone(), w, c);
+                        }))
+                        .on_a11y_action(AccessibleAction::Click, move |_, w, c| {
+                            let _ = insp_view.update(c, |_, c| {
+                                Self::open_details(ax_insp_id.clone(), w, c);
+                            });
+                        })
+                        .child(
+                            txt(t("확인", "Inspect"), 12.5, TEXT).font_weight(FontWeight::MEDIUM),
+                        ),
+                );
+            } else if group == Group::Response {
+                let open_id = id.clone();
+                let ax_open_id = id.clone();
+                let open_view = c.weak_entity();
+                right_actions = right_actions.child(
+                    row()
+                        .id(SharedString::from(format!("att-open:{}:{}", id.0, id.1)))
+                        .role(Role::Button)
+                        .aria_label(action)
+                        .h(px(34.))
+                        .px(px(13.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(CONTROL_BORDER))
+                        .bg(rgb(SURFACE_DIM))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(HOVER)).border_color(rgb(EDGE_IDLE)))
+                        .on_click(c.listener(move |this, _, w, c| {
+                            c.stop_propagation();
+                            this.open_session(open_id.clone(), w, c);
+                        }))
+                        .on_a11y_action(AccessibleAction::Click, move |_, w, c| {
+                            let _ = open_view.update(c, |this, c| {
+                                this.open_session(ax_open_id.clone(), w, c);
+                            });
+                        })
+                        .child(txt(action, 12.5, TEXT).font_weight(FontWeight::MEDIUM)),
+                );
+            }
+
+            let source_display = if s.browser_site().is_some() && group == Group::Recovery {
+                format!("{source} · Chrome")
+            } else {
+                source.to_owned()
+            };
+
             let item = row()
                 .id(SharedString::from(format!("attention:{}:{}", id.0, id.1)))
                 .role(Role::Button)
                 .aria_label(format!("{name}, {context}, {state}, {action}"))
-                .tooltip(tip(context.clone()))
+                .tooltip(tip(context))
                 .aria_selected(active)
-                .h(px(if parent.is_some() { 64. } else { 53. }))
+                .min_h(px(78.))
                 .flex_none()
-                .px(px(11.))
-                .gap(px(11.))
-                .rounded(px(7.))
+                .px(px(16.))
+                .py(px(13.))
+                .gap(px(14.))
+                .rounded(px(12.))
                 .border_1()
-                .border_color(rgb(if active { CONTROL_BORDER } else { SURFACE }))
-                .bg(rgb(if active { SELECTED } else { SURFACE }))
-                .hover(|s| s.bg(rgb(HOVER)))
+                .border_color(row_border)
+                .bg(row_bg)
+                .when(!active, |s| {
+                    s.hover(|h| h.bg(rgb(HOVER)).border_color(rgb(CONTROL_BORDER)))
+                })
                 .cursor_pointer()
                 .on_click(c.listener(move |this, _, w, c| this.open_session(click.clone(), w, c)))
                 .on_a11y_action(AccessibleAction::Click, move |_, w, c| {
                     let _ = view.update(c, |this, c| this.open_session(accessible.clone(), w, c));
                 })
-                .child(dot(color))
                 .child(
                     col()
                         .flex_1()
                         .min_w_0()
-                        .gap(px(2.))
+                        .gap(px(8.))
                         .child(
                             row()
-                                .gap(px(8.))
+                                .gap(px(9.))
                                 .min_w_0()
                                 .child(
-                                    txt(name, 13., TEXT)
+                                    row()
+                                        .h(px(22.))
+                                        .px(px(9.))
+                                        .rounded(px(6.))
+                                        .bg(tint(color, 0.16))
+                                        .border_1()
+                                        .border_color(tint(color, 0.28))
+                                        .flex_shrink_0()
+                                        .child(
+                                            txt(group.badge_label(), 11.5, color)
+                                                .font_weight(FontWeight::SEMIBOLD),
+                                        ),
+                                )
+                                .child(
+                                    txt(name, 15., TEXT)
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .flex_1()
                                         .min_w_0()
                                         .truncate(),
                                 )
-                                .child(txt(state, 12., color).max_w(px(152.)).truncate()),
+                                .child(
+                                    mono(source_display, 12., if active { ACCENT } else { MUTED })
+                                        .flex_shrink_0(),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .gap(px(9.))
+                                .min_w_0()
+                                .when_some(origin, |line, (icon, label)| {
+                                    line.child(origin_pill(
+                                        icon,
+                                        if icon == "globe" { BLUE } else { SUB },
+                                        label,
+                                    ))
+                                })
+                                .child(
+                                    txt(
+                                        detail_line,
+                                        12.,
+                                        if group == Group::Recovery {
+                                            RED_SOFT
+                                        } else {
+                                            SUB
+                                        },
+                                    )
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate(),
+                                ),
                         )
                         .when_some(parent, |identity, parent| {
                             identity.child(
@@ -767,71 +1069,126 @@ impl Render for Attention {
                                     .gap(px(5.))
                                     .min_w_0()
                                     .child(glyph("git-branch", MUTED, 11.))
-                                    .child(txt(parent, 11., SUB).truncate()),
+                                    .child(txt(parent, 11., MUTED).truncate()),
                             )
-                        })
-                        .child(
-                            row()
-                                .gap(px(8.))
-                                .min_w_0()
-                                .child(txt(meta, 11., MUTED).flex_1().min_w_0().truncate())
-                                .when_some(age, |line, age| line.child(txt(age, 11., MUTED))),
-                        ),
-                );
+                        }),
+                )
+                .child(right_actions);
             list = list.child(item);
         }
 
-        let selected = self
-            .selected
-            .as_ref()
-            .and_then(|key| sessions.iter().find(|(_, s)| matches_key(s, key)));
-        let primary = selected.map(|(_, s)| {
-            let dest = Destination::for_session(s);
-            (key(s), dest.label(), matches!(dest, Destination::Details))
-        });
-        let footer = self.error.as_deref().or(self.feedback.as_deref());
+        let footer_msg = self.error.as_deref().or(self.feedback.as_deref());
+        let item_count_label = if locale().is_en() {
+            if entry_keys.len() == 1 {
+                "1 item".into()
+            } else {
+                format!("{} items", entry_keys.len())
+            }
+        } else {
+            format!("{}건", entry_keys.len())
+        };
+        let key_hint = |k: &'static str, label: &'static str| {
+            row()
+                .gap(px(5.))
+                .child(txt(k, 11.5, TEXT).font_weight(FontWeight::BOLD))
+                .child(txt(label, 11.5, SUB))
+        };
+
         col()
             .size_full()
             .bg(rgb(SURFACE))
             .font_family(".SystemUIFont")
             .border_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(BORDER_NODE))
             .track_focus(&self.focus)
             .capture_key_down(c.listener(|this, e, w, c| this.on_key(e, w, c)))
             .child(
                 row()
-                    .h(px(47.))
+                    .h(px(58.))
                     .flex_none()
-                    .px(px(18.))
+                    .px(px(20.))
+                    .gap(px(10.))
                     .border_b_1()
-                    .border_color(rgb(LINE))
-                    .bg(rgb(RAISED))
-                    .child(glyph("circle-alert", AMBER, 16.))
+                    .border_color(rgb(BORDER_CARD))
+                    .bg(rgb(HEADER_ELEVATED))
+                    .child(aitm_logo(26.))
                     .child(
-                        txt(t("확인 필요", "Needs Attention"), 15., TEXT)
+                        txt(t("확인 필요", "Needs Attention"), 16.5, TEXT)
                             .font_weight(FontWeight::SEMIBOLD),
                     )
-                    .child(txt(sessions.len().to_string(), 12., SUB))
+                    .when(!entry_keys.is_empty(), |header| {
+                        header.child(
+                            row()
+                                .h(px(23.))
+                                .px(px(9.))
+                                .rounded(px(99.))
+                                .bg(tint(AMBER, 0.14))
+                                .border_1()
+                                .border_color(tint(AMBER, 0.28))
+                                .child(
+                                    txt(item_count_label, 11.5, AMBER)
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                ),
+                        )
+                    })
                     .child(div().flex_1())
-                    .child(txt("⌃⌥⌘A", 12., SUB)),
+                    .when(recovery_keys.len() > 1, |header| {
+                        let click_keys = recovery_keys.clone();
+                        let ax_keys = recovery_keys.clone();
+                        let view = c.weak_entity();
+                        header.child(
+                            div()
+                                .id("attention-ack-all-issues")
+                                .role(Role::Button)
+                                .aria_label(t("모두 확인함", "Acknowledge all"))
+                                .px(px(9.))
+                                .py(px(3.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(tint(RED, 0.35))
+                                .bg(tint(RED, 0.10))
+                                .text_size(px(11.5))
+                                .text_color(rgb(RED_SOFT))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(tint(RED, 0.18)).text_color(rgb(TEXT)))
+                                .on_click(c.listener(move |this, _, _, c| {
+                                    this.confirm_all_issues(click_keys.clone(), c);
+                                }))
+                                .on_a11y_action(AccessibleAction::Click, move |_, _, c| {
+                                    let _ = view.update(c, |this, c| {
+                                        this.confirm_all_issues(ax_keys.clone(), c);
+                                    });
+                                })
+                                .child(t("모두 확인함", "Acknowledge all")),
+                        )
+                    })
+                    .child(
+                        row()
+                            .gap(px(4.))
+                            .child(kbd("⌃"))
+                            .child(kbd("⌥"))
+                            .child(kbd("⌘"))
+                            .child(kbd("A"))
+                            .child(txt(t("전역 단축키", "Global Shortcut"), 12., MUTED).ml(px(4.))),
+                    ),
             )
-            .child(if sessions.is_empty() {
+            .child(if entry_keys.is_empty() {
                 col()
                     .flex_1()
                     .justify_center()
                     .items_center()
-                    .gap(px(5.))
+                    .gap(px(6.))
                     .child(txt(
-                        if feed.status.is_some() {
+                        if feed_status.is_some() {
                             t("수집기에 연결하는 중입니다", "Connecting to collector")
                         } else {
                             t("확인이 필요한 작업이 없습니다", "Nothing needs attention")
                         },
-                        14.,
+                        15.,
                         TEXT,
                     ))
                     .child(txt(
-                        if feed.status.is_some() {
+                        if feed_status.is_some() {
                             t(
                                 "연결되면 대기 중인 세션을 표시합니다.",
                                 "Waiting sessions will appear once connected.",
@@ -842,10 +1199,10 @@ impl Render for Attention {
                                 "Sessions waiting for a response and unread results appear here.",
                             )
                         },
-                        12.,
+                        12.5,
                         SUB,
                     ))
-                    .when(feed.status.is_some(), |empty| {
+                    .when(feed_status.is_some(), |empty| {
                         let view = c.weak_entity();
                         empty.child(
                             div()
@@ -853,13 +1210,13 @@ impl Render for Attention {
                                 .role(Role::Button)
                                 .aria_label(t("수집기 재시작", "Restart collector"))
                                 .mt(px(8.))
-                                .px(px(10.))
-                                .py(px(5.))
-                                .rounded(px(6.))
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded(px(8.))
                                 .border_1()
-                                .border_color(rgb(CONTROL_BORDER))
+                                .border_color(tint(ACCENT, 0.45))
                                 .bg(rgb(SELECTED))
-                                .text_size(px(12.))
+                                .text_size(px(12.5))
                                 .text_color(rgb(ACCENT))
                                 .cursor_pointer()
                                 .on_click(c.listener(|this, _, _, c| {
@@ -906,139 +1263,41 @@ impl Render for Attention {
                     )
                     .into_any_element()
             })
-            .when_some(footer, |surface, footer| {
-                surface.child(
-                    txt(
-                        footer.to_owned(),
-                        12.,
-                        if self.error.is_some() { AMBER } else { ACCENT },
-                    )
-                    .px(px(18.))
-                    .py(px(4.))
-                    .whitespace_normal(),
-                )
-            })
             .child(
                 row()
-                    .min_h(px(41.))
+                    .min_h(px(44.))
                     .flex_none()
-                    .gap(px(10.))
-                    .px(px(18.))
+                    .gap(px(14.))
+                    .px(px(20.))
                     .py(px(8.))
                     .border_t_1()
-                    .border_color(rgb(LINE))
-                    .bg(rgb(RAISED))
-                    .child(
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .bg(rgb(SURFACE_DIM))
+                    .child(key_hint("↑↓", t("선택", "Navigate")))
+                    .child(key_hint("↵", t("열기", "Open Original")))
+                    .child(key_hint("R", t("확인", "Acknowledge")))
+                    .child(key_hint("⇧↵", t("상세", "Detail")))
+                    .child(key_hint("Esc", t("닫기", "Close")))
+                    .child(div().flex_1())
+                    .child(if self.pending {
+                        txt(t("처리 중…", "Working…"), 11.5, ACCENT)
+                    } else if let Some(msg) = footer_msg {
                         txt(
-                            if self.pending {
-                                t("처리 중…", "Working…")
-                            } else {
-                                t("↑↓ 선택   Esc 닫기", "↑↓ Select   Esc Close")
-                            },
-                            12.,
-                            SUB,
+                            msg.to_owned(),
+                            11.5,
+                            if self.error.is_some() { AMBER } else { ACCENT },
                         )
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_normal(),
-                    )
-                    .when_some(
-                        (!self.pending
-                            && primary
-                                .as_ref()
-                                .is_some_and(|(_, _, is_details)| !*is_details))
-                        .then(|| self.selected.clone())
-                        .flatten(),
-                        |row, key| {
-                            let view = c.weak_entity();
-                            let accessible = key.clone();
-                            row.child(
-                                div()
-                                    .id("attention-details")
-                                    .role(Role::Button)
-                                    .cursor_pointer()
-                                    .aria_label(t("상세 열기", "Open detail"))
-                                    .flex_shrink_0()
-                                    .text_color(rgb(SUB))
-                                    .text_size(px(12.))
-                                    .on_click(c.listener(move |_, _, w, c| {
-                                        Self::open_details(key.clone(), w, c)
-                                    }))
-                                    .on_a11y_action(AccessibleAction::Click, move |_, w, c| {
-                                        let _ = view.update(c, |_, c| {
-                                            Self::open_details(accessible.clone(), w, c)
-                                        });
-                                    })
-                                    .child(t("⇧↵ 상세 열기", "⇧↵ Detail")),
-                            )
-                        },
-                    )
-                    .when(self.error.is_none() && !self.pending, |row| {
-                        row.when(selected.is_some_and(|(g, _)| *g == Group::Result), |row| {
-                            let view = c.weak_entity();
-                            row.child(
-                                div()
-                                    .id("attention-confirm-result")
-                                    .role(Role::Button)
-                                    .aria_label(t("최근 결과 확인함", "Ack latest result"))
-                                    .cursor_pointer()
-                                    .flex_shrink_0()
-                                    .text_color(rgb(BLUE))
-                                    .text_size(px(12.))
-                                    .on_click(c.listener(|view, _, _, c| view.confirm_result(c)))
-                                    .on_a11y_action(AccessibleAction::Click, move |_, _, c| {
-                                        let _ = view.update(c, |view, c| view.confirm_result(c));
-                                    })
-                                    .child(t("R 최근 결과 확인함", "R Ack result")),
-                            )
-                        })
-                        .when(
-                            selected.is_some_and(|(g, _)| *g == Group::Recovery),
-                            |row| {
-                                let view = c.weak_entity();
-                                row.child(
-                                    div()
-                                        .id("attention-confirm-issue")
-                                        .role(Role::Button)
-                                        .aria_label(t("문제 확인함", "Ack issue"))
-                                        .cursor_pointer()
-                                        .flex_shrink_0()
-                                        .text_color(rgb(RED))
-                                        .text_size(px(12.))
-                                        .on_click(c.listener(|view, _, _, c| view.confirm_issue(c)))
-                                        .on_a11y_action(AccessibleAction::Click, move |_, _, c| {
-                                            let _ = view.update(c, |view, c| view.confirm_issue(c));
-                                        })
-                                        .child(t("R 문제 확인함", "R Ack issue")),
-                                )
-                            },
+                        .max_w(px(260.))
+                        .truncate()
+                    } else {
+                        txt(
+                            t(
+                                "모니터가 닫혀 있어도 동작합니다",
+                                "Works even when Monitor is closed",
+                            ),
+                            11.5,
+                            ACCENT,
                         )
-                        .when_some(primary, |row, (key, label, _)| {
-                            let accessible = key.clone();
-                            let view = c.weak_entity();
-                            row.child(
-                                div()
-                                    .id("attention-return")
-                                    .role(Role::Button)
-                                    .aria_label(label)
-                                    .px(px(8.))
-                                    .py(px(4.))
-                                    .rounded(px(5.))
-                                    .bg(rgb(SELECTED))
-                                    .text_size(px(12.))
-                                    .text_color(rgb(ACCENT))
-                                    .cursor_pointer()
-                                    .on_click(c.listener(move |view, _, w, c| {
-                                        view.open_session(key.clone(), w, c)
-                                    }))
-                                    .on_a11y_action(AccessibleAction::Click, move |_, w, c| {
-                                        let _ = view.update(c, |view, c| {
-                                            view.open_session(accessible.clone(), w, c)
-                                        });
-                                    })
-                                    .child(format!("↵ {label}")),
-                            )
-                        })
                     }),
             )
     }

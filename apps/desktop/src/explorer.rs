@@ -214,12 +214,28 @@ impl Columns {
 
     fn heading(&self) -> Div {
         table_heading()
-            .px(px(15.))
+            .px(px(20.))
             .gap(px(14.))
-            .child(txt(t("세션", "Session"), 12., SUB).flex_1())
-            .child(txt(t("도구 / 브랜치", "Tool / Branch"), 12., SUB).w(px(self.source)))
-            .child(txt(t("상태", "Status"), 12., SUB).w(px(self.state)))
-            .child(txt(t("최근 활동", "Last Activity"), 12., SUB).w(px(self.activity)))
+            .child(
+                txt(t("세션", "Session"), 11.5, MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex_1(),
+            )
+            .child(
+                txt(t("도구 / 브랜치", "Tool / Branch"), 11.5, MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(self.source)),
+            )
+            .child(
+                txt(t("상태", "Status"), 11.5, MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(self.state)),
+            )
+            .child(
+                txt(t("최근 활동", "Last Activity"), 11.5, MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(self.activity)),
+            )
     }
 }
 
@@ -327,14 +343,14 @@ impl Board {
         let issue_bar = (!issue_keys.is_empty()).then(|| {
             let count = issue_keys.len();
             row()
-                .h(px(36.))
+                .h(px(38.))
                 .flex_none()
-                .px(px(15.))
+                .px(px(20.))
                 .gap(px(8.))
-                .bg(rgb(RAISED))
-                .border_t_1()
-                .border_color(rgb(LINE))
-                .child(dot(RED))
+                .bg(tint(RED, 0.08))
+                .border_b_1()
+                .border_color(tint(RED, 0.24))
+                .child(glyph("unplug", RED, 14.))
                 .child(
                     txt(
                         if locale().is_en() {
@@ -347,9 +363,9 @@ impl Board {
                             format!("관측 문제 {count}건")
                         },
                         12.,
-                        TEXT,
+                        RED_SOFT,
                     )
-                    .font_weight(FontWeight::MEDIUM),
+                    .font_weight(FontWeight::SEMIBOLD),
                 )
                 .child(div().flex_1())
                 .child(
@@ -360,6 +376,7 @@ impl Board {
                         c,
                         move |b, _, c| b.ack_all_issues(issue_keys.clone(), c),
                     )
+                    .h(px(26.))
                     .tooltip(tip(if locale().is_en() {
                         format!(
                             "Acknowledge all {count} observation issues.\nGap and failure history is preserved; new issues will resurface."
@@ -472,7 +489,7 @@ impl Board {
             .child(
                 txt(
                     name.to_owned(),
-                    13.,
+                    14.,
                     if node.context_only { SUB } else { TEXT },
                 )
                 .font_weight(FontWeight::SEMIBOLD)
@@ -480,7 +497,7 @@ impl Board {
                 .truncate(),
             )
             .when_some(prompt, |label, text| {
-                label.child(txt(text, 11., SUB).min_w_0().w_full().truncate())
+                label.child(txt(text, 12., PROMPT).min_w_0().w_full().truncate())
             })
             .when(has_meta, |label| {
                 label.child(
@@ -491,7 +508,7 @@ impl Board {
                             r.child(tag(t("상위 맥락", "Parent context"), MUTED))
                         })
                         .when_some(root_hint.filter(|_| !node.context_only), |r, hint| {
-                            r.child(txt(hint.to_owned(), 11., MUTED).flex_shrink_1().truncate())
+                            r.child(mono(hint.to_owned(), 11., DIM).flex_shrink_1().truncate())
                         })
                         .when(node.total_children > 0, |r| {
                             let prefix = t("하위", "Sub");
@@ -512,16 +529,11 @@ impl Board {
             });
         let branch = branch.map(|branch| {
             row()
-                .gap(px(4.))
+                .gap(px(5.))
                 .min_w_0()
-                .child(glyph("git-branch", MUTED, 11.))
+                .child(glyph("git-branch", DIM, 11.))
                 .child(
-                    txt(branch.to_owned(), 11., SUB)
-                        .font_family(if cfg!(target_os = "windows") {
-                            "Consolas"
-                        } else {
-                            "Menlo"
-                        })
+                    mono(branch.to_owned(), 11., DIM)
                         .flex_1()
                         .min_w_0()
                         .truncate(),
@@ -572,7 +584,7 @@ impl Board {
                     .gap(px(3.))
                     .w(px(columns.source))
                     .flex_none()
-                    .child(txt(source.to_owned(), 12., TEXT).truncate())
+                    .child(txt(source.to_owned(), 12.5, TEXT_SOFT).truncate())
                     .children(branch),
             )
             .child(
@@ -581,16 +593,30 @@ impl Board {
                     .w(px(columns.state))
                     .flex_none()
                     .child(
-                        row()
-                            .gap(px(6.))
-                            .min_w_0()
-                            .child(dot(color))
-                            .child(txt(status, 12., color).flex_1().min_w_0().truncate()),
+                        row().min_w_0().child(
+                            row()
+                                .gap(px(6.))
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(6.))
+                                .bg(tint(color, 0.14))
+                                .border_1()
+                                .border_color(tint(color, 0.30))
+                                .min_w_0()
+                                .child(dot(color))
+                                .child(
+                                    txt(status, 11.5, soft_color(color))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .flex_shrink_1()
+                                        .min_w_0()
+                                        .truncate(),
+                                ),
+                        ),
                     )
                     .when(monitor::percent(s).is_some_and(|n| n >= 80.), |p| {
                         p.child(
-                            txt(format!("{} {ctx}", t("컨텍스트", "Context")), 11., AMBER)
-                                .pl(px(13.)),
+                            mono(format!("{} {ctx}", t("컨텍스트", "Context")), 11., AMBER)
+                                .pl(px(4.)),
                         )
                     }),
             )
@@ -599,15 +625,18 @@ impl Board {
                     .gap(px(3.))
                     .w(px(columns.activity))
                     .flex_none()
-                    .child(txt(time, 12., SUB))
+                    .child(mono(time, 12., SUB))
                     .when(tps != unmeasured, |p| {
-                        p.child(txt(tps, 11., MUTED).truncate())
+                        p.child(mono(tps, 11., DIM).truncate())
                     }),
             );
 
         let indent = (node.depth.min(5) as f32) * 15.;
-        let glyph_color = if selected { ACCENT } else { MUTED };
-        let icon = session_glyph(s, node.total_children > 0);
+        let icon = if node.total_children > 0 && !lost && !(unread > 0 && category(s) == 2) {
+            "git-branch"
+        } else {
+            phase_icon(s.phase(), lost, unread > 0 && category(s) == 2, s)
+        };
         let action = key.clone();
         let disclose = if node.child_count == 0 || reveal {
             div()
@@ -662,35 +691,54 @@ impl Board {
             .w_full()
             .h(px(row_height))
             .flex_none()
-            .pl(px(14. + indent))
-            .pr(px(14.))
-            .gap(px(5.))
+            .pl(px(18. + indent))
+            .pr(px(20.))
+            .gap(px(8.))
             .border_b_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(if selected { SELECTED } else { SURFACE }))
-            .hover(|r| r.bg(rgb(HOVER)))
+            .border_color(rgb(BORDER_SUBTLE))
+            .bg(rgb(if selected { SELECTED } else { BG }))
+            .hover(move |r| {
+                if selected {
+                    r.bg(rgb(SELECTED))
+                } else if lost {
+                    r.bg(tint(RED, 0.085))
+                } else {
+                    r.bg(rgb(SURFACE))
+                }
+            })
+            .when(selected, |r| {
+                r.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(3.))
+                        .bg(rgb(ACCENT)),
+                )
+            })
             .when(node.depth > 0, |r| {
                 r.child(
                     div()
                         .absolute()
-                        .left(px(14. + indent))
+                        .left(px(18. + indent))
                         .top_0()
                         .h(relative(if node.last_sibling { 0.5 } else { 1. }))
                         .w(px(1.))
-                        .bg(rgb(CONTROL_BORDER)),
+                        .bg(rgb(BORDER_NODE)),
                 )
                 .child(
                     div()
                         .absolute()
-                        .left(px(14. + indent))
+                        .left(px(18. + indent))
                         .top(px(connector_top))
                         .w(px(14.))
                         .h(px(1.))
-                        .bg(rgb(CONTROL_BORDER)),
+                        .bg(rgb(BORDER_NODE)),
                 )
             })
             .child(disclose)
-            .child(glyph(icon, glyph_color, 15.))
+            .child(icon_badge(icon, color, 28., 15.))
             .child(primary)
     }
 
@@ -712,27 +760,29 @@ impl Board {
             |branch| format!("{} · {branch}", source_label(s)),
         );
         let mut bar = row()
-            .min_h(px(46.))
+            .min_h(px(48.))
             .flex_none()
             .flex_wrap()
-            .px(px(14.))
-            .py(px(6.))
-            .gap(px(8.))
-            .bg(rgb(RAISED))
+            .px(px(20.))
+            .py(px(8.))
+            .gap(px(10.))
+            .bg(rgb(SURFACE_DIM))
             .border_t_1()
-            .border_color(rgb(LINE))
-            .child(glyph(
+            .border_color(rgb(BORDER_SUBTLE))
+            .child(icon_badge(
                 session_glyph(s, node.total_children > 0),
                 ACCENT,
-                15.,
+                26.,
+                14.,
             ))
             .child(
-                txt(s.name().to_owned(), 12., TEXT)
+                txt(s.name().to_owned(), 13., TEXT)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .flex_1()
                     .min_w_0()
                     .truncate(),
             )
-            .child(txt(metadata, 12., SUB).max_w(px(228.)).truncate())
+            .child(source_badge(metadata))
             .child(button(
                 "explorer-details",
                 t("상세 열기", "Open detail"),
@@ -905,10 +955,10 @@ impl Board {
 }
 
 fn explorer_row_height(has_prompt: bool, has_meta: bool) -> (f32, f32) {
-    if has_prompt && has_meta {
-        (68., 34.)
-    } else {
-        (52., 26.)
+    match (has_prompt, has_meta) {
+        (true, true) => (76., 38.),
+        (true, false) | (false, true) => (66., 33.),
+        (false, false) => (60., 30.),
     }
 }
 
@@ -979,9 +1029,9 @@ mod tests {
 
     #[test]
     fn explorer_row_height_expands_only_when_prompt_and_meta_coexist() {
-        assert_eq!(super::explorer_row_height(false, false), (52., 26.));
-        assert_eq!(super::explorer_row_height(true, false), (52., 26.));
-        assert_eq!(super::explorer_row_height(false, true), (52., 26.));
-        assert_eq!(super::explorer_row_height(true, true), (68., 34.));
+        assert_eq!(super::explorer_row_height(false, false), (60., 30.));
+        assert_eq!(super::explorer_row_height(true, false), (66., 33.));
+        assert_eq!(super::explorer_row_height(false, true), (66., 33.));
+        assert_eq!(super::explorer_row_height(true, true), (76., 38.));
     }
 }

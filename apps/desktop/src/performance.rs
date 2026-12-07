@@ -9,6 +9,94 @@ pub fn rate_chart(values: &[(i64, f64)], color: u32) -> Div {
     chart(values, color, "tok/s", Plot::Bars)
 }
 
+pub fn sparkline_chart(values: &[(i64, f64)], color: u32) -> Div {
+    let Some(&(start, _)) = values.first() else {
+        return div().h(px(16.));
+    };
+    let (end, _) = *values.last().unwrap();
+    let max = values.iter().map(|(_, v)| *v).fold(0., f64::max).max(0.001);
+    let values = values.to_vec();
+    let gap_ms: i64 = 5_000;
+    div().w_full().h(px(58.)).child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, w, _| {
+                let bottom = bounds.bottom() - px(2.);
+                let top = bounds.top() + px(4.);
+                let plot_h = (bottom - top).max(px(1.));
+                // Subtle baseline + reference hairlines
+                for level in [0.0_f32, 0.35, 0.7] {
+                    let y = bottom - plot_h * level;
+                    w.paint_quad(fill(
+                        Bounds::new(point(bounds.left(), y), size(bounds.size.width, px(1.))),
+                        if level == 0.0 {
+                            rgb(BORDER_SUBTLE)
+                        } else {
+                            tint(BORDER_SUBTLE, 0.55)
+                        },
+                    ));
+                }
+                let xy = |t: i64, v: f64| {
+                    let x_frac = if end > start {
+                        ((t - start) as f64 / (end - start) as f64).clamp(0., 1.) as f32
+                    } else {
+                        0.5
+                    };
+                    let y_frac = (v / max).clamp(0., 1.) as f32;
+                    point(
+                        bounds.left() + bounds.size.width * x_frac,
+                        bottom - plot_h * y_frac,
+                    )
+                };
+                // Split into contiguous runs so unobserved gaps (>5s) never interpolate falsely.
+                let mut runs: Vec<Vec<(i64, f64)>> = Vec::new();
+                for &(t, v) in &values {
+                    if let Some(last_run) = runs.last_mut()
+                        && let Some(&(prev_t, _)) = last_run.last()
+                        && t - prev_t <= gap_ms
+                    {
+                        last_run.push((t, v));
+                    } else {
+                        runs.push(vec![(t, v)]);
+                    }
+                }
+                for run in runs {
+                    if run.len() >= 2 {
+                        let mut area = PathBuilder::fill();
+                        let first = xy(run[0].0, run[0].1);
+                        area.move_to(point(first.x, bottom));
+                        area.line_to(first);
+                        for &(t, v) in &run[1..] {
+                            area.line_to(xy(t, v));
+                        }
+                        let last = xy(run[run.len() - 1].0, run[run.len() - 1].1);
+                        area.line_to(point(last.x, bottom));
+                        area.close();
+                        if let Ok(path) = area.build() {
+                            w.paint_path(path, tint(color, 0.14));
+                        }
+                        let mut stroke = PathBuilder::stroke(px(2.2));
+                        stroke.move_to(first);
+                        for &(t, v) in &run[1..] {
+                            stroke.line_to(xy(t, v));
+                        }
+                        if let Ok(path) = stroke.build() {
+                            w.paint_path(path, rgb(color));
+                        }
+                    } else if let Some(&(t, v)) = run.first() {
+                        let pt = xy(t, v);
+                        w.paint_quad(fill(
+                            Bounds::new(point(pt.x - px(2.), pt.y - px(2.)), size(px(4.), px(4.))),
+                            rgb(color),
+                        ));
+                    }
+                }
+            },
+        )
+        .size_full(),
+    )
+}
+
 fn paint_bars(
     values: &[(i64, f64)],
     (start, end): (i64, i64),
@@ -102,43 +190,48 @@ fn chart(values: &[(i64, f64)], color: u32, unit: &str, plot: Plot) -> Div {
     .h(px(65.));
     col()
         .gap(px(5.))
-        .p(px(10.))
+        .p(px(12.))
         .bg(rgb(BG))
-        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(BORDER_SUBTLE))
+        .rounded(px(10.))
         .child(
             row()
-                .child(txt(
-                    format!(
-                        "{}{last:.1} {unit}",
-                        if color == MUTED {
-                            t("마지막 ", "Last ")
-                        } else {
-                            ""
-                        }
-                    ),
-                    14.,
-                    color,
-                ))
+                .child(
+                    mono(
+                        format!(
+                            "{}{last:.1} {unit}",
+                            if color == MUTED {
+                                t("마지막 ", "Last ")
+                            } else {
+                                ""
+                            }
+                        ),
+                        14.,
+                        color,
+                    )
+                    .font_weight(FontWeight::SEMIBOLD),
+                )
                 .child(div().flex_1())
-                .child(txt(format!("{} {max:.1}", t("최대", "Peak")), 11., SUB)),
+                .child(mono(format!("{} {max:.1}", t("최대", "Peak")), 11., MUTED)),
         )
         .child(
             row()
                 .flex_none()
                 .child(
                     col()
-                        .w(px(40.))
+                        .w(px(42.))
                         .h(px(65.))
                         .justify_between()
-                        .children([max, max / 2., 0.].map(|n| txt(format!("{n:.1}"), 10., MUTED))),
+                        .children([max, max / 2., 0.].map(|n| mono(format!("{n:.1}"), 10., DIM))),
                 )
                 .child(div().flex_1().min_w_0().child(drawing)),
         )
         .child(
             row()
-                .child(txt(clock(start), 10., MUTED))
+                .child(mono(clock(start), 10., DIM))
                 .child(div().flex_1())
-                .child(txt(clock(end), 10., MUTED)),
+                .child(mono(clock(end), 10., DIM)),
         )
 }
 pub fn resource_charts(r: &Resource) -> Div {
@@ -196,7 +289,7 @@ fn trend(values: impl Iterator<Item = (i64, f64)>, end: i64, color: u32) -> Opti
                     let y = bounds.bottom() - px(2.);
                     w.paint_quad(fill(
                         Bounds::new(point(bounds.left(), y), size(bounds.size.width, px(1.))),
-                        rgb(0x38383f),
+                        rgb(BORDER_SUBTLE),
                     ));
                     paint_bars(&values, (start, end), bounds, max, color, w);
                 },
@@ -247,16 +340,17 @@ fn context_cell(column: Pixels, value: String, percent: Option<f64>) -> Div {
     let chart = percent.map(|v| {
         col().h_full().justify_center().child(
             div()
-                .h(px(4.))
+                .h(px(5.))
                 .w_full()
                 .rounded_full()
                 .overflow_hidden()
-                .bg(rgb(0x34343c))
+                .bg(rgb(TRACK))
                 .child(
                     div()
                         .h_full()
+                        .rounded_full()
                         .w(relative((v / 100.).clamp(0., 1.) as f32))
-                        .bg(rgb(if warning { AMBER } else { VIOLET })),
+                        .bg(rgb(if warning { AMBER } else { ACCENT })),
                 ),
         )
     });
@@ -266,16 +360,17 @@ fn context_cell(column: Pixels, value: String, percent: Option<f64>) -> Div {
 
 impl Board {
     pub(super) fn performance(&self, compact: bool, c: &Context<Self>) -> Div {
-        let mut p = panel()
-            .flex_1()
-            .child(
-                row()
-                    .h(px(51.))
-                    .px(px(18.))
-                    .child(glyph("activity", GREEN, 18.))
-                    .child(title(t("소스와 세션 성능", "Source & Session Performance"))),
-            )
-            .child(line());
+        let mut p = panel().flex_1().child(
+            row()
+                .h(px(54.))
+                .px(px(20.))
+                .gap(px(10.))
+                .bg(rgb(SURFACE_DIM))
+                .border_b_1()
+                .border_color(rgb(BORDER_SUBTLE))
+                .child(icon_badge("gauge", ACCENT, 28., 15.))
+                .child(title(t("소스와 세션 성능", "Source & Session Performance"))),
+        );
         let resource_map: std::collections::HashMap<&str, &Resource> = self
             .data
             .resources
@@ -464,7 +559,8 @@ impl Board {
                     },
                 )
                 .border_0()
-                .bg(rgb(RAISED))
+                .bg(gpui::transparent_black())
+                .px(px(6.))
                 .flex_1()
                 .child(txt(format!("{display_src}  ·  {}", ss.len()), 13., TEXT).truncate())
                 .when(usage.is_some(), |r| {

@@ -39,7 +39,7 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
         let dir = std::path::PathBuf::from(project);
         p = p.child(pair(t("프로젝트", "Project"), project.clone()));
         if dir.is_absolute() {
-            p = p.child(button(
+            p = p.child(row().pt(px(2.)).child(button(
                 "open-project",
                 t("프로젝트 폴더 열기", "Open project folder"),
                 false,
@@ -57,7 +57,7 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
                         .into()
                     };
                 },
-            ));
+            )));
         }
     }
     if let Some(model) = &d.model {
@@ -115,7 +115,7 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
         ));
         if live {
             let id = format!("children-{}-{}", s.source, s.id);
-            p = p.child(button(
+            p = p.child(row().pt(px(2.)).child(button(
                 "children",
                 if locale().is_en() {
                     if d.child_count == 1 {
@@ -133,7 +133,7 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
                         b.expanded.insert(id.clone());
                     }
                 },
-            ));
+            )));
             if let Some(ports) = &d.ports {
                 p = p.child(pair(
                     t("TCP 수신 포트", "TCP ports"),
@@ -152,8 +152,7 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
     }
     p
 }
-pub fn usage(s: &Session) -> Option<Div> {
-    let mut p = col().gap(px(2.));
+pub fn token_counters(s: &Session) -> Vec<(&'static str, u64)> {
     let d = s.local.as_ref();
     let sum = |input: bool| {
         s.runs
@@ -161,7 +160,7 @@ pub fn usage(s: &Session) -> Option<Div> {
             .filter_map(|r| if input { r.input } else { r.output })
             .reduce(u64::saturating_add)
     };
-    let counters = [
+    [
         (
             t("입력", "Input"),
             d.and_then(|d| d.input).or_else(|| sum(true)),
@@ -172,22 +171,81 @@ pub fn usage(s: &Session) -> Option<Div> {
         ),
         (t("캐시 읽기", "Cache read"), d.and_then(|d| d.cached)),
         (t("합계", "Total"), d.and_then(|d| d.total)),
-    ];
-    let mut measured = counters.iter().any(|(_, n)| n.is_some());
+    ]
+    .into_iter()
+    .filter_map(|(label, n)| n.map(|v| (label, v)))
+    .collect()
+}
+
+pub fn context_tokens(s: &Session) -> (Option<u64>, Option<u64>) {
+    let d = s.local.as_ref();
+    let used = s
+        .current()
+        .and_then(|r| r.context)
+        .or_else(|| d.and_then(|d| d.context));
+    let limit = s
+        .current()
+        .and_then(|r| r.limit)
+        .or_else(|| d.and_then(|d| d.limit));
+    (used, limit)
+}
+
+pub fn quota_rows(s: &Session) -> Vec<Div> {
+    let Some(d) = s.local.as_ref() else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for q in &d.quotas {
+        if q.minutes == 0 || q.resets_at.is_some_and(|t| t <= now() / 1000) {
+            continue;
+        }
+        let span = if q.minutes.is_multiple_of(1440) {
+            format!("{}{}", q.minutes / 1440, t("일", "d"))
+        } else if q.minutes.is_multiple_of(60) {
+            format!("{}{}", q.minutes / 60, t("시간", "h"))
+        } else {
+            format!("{}{}", q.minutes, t("분", "m"))
+        };
+        let reset = q
+            .resets_at
+            .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+            .map_or(String::new(), |t_val| {
+                let formatted = t_val.with_timezone(&chrono::Local).format("%m-%d %H:%M");
+                if locale().is_en() {
+                    format!(" · resets {formatted}")
+                } else {
+                    format!(" · {formatted} 초기화")
+                }
+            });
+        rows.push(mono(
+            if locale().is_en() {
+                format!("Account limit · {span} used {:.0}%{reset}", q.used)
+            } else {
+                format!("계정 한도 · {span} 사용 {:.0}%{reset}", q.used)
+            },
+            11.5,
+            if q.used >= 80. { AMBER } else { SUB },
+        ));
+    }
+    rows
+}
+
+pub fn usage(s: &Session) -> Option<Div> {
+    let mut p = col().gap(px(4.));
+    let d = s.local.as_ref();
+    let counters = token_counters(s);
+    let mut measured = !counters.is_empty();
     if measured {
         p = p.child(section(t("누적 토큰", "Cumulative tokens")));
         for (label, n) in counters {
-            if let Some(n) = n {
-                p = p.child(
-                    pair(label, tokens(n))
-                        .id(format!("tokens-{label}"))
-                        .tooltip(tip(exact_tokens(n))),
-                );
-            }
+            p = p.child(
+                pair(label, tokens(n))
+                    .id(format!("tokens-{label}"))
+                    .tooltip(tip(exact_tokens(n))),
+            );
         }
     }
-    let used = s.current().and_then(|r| r.context).or_else(|| d?.context);
-    let limit = s.current().and_then(|r| r.limit).or_else(|| d?.limit);
+    let (used, limit) = context_tokens(s);
     if let Some(n) = used {
         measured = true;
         p = p.child(pair(
@@ -206,13 +264,19 @@ pub fn usage(s: &Session) -> Option<Div> {
         ));
         if let Some(pct) = monitor::percent(s) {
             p = p.child(
-                div().w_full().h(px(4.)).bg(rgb(LINE)).rounded_full().child(
-                    div()
-                        .h_full()
-                        .rounded_full()
-                        .w(relative((pct / 100.).clamp(0., 1.) as f32))
-                        .bg(rgb(if pct >= 80. { AMBER } else { VIOLET })),
-                ),
+                div()
+                    .w_full()
+                    .h(px(7.))
+                    .bg(rgb(TRACK))
+                    .rounded(px(4.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .rounded(px(4.))
+                            .w(relative((pct / 100.).clamp(0., 1.) as f32))
+                            .bg(rgb(if pct >= 80. { AMBER } else { ACCENT })),
+                    ),
             );
         }
     } else if d.is_some() && measured {
@@ -225,40 +289,9 @@ pub fn usage(s: &Session) -> Option<Div> {
             MUTED,
         ));
     }
-    if let Some(d) = d {
-        for q in &d.quotas {
-            if q.minutes == 0 || q.resets_at.is_some_and(|t| t <= now() / 1000) {
-                continue;
-            }
-            measured = true;
-            let span = if q.minutes.is_multiple_of(1440) {
-                format!("{}{}", q.minutes / 1440, t("일", "d"))
-            } else if q.minutes.is_multiple_of(60) {
-                format!("{}{}", q.minutes / 60, t("시간", "h"))
-            } else {
-                format!("{}{}", q.minutes, t("분", "m"))
-            };
-            let reset = q
-                .resets_at
-                .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
-                .map_or(String::new(), |t_val| {
-                    let formatted = t_val.with_timezone(&chrono::Local).format("%m-%d %H:%M");
-                    if locale().is_en() {
-                        format!(" · resets {formatted}")
-                    } else {
-                        format!(" · {formatted} 초기화")
-                    }
-                });
-            p = p.child(txt(
-                if locale().is_en() {
-                    format!("Account limit   {span} used {:.0}%{reset}", q.used)
-                } else {
-                    format!("계정 한도   {span} 사용 {:.0}%{reset}", q.used)
-                },
-                12.,
-                if q.used >= 80. { AMBER } else { SUB },
-            ));
-        }
+    for row in quota_rows(s) {
+        measured = true;
+        p = p.child(row);
     }
     measured.then_some(p)
 }

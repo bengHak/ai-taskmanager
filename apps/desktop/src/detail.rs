@@ -124,16 +124,22 @@ fn event_trail(s: &Session, limit: usize, evidence_limit: usize) -> (Div, usize,
                 .child(
                     row()
                         .items_start()
+                        .gap(px(8.))
                         .child(
-                            txt(label, 13., if gap { RED } else { TEXT })
-                                .flex_1()
-                                .min_w_0()
-                                .whitespace_normal(),
+                            txt(
+                                label,
+                                12.5,
+                                if gap { RED_SOFT } else { soft_tone(mark.phase) },
+                            )
+                            .font_weight(FontWeight::MEDIUM)
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal(),
                         )
-                        .child(txt(timing, 11., SUB)),
+                        .child(mono(timing, 11., MUTED)),
                 )
                 .when(show_evidence, |p| {
-                    p.child(txt(evidence.clone(), 11., SUB).whitespace_normal())
+                    p.child(txt(evidence.clone(), 11., DIM).whitespace_normal())
                 }),
         );
         trail = if !show_evidence && !evidence.is_empty() {
@@ -220,41 +226,56 @@ impl Board {
     }
 
     fn prompt_preview_section(&self, s: &Session, preview: &aitm::prompt::PromptPreview) -> Div {
+        let heading = if s.phase().ended() || s.phase() == Phase::Ready {
+            t("최근 프롬프트 · 메모리 전용", "RECENT PROMPT · MEMORY-ONLY")
+        } else {
+            t(
+                "현재 프롬프트 · 메모리 전용",
+                "CURRENT PROMPT · MEMORY-ONLY",
+            )
+        };
         let mut part = col()
-            .gap(px(4.))
-            .child(section(if s.phase().ended() || s.phase() == Phase::Ready {
-                t("최근 프롬프트", "Recent prompt")
-            } else {
-                t("현재 프롬프트", "Current prompt")
-            }))
+            .gap(px(5.))
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(10.))
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(LINE))
+            .child(txt(heading, 10.5, MUTED).font_weight(FontWeight::SEMIBOLD))
             .child(
-                txt(preview.text.clone(), 13., TEXT)
+                txt(preview.text.clone(), 13., TEXT_SOFT)
                     .w_full()
-                    .whitespace_normal()
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(6.))
-                    .bg(rgb(BG)),
+                    .whitespace_normal(),
             );
         if preview.truncated {
             part = part.child(txt(
                 t("프롬프트 일부 표시", "Partial prompt shown"),
                 11.,
-                SUB,
+                DIM,
             ));
         }
         part
     }
 
     fn chrome_prompt_section(&self, s: &Session, c: &Context<Self>) -> Div {
-        let mut part =
-            col()
-                .gap(px(4.))
-                .child(section(if s.phase().ended() || s.phase() == Phase::Ready {
-                    t("최근 프롬프트", "Recent prompt")
-                } else {
-                    t("현재 프롬프트", "Current prompt")
-                }));
+        let heading = if s.phase().ended() || s.phase() == Phase::Ready {
+            t("최근 프롬프트 · 메모리 전용", "RECENT PROMPT · MEMORY-ONLY")
+        } else {
+            t(
+                "현재 프롬프트 · 메모리 전용",
+                "CURRENT PROMPT · MEMORY-ONLY",
+            )
+        };
+        let mut part = col()
+            .gap(px(5.))
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(10.))
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(LINE))
+            .child(txt(heading, 10.5, MUTED).font_weight(FontWeight::SEMIBOLD));
         let target = self.prompt_target();
         let cache = self
             .chrome_prompt
@@ -263,19 +284,15 @@ impl Board {
         match cache.and_then(|p| p.result.as_ref()) {
             Some(Ok(p)) => {
                 part = part.child(
-                    txt(p.text.clone(), 13., TEXT)
+                    txt(p.text.clone(), 13., TEXT_SOFT)
                         .w_full()
-                        .whitespace_normal()
-                        .px(px(10.))
-                        .py(px(8.))
-                        .rounded(px(6.))
-                        .bg(rgb(BG)),
+                        .whitespace_normal(),
                 );
                 if p.truncated {
                     part = part.child(txt(
                         t("프롬프트 일부 표시", "Partial prompt shown"),
                         11.,
-                        SUB,
+                        DIM,
                     ));
                 }
             }
@@ -378,25 +395,24 @@ impl Board {
     ) -> Option<Control> {
         let key = (s.source.clone(), s.id.clone());
         if Self::original(s).is_some() {
-            return Some(button(
-                id,
-                t("크롬 탭으로 이동 ↗", "Open Chrome tab ↗"),
-                primary,
-                c,
-                move |b, _, c| {
+            let label = t("크롬 탭으로 이동 ↗", "Open Chrome tab ↗");
+            return Some(if primary {
+                primary_cta(id, label, Some("external-link"), c, move |b, _, c| {
                     b.set_return_selection(&key);
                     b.open_original(key.clone(), c);
-                },
-            ));
+                })
+            } else {
+                button(id, label, false, c, move |b, _, c| {
+                    b.set_return_selection(&key);
+                    b.open_original(key.clone(), c);
+                })
+            });
         }
         #[cfg(target_os = "macos")]
         if let Some(process) = Self::terminal_target(s) {
-            return Some(button(
-                id,
-                t("터미널 열기 ↗", "Open Terminal ↗"),
-                primary,
-                c,
-                move |b, _, c| {
+            let label = t("터미널 열기 ↗", "Open Terminal ↗");
+            return Some(if primary {
+                primary_cta(id, label, Some("external-link"), c, move |b, _, c| {
                     b.set_return_selection(&key);
                     b.return_to_source(
                         key.clone(),
@@ -407,8 +423,21 @@ impl Board {
                         },
                         c,
                     );
-                },
-            ));
+                })
+            } else {
+                button(id, label, false, c, move |b, _, c| {
+                    b.set_return_selection(&key);
+                    b.return_to_source(
+                        key.clone(),
+                        false,
+                        move || {
+                            aitm::process::terminal::focus(process)
+                                .map_err(|error| error.to_string())
+                        },
+                        c,
+                    );
+                })
+            });
         }
         None
     }
@@ -649,12 +678,19 @@ impl Board {
             None
         };
         let mut card = col()
-            .gap(px(4.))
-            .mt(px(5.))
-            .p(px(10.))
-            .rounded(px(8.))
+            .gap(px(5.))
+            .p(px(14.))
+            .rounded(px(12.))
             .border_1()
-            .border_color(rgb(LINE))
+            .border_color(if has_gap_state {
+                tint(RED, 0.38)
+            } else if !s.results.is_empty() && unread_count(s) > 0 {
+                tint(BLUE, 0.35)
+            } else if monitor::waiting_reason(s).is_some() {
+                tint(AMBER, 0.38)
+            } else {
+                rgb(BORDER_CARD)
+            })
             .bg(rgb(SURFACE))
             .child(
                 row()
@@ -662,11 +698,11 @@ impl Board {
                     .justify_between()
                     .child(
                         row()
-                            .gap(px(6.))
+                            .gap(px(7.))
                             .child(dot(color))
                             .child(txt(status, 13., color).font_weight(FontWeight::SEMIBOLD)),
                     )
-                    .when_some(timing, |r, timing| r.child(txt(timing, 11., SUB))),
+                    .when_some(timing, |r, timing| r.child(mono(timing, 11.5, MUTED))),
             );
         if has_gap_state {
             card = card.child(pair(t("마지막 작업 상태", "Last state"), phase.label()));
@@ -928,178 +964,604 @@ impl Board {
         card
     }
 
-    pub(super) fn inspector(&self, s: &Session, c: &Context<Self>) -> Div {
-        let mut body = scroll_content();
-        if self.editing {
-            body = body
-                .child(Input::new(&self.rename).aria_label(t("세션 이름", "Session name")))
-                .child(
-                    row()
-                        .child(button(
-                            "save",
-                            t("이름 저장", "Save name"),
+    fn live_telemetry_card(&self, s: &Session) -> Option<Div> {
+        let counters = local::token_counters(s);
+        let (ctx_used, ctx_limit) = local::context_tokens(s);
+        let quotas = local::quota_rows(s);
+        let at = now();
+        let online = self.status.is_none();
+        let live_tps = if online {
+            s.tps(at)
+                .map(|(v, est)| (v, est, t("최근 5초 수신", "5s receive window").to_owned()))
+                .or_else(|| {
+                    monitor::local_rate(s, at).map(|(v, ms)| {
+                        (
+                            v,
                             true,
-                            c,
-                            |b, w, c| b.save_title(w, c),
-                        ))
-                        .child(button(
-                            "cancel-rename",
-                            t("취소", "Cancel"),
-                            false,
-                            c,
-                            |b, _, _| b.editing = false,
-                        )),
-                );
-        } else {
-            let name = s.name().to_string();
-            body = body
-                .child(title(session_label(s)).whitespace_normal())
-                .child(
-                    row()
-                        .child(button(
-                            "rename",
-                            t("이름 편집", "Edit name"),
-                            false,
-                            c,
-                            move |b, w, c| {
-                                b.editing = true;
-                                b.rename.update(c, |s, c| {
-                                    s.set_value(name.clone(), w, c);
-                                    s.focus(w, c);
-                                });
+                            if locale().is_en() {
+                                format!("{} output window", elapsed(ms))
+                            } else {
+                                format!("최근 {} 출력", elapsed(ms))
                             },
-                        ))
-                        .child(button(
-                            "flow-open",
-                            t("실행 흐름 열기", "Execution flow"),
-                            s.results.is_empty(),
-                            c,
-                            |b, _, _| b.flow(),
-                        )),
-                );
-        }
-        if let Some(id) = s.parent_id() {
-            let parent = parent_session(&self.data, s);
-            body = body.child(section(t("상위 세션", "Parent session"))).child(
-                txt(
-                    parent.map_or_else(|| id.to_owned(), session_label),
-                    13.,
-                    TEXT,
-                )
-                .whitespace_normal(),
-            );
-            if let Some(link) = self.parent_link(s, c) {
-                body = body.child(row().child(link));
-            } else {
-                body = body.child(txt(
-                    t(
-                        "AITM에서 이 세션을 아직 관측하지 않았습니다.",
-                        "AITM has not observed this parent session yet.",
-                    ),
-                    12.,
-                    SUB,
-                ));
-            }
-        }
-        body = body.child(self.session_status(s, c));
-        if !self.notice.is_empty() {
-            body = body.child(txt(self.notice.clone(), 12., AMBER));
-        }
-        body = body.children(self.browser_fallback(s, c));
-        let mut children = self
-            .data
-            .sessions
-            .iter()
-            .filter(|child| child.source == s.source && child.parent_id() == Some(&s.id));
-        if let Some(first) = children.next() {
-            body = body.child(section(t("하위 세션", "Sub-sessions")));
-            for child in std::iter::once(first).chain(children) {
-                let key = (child.source.clone(), child.id.clone());
-                let name = child.name().to_owned();
-                body = body.child(
-                    control(
-                        format!("child-{}", child.id),
-                        name.clone(),
-                        false,
-                        c,
-                        move |b, _, _| b.select(key.clone()),
-                    )
-                    .w_full()
-                    .min_w_0()
-                    .px(px(8.))
-                    .child(glyph("git-branch", ACCENT, 13.))
-                    .child(txt(name, 12., TEXT).flex_1().truncate())
-                    .child(txt(
-                        child.phase().label(),
-                        11.,
-                        tone(child.phase()),
-                    )),
-                );
-            }
-        }
-        if let Some(activity) = self.event_preview(s, c) {
-            body = body.child(activity);
-        }
-        let usage = local::usage(s);
+                        )
+                    })
+                })
+        } else {
+            None
+        };
         let has_rate = !s.speeds.is_empty()
-            || (self.status.is_none() && monitor::live_speed(s, now()).is_some())
+            || live_tps.is_some()
             || s.runs.values().any(|r| {
                 r.rates
                     .values()
                     .any(|v| v.engine.is_some() || v.completed.is_some())
             });
-        let measured = usage.is_some() || has_rate;
-        if measured {
-            body = body
-                .child(line())
-                .child(section(t("세션 성능", "Session performance")))
-                .children(usage)
-                .when(has_rate, |p| p.child(self.rate(s)));
-        }
-        if self.show_prompts {
-            if s.browser_site() == Some("ChatGPT") {
-                body = body.child(self.chrome_prompt_section(s, c));
-            } else if let Some(preview) = self.session_prompt(s) {
-                body = body.child(self.prompt_preview_section(s, preview));
-            }
-        }
-        body = body.child(self.details(s, c));
+        let measured = !counters.is_empty() || ctx_used.is_some() || !quotas.is_empty() || has_rate;
         if !measured {
-            body = body.child(
-                txt(
-                    t("토큰·속도 정보 미제공", "Token & rate data unavailable"),
-                    11.,
-                    MUTED,
-                )
-                .mt(px(8.)),
+            return None;
+        }
+        let window_caption = if let Some((_, _, ref w)) = live_tps {
+            w.clone()
+        } else if let Some((t_val, _)) = s.speeds.last() {
+            format!("{} {}", t("마지막 기록", "Last recorded"), clock(*t_val))
+        } else {
+            t("관측된 세션 메트릭", "Observed session metrics").into()
+        };
+        let peak = s.speeds.iter().map(|(_, v)| *v).fold(0., f64::max);
+        let pct = monitor::percent(s);
+        let warning = pct.is_some_and(|v| v >= 80.);
+
+        let mut kpis = row().flex_wrap().items_baseline().gap(px(22.));
+        if let Some((v, est, _)) = &live_tps {
+            kpis = kpis.child(
+                row()
+                    .items_baseline()
+                    .gap(px(4.))
+                    .child(
+                        mono(
+                            format!("{}{v:.1}", if *est { "≈" } else { "" }),
+                            24.,
+                            ACCENT,
+                        )
+                        .font_weight(FontWeight::BOLD),
+                    )
+                    .child(txt("tok/s", 12.5, PROMPT).font_weight(FontWeight::MEDIUM)),
+            );
+        } else if let Some((_, last_v)) = s.speeds.last() {
+            kpis = kpis.child(
+                row()
+                    .items_baseline()
+                    .gap(px(4.))
+                    .child(mono(format!("{last_v:.1}"), 24., SUB).font_weight(FontWeight::BOLD))
+                    .child(txt("tok/s", 12.5, MUTED)),
             );
         }
-        panel()
+        if let Some(p) = pct {
+            kpis = kpis.child(
+                row()
+                    .items_baseline()
+                    .gap(px(5.))
+                    .child(
+                        mono(format!("{p:.0}%"), 24., if warning { AMBER } else { TEXT })
+                            .font_weight(FontWeight::BOLD),
+                    )
+                    .child(
+                        txt(t("컨텍스트", "context"), 12.5, PROMPT).font_weight(FontWeight::MEDIUM),
+                    ),
+            );
+        } else if let Some(used) = ctx_used {
+            kpis = kpis.child(
+                row()
+                    .items_baseline()
+                    .gap(px(5.))
+                    .child(mono(tokens(used), 22., TEXT).font_weight(FontWeight::BOLD))
+                    .child(txt(t("컨텍스트 tok", "context tok"), 12., PROMPT)),
+            );
+        }
+
+        let mut card = col()
+            .flex_1()
+            .min_w_0()
+            .p(px(16.))
+            .gap(px(10.))
+            .rounded(px(14.))
+            .bg(rgb(SURFACE))
+            .border_1()
+            .border_color(rgb(BORDER_CARD))
             .child(
                 row()
-                    .px(px(16.))
-                    .h(px(44.))
-                    .flex_none()
-                    .child(glyph("panel-right", SUB, 16.))
+                    .justify_between()
+                    .gap(px(8.))
                     .child(
-                        txt(source_label(s).to_owned(), 13., SUB)
-                            .flex_1()
-                            .min_w_0()
-                            .truncate(),
+                        txt(t("세션 성능", "Session performance"), 14., TEXT)
+                            .font_weight(FontWeight::SEMIBOLD),
                     )
-                    .children(self.return_button(s, "inspector-return", true, c))
-                    .child(button(
-                        "dismiss",
-                        t("닫기", "Close"),
-                        false,
-                        c,
-                        |b, w, c| {
-                            b.close_detail(w, c);
-                        },
-                    )),
-            )
-            .child(line())
+                    .child(mono(window_caption, 11.5, MUTED)),
+            );
+        if live_tps.is_some() || !s.speeds.is_empty() || ctx_used.is_some() {
+            card = card.child(kpis);
+        }
+        if let Some(p) = pct {
+            card = card.child(
+                div()
+                    .w_full()
+                    .h(px(7.))
+                    .rounded(px(4.))
+                    .bg(rgb(TRACK))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .rounded(px(4.))
+                            .w(relative((p / 100.).clamp(0., 1.) as f32))
+                            .bg(rgb(if warning { AMBER } else { ACCENT })),
+                    ),
+            );
+        }
+        let left_meta = match (ctx_used, ctx_limit) {
+            (Some(u), Some(l)) => Some(format!(
+                "{} / {} {}",
+                tokens(u),
+                tokens(l),
+                t("토큰", "tokens")
+            )),
+            (Some(u), None) => Some(format!(
+                "{} tok · {}",
+                tokens(u),
+                t("한도 미제공", "limit N/A")
+            )),
+            _ => None,
+        };
+        let right_meta = (peak > 0.).then(|| format!("{} {peak:.1} tok/s", t("최대", "Peak")));
+        if left_meta.is_some() || right_meta.is_some() {
+            card = card.child(
+                row()
+                    .justify_between()
+                    .gap(px(8.))
+                    .when_some(left_meta, |r, v| r.child(mono(v, 11.5, MUTED)))
+                    .child(div().flex_1())
+                    .when_some(right_meta, |r, v| r.child(mono(v, 11.5, MUTED))),
+            );
+        }
+        if !s.speeds.is_empty() {
+            let chart_color = if live_tps.is_some() { ACCENT } else { MUTED };
+            card = card.child(performance::sparkline_chart(&s.speeds, chart_color));
+        }
+        if !counters.is_empty() {
+            let mut pills = row().flex_wrap().gap(px(8.)).pt(px(2.));
+            for (label, n) in counters {
+                pills = pills.child(
+                    row()
+                        .id(format!("tokens-{label}"))
+                        .tooltip(tip(exact_tokens(n)))
+                        .px(px(8.))
+                        .py(px(3.))
+                        .gap(px(5.))
+                        .rounded(px(6.))
+                        .bg(rgb(BG))
+                        .border_1()
+                        .border_color(rgb(BORDER_SUBTLE))
+                        .child(txt(label, 11., MUTED))
+                        .child(mono(tokens(n), 11.5, TEXT_SOFT).font_weight(FontWeight::SEMIBOLD)),
+                );
+            }
+            card = card.child(pills);
+        }
+        if online {
+            for ((run, call), v) in s.call_rates(at) {
+                card = card.child(pair(
+                    format!("{} {call}", t("호출", "Call")),
+                    format!("{v:.1} tok/s · {run}"),
+                ));
+            }
+        }
+        for r in s.runs.values() {
+            for (call, rate) in &r.rates {
+                if let Some(v) = rate.engine {
+                    card = card.child(pair(
+                        t("엔진 평균", "Engine avg"),
+                        format!("{v:.1} tok/s · {call}"),
+                    ));
+                }
+                if let Some(v) = rate.completed {
+                    card = card.child(pair(
+                        t("응답 평균", "Response avg"),
+                        format!("{v:.1} tok/s · {call}"),
+                    ));
+                }
+            }
+        }
+        for q in quotas {
+            card = card.child(q);
+        }
+        Some(card)
+    }
+
+    pub(super) fn detail_workspace(&self, s: &Session, compact: bool, c: &Context<Self>) -> Div {
+        let phase = s.phase();
+        let offline = self.status.is_some();
+        let lost = self.observation_lost(s);
+        let acked_issue = !self.collector_lost(s) && s.issue_acknowledged();
+        let paused = self.data.is_paused(&s.source);
+        let cause = self.issue_cause(s);
+        let unread = unread_count(s);
+        let status_label = if lost {
+            self.observation_issue(s)
+        } else if acked_issue {
+            monitor::acknowledged_issue_label(s)
+        } else if let Some(reason) = monitor::waiting_reason(s) {
+            reason
+        } else if unread > 0 && monitor::category(s) == 2 {
+            t("미확인 결과", "Unread Result")
+        } else if phase == Phase::Discovered {
+            t("작업 상태 미확인", "Status unverified")
+        } else {
+            phase.label()
+        };
+        let status_color = if lost {
+            if !offline && paused { AMBER } else { RED }
+        } else if acked_issue {
+            SUB
+        } else if unread > 0 && monitor::category(s) == 2 {
+            BLUE
+        } else {
+            tone(phase)
+        };
+        let source_text = branch_label(s).map_or_else(
+            || display_service_name(source_label(s)).into_owned(),
+            |b| format!("{} · {b}", display_service_name(source_label(s))),
+        );
+        let latest_ev = s
+            .activity_marks()
+            .next_back()
+            .map(|(_, m)| display_evidence(m.evidence.trim()).into_owned())
+            .filter(|e| !e.is_empty());
+        let observed_meta = if s.last > 0 {
+            let mut text = format!("{} {}", t("관측", "Observed"), clock(s.last));
+            if let Some(ev) = latest_ev {
+                text.push_str(&format!(" · {ev}"));
+            }
+            Some(text)
+        } else {
+            None
+        };
+
+        let mut body = col()
+            .w_full()
+            .px(px(if compact { 14. } else { 24. }))
+            .py(px(if compact { 12. } else { 18. }))
+            .gap(px(if compact { 12. } else { 16. }));
+
+        // Header Row 1: Source badge + Semantic status pill + Observed provenance + Close
+        body = body.child(
+            row()
+                .flex_wrap()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(source_badge(source_text))
+                        .child(status_pill(status_label, status_color, true)),
+                )
+                .child(
+                    row()
+                        .gap(px(10.))
+                        .when_some(observed_meta.filter(|_| !compact), |r, m| {
+                            r.child(mono(m, 11.5, MUTED).max_w(px(280.)).truncate())
+                        })
+                        .child(button(
+                            "dismiss",
+                            t("닫기", "Close"),
+                            false,
+                            c,
+                            |b, w, c| b.close_detail(w, c),
+                        )),
+                ),
+        );
+
+        // Header Row 2 & 3: Title (or inline rename) + Actions + Origin Pill
+        if self.editing {
+            body = body.child(
+                col()
+                    .gap(px(8.))
+                    .child(Input::new(&self.rename).aria_label(t("세션 이름", "Session name")))
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(primary_cta(
+                                "save",
+                                t("이름 저장", "Save name"),
+                                Some("check"),
+                                c,
+                                |b, w, c| b.save_title(w, c),
+                            ))
+                            .child(button(
+                                "cancel-rename",
+                                t("취소", "Cancel"),
+                                false,
+                                c,
+                                |b, _, _| b.editing = false,
+                            )),
+                    ),
+            );
+        } else {
+            let name = s.name().to_string();
+            let has_return = self.return_button(s, "inspector-return", true, c);
+            let mut actions = row()
+                .flex_wrap()
+                .gap(px(8.))
+                .children(has_return)
+                .child(button(
+                    "rename",
+                    t("이름 편집", "Edit name"),
+                    false,
+                    c,
+                    move |b, w, c| {
+                        b.editing = true;
+                        b.rename.update(c, |s, c| {
+                            s.set_value(name.clone(), w, c);
+                            s.focus(w, c);
+                        });
+                    },
+                ))
+                .child(button(
+                    "flow-open",
+                    t("실행 흐름 열기", "Execution flow"),
+                    s.results.is_empty() && self.origin_badge(s).is_none(),
+                    c,
+                    |b, _, _| b.flow(),
+                ))
+                .children(self.parent_link(s, c));
+            if !compact && let Some((icon, ic_color, origin_text)) = self.origin_badge(s) {
+                actions =
+                    actions
+                        .child(div().flex_1())
+                        .child(origin_pill(icon, ic_color, origin_text));
+            }
+            body = body
+                .child(
+                    txt(session_label(s), if compact { 20. } else { 24. }, TEXT)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .whitespace_normal(),
+                )
+                .child(actions);
+        }
+
+        if !self.notice.is_empty() {
+            body = body.child(
+                row()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(9.))
+                    .bg(tint(AMBER, 0.12))
+                    .border_1()
+                    .border_color(tint(AMBER, 0.35))
+                    .child(txt(self.notice.clone(), 12., AMBER_SOFT).whitespace_normal()),
+            );
+        }
+        if let Some(fb) = self.browser_fallback(s, c) {
+            body = body.child(row().child(fb));
+        }
+
+        // Contextual diagnostic / result review card when attention, recovery,
+        // results, inactive history, or unverified status exist.
+        let needs_status_card = lost
+            || acked_issue
+            || cause.is_some()
+            || !s.results.is_empty()
+            || !s.connected()
+            || phase == Phase::Discovered
+            || monitor::waiting_reason(s).is_some()
+            || (s.source == "Claude Code"
+                && !s.id.is_empty()
+                && s.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+        if needs_status_card {
+            body = body.child(self.session_status(s, c));
+        }
+
+        // Card 1: Embedded Observed Execution Flow DAG (when runs exist)
+        let featured_run = s
+            .runs
+            .iter()
+            .filter(|(_, r)| !r.spans.is_empty())
+            .max_by_key(|(_, r)| r.at)
+            .or_else(|| s.runs.iter().max_by_key(|(_, r)| r.at));
+        if let Some((run_id, run)) = featured_run {
+            let subtitle = if !run.spans.is_empty() {
+                format!(
+                    "{} · {}",
+                    run.request,
+                    t("인과 부모 간선", "causal parent edges")
+                )
+            } else {
+                format!("{} {}", t("요청", "Request"), run.request)
+            };
+            body = body.child(
+                col()
+                    .w_full()
+                    .p(px(16.))
+                    .gap(px(8.))
+                    .rounded(px(14.))
+                    .bg(rgb(SURFACE))
+                    .border_1()
+                    .border_color(rgb(BORDER_CARD))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                row()
+                                    .gap(px(8.))
+                                    .child(glyph("git-branch", ACCENT, 15.))
+                                    .child(
+                                        txt(
+                                            t("관측된 실행 흐름", "Observed Execution Flow"),
+                                            14.,
+                                            TEXT,
+                                        )
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                    ),
+                            )
+                            .child(mono(subtitle, 11.5, MUTED)),
+                    )
+                    .child(self.graph(s, run_id, run, true, c)),
+            );
+        }
+
+        // Card 2 & Card 3: Live Telemetry + Observed Evidence & Prompt
+        let telemetry_card = self.live_telemetry_card(s);
+        let has_telemetry = telemetry_card.is_some();
+        let prompt_box = if self.show_prompts {
+            if s.browser_site() == Some("ChatGPT") {
+                Some(self.chrome_prompt_section(s, c))
+            } else {
+                self.session_prompt(s)
+                    .map(|preview| self.prompt_preview_section(s, preview))
+            }
+        } else {
+            None
+        };
+        let (trail, shown, _) = event_trail(s, EVENT_PREVIEW_SIZE, 2);
+        let evidence_card = (shown > 0 || prompt_box.is_some()).then(|| {
+            let count = s.activity_marks().count();
+            col()
+                .flex_1()
+                .min_w_0()
+                .p(px(16.))
+                .gap(px(10.))
+                .rounded(px(14.))
+                .bg(rgb(SURFACE))
+                .border_1()
+                .border_color(rgb(BORDER_CARD))
+                .child(
+                    row()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(
+                            txt(t("최근 단계", "Observed Evidence"), 14., TEXT)
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .when(count > 0, |r| {
+                            r.child(self.events_button(count, c).h(px(26.)).px(px(9.)))
+                        }),
+                )
+                .when(shown > 0, |card| card.child(trail))
+                .children(prompt_box)
+        });
+
+        match (telemetry_card, evidence_card) {
+            (Some(t_card), Some(e_card)) => {
+                if compact {
+                    body = body.child(t_card).child(e_card);
+                } else {
+                    body = body.child(
+                        row()
+                            .w_full()
+                            .items_stretch()
+                            .gap(px(14.))
+                            .child(t_card)
+                            .child(e_card),
+                    );
+                }
+            }
+            (Some(t_card), None) => body = body.child(t_card),
+            (None, Some(e_card)) => body = body.child(e_card),
+            (None, None) => {}
+        }
+
+        // Card 4: Parent / Sub-sessions / Local session tracking (ALWAYS after Session performance!)
+        let mut children_iter = self
+            .data
+            .sessions
+            .iter()
+            .filter(|child| child.source == s.source && child.parent_id() == Some(&s.id));
+        let first_child = children_iter.next();
+        if s.local.is_some() || s.parent_id().is_some() || first_child.is_some() {
+            let mut local_card = col()
+                .w_full()
+                .p(px(16.))
+                .gap(px(6.))
+                .rounded(px(14.))
+                .bg(rgb(SURFACE))
+                .border_1()
+                .border_color(rgb(BORDER_CARD));
+            if let Some(id) = s.parent_id() {
+                let parent = parent_session(&self.data, s);
+                local_card = local_card
+                    .child(section(t("상위 세션", "Parent session")).mt_0())
+                    .child(
+                        txt(
+                            parent.map_or_else(|| id.to_owned(), session_label),
+                            13.,
+                            TEXT,
+                        )
+                        .whitespace_normal(),
+                    );
+                if self.parent_link(s, c).is_none() {
+                    local_card = local_card.child(txt(
+                        t(
+                            "AITM에서 이 세션을 아직 관측하지 않았습니다.",
+                            "AITM has not observed this parent session yet.",
+                        ),
+                        12.,
+                        MUTED,
+                    ));
+                }
+            }
+            if let Some(first) = first_child {
+                local_card = local_card.child(section(t("하위 세션", "Sub-sessions")));
+                for child in std::iter::once(first).chain(children_iter) {
+                    let key = (child.source.clone(), child.id.clone());
+                    let name = child.name().to_owned();
+                    local_card = local_card.child(
+                        control(
+                            format!("child-{}", child.id),
+                            name.clone(),
+                            false,
+                            c,
+                            move |b, _, _| b.select(key.clone()),
+                        )
+                        .w_full()
+                        .min_w_0()
+                        .px(px(10.))
+                        .child(glyph("git-branch", ACCENT, 13.))
+                        .child(txt(name, 12., TEXT).flex_1().truncate())
+                        .child(txt(
+                            child.phase().label(),
+                            11.5,
+                            tone(child.phase()),
+                        )),
+                    );
+                }
+            }
+            if s.local.is_some() {
+                local_card = local_card.child(self.details(s, c));
+            }
+            body = body.child(local_card);
+        }
+
+        if !has_telemetry {
+            body = body.child(txt(
+                t("토큰·속도 정보 미제공", "Token & rate data unavailable"),
+                11.5,
+                DIM,
+            ));
+        }
+
+        col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(rgb(BG))
             .child(scroll("inspector-body", body).track_scroll(&self.inspector_scroll))
+    }
+
+    pub(super) fn inspector(&self, s: &Session, c: &Context<Self>) -> Div {
+        self.detail_workspace(s, true, c)
     }
     fn events_button(&self, count: usize, c: &Context<Self>) -> Control {
         button(
@@ -1118,24 +1580,6 @@ impl Board {
                 b.open_flow_tab(3);
             },
         )
-    }
-
-    fn event_preview(&self, s: &Session, c: &Context<Self>) -> Option<Div> {
-        let (trail, shown, _) = event_trail(s, EVENT_PREVIEW_SIZE, 2);
-        (shown > 0).then(|| {
-            col()
-                .mt(px(12.))
-                .mb(px(10.))
-                .child(
-                    row()
-                        .justify_between()
-                        .flex_wrap()
-                        .mb(px(4.))
-                        .child(section(t("최근 단계", "Recent steps")).mt_0().mb_0())
-                        .child(self.events_button(s.activity_marks().count(), c)),
-                )
-                .child(trail)
-        })
     }
 
     fn events(&self, s: &Session, c: &Context<Self>) -> Div {
@@ -1257,36 +1701,35 @@ impl Board {
                 .last()
                 .map_or("—".into(), |(_, rate)| format!("{rate:.1}"))
         };
-        let mut p = panel()
-            .flex_1()
-            .child(
-                row()
-                    .h(px(46.))
-                    .px(px(15.))
-                    .child(button(
-                        "go-back",
-                        format!("‹  {}", self.back.0.name()),
-                        false,
-                        c,
-                        |b, w, c| {
-                            (b.page, b.detail) = b.back;
-                            b.pinned = None;
-                            if b.page == Page::Monitor && !b.detail {
-                                b.sync_selected_row(w, c);
-                            }
-                        },
-                    ))
-                    .child(
-                        txt(source_label(s).to_owned(), 12., SUB)
-                            .flex_1()
-                            .min_w_0()
-                            .truncate(),
-                    )
-                    .children(self.parent_link(s, c))
-                    .children(self.return_button(s, "flow-return", true, c)),
-            )
-            .child(line());
-        let mut tabs = row().px(px(18.)).py(px(8.));
+        let mut p = panel().flex_1().child(
+            row()
+                .h(px(48.))
+                .px(px(20.))
+                .gap(px(10.))
+                .bg(rgb(SURFACE_DIM))
+                .border_b_1()
+                .border_color(rgb(BORDER_SUBTLE))
+                .child(button(
+                    "go-back",
+                    format!("‹  {}", self.back.0.name()),
+                    false,
+                    c,
+                    |b, w, c| {
+                        (b.page, b.detail) = b.back;
+                        b.pinned = None;
+                        if b.page == Page::Monitor && !b.detail {
+                            b.sync_selected_row(w, c);
+                        }
+                    },
+                ))
+                .child(source_badge(
+                    display_service_name(source_label(s)).into_owned(),
+                ))
+                .child(div().flex_1())
+                .children(self.parent_link(s, c))
+                .children(self.return_button(s, "flow-return", true, c)),
+        );
+        let mut tabs = row().px(px(20.)).pb(px(10.)).gap(px(6.));
         for (i, name) in [
             t("요약", "Summary"),
             t("실행 흐름", "Execution Flow"),
@@ -1296,26 +1739,41 @@ impl Board {
         .into_iter()
         .enumerate()
         {
+            let on = self.tab == i;
             tabs = tabs.child(
-                button(
-                    format!("tab-{i}"),
-                    name,
-                    self.tab == i,
-                    c,
-                    move |b, _, _| b.open_flow_tab(i),
-                )
-                .aria_selected(self.tab == i),
+                button(format!("tab-{i}"), name, on, c, move |b, _, _| {
+                    b.open_flow_tab(i)
+                })
+                .aria_selected(on)
+                .bg(if on {
+                    rgb(SELECTED)
+                } else {
+                    gpui::transparent_black().into()
+                })
+                .border_color(if on {
+                    tint(ACCENT, 0.35)
+                } else {
+                    gpui::transparent_black().into()
+                })
+                .text_color(rgb(if on { ACCENT } else { MUTED })),
             );
         }
         p = p
             .child(
                 row()
-                    .px(px(18.))
+                    .px(px(20.))
                     .pt(px(14.))
-                    .child(title(session_label(s)).flex_shrink_1().min_w_0().truncate())
-                    .child(dot(phase_color))
-                    .child(txt(s.phase().label(), 12., phase_color))
-                    .child(txt(
+                    .pb(px(8.))
+                    .gap(px(10.))
+                    .child(
+                        txt(session_label(s), 22., TEXT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex_shrink_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(status_pill(s.phase().label(), phase_color, true))
+                    .child(mono(
                         if lost {
                             self.observation_issue(s)
                         } else if acked_issue {
@@ -1326,7 +1784,7 @@ impl Board {
                             t("마지막 관측 기록", "Last recorded")
                         },
                         12.,
-                        if lost { RED } else { SUB },
+                        if lost { RED } else { MUTED },
                     )),
             )
             .child(tabs)
@@ -1427,7 +1885,7 @@ impl Board {
                     ));
                 }
                 for (id, r) in &s.runs {
-                    body = body.child(self.graph(s, id, r, c));
+                    body = body.child(self.graph(s, id, r, false, c));
                 }
             }
             2 => {
@@ -1591,9 +2049,13 @@ impl Board {
             .flex_1()
             .child(
                 row()
-                    .px(px(18.))
-                    .h(px(52.))
-                    .child(glyph("clock-3", VIOLET, 18.))
+                    .px(px(20.))
+                    .h(px(54.))
+                    .gap(px(10.))
+                    .bg(rgb(SURFACE_DIM))
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .child(icon_badge("clock-3", VIOLET, 28., 15.))
                     .child(title(t("기록", "History")).flex_1())
                     .children(HistoryFilter::ALL.into_iter().map(|filter| {
                         let on = self.history_filter == Some(filter);
@@ -1603,7 +2065,6 @@ impl Board {
                         .aria_selected(on)
                     })),
             )
-            .child(line())
             .child(scroll("history", body))
     }
 }
