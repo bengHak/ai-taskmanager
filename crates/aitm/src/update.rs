@@ -1430,6 +1430,7 @@ pub fn spawn_detached_installer(staged: &StagedUpdate, relaunch: bool) -> Result
                     .arg(&staged.payload_path)
                     .arg(&staged.staging_root)
                     .arg(relaunch_arg)
+                    .current_dir(std::env::temp_dir())
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
@@ -1448,6 +1449,8 @@ pub fn spawn_detached_installer(staged: &StagedUpdate, relaunch: bool) -> Result
         InstallTarget::WindowsPortableDir { install_dir } => {
             #[cfg(windows)]
             {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
                 use std::os::windows::process::CommandExt;
                 let script_path = staged.staging_root.join("apply-update.ps1");
                 fs::write(&script_path, windows_swap_script())?;
@@ -1456,6 +1459,8 @@ pub fn spawn_detached_installer(staged: &StagedUpdate, relaunch: bool) -> Result
                     .args([
                         "-NoProfile",
                         "-NonInteractive",
+                        "-InputFormat",
+                        "None",
                         "-ExecutionPolicy",
                         "Bypass",
                         "-WindowStyle",
@@ -1473,10 +1478,11 @@ pub fn spawn_detached_installer(staged: &StagedUpdate, relaunch: bool) -> Result
                     .arg(&staged.staging_root)
                     .arg("-Relaunch")
                     .arg(relaunch_arg)
+                    .current_dir(std::env::temp_dir())
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .creation_flags(0x08000008); // CREATE_NO_WINDOW | DETACHED_PROCESS
+                    .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
                 command
                     .spawn()
                     .context("Windows 업데이트 적용 도우미를 시작하지 못했습니다.")?;

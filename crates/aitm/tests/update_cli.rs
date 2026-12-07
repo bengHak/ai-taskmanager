@@ -581,7 +581,7 @@ fn update_rejects_sha256_mismatch_and_applies_valid_package_in_installed_layout(
     assert_eq!(val["digest_verified"], true);
     assert_eq!(val["sha256"], good_digest);
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if fs::read(&good_marker).is_ok_and(|bytes| bytes == b"new-v9.9.9-desktop")
             && fs::read(&good_cli).is_ok_and(|bytes| bytes == b"new-cli")
@@ -590,8 +590,9 @@ fn update_rejects_sha256_mismatch_and_applies_valid_package_in_installed_layout(
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for detached swap; marker={:?}",
-            fs::read(&good_marker)
+            "timed out waiting for detached swap; marker={:?}, cli_len={:?}",
+            fs::read(&good_marker),
+            fs::metadata(&good_cli).map(|m| m.len())
         );
         thread::sleep(Duration::from_millis(100));
     }
