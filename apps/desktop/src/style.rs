@@ -211,7 +211,6 @@ pub const SURFACE_DIM: u32 = 0x12171e;
 pub const SURFACE: u32 = 0x141920;
 #[cfg(target_os = "macos")]
 pub const ELEVATED: u32 = 0x181f28;
-#[cfg(target_os = "macos")]
 pub const HEADER_ELEVATED: u32 = 0x182029;
 pub const RAISED: u32 = 0x1b222b;
 pub const KBD_BG: u32 = 0x1c242e;
