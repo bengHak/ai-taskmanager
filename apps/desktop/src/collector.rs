@@ -134,7 +134,13 @@ fn replace_outdated_collector(
         return Ok(false);
     }
     let bundled = collector_path()?;
-    ensure!(bundled.is_file(), "새 수집기 실행 파일을 찾을 수 없습니다.");
+    ensure!(
+        bundled.is_file(),
+        t(
+            "새 수집기 실행 파일을 찾을 수 없습니다.",
+            "Could not find the bundled collector binary."
+        )
+    );
     let pid = Pid::from_u32(peer_pid?);
     let mut system = System::new();
     system.refresh_processes_specifics(
@@ -147,20 +153,30 @@ fn replace_outdated_collector(
     };
     ensure!(
         process.exe().and_then(|p| p.file_name()) == bundled.file_name(),
-        "기존 수집기 프로세스를 확인할 수 없습니다."
+        t(
+            "기존 수집기 프로세스를 확인할 수 없습니다.",
+            "Could not verify the existing collector process."
+        )
     );
     if std::env::var_os("AITM_HOME").is_none()
         && let Err(error) = aitm::setup::refresh_staged_chrome_host(&bundled.with_file_name("aitm"))
     {
         eprintln!(
-            "Chrome 브리지를 업데이트할 수 없습니다. 연결 설정에서 다시 등록해 주세요. {error:#}"
+            "{} {error:#}",
+            t(
+                "Chrome 브리지를 업데이트할 수 없습니다. 연결 설정에서 다시 등록해 주세요.",
+                "Could not update Chrome bridge. Re-register in Settings → Connections."
+            )
         );
     }
     // The old daemon holds the collector lock until it exits. SQLite rolls back
     // an interrupted transaction before the new daemon reopens the database.
     ensure!(
         process.kill_with(Signal::Term) == Some(true),
-        "기존 수집기를 종료할 수 없습니다."
+        t(
+            "기존 수집기를 종료할 수 없습니다.",
+            "Could not terminate the existing collector."
+        )
     );
     Ok(true)
 }
@@ -173,9 +189,15 @@ fn changes(
     #[cfg(target_os = "macos")]
     {
         let (reply, peer_pid) = aitm::ipc::send_with_collector_pid(request)?;
-        if replace_outdated_collector(peer_pid, &reply, allow_replace)
-            .map_err(|e| anyhow::anyhow!("수집기를 업데이트하지 못했습니다. {e:#}"))?
-        {
+        if replace_outdated_collector(peer_pid, &reply, allow_replace).map_err(|e| {
+            anyhow::anyhow!(
+                "{} {e:#}",
+                t(
+                    "수집기를 업데이트하지 못했습니다.",
+                    "Could not update the collector."
+                )
+            )
+        })? {
             return Ok(None);
         }
         Ok(Some(reply))
@@ -279,7 +301,10 @@ where
                     .ok_or_else(|| anyhow::anyhow!("missing snapshot"))?;
                 Ok((snapshot, prompt_revision))
             }
-            None => Err(anyhow::anyhow!("수집기를 업데이트하는 중입니다.")),
+            None => Err(anyhow::anyhow!(t(
+                "수집기를 업데이트하는 중입니다.",
+                "Updating collector…"
+            ))),
         })
         .map_err(|e| format!("{e:#}"));
     if let Ok((s, _)) = &r {

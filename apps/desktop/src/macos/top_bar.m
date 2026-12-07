@@ -484,10 +484,14 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     }
     AITMButton *hit = Button(view, @"", view.bounds, self, @selector(toggleNotch:));
     hit.bordered = NO;
-    NSString *summary = count.integerValue > 0 ? [NSString stringWithFormat:@"%@ %@건", lead[@"label"], count]
-                                              : lead[@"label"];
-    if (running) summary = [summary stringByAppendingFormat:@" · 실행 중 %ld건", (long)running];
-    [hit setAccessibilityLabel:[summary stringByAppendingString:@" · 펼치기"]];
+    BOOL en = [self.data[@"locale"] isEqualToString:@"en"];
+    NSString *summary = count.integerValue > 0
+        ? [NSString stringWithFormat:(en ? @"%@ %@" : @"%@ %@건"), lead[@"label"], count]
+        : lead[@"label"];
+    if (running) {
+        summary = [summary stringByAppendingFormat:(en ? @" · Running %ld" : @" · 실행 중 %ld건"), (long)running];
+    }
+    [hit setAccessibilityLabel:[summary stringByAppendingString:(en ? @" · Expand" : @" · 펼치기")]];
     return view;
 }
 
@@ -551,9 +555,10 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     Icon(view, @"chevron.down", NSMakeRect(width - 26, middle - 9, 16, 18), 9, Color(PanelSecondary));
     AITMButton *hit = Button(view, @"", view.bounds, self, @selector(expand:));
     hit.bordered = NO;
+    BOOL en = [self.data[@"locale"] isEqualToString:@"en"];
     [hit setAccessibilityLabel:countWidth > 0 ?
-        [NSString stringWithFormat:@"%@ %@ · 펼치기", lead[@"label"], lead[@"count"]] :
-        [NSString stringWithFormat:@"%@ · 펼치기", lead[@"label"]]];
+        [NSString stringWithFormat:(en ? @"%@ %@ · Expand" : @"%@ %@ · 펼치기"), lead[@"label"], lead[@"count"]] :
+        [NSString stringWithFormat:(en ? @"%@ · Expand" : @"%@ · 펼치기"), lead[@"label"]]];
     return view;
 }
 
@@ -610,7 +615,8 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
         hit.identifier = [NSString stringWithFormat:@"session:%@:%@", row[@"source"], row[@"session"]];
         NSString *label = [NSString stringWithFormat:@"%@ · %@ · %@", row[@"title"], row[@"meta"], row[@"status"]];
         if (metric.length) label = [label stringByAppendingFormat:@" · %@", metric];
-        [hit setAccessibilityLabel:[label stringByAppendingString:@" · 세션 열기"]];
+        BOOL en = [self.data[@"locale"] isEqualToString:@"en"];
+        [hit setAccessibilityLabel:[label stringByAppendingString:(en ? @" · Open session" : @" · 세션 열기")]];
         y += height + 4;
     }
     list.frameSize = NSMakeSize(width, y - 4);
@@ -648,7 +654,8 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     CGFloat filterY = header + 6;
     CGFloat listY = filterY + ceil(groups.count / (CGFloat)columns) * 31 + 3;
 
-    NSString *moreTitle = overflow ? [NSString stringWithFormat:@"그 외 %lu개 세션 · 모니터에서 전체 보기",
+    BOOL en = [self.data[@"locale"] isEqualToString:@"en"];
+    NSString *moreTitle = overflow ? [NSString stringWithFormat:(en ? @"+%lu more · View all in Explorer" : @"그 외 %lu개 세션 · 모니터에서 전체 보기"),
                                      (unsigned long)overflow] : nil;
     NSTextField *moreLabel = moreTitle ? Label(moreTitle, listWidth - 36, 11, NSFontWeightMedium, Color(PanelSecondary), NO) : nil;
     CGFloat bottom = moreLabel ? 12 + MAX(23, NSHeight(moreLabel.frame) + 7) : 12;
@@ -657,7 +664,7 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
         ? (attached ? NSMaxY(self.notch) : NSMaxY(self.anchor)) - NSMinY(self.anchor)
         : NSHeight(screen.visibleFrame);
     CGFloat listMaxHeight = MAX(1, PanelHeightForRoom(room - ScreenMargin) - listY - bottom);
-    NSString *message = self.selectedGroup ? @"이 상태의 세션 없음" : lead[@"label"];
+    NSString *message = self.selectedGroup ? (en ? @"No sessions in this status" : @"이 상태의 세션 없음") : lead[@"label"];
     NSView *list = [self sessionList:rows width:listWidth message:message];
     BOOL scrolls = NSHeight(list.frame) > listMaxHeight;
     if (scrolls) {
@@ -679,7 +686,10 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     CGFloat headerY = (header - 24) / 2;
     CGFloat titleWidth = attached ? (width - NSWidth(self.notch)) / 2 - padding - 8 : width - 160;
     CGFloat brandWidth = TextWidth(@"AITM", 12, NSFontWeightSemibold, NO);
-    NSString *count = total ? [NSString stringWithFormat:@"%lu개 세션", (unsigned long)total] : nil;
+    NSString *count = total
+        ? (en ? (total == 1 ? @"1 session" : [NSString stringWithFormat:@"%lu sessions", (unsigned long)total])
+              : [NSString stringWithFormat:@"%lu개 세션", (unsigned long)total])
+        : nil;
     CGFloat countWidth = TextWidth(count, 10, NSFontWeightMedium, YES);
     BOOL stackCount = count && titleWidth < brandWidth + 5 + countWidth;
     Text(view, @"AITM", NSMakeRect(padding, stackCount ? 1 : headerY, brandWidth, stackCount ? 0 : 24),
@@ -693,19 +703,23 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     CGFloat actionSize = 22;
     CGFloat actionX = width - padding - actionSize;
     if (!detached) {
-        AITMButton *collapse = PanelAction(view, NSMakeRect(actionX, headerY, actionSize, 24), @"작업 상태 접기",
+        AITMButton *collapse = PanelAction(view, NSMakeRect(actionX, headerY, actionSize, 24),
+                                           en ? @"Collapse status" : @"작업 상태 접기",
                                            nil, @"chevron.up", self, @selector(collapseButton:));
         collapse.identifier = @"collapse";
         actionX -= actionSize + 1;
     }
-    AITMButton *settings = PanelAction(view, NSMakeRect(actionX, headerY, actionSize, 24), @"설정",
+    AITMButton *settings = PanelAction(view, NSMakeRect(actionX, headerY, actionSize, 24),
+                                       en ? @"Settings" : @"설정",
                                        nil, @"gearshape", self, @selector(openSettings:));
     settings.identifier = @"settings";
-    CGFloat monitorWidth = 21 + TextWidth(@"모니터", 11, NSFontWeightSemibold, NO);
+    NSString *monitorLabel = en ? @"Explorer" : @"모니터";
+    CGFloat monitorWidth = 21 + TextWidth(monitorLabel, 11, NSFontWeightSemibold, NO);
     BOOL monitorIconOnly = attached && actionX - monitorWidth - 1 < (width + NSWidth(self.notch)) / 2 + 8;
     if (monitorIconOnly) monitorWidth = actionSize;
     AITMButton *monitor = PanelAction(view, NSMakeRect(actionX - monitorWidth - 1, headerY, monitorWidth, 24),
-                                      @"모니터 열기", monitorIconOnly ? nil : @"모니터", @"arrow.up.right", self,
+                                      en ? @"Open Explorer" : @"모니터 열기",
+                                      monitorIconOnly ? nil : monitorLabel, @"arrow.up.right", self,
                                       @selector(openMonitor:));
     monitor.identifier = @"monitor";
 
@@ -730,8 +744,10 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
         hit.group = group[@"kind"];
         hit.identifier = [@"group:" stringByAppendingString:hit.group];
         hit.enabled = active || selected;
-        [hit setAccessibilityLabel:[NSString stringWithFormat:@"%@ %@건 · %@", group[@"label"], group[@"count"],
-                                    selected ? @"필터 해제" : @"상태 필터"]];
+        [hit setAccessibilityLabel:[NSString stringWithFormat:(en ? @"%@ %@ · %@" : @"%@ %@건 · %@"),
+                                    group[@"label"], group[@"count"],
+                                    selected ? (en ? @"Clear filter" : @"필터 해제")
+                                             : (en ? @"Filter status" : @"상태 필터")]];
     }];
     if (scrolls) {
         NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(padding, listY, listWidth, visibleListHeight)];
@@ -994,7 +1010,10 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
 - (void)togglePopover:(id)sender {
     if (NSApp.currentEvent.type == NSEventTypeRightMouseUp) {
         NSMenu *menu = [[NSMenu alloc] init];
-        NSArray<NSString *> *titles = @[@"모니터 열기", @"설정", @"AITM 종료"];
+        BOOL en = [self.data[@"locale"] isEqualToString:@"en"];
+        NSArray<NSString *> *titles = en
+            ? @[@"Open Explorer", @"Settings", @"Quit AITM"]
+            : @[@"모니터 열기", @"설정", @"AITM 종료"];
         SEL selections[] = {@selector(openMonitor:), @selector(openSettings:), @selector(quit:)};
         for (NSUInteger i = 0; i < titles.count; i++) {
             NSMenuItem *entry = [menu addItemWithTitle:titles[i] action:selections[i] keyEquivalent:@""];

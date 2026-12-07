@@ -8,9 +8,9 @@ A desktop task manager that monitors Chrome chats, terminal agents, local models
 
 ![AITM desktop displaying 9 sample sessions in timeline view](docs/screens/gpui/monitor.png)
 
-By default, Monitor displays a status-grouped session list. Enable **Settings → General → Show Timeline** to view activity bars for all sessions on a shared time axis. You can also toggle between the list and timeline from **Display Settings** in Monitor, and your choice persists across restarts. [Session Detail](docs/screens/gpui/inspector.png) · [Execution Flow](docs/screens/gpui/flow.png) · [Performance](docs/screens/gpui/performance.png)
+By default, Explorer displays a status-grouped session list. Enable **Settings → General → Show Timeline** to view activity bars for all sessions on a shared time axis. You can also switch between **Tree List** and **Timeline** directly from the Explorer toolbar, and your choice persists across restarts. [Session Detail](docs/screens/gpui/inspector.png) · [Execution Flow](docs/screens/gpui/flow.png) · [Performance](docs/screens/gpui/performance.png)
 
-> **Note:** The desktop app's in-app UI labels are currently displayed in Korean. UI paths in this documentation use their English equivalents, with exact in-app strings quoted where helpful.
+> **Language:** AITM supports Korean (default) and English. Switch anytime in **Settings → General → Language**, or launch with `AITM_LOCALE=en` (which also localizes the built-in `aitm demo` fixture).
 
 ## Running
 
@@ -30,7 +30,7 @@ To run from source on macOS or Windows with the repository's pinned Rust toolcha
 python3 scripts/start.py --demo
 ```
 
-This opens a temporary SQLite database with 9 sample sessions. The two Codex sample rows each receive a separate output token stream. Select the `테스트 보강` ("Test hardening") row to open its execution flow, or expand sources under **Performance**. Closing the window cleans up the demo collector and temporary DB.
+This opens a temporary SQLite database with 9 sample sessions (prefix with `AITM_LOCALE=en` to launch the demo in English). The two Codex sample rows each receive a separate output token stream. Select the **Test hardening** row to open its execution flow, or expand sources under **Performance**. Closing the window cleans up the demo collector and temporary DB.
 
 ```sh
 python3 scripts/start.py
@@ -57,7 +57,7 @@ Sessions from Codex, OpenCode, or Hermes whose local metadata includes a parent 
 - **Codex** matches open rollouts against thread IDs to show context usage percentage, input/output/cache tokens, account limits, and reset times.
 - **Antigravity** aggregates per-response usage from open conversation databases while deduplicating repeated records for the same response.
 - **Hermes** displays sessions registered with the current Gateway connection. When an active turn can be confirmed, it is shown as running; otherwise, the last activity timestamp and status verification state are shown.
-- **Copilot CLI, Gemini CLI, Cursor IDE, Droid, Pi, Qwen CLI, Grok Build, and others** are detected from session files correlated with running client processes. For clients that only keep files open briefly, AITM checks session files updated within the last 2 minutes after process startup. Sessions identified only through files are labeled `Observed` (`관측됨`).
+- **Copilot CLI, Gemini CLI, Cursor IDE, Droid, Pi, Qwen CLI, Grok Build, and others** are detected from session files correlated with running client processes. For clients that only keep files open briefly, AITM checks session files updated within the last 2 minutes after process startup. Sessions identified only through files are labeled `Observed`.
 - When **Orca** reports a client's sessions and task states, AITM displays them in Monitor under that client's name, distinguishes running from waiting states, and reflects termination signals for already-observed sessions.
 - When a single process can be attributed to a single session, AITM displays its PID, child processes, and listening TCP ports. Resource usage for shared processes is shown per source in Performance.
 
@@ -87,7 +87,7 @@ In the commands above, `aitm` refers to the compiled `target/debug/aitm` binary 
 
 ### Chrome
 
-In the AITM app, go to **Settings → Connections → How to Connect Chrome** to copy the extension path and register the native host. After registering, open an existing ChatGPT conversation in Chrome; the app shows `ChatGPT tab detected` (`ChatGPT 탭 감지됨`). Click **Test opening original tab** to verify that the tab comes into focus.
+In the AITM app, go to **Settings → Connections → How to Connect Chrome** to copy the extension path and register the native host. After registering, open an existing ChatGPT conversation in Chrome; the app shows `ChatGPT tab detected`. Click **Test opening original tab** to verify that the tab comes into focus.
 
 1. Open `chrome://extensions`, enable Developer mode, click **Load unpacked**, and select the repository's `extension` folder (which already contains compiled JavaScript).
 2. Register the native host for your user account using that extension ID. Replace `EXTENSION_ID` below with the actual ID, and append `.exe` to the binary path on Windows.

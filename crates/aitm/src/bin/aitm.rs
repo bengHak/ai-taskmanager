@@ -236,22 +236,304 @@ fn native() -> Result<()> {
     }
     Ok(())
 }
+struct DemoSession {
+    source_prefix: &'static str,
+    title: &'static str,
+    phase: Phase,
+    ctx: u64,
+    prompt: Option<&'static str>,
+}
+
+struct DemoSpan {
+    call: &'static str,
+    label: &'static str,
+    parents: &'static [&'static str],
+    begin: i64,
+    finish: Option<i64>,
+    phase: Phase,
+}
+
+struct DemoFixture {
+    source_suffix: &'static str,
+    evidence: &'static str,
+    graph_session: &'static str,
+    sessions: [DemoSession; 9],
+    spans: [DemoSpan; 7],
+}
+
+fn demo_fixture(locale: aitm::locale::Locale) -> DemoFixture {
+    match locale {
+        aitm::locale::Locale::Ko => DemoFixture {
+            source_suffix: "예시",
+            evidence: "예시 데이터",
+            graph_session: "테스트 보강",
+            sessions: [
+                DemoSession {
+                    source_prefix: "Claude Code",
+                    title: "로그인 오류 수정",
+                    phase: Phase::Waiting,
+                    ctx: 71,
+                    prompt: Some("만료된 리프레시 토큰의 OAuth 콜백 리다이렉트 루프 수정"),
+                },
+                DemoSession {
+                    source_prefix: "OpenClaw",
+                    title: "뉴스 요약 봇",
+                    phase: Phase::Waiting,
+                    ctx: 0,
+                    prompt: None,
+                },
+                DemoSession {
+                    source_prefix: "Codex",
+                    title: "테스트 보강",
+                    phase: Phase::Generating,
+                    ctx: 75,
+                    prompt: Some("동시 세션 갱신과 재연결 공백에 대한 회귀 테스트 추가"),
+                },
+                DemoSession {
+                    source_prefix: "Codex",
+                    title: "마이그레이션 검토",
+                    phase: Phase::Generating,
+                    ctx: 50,
+                    prompt: None,
+                },
+                DemoSession {
+                    source_prefix: "Hermes",
+                    title: "자료 수집",
+                    phase: Phase::Tool,
+                    ctx: 84,
+                    prompt: None,
+                },
+                DemoSession {
+                    source_prefix: "ChatGPT",
+                    title: "시장 조사",
+                    phase: Phase::Generating,
+                    ctx: 0,
+                    prompt: None,
+                },
+                DemoSession {
+                    source_prefix: "Gemini",
+                    title: "문서 초안",
+                    phase: Phase::Ready,
+                    ctx: 0,
+                    prompt: None,
+                },
+                DemoSession {
+                    source_prefix: "Claude",
+                    title: "코드 리뷰",
+                    phase: Phase::Ready,
+                    ctx: 0,
+                    prompt: None,
+                },
+                DemoSession {
+                    source_prefix: "Grok",
+                    title: "경쟁 제품 조사",
+                    phase: Phase::Gap,
+                    ctx: 0,
+                    prompt: None,
+                },
+            ],
+            spans: [
+                DemoSpan {
+                    call: "request",
+                    label: "요청 수신",
+                    parents: &[],
+                    begin: 650,
+                    finish: Some(636),
+                    phase: Phase::Submitted,
+                },
+                DemoSpan {
+                    call: "scan",
+                    label: "파일 탐색",
+                    parents: &["request"],
+                    begin: 636,
+                    finish: Some(510),
+                    phase: Phase::Tool,
+                },
+                DemoSpan {
+                    call: "tests",
+                    label: "기존 테스트 조회",
+                    parents: &["scan"],
+                    begin: 510,
+                    finish: Some(470),
+                    phase: Phase::Tool,
+                },
+                DemoSpan {
+                    call: "docs",
+                    label: "문서 조회",
+                    parents: &["scan"],
+                    begin: 510,
+                    finish: Some(482),
+                    phase: Phase::Tool,
+                },
+                DemoSpan {
+                    call: "patch",
+                    label: "수정 적용",
+                    parents: &["tests", "docs"],
+                    begin: 469,
+                    finish: Some(335),
+                    phase: Phase::Tool,
+                },
+                DemoSpan {
+                    call: "test",
+                    label: "테스트 실행",
+                    parents: &["patch"],
+                    begin: 335,
+                    finish: Some(235),
+                    phase: Phase::Tool,
+                },
+                DemoSpan {
+                    call: "model",
+                    label: "응답 생성",
+                    parents: &["test"],
+                    begin: 235,
+                    finish: None,
+                    phase: Phase::Generating,
+                },
+            ],
+        },
+        aitm::locale::Locale::En => DemoFixture {
+            source_suffix: "Demo",
+            evidence: "Sample data",
+            graph_session: "Test hardening",
+            sessions: [
+                DemoSession {
+                    source_prefix: "Claude Code",
+                    title: "Fix login error",
+                    phase: Phase::Waiting,
+                    ctx: 71,
+                    prompt: Some("Fix the OAuth callback redirect loop on expired refresh tokens"),
+                },
+                DemoSession {
+                    source_prefix: "OpenClaw",
+                    title: "News digest bot",
+                    phase: Phase::Waiting,
+                    ctx: 0,
+                    prompt: None,
+                },
+                DemoSession {
+                    source_prefix: "Codex",
+                    title: "Test hardening",
+                    phase: Phase::Generating,
+                    ctx: 75,
+                    prompt: Some(
+                        "Add regression tests for concurrent session updates and reconnect gaps",
+                    ),
+                },
+                DemoSession {
+                    source_prefix: "Codex",
+                    title: "Migration review",
+                    phase: Phase::Generating,
+                    ctx: 50,
+                    prompt: None,
+                },
+                DemoSession {
+                    source_prefix: "Hermes",
+                    title: "Research gathering",
+                    phase: Phase::Tool,
+                    ctx: 84,
+                    prompt: None,
+                },
+                DemoSession {
+                    source_prefix: "ChatGPT",
+                    title: "Market research",
+                    phase: Phase::Generating,
+                    ctx: 0,
+                    prompt: None,
+                },
+                DemoSession {
+                    source_prefix: "Gemini",
+                    title: "Draft docs",
+                    phase: Phase::Ready,
+                    ctx: 0,
+                    prompt: None,
+                },
+                DemoSession {
+                    source_prefix: "Claude",
+                    title: "Code review",
+                    phase: Phase::Ready,
+                    ctx: 0,
+                    prompt: None,
+                },
+                DemoSession {
+                    source_prefix: "Grok",
+                    title: "Competitor analysis",
+                    phase: Phase::Gap,
+                    ctx: 0,
+                    prompt: None,
+                },
+            ],
+            spans: [
+                DemoSpan {
+                    call: "request",
+                    label: "Receive request",
+                    parents: &[],
+                    begin: 650,
+                    finish: Some(636),
+                    phase: Phase::Submitted,
+                },
+                DemoSpan {
+                    call: "scan",
+                    label: "Scan files",
+                    parents: &["request"],
+                    begin: 636,
+                    finish: Some(510),
+                    phase: Phase::Tool,
+                },
+                DemoSpan {
+                    call: "tests",
+                    label: "Inspect tests",
+                    parents: &["scan"],
+                    begin: 510,
+                    finish: Some(470),
+                    phase: Phase::Tool,
+                },
+                DemoSpan {
+                    call: "docs",
+                    label: "Read docs",
+                    parents: &["scan"],
+                    begin: 510,
+                    finish: Some(482),
+                    phase: Phase::Tool,
+                },
+                DemoSpan {
+                    call: "patch",
+                    label: "Apply patch",
+                    parents: &["tests", "docs"],
+                    begin: 469,
+                    finish: Some(335),
+                    phase: Phase::Tool,
+                },
+                DemoSpan {
+                    call: "test",
+                    label: "Run tests",
+                    parents: &["patch"],
+                    begin: 335,
+                    finish: Some(235),
+                    phase: Phase::Tool,
+                },
+                DemoSpan {
+                    call: "model",
+                    label: "Generate reply",
+                    parents: &["test"],
+                    begin: 235,
+                    finish: None,
+                    phase: Phase::Generating,
+                },
+            ],
+        },
+    }
+}
+
 fn demo(live: bool) -> Result<()> {
+    let fixture = demo_fixture(aitm::locale::current());
     let mut streams = Vec::new();
     let now = chrono::Utc::now();
     let epoch = now.timestamp_millis();
-    for (source, session, phase, ctx) in [
-        ("Claude Code", "로그인 오류 수정", Phase::Waiting, 71),
-        ("OpenClaw", "뉴스 요약 봇", Phase::Waiting, 0),
-        ("Codex", "테스트 보강", Phase::Generating, 75),
-        ("Codex", "마이그레이션 검토", Phase::Generating, 50),
-        ("Hermes", "자료 수집", Phase::Tool, 84),
-        ("ChatGPT", "시장 조사", Phase::Generating, 0),
-        ("Gemini", "문서 초안", Phase::Ready, 0),
-        ("Claude", "코드 리뷰", Phase::Ready, 0),
-        ("Grok", "경쟁 제품 조사", Phase::Gap, 0),
-    ] {
-        let source = format!("{source} · 예시");
+    for item in &fixture.sessions {
+        let source = format!("{} · {}", item.source_prefix, fixture.source_suffix);
+        let session = item.title;
+        let phase = item.phase;
+        let ctx = item.ctx;
         let run = format!("demo-{epoch}");
         let observer = format!("demo-{session}");
         let mut steps = vec![
@@ -304,6 +586,7 @@ fn demo(live: bool) -> Result<()> {
                     steps.push((59 - tick, demo_metric(tick, tenths)));
                 }
                 streams.push((
+                    source.clone(),
                     session.to_owned(),
                     observer.clone(),
                     run.clone(),
@@ -327,89 +610,40 @@ fn demo(live: bool) -> Result<()> {
                     request_id: run.clone(),
                     run_id: run.clone(),
                     call_id: String::new(),
-                    evidence: "예시 데이터".into(),
+                    evidence: fixture.evidence.into(),
                     change,
                 }),
             })?;
         }
-        if session == "테스트 보강" {
-            for (call, label, parents, begin, finish, phase) in [
-                (
-                    "request",
-                    "요청 수신",
-                    vec![],
-                    650,
-                    Some(636),
-                    Phase::Submitted,
-                ),
-                (
-                    "scan",
-                    "파일 탐색",
-                    vec!["request"],
-                    636,
-                    Some(510),
-                    Phase::Tool,
-                ),
-                (
-                    "tests",
-                    "기존 테스트 조회",
-                    vec!["scan"],
-                    510,
-                    Some(470),
-                    Phase::Tool,
-                ),
-                (
-                    "docs",
-                    "문서 조회",
-                    vec!["scan"],
-                    510,
-                    Some(482),
-                    Phase::Tool,
-                ),
-                (
-                    "patch",
-                    "수정 적용",
-                    vec!["tests", "docs"],
-                    469,
-                    Some(335),
-                    Phase::Tool,
-                ),
-                (
-                    "test",
-                    "테스트 실행",
-                    vec!["patch"],
-                    335,
-                    Some(235),
-                    Phase::Tool,
-                ),
-                (
-                    "model",
-                    "응답 생성",
-                    vec!["test"],
-                    235,
-                    None,
-                    Phase::Generating,
-                ),
-            ] {
+        if let Some(prompt_text) = item.prompt {
+            let _ = send(Request::UpdatePrompt {
+                source: source.clone(),
+                session: session.into(),
+                request: Some(run.clone()),
+                text: prompt_text.into(),
+            });
+        }
+        if session == fixture.graph_session {
+            for span in &fixture.spans {
                 let event = Event {
                     schema_version: 1,
-                    event_id: format!("{observer}-{epoch}-{call}"),
+                    event_id: format!("{observer}-{epoch}-{}", span.call),
                     source_id: source.clone(),
                     session_id: session.into(),
-                    observer_id: format!("graph-{observer}-{call}"),
+                    observer_id: format!("graph-{observer}-{}", span.call),
                     epoch,
                     seq: 1,
                     observed_at: now,
                     request_id: run.clone(),
                     run_id: run.clone(),
-                    call_id: call.into(),
-                    evidence: "예시 데이터".into(),
+                    call_id: span.call.into(),
+                    evidence: fixture.evidence.into(),
                     change: Change::Span(Span {
-                        name: label.into(),
-                        parents: parents.into_iter().map(str::to_owned).collect(),
-                        start: epoch - begin * 1000,
-                        end: finish.map(|x| epoch - x * 1000),
-                        phase,
+                        name: span.label.into(),
+                        parents: span.parents.iter().copied().map(str::to_owned).collect(),
+                        start: epoch - span.begin * 1000,
+                        end: span.finish.map(|x| epoch - x * 1000),
+                        phase: span.phase,
                     }),
                 };
                 send(Request::Ingest {
@@ -422,12 +656,12 @@ fn demo(live: bool) -> Result<()> {
         let mut tick = 60;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
-            for (session, observer, run, tenths, seq) in &mut streams {
+            for (source, session, observer, run, tenths, seq) in &mut streams {
                 send(Request::Ingest {
                     event: Box::new(Event {
                         schema_version: 1,
                         event_id: format!("{observer}-{epoch}-{seq}"),
-                        source_id: "Codex · 예시".into(),
+                        source_id: source.clone(),
                         session_id: session.clone(),
                         observer_id: observer.clone(),
                         epoch,
@@ -436,7 +670,7 @@ fn demo(live: bool) -> Result<()> {
                         request_id: run.clone(),
                         run_id: run.clone(),
                         call_id: "model".into(),
-                        evidence: "예시 데이터".into(),
+                        evidence: fixture.evidence.into(),
                         change: demo_metric(tick, *tenths),
                     }),
                 })?;
@@ -780,6 +1014,52 @@ fn run_update(args: impl Iterator<Item = String>) -> Result<()> {
                 println!("백그라운드 교체를 시작했습니다. 잠시 후 새 버전이 적용됩니다.");
             }
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has_hangul(s: &str) -> bool {
+        s.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c))
+    }
+
+    #[test]
+    fn demo_fixture_preserves_korean_defaults() {
+        let fixture = demo_fixture(aitm::locale::Locale::Ko);
+        assert_eq!(fixture.source_suffix, "예시");
+        assert_eq!(fixture.evidence, "예시 데이터");
+        assert_eq!(fixture.graph_session, "테스트 보강");
+        assert_eq!(fixture.sessions.len(), 9);
+        assert_eq!(fixture.spans.len(), 7);
+        assert_eq!(fixture.sessions[0].title, "로그인 오류 수정");
+        assert_eq!(fixture.sessions[2].title, "테스트 보강");
+    }
+
+    #[test]
+    fn demo_fixture_english_has_zero_hangul_and_same_structure() {
+        let ko = demo_fixture(aitm::locale::Locale::Ko);
+        let en = demo_fixture(aitm::locale::Locale::En);
+        assert_eq!(en.source_suffix, "Demo");
+        assert_eq!(en.evidence, "Sample data");
+        assert_eq!(en.graph_session, "Test hardening");
+        assert_eq!(en.sessions.len(), ko.sessions.len());
+        assert_eq!(en.spans.len(), ko.spans.len());
+        assert!(!has_hangul(en.source_suffix));
+        assert!(!has_hangul(en.evidence));
+        assert!(!has_hangul(en.graph_session));
+        for (k, e) in ko.sessions.iter().zip(en.sessions.iter()) {
+            assert_eq!(k.source_prefix, e.source_prefix);
+            assert_eq!(k.phase, e.phase);
+            assert!(!has_hangul(e.title), "hangul in demo title: {}", e.title);
+            if let Some(prompt) = e.prompt {
+                assert!(!has_hangul(prompt), "hangul in demo prompt: {prompt}");
+            }
+        }
+        for span in &en.spans {
+            assert!(!has_hangul(span.label), "hangul in span: {}", span.label);
         }
     }
 }

@@ -12,9 +12,9 @@ impl SettingsSection {
 
     fn name(self) -> &'static str {
         match self {
-            Self::General => "일반",
-            Self::Connections => "연결",
-            Self::Observation => "관측",
+            Self::General => t("일반", "General"),
+            Self::Connections => t("연결", "Connections"),
+            Self::Observation => t("관측", "Observation"),
         }
     }
 
@@ -64,7 +64,11 @@ pub(super) fn setting_switch(
         .h(px(32.))
         .gap(px(7.))
         .px(px(8.))
-        .child(txt(if on { "켬" } else { "끔" }, 12., SUB))
+        .child(txt(
+            if on { t("켬", "On") } else { t("끔", "Off") },
+            12.,
+            SUB,
+        ))
         .child(
             row()
                 .w(px(34.))
@@ -118,7 +122,13 @@ impl Board {
                 #[cfg(not(target_os = "macos"))]
                 let _ = c;
             }
-            Err(e) => self.notice = format!("움직임 설정을 저장하지 못했습니다. {e}"),
+            Err(e) => {
+                self.notice = if locale().is_en() {
+                    format!("Could not save motion setting. {e}")
+                } else {
+                    format!("움직임 설정을 저장하지 못했습니다. {e}")
+                }
+            }
         }
     }
 
@@ -131,7 +141,13 @@ impl Board {
                 self.timeline = on;
                 self.notice.clear();
             }
-            Err(e) => self.notice = format!("타임라인 설정을 저장하지 못했습니다. {e}"),
+            Err(e) => {
+                self.notice = if locale().is_en() {
+                    format!("Could not save timeline setting. {e}")
+                } else {
+                    format!("타임라인 설정을 저장하지 못했습니다. {e}")
+                }
+            }
         }
     }
 
@@ -144,7 +160,13 @@ impl Board {
                 }
                 self.notice.clear();
             }
-            Err(e) => self.notice = format!("프롬프트 표시 설정을 저장하지 못했습니다. {e}"),
+            Err(e) => {
+                self.notice = if locale().is_en() {
+                    format!("Could not save prompt preview setting. {e}")
+                } else {
+                    format!("프롬프트 표시 설정을 저장하지 못했습니다. {e}")
+                }
+            }
         }
     }
 
@@ -213,7 +235,7 @@ impl Board {
         }
         let mut route = row().flex_wrap().child(button(
             "back-monitor",
-            "‹  모니터",
+            format!("‹  {}", Page::Monitor.name()),
             false,
             c,
             |b, _, _| {
@@ -224,7 +246,7 @@ impl Board {
         if self.settings_section == SettingsSection::Observation {
             route = route.child(button(
                 "all",
-                "모든 소스 보기",
+                t("모든 소스 보기", "Show all sources"),
                 false,
                 c,
                 |b, w, c| {
@@ -237,7 +259,7 @@ impl Board {
             if let Some(guide) = source_guide(src) {
                 route = route.child(button(
                     "show-connection-guide",
-                    "연결 방법 보기",
+                    t("연결 방법 보기", "View connection guide"),
                     false,
                     c,
                     move |b, _, _| {
@@ -308,18 +330,54 @@ impl Board {
         } else {
             body
         };
+        let active_locale = locale();
+        let mut locale_choices = row().flex_wrap().gap(px(6.));
+        for candidate in Locale::ALL {
+            let label = match candidate {
+                Locale::Ko => active_locale.pick("한국어", "Korean"),
+                Locale::En => "English",
+            };
+            locale_choices = locale_choices.child(
+                button(
+                    format!("locale-{}", candidate.code()),
+                    label,
+                    active_locale == candidate,
+                    c,
+                    move |b, w, c| b.set_locale(candidate, w, c),
+                )
+                .h(px(32.))
+                .aria_selected(active_locale == candidate),
+            );
+        }
         let body = body
             .child(
                 row()
                     .py(px(9.))
                     .gap(px(20.))
                     .child(preference_title(
-                        "타임라인 표시",
-                        "모니터에 세션별 활동 막대와 시간 탐색 도구를 표시합니다.",
+                        t("언어", "Language"),
+                        t(
+                            "앱 표시 언어를 선택합니다. AITM_LOCALE 환경 변수가 설정된 경우 시작 시 해당 언어가 우선 적용됩니다.",
+                            "Choose the display language. AITM_LOCALE takes precedence at startup when set.",
+                        ),
+                    ))
+                    .child(locale_choices),
+            )
+            .child(line())
+            .child(
+                row()
+                    .py(px(9.))
+                    .gap(px(20.))
+                    .child(preference_title(
+                        t("타임라인 표시", "Show Timeline"),
+                        t(
+                            "모니터에 세션별 활동 막대와 시간 탐색 도구를 표시합니다.",
+                            "Display per-session activity bars and time navigation controls in Explorer.",
+                        ),
                     ))
                     .child(setting_switch(
                         "show-timeline",
-                        "타임라인 표시",
+                        t("타임라인 표시", "Show Timeline"),
                         self.timeline,
                         c,
                         |b, _, _| b.set_timeline(!b.timeline),
@@ -331,12 +389,15 @@ impl Board {
                     .py(px(9.))
                     .gap(px(20.))
                     .child(preference_title(
-                        "마지막 프롬프트 표시",
-                        "세션 목록과 상세에 각 세션의 마지막 사용자 프롬프트를 작게 표시합니다. 본문은 메모리에만 유지합니다.",
+                        t("마지막 프롬프트 표시", "Show Last Prompt"),
+                        t(
+                            "세션 목록과 상세에 각 세션의 마지막 사용자 프롬프트를 작게 표시합니다. 본문은 메모리에만 유지합니다.",
+                            "Show each session's latest user prompt in the list and detail panel. Prompt text stays in memory only.",
+                        ),
                     ))
                     .child(setting_switch(
                         "show-prompts",
-                        "마지막 프롬프트 표시",
+                        t("마지막 프롬프트 표시", "Show Last Prompt"),
                         self.show_prompts,
                         c,
                         |b, _, _| b.set_show_prompts(!b.show_prompts),
@@ -348,12 +409,15 @@ impl Board {
                     .py(px(9.))
                     .gap(px(20.))
                     .child(preference_title(
-                        "움직임 줄이기",
-                        "시간축의 이동과 패널 전환 효과를 줄입니다.",
+                        t("움직임 줄이기", "Reduce Motion"),
+                        t(
+                            "시간축의 이동과 패널 전환 효과를 줄입니다.",
+                            "Reduce timeline camera motion and panel transitions.",
+                        ),
                     ))
                     .child(setting_switch(
                         "reduced",
-                        "움직임 줄이기",
+                        t("움직임 줄이기", "Reduce Motion"),
                         self.reduced,
                         c,
                         |b, _, c| {
@@ -372,8 +436,11 @@ impl Board {
                     .gap(px(20.))
                     .child(
                         preference_title(
-                            "확인 필요 전역 단축키",
-                            "⌃⌥⌘A로 확인이 필요한 세션을 엽니다. 창을 닫아도 사용할 수 있습니다.",
+                            t("확인 필요 전역 단축키", "Global Attention Shortcut"),
+                            t(
+                                "⌃⌥⌘A로 확인이 필요한 세션을 엽니다. 창을 닫아도 사용할 수 있습니다.",
+                                "Press ⌃⌥⌘A to open sessions needing attention, even when the window is closed.",
+                            ),
                         )
                         .children(
                             attention::registration_error().map(|error| txt(error, 12., AMBER)),
@@ -381,7 +448,7 @@ impl Board {
                     )
                     .child(setting_switch(
                         "attention-hotkey",
-                        "확인 필요 전역 단축키",
+                        t("확인 필요 전역 단축키", "Global Attention Shortcut"),
                         attention::registered(),
                         c,
                         |b, _, _| {
@@ -392,7 +459,7 @@ impl Board {
                     ))
                     .child(button(
                         "open-attention",
-                        "목록 열기",
+                        t("목록 열기", "Open list"),
                         false,
                         c,
                         |_, _, c| {
@@ -406,12 +473,15 @@ impl Board {
                     .py(px(9.))
                     .gap(px(20.))
                     .child(preference_title(
-                        "시작 가이드",
-                        "상태 그룹 안내, 연결 절차, 상단 표시 방식과 핵심 단축키를 다시 확인합니다.",
+                        t("시작 가이드", "Getting Started"),
+                        t(
+                            "상태 그룹 안내, 연결 절차, 상단 표시 방식과 핵심 단축키를 다시 확인합니다.",
+                            "Revisit status groups, connection guides, top-bar modes, and key shortcuts.",
+                        ),
                     ))
                     .child(button(
                         "reopen-onboarding",
-                        "시작 가이드 열기",
+                        t("시작 가이드 열기", "Open guide"),
                         false,
                         c,
                         |b, _, _| b.open_onboarding(true),
@@ -425,6 +495,7 @@ impl Board {
     fn update_settings(&self, c: &Context<Self>) -> Div {
         use update::Status;
 
+        let en = locale().is_en();
         let status = &self.update_status;
         let busy = status.is_busy();
         let has_update = status.has_available_update();
@@ -433,43 +504,97 @@ impl Board {
 
         let (icon, icon_color, badge): (&'static str, u32, Option<(String, u32)>) = match status {
             Status::Idle => ("package", SUB, None),
-            Status::Checking { .. } => ("refresh-cw", BLUE, Some(("확인 중".into(), BLUE))),
-            Status::UpToDate { .. } => ("circle-check", GREEN, Some(("최신 버전".into(), GREEN))),
+            Status::Checking { .. } => (
+                "refresh-cw",
+                BLUE,
+                Some((t("확인 중", "Checking").into(), BLUE)),
+            ),
+            Status::UpToDate { .. } => (
+                "circle-check",
+                GREEN,
+                Some((t("최신 버전", "Up to date").into(), GREEN)),
+            ),
             Status::Available(u) => (
                 "download",
                 ACCENT,
-                Some((format!("v{} 사용 가능", u.latest_version), ACCENT)),
+                Some((
+                    if en {
+                        format!("v{} available", u.latest_version)
+                    } else {
+                        format!("v{} 사용 가능", u.latest_version)
+                    },
+                    ACCENT,
+                )),
             ),
             Status::Downloading { update: u, .. } => (
                 "download",
                 ACCENT,
-                Some((format!("v{} 다운로드 중", u.latest_version), BLUE)),
+                Some((
+                    if en {
+                        format!("Downloading v{}", u.latest_version)
+                    } else {
+                        format!("v{} 다운로드 중", u.latest_version)
+                    },
+                    BLUE,
+                )),
             ),
             Status::Verifying { update: u } => (
                 "shield-check",
                 BLUE,
-                Some((format!("v{} 검증 중", u.latest_version), BLUE)),
+                Some((
+                    if en {
+                        format!("Verifying v{}", u.latest_version)
+                    } else {
+                        format!("v{} 검증 중", u.latest_version)
+                    },
+                    BLUE,
+                )),
             ),
             Status::Extracting { update: u } => (
                 "package",
                 BLUE,
-                Some((format!("v{} 준비 중", u.latest_version), BLUE)),
+                Some((
+                    if en {
+                        format!("Preparing v{}", u.latest_version)
+                    } else {
+                        format!("v{} 준비 중", u.latest_version)
+                    },
+                    BLUE,
+                )),
             ),
             Status::Installing { update: u } => (
                 "download",
                 GREEN,
-                Some((format!("v{} 적용 중", u.latest_version), GREEN)),
+                Some((
+                    if en {
+                        format!("Applying v{}", u.latest_version)
+                    } else {
+                        format!("v{} 적용 중", u.latest_version)
+                    },
+                    GREEN,
+                )),
             ),
             Status::Error {
                 available: Some(u), ..
             } => (
                 "circle-alert",
                 AMBER,
-                Some((format!("v{} 사용 가능", u.latest_version), AMBER)),
+                Some((
+                    if en {
+                        format!("v{} available", u.latest_version)
+                    } else {
+                        format!("v{} 사용 가능", u.latest_version)
+                    },
+                    AMBER,
+                )),
             ),
             Status::Error {
                 available: None, ..
-            } => ("circle-alert", AMBER, Some(("확인 실패".into(), AMBER))),
+            } => (
+                "circle-alert",
+                AMBER,
+                Some((t("확인 실패", "Check failed").into(), AMBER)),
+            ),
         };
 
         let mut actions = row().flex_wrap().gap(px(6.));
@@ -477,7 +602,7 @@ impl Board {
             actions = actions.child(
                 button(
                     "update-install",
-                    "지금 업데이트",
+                    t("지금 업데이트", "Update now"),
                     true,
                     c,
                     |b, _, c| b.start_self_update(c),
@@ -497,9 +622,9 @@ impl Board {
             actions = actions.child(button(
                 "update-check",
                 if matches!(status, Status::Checking { .. }) {
-                    "확인 중…"
+                    t("확인 중…", "Checking…")
                 } else {
-                    "업데이트 확인"
+                    t("업데이트 확인", "Check for updates")
                 },
                 false,
                 c,
@@ -508,7 +633,7 @@ impl Board {
         }
         actions = actions.child(button(
             "update-open-release",
-            "릴리즈 페이지 열기",
+            t("릴리즈 페이지 열기", "Open release page"),
             false,
             c,
             move |b, _, _| b.open_release_page(release_url.clone()),
@@ -532,8 +657,14 @@ impl Board {
                             .flex_wrap()
                             .gap(px(8.))
                             .child(glyph(icon, icon_color, 16.))
-                            .child(txt("업데이트", 14., TEXT).font_weight(FontWeight::SEMIBOLD))
-                            .child(tag(format!("현재 v{}", env!("CARGO_PKG_VERSION")), SUB))
+                            .child(
+                                txt(t("업데이트", "Updates"), 14., TEXT)
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(tag(
+                                format!("{} v{}", t("현재", "Current"), env!("CARGO_PKG_VERSION")),
+                                SUB,
+                            ))
                             .children(badge.map(|(label, color)| tag(label, color))),
                     )
                     .child(actions),
@@ -543,7 +674,10 @@ impl Board {
             Status::Idle => {
                 card = card.child(
                     txt(
-                        "GitHub 최신 릴리즈를 확인해 새 버전이 있으면 안전하게 업데이트할 수 있습니다.",
+                        t(
+                            "GitHub 최신 릴리즈를 확인해 새 버전이 있으면 안전하게 업데이트할 수 있습니다.",
+                            "Check the latest GitHub release to update safely when a new version is available.",
+                        ),
                         13.,
                         SUB,
                     )
@@ -552,7 +686,15 @@ impl Board {
             }
             Status::Checking { .. } => {
                 card = card.child(
-                    txt("GitHub 최신 릴리즈를 확인하는 중입니다…", 13., SUB).whitespace_normal(),
+                    txt(
+                        t(
+                            "GitHub 최신 릴리즈를 확인하는 중입니다…",
+                            "Checking latest GitHub release…",
+                        ),
+                        13.,
+                        SUB,
+                    )
+                    .whitespace_normal(),
                 );
             }
             Status::UpToDate {
@@ -561,10 +703,17 @@ impl Board {
             } => {
                 card = card.child(
                     txt(
-                        format!(
-                            "최신 버전입니다. 최근 확인 {} · 최신 릴리즈 {latest_tag}",
-                            clock(*checked_at)
-                        ),
+                        if en {
+                            format!(
+                                "Up to date. Checked {} · Latest release {latest_tag}",
+                                clock(*checked_at)
+                            )
+                        } else {
+                            format!(
+                                "최신 버전입니다. 최근 확인 {} · 최신 릴리즈 {latest_tag}",
+                                clock(*checked_at)
+                            )
+                        },
                         13.,
                         SUB,
                     )
@@ -572,7 +721,11 @@ impl Board {
                 );
             }
             Status::Available(u) => {
-                let mut headline = format!("새 버전 v{} 사용 가능", u.latest_version);
+                let mut headline = if en {
+                    format!("New version v{} available", u.latest_version)
+                } else {
+                    format!("새 버전 v{} 사용 가능", u.latest_version)
+                };
                 if let Some(date) = &u.published_at {
                     headline.push_str(&format!(" · {date}"));
                 }
@@ -603,13 +756,16 @@ impl Board {
                             .border_1()
                             .border_color(rgb(LINE))
                             .child(
-                                txt("릴리즈 노트 요약", 12., MUTED)
+                                txt(t("릴리즈 노트 요약", "Release notes"), 12., MUTED)
                                     .font_weight(FontWeight::SEMIBOLD),
                             )
                             .child(txt(u.notes.clone(), 12., SUB).whitespace_normal())
                             .when(u.notes_truncated, |notes| {
                                 notes.child(txt(
-                                    "전체 변경 내역은 릴리즈 페이지에서 확인하세요.",
+                                    t(
+                                        "전체 변경 내역은 릴리즈 페이지에서 확인하세요.",
+                                        "View the full changelog on the release page.",
+                                    ),
                                     11.,
                                     MUTED,
                                 ))
@@ -632,7 +788,7 @@ impl Board {
                 } else if u.asset.is_none() {
                     let expected = update::Platform::current()
                         .expected_asset_name()
-                        .unwrap_or("플랫폼 패키지");
+                        .unwrap_or_else(|| t("플랫폼 패키지", "platform package"));
                     card = card.child(
                         row()
                             .items_start()
@@ -640,9 +796,15 @@ impl Board {
                             .child(glyph("circle-alert", AMBER, 14.))
                             .child(
                                 txt(
-                                    format!(
-                                        "이 릴리즈에 현재 플랫폼용 자동 업데이트 파일({expected})이 없습니다. 릴리즈 페이지에서 직접 받아 주세요."
-                                    ),
+                                    if en {
+                                        format!(
+                                            "This release does not include an automatic update package ({expected}) for this platform. Download it from the release page."
+                                        )
+                                    } else {
+                                        format!(
+                                            "이 릴리즈에 현재 플랫폼용 자동 업데이트 파일({expected})이 없습니다. 릴리즈 페이지에서 직접 받아 주세요."
+                                        )
+                                    },
                                     12.,
                                     AMBER,
                                 )
@@ -658,9 +820,15 @@ impl Board {
                         .and_then(|a| a.sha256.as_ref())
                         .is_some()
                     {
-                        "지금 업데이트를 누르면 GitHub 패키지를 받아 SHA-256 무결성을 검증한 뒤 앱을 다시 시작합니다."
+                        t(
+                            "지금 업데이트를 누르면 GitHub 패키지를 받아 SHA-256 무결성을 검증한 뒤 앱을 다시 시작합니다.",
+                            "Clicking Update now downloads the GitHub package, verifies SHA-256 integrity, and restarts the app.",
+                        )
                     } else {
-                        "지금 업데이트를 누르면 GitHub 패키지를 받아 압축 구조를 검증한 뒤 앱을 다시 시작합니다."
+                        t(
+                            "지금 업데이트를 누르면 GitHub 패키지를 받아 압축 구조를 검증한 뒤 앱을 다시 시작합니다.",
+                            "Clicking Update now downloads the GitHub package, verifies archive structure, and restarts the app.",
+                        )
                     };
                     card = card.child(
                         row()
@@ -702,13 +870,24 @@ impl Board {
             }
             Status::Verifying { .. } => {
                 card = card.child(
-                    txt("SHA-256 무결성을 검증하는 중입니다…", 13., BLUE).whitespace_normal(),
+                    txt(
+                        t(
+                            "SHA-256 무결성을 검증하는 중입니다…",
+                            "Verifying SHA-256 integrity…",
+                        ),
+                        13.,
+                        BLUE,
+                    )
+                    .whitespace_normal(),
                 );
             }
             Status::Extracting { .. } => {
                 card = card.child(
                     txt(
-                        "업데이트 패키지를 안전하게 압축 해제하고 번들 구조를 확인하는 중입니다…",
+                        t(
+                            "업데이트 패키지를 안전하게 압축 해제하고 번들 구조를 확인하는 중입니다…",
+                            "Safely extracting update archive and validating bundle layout…",
+                        ),
                         13.,
                         BLUE,
                     )
@@ -718,7 +897,10 @@ impl Board {
             Status::Installing { .. } => {
                 card = card.child(
                     txt(
-                        "업데이트를 적용하고 AITM을 다시 시작하는 중입니다…",
+                        t(
+                            "업데이트를 적용하고 AITM을 다시 시작하는 중입니다…",
+                            "Applying update and restarting AITM…",
+                        ),
                         13.,
                         GREEN,
                     )
@@ -745,10 +927,17 @@ impl Board {
                 {
                     card = card.child(
                         txt(
-                            format!(
-                                "v{} 업데이트를 다시 시도하거나 릴리즈 페이지에서 직접 받을 수 있습니다.",
-                                u.latest_version
-                            ),
+                            if en {
+                                format!(
+                                    "You can retry the v{} update or download it from the release page.",
+                                    u.latest_version
+                                )
+                            } else {
+                                format!(
+                                    "v{} 업데이트를 다시 시도하거나 릴리즈 페이지에서 직접 받을 수 있습니다.",
+                                    u.latest_version
+                                )
+                            },
                             12.,
                             SUB,
                         )
@@ -763,12 +952,15 @@ impl Board {
                 .py(px(4.))
                 .gap(px(20.))
                 .child(preference_title(
-                    "시작 시 업데이트 자동 확인",
-                    "앱을 열 때 GitHub 최신 릴리즈를 백그라운드에서 확인합니다. 설치와 재시작은 사용자가 선택할 때만 진행합니다.",
+                    t("시작 시 업데이트 자동 확인", "Check for updates on startup"),
+                    t(
+                        "앱을 열 때 GitHub 최신 릴리즈를 백그라운드에서 확인합니다. 설치와 재시작은 사용자가 선택할 때만 진행합니다.",
+                        "Check GitHub for the latest release in the background on launch. Installation only runs when you confirm.",
+                    ),
                 ))
                 .child(setting_switch(
                     "auto-update-check",
-                    "시작 시 업데이트 자동 확인",
+                    t("시작 시 업데이트 자동 확인", "Check for updates on startup"),
                     self.auto_update_check,
                     c,
                     |b, _, _| b.set_auto_update_check(!b.auto_update_check),
@@ -794,7 +986,11 @@ impl Board {
                         b.notice = top_bar::set_mode(mode, c)
                             .err()
                             .map_or_else(String::new, |e| {
-                                format!("표시 방식을 저장하지 못했습니다. {e}")
+                                if locale().is_en() {
+                                    format!("Could not save display mode. {e}")
+                                } else {
+                                    format!("표시 방식을 저장하지 못했습니다. {e}")
+                                }
                             });
                     },
                 )
@@ -803,18 +999,33 @@ impl Board {
             );
         }
         let description = match selected {
-            Mode::Off => "모니터 창에서 작업 상태를 확인합니다.",
-            Mode::Auto => "노치가 있는 화면에서는 노치 양옆에, 그 외에는 메뉴 막대에 표시합니다.",
-            Mode::Capsule => "주 화면 상단에 플로팅 캡슐을 표시합니다.",
-            Mode::Menu => "메뉴 막대 아이콘을 눌러 작업 상태를 엽니다.",
+            Mode::Off => t(
+                "모니터 창에서 작업 상태를 확인합니다.",
+                "Track task status inside the main Explorer window.",
+            ),
+            Mode::Auto => t(
+                "노치가 있는 화면에서는 노치 양옆에, 그 외에는 메뉴 막대에 표시합니다.",
+                "Show beside the notch on built-in displays, or in the menu bar on external screens.",
+            ),
+            Mode::Capsule => t(
+                "주 화면 상단에 플로팅 캡슐을 표시합니다.",
+                "Show a floating capsule at the top of the primary display.",
+            ),
+            Mode::Menu => t(
+                "메뉴 막대 아이콘을 눌러 작업 상태를 엽니다.",
+                "Click the AITM icon in the menu bar to open task status.",
+            ),
         };
         body.child(
             col()
                 .py(px(7.))
                 .gap(px(9.))
                 .child(preference_title(
-                    "화면 상단 작업 상태",
-                    "모니터 창을 닫아도 확인할 수 있는 표시 방식을 선택합니다.",
+                    t("화면 상단 작업 상태", "Top-bar Task Status"),
+                    t(
+                        "모니터 창을 닫아도 확인할 수 있는 표시 방식을 선택합니다.",
+                        "Choose how task status remains visible even after closing the window.",
+                    ),
                 ))
                 .child(choices)
                 .child(txt(description, 13., SUB))
@@ -826,19 +1037,26 @@ impl Board {
                             .border_t_1()
                             .border_color(rgb(LINE))
                             .child(preference_title(
-                                "마우스를 올려 펼치기",
-                                "노치 양옆의 작업 상태가 표시될 때 적용합니다.",
+                                t("마우스를 올려 펼치기", "Hover to expand"),
+                                t(
+                                    "노치 양옆의 작업 상태가 표시될 때 적용합니다.",
+                                    "Applies when task status is shown beside the notch.",
+                                ),
                             ))
                             .child(setting_switch(
                                 "top-bar-hover",
-                                "마우스를 올려 펼치기",
+                                t("마우스를 올려 펼치기", "Hover to expand"),
                                 hover,
                                 c,
                                 |b, _, c| {
                                     b.notice = top_bar::set_hover(!top_bar::hover_enabled(), c)
                                         .err()
                                         .map_or_else(String::new, |e| {
-                                            format!("펼치기 설정을 저장하지 못했습니다. {e}")
+                                            if locale().is_en() {
+                                                format!("Could not save hover setting. {e}")
+                                            } else {
+                                                format!("펼치기 설정을 저장하지 못했습니다. {e}")
+                                            }
                                         });
                                 },
                             )),

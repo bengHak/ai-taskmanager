@@ -246,25 +246,51 @@ pub enum UnsupportedReason {
 
 impl UnsupportedReason {
     pub fn message(&self) -> &'static str {
-        match self {
-            Self::DevelopmentBuild => {
-                "개발 빌드 경로(target/debug 등)에서 실행 중이므로 자동 교체를 건너뜁니다. 릴리즈 페이지에서 배포본을 직접 확인하세요."
-            }
-            Self::NotAppBundle => {
-                "AITM.app 번들 외부에서 실행 중이므로 앱 자동 교체를 지원하지 않습니다. 릴리즈 페이지에서 AITM.app 배포본을 받아 주세요."
-            }
-            Self::AppTranslocated => {
-                "임시 격리 경로(App Translocation)에서 실행 중입니다. AITM.app을 응용 프로그램 폴더로 옮긴 뒤 업데이트하거나 릴리즈 페이지를 열어 주세요."
-            }
-            Self::NotPortableInstall => {
-                "설치된 배포 폴더 구조를 확인할 수 없어 자동 교체를 건너뜁니다. 릴리즈 페이지에서 새 버전을 받아 주세요."
-            }
-            Self::ReadOnlyLocation => {
-                "설치 폴더에 쓰기 권한이 없어 자동 교체를 진행할 수 없습니다. 릴리즈 페이지에서 새 버전을 받아 직접 교체해 주세요."
-            }
-            Self::UnsupportedPlatform => {
-                "현재 운영체제 또는 아키텍처에서는 자동 업데이트를 지원하지 않습니다. 릴리즈 페이지에서 직접 확인해 주세요."
-            }
+        self.message_for(crate::locale::current())
+    }
+
+    pub fn message_for(&self, locale: crate::locale::Locale) -> &'static str {
+        match locale {
+            crate::locale::Locale::Ko => match self {
+                Self::DevelopmentBuild => {
+                    "개발 빌드 경로(target/debug 등)에서 실행 중이므로 자동 교체를 건너뜁니다. 릴리즈 페이지에서 배포본을 직접 확인하세요."
+                }
+                Self::NotAppBundle => {
+                    "AITM.app 번들 외부에서 실행 중이므로 앱 자동 교체를 지원하지 않습니다. 릴리즈 페이지에서 AITM.app 배포본을 받아 주세요."
+                }
+                Self::AppTranslocated => {
+                    "임시 격리 경로(App Translocation)에서 실행 중입니다. AITM.app을 응용 프로그램 폴더로 옮긴 뒤 업데이트하거나 릴리즈 페이지를 열어 주세요."
+                }
+                Self::NotPortableInstall => {
+                    "설치된 배포 폴더 구조를 확인할 수 없어 자동 교체를 건너뜁니다. 릴리즈 페이지에서 새 버전을 받아 주세요."
+                }
+                Self::ReadOnlyLocation => {
+                    "설치 폴더에 쓰기 권한이 없어 자동 교체를 진행할 수 없습니다. 릴리즈 페이지에서 새 버전을 받아 직접 교체해 주세요."
+                }
+                Self::UnsupportedPlatform => {
+                    "현재 운영체제 또는 아키텍처에서는 자동 업데이트를 지원하지 않습니다. 릴리즈 페이지에서 직접 확인해 주세요."
+                }
+            },
+            crate::locale::Locale::En => match self {
+                Self::DevelopmentBuild => {
+                    "Running from a development build path (e.g., target/debug); skipping automatic replacement. Check the release page for packaged builds."
+                }
+                Self::NotAppBundle => {
+                    "Running outside an AITM.app bundle; automatic replacement is unavailable. Download AITM.app from the release page."
+                }
+                Self::AppTranslocated => {
+                    "Running from a temporary App Translocation path. Move AITM.app to Applications to update automatically, or open the release page."
+                }
+                Self::NotPortableInstall => {
+                    "Could not verify the installed release folder layout; skipping automatic replacement. Download the latest build from the release page."
+                }
+                Self::ReadOnlyLocation => {
+                    "The installation folder is read-only; automatic replacement cannot proceed. Download the latest release and replace it manually."
+                }
+                Self::UnsupportedPlatform => {
+                    "Automatic updates are not supported on this OS or architecture. Check the release page directly."
+                }
+            },
         }
     }
 }

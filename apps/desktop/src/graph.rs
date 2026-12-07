@@ -315,10 +315,19 @@ impl Board {
             .child(
                 row()
                     .flex_wrap()
-                    .child(txt(format!("요청 {}", r.request), 12., SUB))
+                    .child(txt(
+                        format!("{} {}", t("요청", "Request"), r.request),
+                        12.,
+                        SUB,
+                    ))
                     .when_some(longest, |bar, (ms, n)| {
                         bar.child(txt(
-                            format!("가장 긴 완료 단계   {} · {}", n.name, elapsed(ms)),
+                            format!(
+                                "{}   {} · {}",
+                                t("가장 긴 완료 단계", "Longest completed step"),
+                                n.name,
+                                elapsed(ms)
+                            ),
                             12.,
                             VIOLET,
                         ))
@@ -326,7 +335,7 @@ impl Board {
                     .when(width > 720., |bar| {
                         bar.child(div().flex_1())
                             .child(glyph("chevron-right", MUTED, 13.))
-                            .child(txt("가로로 이동", 11., MUTED))
+                            .child(txt(t("가로로 이동", "Scroll horizontally"), 11., MUTED))
                     }),
             )
             .child(
@@ -348,23 +357,30 @@ impl Board {
                     .child(txt(n.name.clone(), 13., TEXT))
                     .child(txt(
                         format!(
-                            "시작 {}  ·  종료 {}  ·  경과 {}",
+                            "{} {}  ·  {} {}  ·  {} {}",
+                            t("시작", "Start"),
                             clock(n.start),
+                            t("종료", "End"),
                             n.end.map_or_else(
                                 || if live {
-                                    "진행 중".into()
+                                    t("진행 중", "Running").into()
                                 } else {
-                                    "관측 종료".into()
+                                    t("관측 종료", "Observation ended").into()
                                 },
                                 clock
                             ),
+                            t("경과", "Elapsed"),
                             elapsed(n.end.unwrap_or(sampled) - n.start)
                         ),
                         12.,
                         SUB,
                     ))
                     .when(self.pinned.is_some(), |p| {
-                        p.child(txt("고정됨 · Esc 해제", 12., VIOLET))
+                        p.child(txt(
+                            t("고정됨 · Esc 해제", "Pinned · Esc to clear"),
+                            12.,
+                            VIOLET,
+                        ))
                     }),
             );
         }

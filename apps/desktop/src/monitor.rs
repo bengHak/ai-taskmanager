@@ -64,7 +64,7 @@ impl RowTps {
     pub(super) fn description(self) -> String {
         match self {
             Self::Live(rate, estimated) => format!("{} tok/s", format_speed((rate, estimated))),
-            Self::Previous(rate) => format!("{rate:.1} tok/s · 이전"),
+            Self::Previous(rate) => format!("{rate:.1} tok/s · {}", t("이전", "prev")),
         }
     }
 
@@ -105,37 +105,54 @@ impl RowTps {
                     )
                     .child(txt("tok/s", 10., SUB)),
             )
-            .when(previous, |cell| cell.child(txt("이전", 10., MUTED)))
+            .when(previous, |cell| {
+                cell.child(txt(t("이전", "prev"), 10., MUTED))
+            })
     }
 }
 pub fn observation_time(s: &Session) -> String {
-    if let Some(t) = s
+    if let Some(t_val) = s
         .local
         .as_ref()
         .and_then(|d| d.activity_at)
         .and_then(chrono::DateTime::from_timestamp_millis)
     {
         format!(
-            "마지막 활동 {}",
-            t.with_timezone(&chrono::Local).format("%m-%d %H:%M")
+            "{} {}",
+            t("마지막 활동", "Last active"),
+            t_val.with_timezone(&chrono::Local).format("%m-%d %H:%M")
         )
     } else {
-        format!("관측 {}", clock(s.last))
+        format!("{} {}", t("관측", "Observed"), clock(s.last))
     }
 }
 
 pub(super) fn waiting_reason(s: &Session) -> Option<&str> {
+    waiting_reason_for(s, locale())
+}
+
+pub(super) fn waiting_reason_for(s: &Session, loc: Locale) -> Option<&str> {
     let reason = s.current()?.waiting_reason.as_deref()?.trim();
     match (s.phase(), reason) {
-        (Phase::Waiting, "approval") => Some("승인 필요"),
-        (Phase::Waiting, "user_input") => Some("사용자 입력 필요"),
+        (Phase::Waiting, "approval") => Some(loc.pick("승인 필요", "Approval needed")),
+        (Phase::Waiting, "user_input") => Some(loc.pick("사용자 입력 필요", "Input needed")),
         (Phase::Waiting, reason) if !reason.is_empty() => Some(reason),
         _ => None,
     }
 }
 
 pub(super) fn last_signal(s: &Session, at: i64) -> Option<String> {
-    (s.last > 0).then(|| format!("{} 전", elapsed(at - s.last)))
+    last_signal_for(s, at, locale())
+}
+
+pub(super) fn last_signal_for(s: &Session, at: i64, loc: Locale) -> Option<String> {
+    (s.last > 0).then(|| {
+        let span = elapsed_for(at - s.last, loc);
+        match loc {
+            Locale::Ko => format!("{span} 전"),
+            Locale::En => format!("{span} ago"),
+        }
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,9 +184,9 @@ pub(super) fn issue_cause_for(s: &Session, offline: bool, paused: bool) -> Optio
 
 pub(super) fn acknowledged_issue_label(s: &Session) -> &'static str {
     if s.observation_lost() {
-        "관측 끊김 · 확인됨"
+        t("관측 끊김 · 확인됨", "Disconnected · Acked")
     } else {
-        "실패 · 확인됨"
+        t("실패 · 확인됨", "Failed · Acked")
     }
 }
 
@@ -200,15 +217,23 @@ pub(super) fn sort_sessions(sessions: &mut [&Session]) {
             .then_with(|| a.id.cmp(&b.id))
     });
 }
-const GROUPS: [(&str, &str, u32); 5] = [
-    ("응답 필요", "circle-alert", AMBER),
-    ("실행 중", "activity", GREEN),
-    ("미확인 결과", "inbox", BLUE),
-    ("관측 문제", "unplug", RED),
-    ("대기·유휴·기타", "moon", SUB),
-];
+pub(super) fn group_meta(index: usize, loc: Locale) -> (&'static str, &'static str, u32) {
+    match index {
+        0 => (
+            loc.pick("응답 필요", "Needs Response"),
+            "circle-alert",
+            AMBER,
+        ),
+        1 => (loc.pick("실행 중", "Running"), "activity", GREEN),
+        2 => (loc.pick("미확인 결과", "Unread Results"), "inbox", BLUE),
+        3 => (loc.pick("관측 문제", "Observation Issues"), "unplug", RED),
+        _ => (loc.pick("대기·유휴·기타", "Idle & Other"), "moon", SUB),
+    }
+}
 pub(super) const GROUP_ORDER: [usize; 5] = [0, 2, 3, 1, 4];
-const ACTION_WIDTH: f32 = 94.;
+fn action_width() -> f32 {
+    if locale().is_en() { 112. } else { 94. }
+}
 const TPS_WIDTH: f32 = 104.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -253,8 +278,17 @@ pub(super) struct AttentionEntryCopy {
 
 #[cfg(any(target_os = "macos", test))]
 pub(super) fn attention_entry_copy(compact: bool, hotkey_registered: bool) -> AttentionEntryCopy {
+    attention_entry_copy_for(compact, hotkey_registered, locale())
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn attention_entry_copy_for(
+    compact: bool,
+    hotkey_registered: bool,
+    loc: Locale,
+) -> AttentionEntryCopy {
     AttentionEntryCopy {
-        label: "확인 목록",
+        label: loc.pick("확인 목록", "Attention"),
         shortcut: (hotkey_registered && !compact).then_some("⌃⌥⌘A"),
     }
 }
@@ -264,35 +298,88 @@ pub(super) fn result_ack_notice(
     acknowledged: bool,
     remaining_unread: usize,
 ) -> String {
+    result_ack_notice_for(session_name, acknowledged, remaining_unread, locale())
+}
+
+pub(super) fn result_ack_notice_for(
+    session_name: Option<&str>,
+    acknowledged: bool,
+    remaining_unread: usize,
+    loc: Locale,
+) -> String {
     let name = session_name.map(str::trim).filter(|name| !name.is_empty());
-    let base = match (name, acknowledged) {
-        (Some(name), true) => format!("{name}의 결과를 확인했습니다."),
-        (Some(name), false) => format!("{name}의 결과를 미확인으로 되돌렸습니다."),
-        (None, true) => "결과를 확인했습니다.".into(),
-        (None, false) => "미확인으로 되돌렸습니다.".into(),
-    };
-    if acknowledged && remaining_unread > 0 {
-        format!("{base} · {remaining_unread}건 남음")
-    } else {
-        base
+    match loc {
+        Locale::Ko => {
+            let base = match (name, acknowledged) {
+                (Some(name), true) => format!("{name}의 결과를 확인했습니다."),
+                (Some(name), false) => format!("{name}의 결과를 미확인으로 되돌렸습니다."),
+                (None, true) => "결과를 확인했습니다.".into(),
+                (None, false) => "미확인으로 되돌렸습니다.".into(),
+            };
+            if acknowledged && remaining_unread > 0 {
+                format!("{base} · {remaining_unread}건 남음")
+            } else {
+                base
+            }
+        }
+        Locale::En => {
+            let base = match (name, acknowledged) {
+                (Some(name), true) => format!("Acknowledged result for {name}."),
+                (Some(name), false) => format!("Marked result for {name} as unread."),
+                (None, true) => "Result acknowledged.".into(),
+                (None, false) => "Marked result as unread.".into(),
+            };
+            if acknowledged && remaining_unread > 0 {
+                format!("{base} · {remaining_unread} remaining")
+            } else {
+                base
+            }
+        }
     }
 }
 
 pub(super) fn issue_ack_notice(session_name: Option<&str>, acknowledged: bool) -> String {
+    issue_ack_notice_for(session_name, acknowledged, locale())
+}
+
+pub(super) fn issue_ack_notice_for(
+    session_name: Option<&str>,
+    acknowledged: bool,
+    loc: Locale,
+) -> String {
     let name = session_name.map(str::trim).filter(|name| !name.is_empty());
-    match (name, acknowledged) {
-        (Some(name), true) => format!("{name}의 관측 문제를 확인 처리했습니다."),
-        (Some(name), false) => format!("{name}의 관측 문제 확인을 되돌렸습니다."),
-        (None, true) => "관측 문제를 확인 처리했습니다.".into(),
-        (None, false) => "관측 문제 확인을 되돌렸습니다.".into(),
+    match loc {
+        Locale::Ko => match (name, acknowledged) {
+            (Some(name), true) => format!("{name}의 관측 문제를 확인 처리했습니다."),
+            (Some(name), false) => format!("{name}의 관측 문제 확인을 되돌렸습니다."),
+            (None, true) => "관측 문제를 확인 처리했습니다.".into(),
+            (None, false) => "관측 문제 확인을 되돌렸습니다.".into(),
+        },
+        Locale::En => match (name, acknowledged) {
+            (Some(name), true) => format!("Acknowledged observation issue for {name}."),
+            (Some(name), false) => format!("Restored observation issue for {name}."),
+            (None, true) => "Observation issue acknowledged.".into(),
+            (None, false) => "Observation issue restored.".into(),
+        },
     }
 }
 
 pub(super) fn bulk_issue_ack_notice(count: usize) -> String {
-    match count {
-        0 => "확인할 관측 문제가 없습니다.".into(),
-        1 => "관측 문제 1건을 확인 처리했습니다.".into(),
-        n => format!("관측 문제 {n}건을 모두 확인 처리했습니다."),
+    bulk_issue_ack_notice_for(count, locale())
+}
+
+pub(super) fn bulk_issue_ack_notice_for(count: usize, loc: Locale) -> String {
+    match loc {
+        Locale::Ko => match count {
+            0 => "확인할 관측 문제가 없습니다.".into(),
+            1 => "관측 문제 1건을 확인 처리했습니다.".into(),
+            n => format!("관측 문제 {n}건을 모두 확인 처리했습니다."),
+        },
+        Locale::En => match count {
+            0 => "No observation issues to acknowledge.".into(),
+            1 => "Acknowledged 1 observation issue.".into(),
+            n => format!("Acknowledged all {n} observation issues."),
+        },
     }
 }
 
@@ -382,11 +469,11 @@ impl Board {
 
     pub(super) fn observation_issue(&self, s: &Session) -> &'static str {
         if self.status.is_some() {
-            "수집기 연결 끊김"
+            t("수집기 연결 끊김", "Collector offline")
         } else if self.data.is_paused(&s.source) {
-            "관측 일시 정지"
+            t("관측 일시 정지", "Observation paused")
         } else {
-            "관측 연결 끊김"
+            t("관측 연결 끊김", "Observation lost")
         }
     }
 
@@ -520,7 +607,7 @@ impl Board {
             .px(px(12.))
             .py(px(9.));
         for i in GROUP_ORDER {
-            let (label, icon, color) = GROUPS[i];
+            let (label, icon, color) = group_meta(i, locale());
             let n = groups[i].len();
             if i == 4 && n == 0 && !self.groups[i] {
                 continue;
@@ -554,7 +641,7 @@ impl Board {
             top = top.child(
                 control(
                     "attention-open",
-                    "확인 필요 목록 열기",
+                    t("확인 필요 목록 열기", "Open Needs Attention list"),
                     false,
                     c,
                     |_, _, c| attention::show(c),
@@ -571,9 +658,9 @@ impl Board {
         top = top.child(button(
             "timeline",
             if self.timeline {
-                "트리 목록"
+                t("트리 목록", "Tree List")
             } else {
-                "타임라인"
+                t("타임라인", "Timeline")
             },
             self.timeline,
             c,
@@ -582,9 +669,9 @@ impl Board {
         top = top.child(button(
             "display",
             if self.source.is_some() {
-                "표시 설정 · 적용 중"
+                t("표시 설정 · 적용 중", "Display · Filtered")
             } else {
-                "표시 설정"
+                t("표시 설정", "Display")
             },
             self.display,
             c,
@@ -596,7 +683,7 @@ impl Board {
                 .child(button("zoom-in", "+", false, c, |b, _, _| b.zoom(true)))
                 .child(button(
                     "present",
-                    "지금",
+                    t("지금", "Now"),
                     self.end.is_none(),
                     c,
                     |b, _, _| b.end = None,
@@ -610,7 +697,7 @@ impl Board {
                 .pb(px(9.))
                 .child(button(
                     "display-prompts",
-                    "프롬프트 표시",
+                    t("프롬프트 표시", "Show prompts"),
                     self.show_prompts,
                     c,
                     |b, _, _| b.set_show_prompts(!b.show_prompts),
@@ -618,7 +705,7 @@ impl Board {
                 .child(div().h(px(18.)).w(px(1.)).bg(rgb(LINE)))
                 .child(button(
                     "all-sources",
-                    "모든 소스",
+                    t("모든 소스", "All sources"),
                     self.source.is_none(),
                     c,
                     |b, _, _| b.source = None,
@@ -659,9 +746,10 @@ impl Board {
         if !self.timeline && has_rows {
             return self.explorer(board, &data, &groups, &query, width, w, c);
         }
+        let action_w = action_width();
         let session_width = (width * 0.32).clamp(224., 384.);
         let gutter = session_width + TPS_WIDTH;
-        let right = (width - gutter - 28. - ACTION_WIDTH).max(0.);
+        let right = (width - gutter - 28. - action_w).max(0.);
         let now = now();
         let (end, span) = if self.timeline {
             let dt = self.frame.elapsed().as_secs_f32();
@@ -720,7 +808,14 @@ impl Board {
                 );
             }
         } else {
-            axis = axis.child(txt("마지막 활동 / 관측", 12., MUTED).mt(px(13.)));
+            axis = axis.child(
+                txt(
+                    t("마지막 활동 / 관측", "Last activity / observed"),
+                    12.,
+                    MUTED,
+                )
+                .mt(px(13.)),
+            );
         }
         let pan = row()
             .gap(px(3.))
@@ -743,15 +838,18 @@ impl Board {
                 .child(
                     row()
                         .w(px(session_width))
-                        .child(txt("세션", 12., SUB).flex_1())
+                        .child(txt(t("세션", "Session"), 12., SUB).flex_1())
                         .when(self.timeline, |r| r.child(pan))
                         .pr(px(14.)),
                 )
                 .child(tps_column().id("tps-heading")
-                        .tooltip(tip("초당 출력 토큰 · 최근 5초 수신 또는 로컬 출력 증가율\n≈ 추정 · 이전은 마지막 측정값"))
+                        .tooltip(tip(t(
+                            "초당 출력 토큰 · 최근 5초 수신 또는 로컬 출력 증가율\n≈ 추정 · 이전은 마지막 측정값",
+                            "Output tokens/sec · last 5s receive or local output delta\n≈ estimated · prev is last reading",
+                        )))
                     .child(txt("TPS", 12., TEXT).font_weight(FontWeight::SEMIBOLD)))
                 .child(axis)
-                .child(div().w(px(ACTION_WIDTH)).flex_none());
+                .child(div().w(px(action_w)).flex_none());
         board = if self.timeline {
             board.child(line()).child(timeline_heading)
         } else {
@@ -772,15 +870,21 @@ impl Board {
                 .gap(px(13.))
                 .child(glyph("radio-tower", MUTED, 28.))
                 .child(title(if empty {
-                    "관측된 세션이 없습니다"
+                    t("관측된 세션이 없습니다", "No observed sessions")
                 } else {
-                    "일치하는 세션이 없습니다"
+                    t("일치하는 세션이 없습니다", "No matching sessions")
                 }))
                 .child(txt(
                     if empty {
-                        "사용 중인 터미널 도구에서 작업을 열거나 Chrome을 연결하세요."
+                        t(
+                            "사용 중인 터미널 도구에서 작업을 열거나 Chrome을 연결하세요.",
+                            "Open a session in your terminal tool or connect Chrome.",
+                        )
                     } else {
-                        "검색어나 상태 필터를 조정하세요."
+                        t(
+                            "검색어나 상태 필터를 조정하세요.",
+                            "Adjust your search query or status filters.",
+                        )
                     },
                     13.,
                     SUB,
@@ -793,21 +897,21 @@ impl Board {
                         .gap(px(8.))
                         .child(button(
                             "connect-first",
-                            "연결 상태 보기",
+                            t("연결 상태 보기", "View connections"),
                             true,
                             c,
                             |b, _, _| b.open_settings(SettingsSection::Connections),
                         ))
                         .child(button(
                             "empty-usage",
-                            "토큰 사용량 보기",
+                            t("토큰 사용량 보기", "View token usage"),
                             false,
                             c,
                             |b, _, _| b.go(Page::Usage),
                         ))
                         .child(button(
                             "empty-onboarding",
-                            "시작 가이드 다시 보기",
+                            t("시작 가이드 다시 보기", "Reopen guide"),
                             false,
                             c,
                             |b, _, _| b.open_onboarding(true),
@@ -816,7 +920,7 @@ impl Board {
             } else {
                 empty_view = empty_view.child(button(
                     "clear-filter",
-                    "필터 해제",
+                    t("필터 해제", "Clear filters"),
                     false,
                     c,
                     |b, w, c| b.clear(w, c),
@@ -829,7 +933,7 @@ impl Board {
             if ss.is_empty() || !self.enabled(i) {
                 continue;
             }
-            let (name, icon, color) = GROUPS[i];
+            let (name, icon, color) = group_meta(i, locale());
             let closed = self.collapsed.contains(&i);
             let issue_keys = if i == 3 {
                 self.ackable_issue_keys(&groups)
@@ -838,7 +942,11 @@ impl Board {
             };
             let heading = control(
                 format!("group-{i}"),
-                format!("{name} 그룹 · {}개", ss.len()),
+                if locale().is_en() {
+                    format!("{name} group · {}", ss.len())
+                } else {
+                    format!("{name} 그룹 · {}개", ss.len())
+                },
                 false,
                 c,
                 move |b, _, _| {
@@ -888,14 +996,20 @@ impl Board {
                     .child(
                         button(
                             "timeline-ack-all-issues",
-                            "모두 확인함",
+                            t("모두 확인함", "Acknowledge all"),
                             false,
                             c,
                             move |b, _, c| b.ack_all_issues(issue_keys.clone(), c),
                         )
-                        .tooltip(tip(format!(
-                            "관측 문제 {count}건을 모두 확인 처리합니다.\n공백·실패 이력은 보존되며 새 문제가 생기면 다시 표시됩니다."
-                        ))),
+                        .tooltip(tip(if locale().is_en() {
+                            format!(
+                                "Acknowledge all {count} observation issues.\nGap and failure history is preserved; new issues will resurface."
+                            )
+                        } else {
+                            format!(
+                                "관측 문제 {count}건을 모두 확인 처리합니다.\n공백·실패 이력은 보존되며 새 문제가 생기면 다시 표시됩니다."
+                            )
+                        })),
                     )
                     .into_any_element()
             };
@@ -930,7 +1044,7 @@ impl Board {
                 div()
                     .absolute()
                     .left(px(14. + gutter))
-                    .right(px(14. + ACTION_WIDTH))
+                    .right(px(14. + action_w))
                     .top_0()
                     .bottom_0()
                     .child(rail_line(fraction)),
@@ -946,11 +1060,11 @@ impl Board {
                     .when(self.timeline, |r| {
                         r.children(
                             [
-                                ("실행", GREEN),
-                                ("도구", VIOLET),
-                                ("대기", AMBER),
-                                ("결과", BLUE),
-                                ("공백", RED),
+                                (t("실행", "Running"), GREEN),
+                                (t("도구", "Tool"), VIOLET),
+                                (t("대기", "Waiting"), AMBER),
+                                (t("결과", "Result"), BLUE),
+                                (t("공백", "Gap"), RED),
                             ]
                             .map(|(v, col)| {
                                 row().gap(px(4.)).child(dot(col)).child(txt(v, 11., SUB))
@@ -959,7 +1073,10 @@ impl Board {
                     })
                     .when(!compact, |r| {
                         r.child(div().flex_1()).child(txt(
-                            "TPS · 수신 5초 / 로컬 출력 증가율 · ≈ 추정",
+                            t(
+                                "TPS · 수신 5초 / 로컬 출력 증가율 · ≈ 추정",
+                                "TPS · 5s receive / local output rate · ≈ estimated",
+                            ),
                             11.,
                             MUTED,
                         ))
@@ -997,18 +1114,23 @@ impl Board {
         let reason = waiting_reason(s);
         let last = last_signal(s, at);
         let mut observation = match issue {
-            Some(issue) => format!("{issue} · 마지막 확인 {}", phase.label()),
+            Some(issue) => format!(
+                "{issue} · {} {}",
+                t("마지막 확인", "Last seen"),
+                phase.label()
+            ),
             None if acked_issue => {
                 format!(
-                    "{} · 마지막 확인 {}",
+                    "{} · {} {}",
                     acknowledged_issue_label(s),
+                    t("마지막 확인", "Last seen"),
                     phase.label()
                 )
             }
             None => phase.label().into(),
         };
         if lost && let Some(last) = &last {
-            observation.push_str(&format!(" · 마지막 수신 {last}"));
+            observation.push_str(&format!(" · {} {last}", t("마지막 수신", "Last signal")));
         }
         if let Some(reason) = reason {
             observation.push_str(&format!(" · {reason}"));
@@ -1016,18 +1138,19 @@ impl Board {
         let source = s.browser_site().unwrap_or(&s.source);
         let parent = parent_caption(&self.data, s);
         let tps = RowTps::read(s, at, self.status.is_none() && !paused);
-        let tps_label = tps.map_or("미측정".into(), RowTps::description);
+        let tps_label = tps.map_or_else(|| t("미측정", "Unmeasured").into(), RowTps::description);
         let ctx = context(s);
         let mut label = format!(
-            "{} · {} · {} · 컨텍스트 {} · {} · TPS {}",
+            "{} · {} · {} · {} {} · {} · TPS {}",
             display_name,
             source,
             observation,
+            t("컨텍스트", "Context"),
             ctx,
             if s.unread() {
-                "미확인 결과"
+                t("미확인 결과", "Unread results")
             } else {
-                "새 결과 없음"
+                t("새 결과 없음", "No new results")
             },
             tps_label,
         );
@@ -1068,12 +1191,18 @@ impl Board {
                     .map_or_else(String::new, |parent| format!("\n{parent}")),
                 observation,
                 if lost {
-                    format!("마지막 수신 {} · TPS {}", clock(s.last), tps_label)
+                    format!(
+                        "{} {} · TPS {}",
+                        t("마지막 수신", "Last signal"),
+                        clock(s.last),
+                        tps_label
+                    )
                 } else {
                     format!(
-                        "{} · TPS {} · 컨텍스트 {}",
+                        "{} · TPS {} · {} {}",
                         observation_time(s),
                         tps_label,
+                        t("컨텍스트", "Context"),
                         ctx
                     )
                 }
@@ -1136,11 +1265,15 @@ impl Board {
             } else {
                 issue.into()
             };
-            (headline, format!("마지막 확인 · {}", phase.label()), SUB)
+            (
+                headline,
+                format!("{} · {}", t("마지막 확인", "Last"), phase.label()),
+                SUB,
+            )
         } else if acked_issue {
             (
                 acknowledged_issue_label(s).into(),
-                format!("마지막 확인 · {}", phase.label()),
+                format!("{} · {}", t("마지막 확인", "Last"), phase.label()),
                 MUTED,
             )
         } else if let Some(reason) = reason {
@@ -1246,14 +1379,18 @@ impl Board {
                     .cursor_pointer()
                     .hover(move |s| s.border_1().border_color(rgb(color)))
                     .tooltip(tip(if ended {
-                        format!("{} · {label}\n{}", clock(m.at), m.evidence)
+                        format!(
+                            "{} · {label}\n{}",
+                            clock(m.at),
+                            display_evidence(&m.evidence)
+                        )
                     } else {
                         format!(
                             "{} – {} · {}\n{label} · {}",
                             clock(m.at),
                             clock(until),
                             elapsed(until - m.at),
-                            m.evidence
+                            display_evidence(&m.evidence)
                         )
                     }))
                     .on_click(c.listener(move |b, _, _, c| {
@@ -1302,10 +1439,20 @@ impl Board {
                         .size_full(),
                     );
                 }
-                if !ended && frac * right > 48. {
+                let min_label_w = if locale().is_en() {
+                    (label.len() as f32 * 5.8 + 14.).max(48.)
+                } else {
+                    48.
+                };
+                let min_full_w = if locale().is_en() {
+                    (min_label_w + 54.).max(125.)
+                } else {
+                    115.
+                };
+                if !ended && frac * right >= min_label_w {
                     pill = pill.child(
                         txt(
-                            if frac * right >= 115. {
+                            if frac * right >= min_full_w {
                                 format!("{label} · {}", elapsed(until - m.at))
                             } else {
                                 label.to_owned()
@@ -1340,24 +1487,24 @@ impl Board {
         let browser = Self::original(s).is_some();
         let action = if lost {
             match cause {
-                Some(IssueCause::CollectorOffline) => Some("수집기 재시작"),
-                Some(IssueCause::Paused) => Some("관측 재개"),
-                _ => Some("연결 확인"),
+                Some(IssueCause::CollectorOffline) => Some(t("수집기 재시작", "Restart")),
+                Some(IssueCause::Paused) => Some(t("관측 재개", "Resume")),
+                _ => Some(t("연결 확인", "Check link")),
             }
         } else if kind == 2 {
-            Some("결과 보기")
+            Some(t("결과 보기", "View result"))
         } else if kind == 0 && browser {
-            Some("원본 열기 ↗")
+            Some(t("원본 열기 ↗", "Open tab ↗"))
         } else if kind == 0 {
-            Some("대기 확인")
+            Some(t("대기 확인", "Review wait"))
         } else if kind == 3 {
-            Some("문제 확인함")
+            Some(t("문제 확인함", "Ack issue"))
         } else if browser && !self.detail {
-            Some("원본 열기 ↗")
+            Some(t("원본 열기 ↗", "Open tab ↗"))
         } else {
             None
         };
-        let mut actions = row().justify_end().w(px(ACTION_WIDTH)).flex_none();
+        let mut actions = row().justify_end().w(px(action_width())).flex_none();
         if let Some(label) = action {
             let id = format!("action-{}-{}", s.source, s.id);
             actions = actions.child(
@@ -1864,5 +2011,52 @@ mod tests {
             next_list_selection(&[], None, Some(&review_key), false, None, false),
             None
         );
+    }
+
+    #[test]
+    fn english_locale_copy_matches_expected_labels_without_hangul() {
+        use super::{
+            Locale, attention_entry_copy_for, bulk_issue_ack_notice_for, group_meta,
+            issue_ack_notice_for, result_ack_notice_for,
+        };
+        let labels: Vec<&str> = (0..5).map(|i| group_meta(i, Locale::En).0).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Needs Response",
+                "Running",
+                "Unread Results",
+                "Observation Issues",
+                "Idle & Other"
+            ]
+        );
+        let wide_copy = attention_entry_copy_for(false, true, Locale::En);
+        assert_eq!(wide_copy.label, "Attention");
+        assert_eq!(wide_copy.shortcut, Some("⌃⌥⌘A"));
+        let compact_copy = attention_entry_copy_for(true, true, Locale::En);
+        assert_eq!(compact_copy.label, "Attention");
+        assert_eq!(compact_copy.shortcut, None);
+        assert_eq!(
+            result_ack_notice_for(Some("Code review"), true, 1, Locale::En),
+            "Acknowledged result for Code review. · 1 remaining"
+        );
+        assert_eq!(
+            issue_ack_notice_for(Some("Competitor analysis"), true, Locale::En),
+            "Acknowledged observation issue for Competitor analysis."
+        );
+        assert_eq!(
+            bulk_issue_ack_notice_for(2, Locale::En),
+            "Acknowledged all 2 observation issues."
+        );
+        for text in [
+            result_ack_notice_for(Some("Fix"), false, 0, Locale::En),
+            issue_ack_notice_for(Some("Fix"), false, Locale::En),
+            bulk_issue_ack_notice_for(1, Locale::En),
+        ] {
+            assert!(
+                !text.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                "unexpected hangul in English copy: {text}"
+            );
+        }
     }
 }

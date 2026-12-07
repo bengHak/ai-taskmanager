@@ -711,6 +711,9 @@ impl Store {
         drop(q);
         for body in bodies {
             let s: Session = serde_json::from_str(&body)?;
+            if s.source.ends_with(" · Demo") {
+                continue;
+            }
             for (id, live) in &s.observers {
                 if *live && now - s.observed.get(id).copied().unwrap_or(s.last) > 45000 {
                     self.disconnect(&s, id, "브라우저 관측 신호 만료")?;
@@ -1519,5 +1522,55 @@ mod tests {
             .unwrap();
         assert!(full.sync.unwrap().full);
         assert_eq!(full.sessions.len(), 1);
+    }
+
+    #[test]
+    fn expire_web_preserves_korean_and_english_demo_sessions() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let observed_at = chrono::DateTime::from_timestamp_millis(1_000).unwrap();
+        let mut seed = |source: &str, id: &str| {
+            store
+                .ingest(&Event {
+                    schema_version: 1,
+                    event_id: format!("ev-{id}"),
+                    source_id: source.into(),
+                    session_id: id.into(),
+                    observer_id: "obs".into(),
+                    epoch: 1,
+                    seq: 1,
+                    observed_at,
+                    request_id: "req-1".into(),
+                    run_id: "run-1".into(),
+                    call_id: String::new(),
+                    evidence: "test".into(),
+                    change: Change::Waiting {
+                        reason: "confirm".into(),
+                    },
+                })
+                .unwrap();
+        };
+        seed("ChatGPT · 예시", "ko-demo");
+        seed("ChatGPT · Demo", "en-demo");
+        seed("ChatGPT · live", "real-tab");
+
+        store.expire_web(100_000).unwrap();
+
+        let sessions = store.sessions().unwrap();
+        let find = |id: &str| sessions.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(
+            find("ko-demo").observers.get("obs"),
+            Some(&true),
+            "Korean demo session must not expire"
+        );
+        assert_eq!(
+            find("en-demo").observers.get("obs"),
+            Some(&true),
+            "English demo session must not expire"
+        );
+        assert_eq!(
+            find("real-tab").observers.get("obs"),
+            Some(&false),
+            "Real browser session must expire after timeout"
+        );
     }
 }

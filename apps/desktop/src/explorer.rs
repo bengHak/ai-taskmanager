@@ -216,10 +216,10 @@ impl Columns {
         table_heading()
             .px(px(15.))
             .gap(px(14.))
-            .child(txt("세션", 12., SUB).flex_1())
-            .child(txt("도구 / 브랜치", 12., SUB).w(px(self.source)))
-            .child(txt("상태", 12., SUB).w(px(self.state)))
-            .child(txt("최근 활동", 12., SUB).w(px(self.activity)))
+            .child(txt(t("세션", "Session"), 12., SUB).flex_1())
+            .child(txt(t("도구 / 브랜치", "Tool / Branch"), 12., SUB).w(px(self.source)))
+            .child(txt(t("상태", "Status"), 12., SUB).w(px(self.state)))
+            .child(txt(t("최근 활동", "Last Activity"), 12., SUB).w(px(self.activity)))
     }
 }
 
@@ -335,19 +335,40 @@ impl Board {
                 .border_t_1()
                 .border_color(rgb(LINE))
                 .child(dot(RED))
-                .child(txt(format!("관측 문제 {count}건"), 12., TEXT).font_weight(FontWeight::MEDIUM))
+                .child(
+                    txt(
+                        if locale().is_en() {
+                            if count == 1 {
+                                "1 observation issue".into()
+                            } else {
+                                format!("{count} observation issues")
+                            }
+                        } else {
+                            format!("관측 문제 {count}건")
+                        },
+                        12.,
+                        TEXT,
+                    )
+                    .font_weight(FontWeight::MEDIUM),
+                )
                 .child(div().flex_1())
                 .child(
                     button(
                         "explorer-ack-all-issues",
-                        "모두 확인함",
+                        t("모두 확인함", "Acknowledge all"),
                         false,
                         c,
                         move |b, _, c| b.ack_all_issues(issue_keys.clone(), c),
                     )
-                    .tooltip(tip(format!(
-                        "관측 문제 {count}건을 모두 확인 처리합니다.\n공백·실패 이력은 보존되며 새 문제가 생기면 다시 표시됩니다."
-                    ))),
+                    .tooltip(tip(if locale().is_en() {
+                        format!(
+                            "Acknowledge all {count} observation issues.\nGap and failure history is preserved; new issues will resurface."
+                        )
+                    } else {
+                        format!(
+                            "관측 문제 {count}건을 모두 확인 처리합니다.\n공백·실패 이력은 보존되며 새 문제가 생기면 다시 표시됩니다."
+                        )
+                    })),
                 )
         });
         board
@@ -390,13 +411,21 @@ impl Board {
         } else if let Some(reason) = reason {
             (reason.to_owned(), AMBER)
         } else if unread > 0 && category(s) == 2 {
-            (format!("미확인 {unread}건"), BLUE)
+            (
+                if locale().is_en() {
+                    format!("{unread} unread")
+                } else {
+                    format!("미확인 {unread}건")
+                },
+                BLUE,
+            )
         } else {
             (s.phase().label().to_owned(), tone(s.phase()))
         };
         let parent = parent_caption(&self.data, s);
+        let unmeasured = t("미측정", "Unmeasured");
         let tps = RowTps::read(s, at, self.status.is_none() && !paused)
-            .map_or_else(|| "미측정".into(), RowTps::description);
+            .map_or_else(|| unmeasured.into(), RowTps::description);
         let ctx = context(s);
         let activity_at = s
             .local
@@ -406,22 +435,25 @@ impl Board {
         let time = if activity_at <= 0 {
             "—".into()
         } else if at - activity_at < 60_000 {
-            "방금".into()
+            t("방금", "Just now").into()
+        } else if locale().is_en() {
+            format!("{} ago", elapsed(at - activity_at))
         } else {
             format!("{} 전", elapsed(at - activity_at))
         };
         let row_label = format!(
-            "{} · {source} · {status}{}{}{} · 컨텍스트 {ctx} · TPS {tps}",
+            "{} · {source} · {status}{}{}{} · {} {ctx} · TPS {tps}",
             session_label(s),
             branch.map_or_else(String::new, |branch| format!(" · {branch}")),
             parent
                 .as_ref()
                 .map_or_else(String::new, |p| format!(" · {p}")),
             if node.context_only {
-                " · 상위 맥락"
+                t(" · 상위 맥락", " · Parent context")
             } else {
                 ""
             },
+            t("컨텍스트", "Context"),
         );
         let color = if node.context_only { MUTED } else { color };
 
@@ -455,20 +487,26 @@ impl Board {
                     row()
                         .gap(px(5.))
                         .min_w_0()
-                        .when(node.context_only, |r| r.child(tag("상위 맥락", MUTED)))
+                        .when(node.context_only, |r| {
+                            r.child(tag(t("상위 맥락", "Parent context"), MUTED))
+                        })
                         .when_some(root_hint.filter(|_| !node.context_only), |r, hint| {
                             r.child(txt(hint.to_owned(), 11., MUTED).flex_shrink_1().truncate())
                         })
                         .when(node.total_children > 0, |r| {
+                            let prefix = t("하위", "Sub");
                             let count = if node.child_count < node.total_children {
-                                format!("하위 {}/{}", node.child_count, node.total_children)
+                                format!("{prefix} {}/{}", node.child_count, node.total_children)
                             } else {
-                                format!("하위 {}", node.total_children)
+                                format!("{prefix} {}", node.total_children)
                             };
                             r.child(tag(count, MUTED))
                         })
                         .when(node.hidden_attention > 0, |r| {
-                            r.child(tag(format!("확인 {}", node.hidden_attention), AMBER))
+                            r.child(tag(
+                                format!("{} {}", t("확인", "Attention"), node.hidden_attention),
+                                AMBER,
+                            ))
                         }),
                 )
             });
@@ -550,7 +588,10 @@ impl Board {
                             .child(txt(status, 12., color).flex_1().min_w_0().truncate()),
                     )
                     .when(monitor::percent(s).is_some_and(|n| n >= 80.), |p| {
-                        p.child(txt(format!("컨텍스트 {ctx}"), 11., AMBER).pl(px(13.)))
+                        p.child(
+                            txt(format!("{} {ctx}", t("컨텍스트", "Context")), 11., AMBER)
+                                .pl(px(13.)),
+                        )
                     }),
             )
             .child(
@@ -559,7 +600,7 @@ impl Board {
                     .w(px(columns.activity))
                     .flex_none()
                     .child(txt(time, 12., SUB))
-                    .when(tps != "미측정", |p| {
+                    .when(tps != unmeasured, |p| {
                         p.child(txt(tps, 11., MUTED).truncate())
                     }),
             );
@@ -579,11 +620,19 @@ impl Board {
         } else {
             control(
                 format!("tree-{}-{}", s.source, s.id),
-                format!(
-                    "{} 하위 세션 {}",
-                    session_label(s),
-                    if node.open { "접기" } else { "펼치기" }
-                ),
+                if locale().is_en() {
+                    format!(
+                        "{} {} sub-sessions",
+                        if node.open { "Collapse" } else { "Expand" },
+                        session_label(s)
+                    )
+                } else {
+                    format!(
+                        "{} 하위 세션 {}",
+                        session_label(s),
+                        if node.open { "접기" } else { "펼치기" }
+                    )
+                },
                 false,
                 c,
                 move |b, _, _| {
@@ -686,7 +735,7 @@ impl Board {
             .child(txt(metadata, 12., SUB).max_w(px(228.)).truncate())
             .child(button(
                 "explorer-details",
-                "상세 열기",
+                t("상세 열기", "Open detail"),
                 !active_issue && !acked_issue && source_action.is_none(),
                 c,
                 move |b, w, c| {
@@ -701,7 +750,7 @@ impl Board {
                 Some(IssueCause::CollectorOffline) => {
                     bar = bar.child(button(
                         "explorer-restart-collector",
-                        "수집기 재시작",
+                        t("수집기 재시작", "Restart collector"),
                         true,
                         c,
                         |b, _, c| b.restart_collector(c),
@@ -714,21 +763,21 @@ impl Board {
                     bar = bar
                         .child(button(
                             "explorer-resume-observe",
-                            "관측 재개",
+                            t("관측 재개", "Resume"),
                             true,
                             c,
                             move |b, _, c| b.resume_observation(resume_source.clone(), c),
                         ))
                         .child(button(
                             "explorer-ack-issue",
-                            "문제 확인함",
+                            t("문제 확인함", "Ack issue"),
                             false,
                             c,
                             move |b, _, c| b.ack_issue(&ack_key, true, c),
                         ))
                         .child(button(
                             "explorer-recovery",
-                            "연결 확인",
+                            t("연결 확인", "Check connection"),
                             false,
                             c,
                             move |b, _, _| {
@@ -747,9 +796,9 @@ impl Board {
                         .child(button(
                             "explorer-resync-browser",
                             if self.browser_syncing.as_ref() == Some(&key) {
-                                "스냅샷 요청 중…"
+                                t("스냅샷 요청 중…", "Requesting snapshot…")
                             } else {
-                                "스냅샷 다시 받기"
+                                t("스냅샷 다시 받기", "Resync snapshot")
                             },
                             true,
                             c,
@@ -761,7 +810,7 @@ impl Board {
                         .when(has_url, |bar| {
                             bar.child(button(
                                 "explorer-reopen-browser",
-                                "대화 다시 열기",
+                                t("대화 다시 열기", "Reopen chat"),
                                 false,
                                 c,
                                 move |b, _, c| {
@@ -772,14 +821,14 @@ impl Board {
                         })
                         .child(button(
                             "explorer-ack-issue",
-                            "문제 확인함",
+                            t("문제 확인함", "Ack issue"),
                             false,
                             c,
                             move |b, _, c| b.ack_issue(&ack_key, true, c),
                         ))
                         .child(button(
                             "explorer-recovery",
-                            "연결 확인",
+                            t("연결 확인", "Check connection"),
                             false,
                             c,
                             move |b, _, _| {
@@ -795,9 +844,9 @@ impl Board {
                         .child(button(
                             "explorer-rescan-local",
                             if self.rescanning {
-                                "다시 스캔 중…"
+                                t("다시 스캔 중…", "Rescanning…")
                             } else {
-                                "다시 스캔"
+                                t("다시 스캔", "Rescan")
                             },
                             true,
                             c,
@@ -805,14 +854,14 @@ impl Board {
                         ))
                         .child(button(
                             "explorer-ack-issue",
-                            "문제 확인함",
+                            t("문제 확인함", "Ack issue"),
                             false,
                             c,
                             move |b, _, c| b.ack_issue(&ack_key, true, c),
                         ))
                         .child(button(
                             "explorer-recovery",
-                            "연결 확인",
+                            t("연결 확인", "Check connection"),
                             false,
                             c,
                             move |b, _, _| {
@@ -826,7 +875,7 @@ impl Board {
                     bar = bar
                         .child(button(
                             "explorer-ack-issue",
-                            "문제 확인함",
+                            t("문제 확인함", "Ack issue"),
                             true,
                             c,
                             move |b, _, c| b.ack_issue(&ack_key, true, c),
@@ -840,7 +889,7 @@ impl Board {
             bar = bar
                 .child(button(
                     "explorer-undo-issue",
-                    "문제 확인 되돌리기",
+                    t("문제 확인 되돌리기", "Undo issue ack"),
                     false,
                     c,
                     move |b, _, c| b.ack_issue(&undo_key, false, c),

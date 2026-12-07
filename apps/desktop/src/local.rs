@@ -6,9 +6,9 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
     };
     let live = s.observers.get("local-discovery") == Some(&true);
     p = p.child(section(if live {
-        "로컬 세션 추적"
+        t("로컬 세션 추적", "Local session tracking")
     } else {
-        "마지막 로컬 관측"
+        t("마지막 로컬 관측", "Last local observation")
     }));
     if d.project.is_none()
         && d.model.is_none()
@@ -16,22 +16,32 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
         && d.process.is_none()
         && d.activity_at.is_none()
     {
-        p = p.child(txt("프로젝트·프로세스 상세 정보 미제공", 12., MUTED));
+        p = p.child(txt(
+            t(
+                "프로젝트·프로세스 상세 정보 미제공",
+                "Project and process details unavailable",
+            ),
+            12.,
+            MUTED,
+        ));
     }
     if live && s.phase() == Phase::Discovered {
         p = p.child(txt(
-            "세션 연결을 확인했습니다. 현재 작업 상태는 아직 확인되지 않았습니다.",
+            t(
+                "세션 연결을 확인했습니다. 현재 작업 상태는 아직 확인되지 않았습니다.",
+                "Session connection verified. Active work status is not yet confirmed.",
+            ),
             12.,
             SUB,
         ));
     }
     if let Some(project) = &d.project {
         let dir = std::path::PathBuf::from(project);
-        p = p.child(pair("프로젝트", project.clone()));
+        p = p.child(pair(t("프로젝트", "Project"), project.clone()));
         if dir.is_absolute() {
             p = p.child(button(
                 "open-project",
-                "프로젝트 폴더 열기",
+                t("프로젝트 폴더 열기", "Open project folder"),
                 false,
                 c,
                 move |b, _, _| {
@@ -40,53 +50,82 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
                             .err()
                             .map_or(String::new(), |e| e.to_string())
                     } else {
-                        "프로젝트 폴더를 찾을 수 없습니다.".into()
+                        t(
+                            "프로젝트 폴더를 찾을 수 없습니다.",
+                            "Project folder not found.",
+                        )
+                        .into()
                     };
                 },
             ));
         }
     }
-    for (label, value) in [
-        ("모델", &d.model),
-        ("Git 브랜치", &d.branch),
-        ("마지막 동작", &d.last_operation),
-    ] {
-        if let Some(value) = value {
-            p = p.child(pair(label, value.clone()));
-        }
+    if let Some(model) = &d.model {
+        p = p.child(pair(t("모델", "Model"), model.clone()));
     }
-    if let Some(t) = d.activity_at {
+    if let Some(branch) = &d.branch {
+        p = p.child(pair(t("Git 브랜치", "Git branch"), branch.clone()));
+    }
+    if let Some(operation) = &d.last_operation {
         p = p.child(pair(
-            "마지막 활동",
-            format!(
-                "{} · {} 전",
-                chrono::DateTime::from_timestamp_millis(t).map_or(String::new(), |v| v
-                    .with_timezone(&chrono::Local)
-                    .format("%m-%d %T")
-                    .to_string()),
-                elapsed(now() - t)
-            ),
+            t("마지막 동작", "Last action"),
+            display_operation(operation).into_owned(),
+        ));
+    }
+    if let Some(t_val) = d.activity_at {
+        let ts = chrono::DateTime::from_timestamp_millis(t_val).map_or(String::new(), |v| {
+            v.with_timezone(&chrono::Local)
+                .format("%m-%d %T")
+                .to_string()
+        });
+        let span = elapsed(now() - t_val);
+        p = p.child(pair(
+            t("마지막 활동", "Last activity"),
+            if locale().is_en() {
+                format!("{ts} · {span} ago")
+            } else {
+                format!("{ts} · {span} 전")
+            },
         ));
     }
     if let (Some(a), Some(m)) = (d.git_added, d.git_modified) {
-        p = p.child(pair("작업 트리", format!("추가 {a} · 변경 {m}")));
+        p = p.child(pair(
+            t("작업 트리", "Working tree"),
+            if locale().is_en() {
+                format!("Added {a} · Modified {m}")
+            } else {
+                format!("추가 {a} · 변경 {m}")
+            },
+        ));
     }
     if let Some(n) = d.turns {
-        p = p.child(pair("관측된 턴", n.to_string()));
+        p = p.child(pair(t("관측된 턴", "Observed turns"), n.to_string()));
     }
     if let Some(n) = d.subagents {
-        p = p.child(pair("하위 에이전트", n.to_string()));
+        p = p.child(pair(t("하위 에이전트", "Subagents"), n.to_string()));
     }
     if let Some(proc) = &d.process {
         p = p.child(pair(
-            if live { "PID" } else { "마지막 관측 PID" },
+            if live {
+                "PID"
+            } else {
+                t("마지막 관측 PID", "Last seen PID")
+            },
             proc.pid.to_string(),
         ));
         if live {
             let id = format!("children-{}-{}", s.source, s.id);
             p = p.child(button(
                 "children",
-                format!("자식 프로세스 {}개", d.child_count),
+                if locale().is_en() {
+                    if d.child_count == 1 {
+                        "1 child process".into()
+                    } else {
+                        format!("{} child processes", d.child_count)
+                    }
+                } else {
+                    format!("자식 프로세스 {}개", d.child_count)
+                },
                 false,
                 c,
                 move |b, _, _| {
@@ -97,9 +136,9 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
             ));
             if let Some(ports) = &d.ports {
                 p = p.child(pair(
-                    "TCP 수신 포트",
+                    t("TCP 수신 포트", "TCP ports"),
                     if ports.is_empty() {
-                        "없음".into()
+                        t("없음", "None").into()
                     } else {
                         ports
                             .iter()
@@ -123,14 +162,20 @@ pub fn usage(s: &Session) -> Option<Div> {
             .reduce(u64::saturating_add)
     };
     let counters = [
-        ("입력", d.and_then(|d| d.input).or_else(|| sum(true))),
-        ("출력", d.and_then(|d| d.output).or_else(|| sum(false))),
-        ("캐시 읽기", d.and_then(|d| d.cached)),
-        ("합계", d.and_then(|d| d.total)),
+        (
+            t("입력", "Input"),
+            d.and_then(|d| d.input).or_else(|| sum(true)),
+        ),
+        (
+            t("출력", "Output"),
+            d.and_then(|d| d.output).or_else(|| sum(false)),
+        ),
+        (t("캐시 읽기", "Cache read"), d.and_then(|d| d.cached)),
+        (t("합계", "Total"), d.and_then(|d| d.total)),
     ];
     let mut measured = counters.iter().any(|(_, n)| n.is_some());
     if measured {
-        p = p.child(section("누적 토큰"));
+        p = p.child(section(t("누적 토큰", "Cumulative tokens")));
         for (label, n) in counters {
             if let Some(n) = n {
                 p = p.child(
@@ -146,9 +191,9 @@ pub fn usage(s: &Session) -> Option<Div> {
     if let Some(n) = used {
         measured = true;
         p = p.child(pair(
-            "최근 컨텍스트",
+            t("최근 컨텍스트", "Recent context"),
             limit.map_or_else(
-                || format!("{} tok · 한도 미제공", tokens(n)),
+                || format!("{} tok · {}", tokens(n), t("한도 미제공", "limit N/A")),
                 |limit| {
                     format!(
                         "{} / {} · {}",
@@ -171,7 +216,14 @@ pub fn usage(s: &Session) -> Option<Div> {
             );
         }
     } else if d.is_some() && measured {
-        p = p.child(txt("이 소스는 컨텍스트 한도 미제공", 12., MUTED));
+        p = p.child(txt(
+            t(
+                "이 소스는 컨텍스트 한도 미제공",
+                "Context limit unavailable for this source",
+            ),
+            12.,
+            MUTED,
+        ));
     }
     if let Some(d) = d {
         for q in &d.quotas {
@@ -180,23 +232,29 @@ pub fn usage(s: &Session) -> Option<Div> {
             }
             measured = true;
             let span = if q.minutes.is_multiple_of(1440) {
-                format!("{}일", q.minutes / 1440)
+                format!("{}{}", q.minutes / 1440, t("일", "d"))
             } else if q.minutes.is_multiple_of(60) {
-                format!("{}시간", q.minutes / 60)
+                format!("{}{}", q.minutes / 60, t("시간", "h"))
             } else {
-                format!("{}분", q.minutes)
+                format!("{}{}", q.minutes, t("분", "m"))
             };
+            let reset = q
+                .resets_at
+                .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+                .map_or(String::new(), |t_val| {
+                    let formatted = t_val.with_timezone(&chrono::Local).format("%m-%d %H:%M");
+                    if locale().is_en() {
+                        format!(" · resets {formatted}")
+                    } else {
+                        format!(" · {formatted} 초기화")
+                    }
+                });
             p = p.child(txt(
-                format!(
-                    "계정 한도   {span} 사용 {:.0}%{}",
-                    q.used,
-                    q.resets_at
-                        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
-                        .map_or(String::new(), |t| format!(
-                            " · {} 초기화",
-                            t.with_timezone(&chrono::Local).format("%m-%d %H:%M")
-                        ))
-                ),
+                if locale().is_en() {
+                    format!("Account limit   {span} used {:.0}%{reset}", q.used)
+                } else {
+                    format!("계정 한도   {span} 사용 {:.0}%{reset}", q.used)
+                },
                 12.,
                 if q.used >= 80. { AMBER } else { SUB },
             ));

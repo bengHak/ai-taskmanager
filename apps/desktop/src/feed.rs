@@ -269,7 +269,7 @@ impl Feed {
         Self {
             data: Rc::default(),
             prompts: Rc::default(),
-            status: Some("수집기 연결 중".into()),
+            status: Some(t("수집기 연결 중", "Connecting to collector").into()),
             received: None,
         }
     }

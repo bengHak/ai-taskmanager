@@ -24,7 +24,11 @@ fn register() -> Result<(), String> {
     let status = unsafe { aitm_attention_register(pressed) };
     HOTKEY.set(status == 0);
     let error = (status != 0).then(|| {
-        format!("⌃⌥⌘A를 등록하지 못했습니다. 다른 앱의 단축키를 확인해 주세요. ({status})")
+        if locale().is_en() {
+            format!("Could not register ⌃⌥⌘A. Check conflicting app shortcuts. ({status})")
+        } else {
+            format!("⌃⌥⌘A를 등록하지 못했습니다. 다른 앱의 단축키를 확인해 주세요. ({status})")
+        }
     });
     ERROR.set(error.clone());
     error.map_or(Ok(()), Err)
@@ -58,7 +62,11 @@ pub(super) fn set_enabled(enabled: bool) -> Result<(), String> {
         if enabled {
             stop();
         }
-        return Err(format!("단축키 설정을 저장하지 못했습니다. {error}"));
+        return Err(if locale().is_en() {
+            format!("Could not save shortcut setting. {error}")
+        } else {
+            format!("단축키 설정을 저장하지 못했습니다. {error}")
+        });
     }
     if !enabled {
         stop();
@@ -149,10 +157,14 @@ enum Group {
 
 impl Group {
     fn label(self) -> &'static str {
+        self.label_for(locale())
+    }
+
+    fn label_for(self, loc: Locale) -> &'static str {
         match self {
-            Self::Response => "응답 필요",
-            Self::Recovery => "관측 문제",
-            Self::Result => "미확인 결과",
+            Self::Response => loc.pick("응답 필요", "Needs Response"),
+            Self::Recovery => loc.pick("관측 문제", "Observation Issues"),
+            Self::Result => loc.pick("미확인 결과", "Unread Results"),
         }
     }
 }
@@ -230,9 +242,9 @@ impl Destination {
 
     fn label(&self) -> &'static str {
         match self {
-            Self::Browser(_) => "Chrome 탭 열기",
-            Self::Terminal(_) => "터미널 열기",
-            Self::Details => "상세 열기",
+            Self::Browser(_) => t("Chrome 탭 열기", "Open Chrome tab"),
+            Self::Terminal(_) => t("터미널 열기", "Open Terminal"),
+            Self::Details => t("상세 열기", "Open detail"),
         }
     }
 
@@ -262,7 +274,7 @@ struct Attention {
 
 impl Attention {
     fn new(feed: Entity<Feed>, w: &mut Window, c: &mut Context<Self>) -> Self {
-        w.set_window_title("확인 필요");
+        w.set_window_title(t("확인 필요", "Needs Attention"));
         let selected = entries(feed.read(c)).first().map(|(_, s)| key(s));
         let focus = c.focus_handle();
         focus.focus(w, c);
@@ -438,7 +450,11 @@ impl Attention {
                         }
                     }
                     Err(err) => {
-                        view.error = Some(format!("결과를 확인 처리하지 못했습니다. {err}"));
+                        view.error = Some(if locale().is_en() {
+                            format!("Could not acknowledge result. {err}")
+                        } else {
+                            format!("결과를 확인 처리하지 못했습니다. {err}")
+                        });
                     }
                 }
                 c.notify();
@@ -504,7 +520,11 @@ impl Attention {
                         }
                     }
                     Err(err) => {
-                        view.error = Some(format!("관측 문제를 확인 처리하지 못했습니다. {err}"));
+                        view.error = Some(if locale().is_en() {
+                            format!("Could not acknowledge observation issue. {err}")
+                        } else {
+                            format!("관측 문제를 확인 처리하지 못했습니다. {err}")
+                        });
                     }
                 }
                 c.notify();
@@ -552,8 +572,11 @@ impl Attention {
                         }
                     }
                     Err(err) => {
-                        view.error =
-                            Some(format!("관측 문제를 모두 확인 처리하지 못했습니다. {err}"));
+                        view.error = Some(if locale().is_en() {
+                            format!("Could not acknowledge all observation issues. {err}")
+                        } else {
+                            format!("관측 문제를 모두 확인 처리하지 못했습니다. {err}")
+                        });
                     }
                 }
                 c.notify();
@@ -628,7 +651,7 @@ impl Render for Attention {
                         div()
                             .id("attention-ack-all-issues")
                             .role(Role::Button)
-                            .aria_label("모두 확인함")
+                            .aria_label(t("모두 확인함", "Acknowledge all"))
                             .px(px(7.))
                             .py(px(1.))
                             .rounded(px(5.))
@@ -647,7 +670,7 @@ impl Render for Attention {
                                     this.confirm_all_issues(ax_keys.clone(), c);
                                 });
                             })
-                            .child("모두 확인함"),
+                            .child(t("모두 확인함", "Acknowledge all")),
                     );
                 }
                 list = list.child(group_header);
@@ -660,8 +683,17 @@ impl Render for Attention {
             let branch = branch_label(s);
             let phase = s.phase();
             let state = match group {
-                Group::Result => format!("미확인 {}건", unread_count(s)),
-                Group::Recovery if s.observation_lost() => "관측 연결 끊김".into(),
+                Group::Result => {
+                    let count = unread_count(s);
+                    if locale().is_en() {
+                        format!("{count} unread")
+                    } else {
+                        format!("미확인 {count}건")
+                    }
+                }
+                Group::Recovery if s.observation_lost() => {
+                    t("관측 연결 끊김", "Observation lost").into()
+                }
                 Group::Recovery => phase.label().into(),
                 Group::Response => monitor::waiting_reason(s)
                     .unwrap_or(phase.label())
@@ -683,7 +715,7 @@ impl Render for Attention {
                 .as_ref()
                 .map_or_else(|| meta.clone(), |p| format!("{meta}\n{p}"));
             let parent = parent_session(&feed.data, s)
-                .map(|p| format!("상위 · {}", p.name()))
+                .map(|p| format!("{} · {}", t("상위", "Parent"), p.name()))
                 .or(parent);
             let action = Destination::for_session(s).label();
             let age = (since > 0 && since <= at).then(|| elapsed(at - since));
@@ -753,7 +785,10 @@ impl Render for Attention {
             .selected
             .as_ref()
             .and_then(|key| sessions.iter().find(|(_, s)| matches_key(s, key)));
-        let primary = selected.map(|(_, s)| (key(s), Destination::for_session(s).label()));
+        let primary = selected.map(|(_, s)| {
+            let dest = Destination::for_session(s);
+            (key(s), dest.label(), matches!(dest, Destination::Details))
+        });
         let footer = self.error.as_deref().or(self.feedback.as_deref());
         col()
             .size_full()
@@ -772,7 +807,10 @@ impl Render for Attention {
                     .border_color(rgb(LINE))
                     .bg(rgb(RAISED))
                     .child(glyph("circle-alert", AMBER, 16.))
-                    .child(txt("확인 필요", 15., TEXT).font_weight(FontWeight::SEMIBOLD))
+                    .child(
+                        txt(t("확인 필요", "Needs Attention"), 15., TEXT)
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
                     .child(txt(sessions.len().to_string(), 12., SUB))
                     .child(div().flex_1())
                     .child(txt("⌃⌥⌘A", 12., SUB)),
@@ -785,18 +823,24 @@ impl Render for Attention {
                     .gap(px(5.))
                     .child(txt(
                         if feed.status.is_some() {
-                            "수집기에 연결하는 중입니다"
+                            t("수집기에 연결하는 중입니다", "Connecting to collector")
                         } else {
-                            "확인이 필요한 작업이 없습니다"
+                            t("확인이 필요한 작업이 없습니다", "Nothing needs attention")
                         },
                         14.,
                         TEXT,
                     ))
                     .child(txt(
                         if feed.status.is_some() {
-                            "연결되면 대기 중인 세션을 표시합니다."
+                            t(
+                                "연결되면 대기 중인 세션을 표시합니다.",
+                                "Waiting sessions will appear once connected.",
+                            )
                         } else {
-                            "응답이 필요한 세션과 미확인 결과가 여기에 표시됩니다."
+                            t(
+                                "응답이 필요한 세션과 미확인 결과가 여기에 표시됩니다.",
+                                "Sessions waiting for a response and unread results appear here.",
+                            )
                         },
                         12.,
                         SUB,
@@ -807,7 +851,7 @@ impl Render for Attention {
                             div()
                                 .id("attention-restart-collector")
                                 .role(Role::Button)
-                                .aria_label("수집기 재시작")
+                                .aria_label(t("수집기 재시작", "Restart collector"))
                                 .mt(px(8.))
                                 .px(px(10.))
                                 .py(px(5.))
@@ -820,8 +864,13 @@ impl Render for Attention {
                                 .cursor_pointer()
                                 .on_click(c.listener(|this, _, _, c| {
                                     this.error = None;
-                                    this.feedback =
-                                        Some("수집기를 재시작하고 다시 연결하는 중입니다…".into());
+                                    this.feedback = Some(
+                                        t(
+                                            "수집기를 재시작하고 다시 연결하는 중입니다…",
+                                            "Restarting and reconnecting to collector…",
+                                        )
+                                        .into(),
+                                    );
                                     c.global::<Desktop>().collector.restart();
                                     c.notify();
                                 }))
@@ -829,13 +878,17 @@ impl Render for Attention {
                                     let _ = view.update(c, |this, c| {
                                         this.error = None;
                                         this.feedback = Some(
-                                            "수집기를 재시작하고 다시 연결하는 중입니다…".into(),
+                                            t(
+                                                "수집기를 재시작하고 다시 연결하는 중입니다…",
+                                                "Restarting and reconnecting to collector…",
+                                            )
+                                            .into(),
                                         );
                                         c.global::<Desktop>().collector.restart();
                                         c.notify();
                                     });
                                 })
-                                .child("수집기 재시작"),
+                                .child(t("수집기 재시작", "Restart collector")),
                         )
                     })
                     .into_any_element()
@@ -878,9 +931,9 @@ impl Render for Attention {
                     .child(
                         txt(
                             if self.pending {
-                                "처리 중…"
+                                t("처리 중…", "Working…")
                             } else {
-                                "↑↓ 선택   Esc 닫기"
+                                t("↑↓ 선택   Esc 닫기", "↑↓ Select   Esc Close")
                             },
                             12.,
                             SUB,
@@ -893,7 +946,7 @@ impl Render for Attention {
                         (!self.pending
                             && primary
                                 .as_ref()
-                                .is_some_and(|(_, label)| *label != "상세 열기"))
+                                .is_some_and(|(_, _, is_details)| !*is_details))
                         .then(|| self.selected.clone())
                         .flatten(),
                         |row, key| {
@@ -904,7 +957,7 @@ impl Render for Attention {
                                     .id("attention-details")
                                     .role(Role::Button)
                                     .cursor_pointer()
-                                    .aria_label("상세 열기")
+                                    .aria_label(t("상세 열기", "Open detail"))
                                     .flex_shrink_0()
                                     .text_color(rgb(SUB))
                                     .text_size(px(12.))
@@ -916,7 +969,7 @@ impl Render for Attention {
                                             Self::open_details(accessible.clone(), w, c)
                                         });
                                     })
-                                    .child("⇧↵ 상세 열기"),
+                                    .child(t("⇧↵ 상세 열기", "⇧↵ Detail")),
                             )
                         },
                     )
@@ -927,7 +980,7 @@ impl Render for Attention {
                                 div()
                                     .id("attention-confirm-result")
                                     .role(Role::Button)
-                                    .aria_label("최근 결과 확인함")
+                                    .aria_label(t("최근 결과 확인함", "Ack latest result"))
                                     .cursor_pointer()
                                     .flex_shrink_0()
                                     .text_color(rgb(BLUE))
@@ -936,7 +989,7 @@ impl Render for Attention {
                                     .on_a11y_action(AccessibleAction::Click, move |_, _, c| {
                                         let _ = view.update(c, |view, c| view.confirm_result(c));
                                     })
-                                    .child("R 최근 결과 확인함"),
+                                    .child(t("R 최근 결과 확인함", "R Ack result")),
                             )
                         })
                         .when(
@@ -947,7 +1000,7 @@ impl Render for Attention {
                                     div()
                                         .id("attention-confirm-issue")
                                         .role(Role::Button)
-                                        .aria_label("문제 확인함")
+                                        .aria_label(t("문제 확인함", "Ack issue"))
                                         .cursor_pointer()
                                         .flex_shrink_0()
                                         .text_color(rgb(RED))
@@ -956,11 +1009,11 @@ impl Render for Attention {
                                         .on_a11y_action(AccessibleAction::Click, move |_, _, c| {
                                             let _ = view.update(c, |view, c| view.confirm_issue(c));
                                         })
-                                        .child("R 문제 확인함"),
+                                        .child(t("R 문제 확인함", "R Ack issue")),
                                 )
                             },
                         )
-                        .when_some(primary, |row, (key, label)| {
+                        .when_some(primary, |row, (key, label, _)| {
                             let accessible = key.clone();
                             let view = c.weak_entity();
                             row.child(

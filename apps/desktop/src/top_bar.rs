@@ -17,10 +17,10 @@ impl Mode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Off => "끔",
-            Self::Auto => "자동",
-            Self::Capsule => "플로팅 캡슐",
-            Self::Menu => "메뉴 막대",
+            Self::Off => t("끔", "Off"),
+            Self::Auto => t("자동", "Auto"),
+            Self::Capsule => t("플로팅 캡슐", "Capsule"),
+            Self::Menu => t("메뉴 막대", "Menu bar"),
         }
     }
 
@@ -206,14 +206,31 @@ pub(super) fn refresh(feed: &Feed) {
 // Keep the monitor's classification and sort order. Compact display uses a different
 // presentation order so an action or a broken connection surfaces before routine work.
 const ROW_LIMIT: usize = 4;
-const GROUPS: [(usize, &str, &str, &str); 4] = [
-    (0, "waiting", "응답 필요", "exclamationmark.bubble"),
-    (3, "lost", "관측 문제", "bolt.slash"),
-    (2, "result", "미확인 결과", "tray.full"),
-    (1, "running", "실행 중", "waveform"),
-];
+fn top_bar_groups(loc: Locale) -> [(usize, &'static str, &'static str, &'static str); 4] {
+    [
+        (
+            0,
+            "waiting",
+            loc.pick("응답 필요", "Needs Response"),
+            "exclamationmark.bubble",
+        ),
+        (
+            3,
+            "lost",
+            loc.pick("관측 문제", "Observation Issues"),
+            "bolt.slash",
+        ),
+        (
+            2,
+            "result",
+            loc.pick("미확인 결과", "Unread Results"),
+            "tray.full",
+        ),
+        (1, "running", loc.pick("실행 중", "Running"), "waveform"),
+    ]
+}
 
-fn row_metric(s: &Session, at: i64) -> (Option<String>, bool) {
+fn row_metric(s: &Session, at: i64, loc: Locale) -> (Option<String>, bool) {
     let context = monitor::percent(s);
     if let Some(value) = context.filter(|value| *value >= 80.) {
         return (Some(format!("! {value:.0}%")), true);
@@ -238,9 +255,14 @@ fn row_metric(s: &Session, at: i64) -> (Option<String>, bool) {
         (activity > 0 && activity <= at).then(|| {
             let age = at - activity;
             if age < 60_000 {
-                "방금".into()
+                loc.pick("방금", "Just now").into()
             } else {
-                format!("{} 전", elapsed(age))
+                let span = elapsed_for(age, loc);
+                if loc.is_en() {
+                    format!("{span} ago")
+                } else {
+                    format!("{span} 전")
+                }
             }
         }),
         false,
@@ -250,10 +272,14 @@ fn row_metric(s: &Session, at: i64) -> (Option<String>, bool) {
 #[cfg(test)]
 pub(super) fn summarize(feed: &Feed) -> Value {
     let (hover, reduced) = BAR.with_borrow(|bar| (bar.hover, bar.reduced));
-    summarize_with(feed, hover, reduced)
+    summarize_with_locale(feed, hover, reduced, locale())
 }
 
 fn summarize_with(feed: &Feed, hover: bool, reduced: bool) -> Value {
+    summarize_with_locale(feed, hover, reduced, locale())
+}
+
+fn summarize_with_locale(feed: &Feed, hover: bool, reduced: bool, loc: Locale) -> Value {
     let at = now();
     let mut groups: [Vec<&Session>; 5] = Default::default();
     if feed.status.is_none() {
@@ -263,14 +289,15 @@ fn summarize_with(feed: &Feed, hover: bool, reduced: bool) -> Value {
             }
         }
     }
-    let groups_info: Vec<_> = GROUPS
+    let group_defs = top_bar_groups(loc);
+    let groups_info: Vec<_> = group_defs
         .iter()
         .map(|(index, kind, label, icon)| {
             json!({"kind": kind, "label": label, "icon": icon, "count": groups[*index].len()})
         })
         .collect();
-    let mut rows = Vec::with_capacity(GROUPS.len() * ROW_LIMIT);
-    for (index, kind, _, icon) in GROUPS {
+    let mut rows = Vec::with_capacity(group_defs.len() * ROW_LIMIT);
+    for (index, kind, _, icon) in group_defs {
         let group = &mut groups[index];
         monitor::sort_sessions(group);
         for s in group.iter().take(ROW_LIMIT) {
@@ -286,11 +313,25 @@ fn summarize_with(feed: &Feed, hover: bool, reduced: bool) -> Value {
                     meta.push_str(detail);
                 }
             }
-            if let Some(parent) = parent_caption(&feed.data, s) {
+            if let Some(parent) = parent_caption_for(&feed.data, s, loc) {
                 meta.push_str(" · ");
                 meta.push_str(&parent);
             }
-            let (metric, warn) = row_metric(s, at);
+            let (metric, warn) = row_metric(s, at, loc);
+            let status_text = if index == 2 {
+                let count = unread_count(s);
+                if loc.is_en() {
+                    format!("{count} unread")
+                } else {
+                    format!("미확인 {count}건")
+                }
+            } else if s.observation_lost() {
+                loc.pick("관측 끊김", "Disconnected").into()
+            } else {
+                monitor::waiting_reason_for(s, loc)
+                    .unwrap_or(s.phase().label_for(loc))
+                    .into()
+            };
             rows.push(json!({
                 "kind": kind,
                 "icon": icon,
@@ -298,7 +339,7 @@ fn summarize_with(feed: &Feed, hover: bool, reduced: bool) -> Value {
                 "meta": meta,
                 "source": s.source,
                 "session": s.id,
-                "status": if index == 2 { format!("미확인 {}건", unread_count(s)) } else if s.observation_lost() { "관측 끊김".into() } else { monitor::waiting_reason(s).unwrap_or(s.phase().label()).into() },
+                "status": status_text,
                 "metric": metric,
                 "warn": warn,
             }));
@@ -306,9 +347,9 @@ fn summarize_with(feed: &Feed, hover: bool, reduced: bool) -> Value {
     }
     let lead = if feed.status.is_some() {
         if feed.received.is_none() {
-            json!({"kind": "idle", "label": "수집기 연결 중", "icon": "waveform", "count": 0})
+            json!({"kind": "idle", "label": loc.pick("수집기 연결 중", "Connecting to collector"), "icon": "waveform", "count": 0})
         } else {
-            json!({"kind": "lost", "label": "수집기 연결 끊김", "icon": "bolt.slash", "count": 0})
+            json!({"kind": "lost", "label": loc.pick("수집기 연결 끊김", "Collector offline"), "icon": "bolt.slash", "count": 0})
         }
     } else if let Some(group) = groups_info
         .iter()
@@ -322,11 +363,11 @@ fn summarize_with(feed: &Feed, hover: bool, reduced: bool) -> Value {
             .iter()
             .all(|service| feed.data.is_paused(service.source_name()))
     {
-        json!({"kind": "idle", "label": "관측 일시 정지", "icon": "pause.circle", "count": 0})
+        json!({"kind": "idle", "label": loc.pick("관측 일시 정지", "Observation paused"), "icon": "pause.circle", "count": 0})
     } else {
-        json!({"kind": "idle", "label": "진행 중인 작업 없음", "icon": "waveform", "count": 0, "empty": true})
+        json!({"kind": "idle", "label": loc.pick("진행 중인 작업 없음", "No active tasks"), "icon": "waveform", "count": 0, "empty": true})
     };
-    json!({"lead": lead, "groups": groups_info, "rows": rows, "rowLimit": ROW_LIMIT, "hover": hover, "reduced": reduced})
+    json!({"locale": loc.code(), "lead": lead, "groups": groups_info, "rows": rows, "rowLimit": ROW_LIMIT, "hover": hover, "reduced": reduced})
 }
 
 pub(super) fn stop() {
@@ -515,5 +556,26 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["session"], "acked-result");
         assert_eq!(rows[0]["status"], "미확인 1건");
+    }
+
+    #[test]
+    fn english_locale_summary_emits_locale_and_english_labels() {
+        use super::{Locale, summarize_with_locale};
+        let mut waiting = session("s-wait", AgentState::Blocked, true);
+        waiting.title = Some("Fix login error".into());
+        let feed = Feed {
+            data: Rc::new(FeedSnapshot::from_snapshot(Snapshot {
+                sessions: vec![waiting],
+                ..Snapshot::default()
+            })),
+            prompts: Rc::default(),
+            status: None,
+            received: Some(1),
+        };
+        let data = summarize_with_locale(&feed, false, false, Locale::En);
+        assert_eq!(data["locale"], "en");
+        assert_eq!(data["lead"]["label"], "Needs Response");
+        assert_eq!(data["groups"][0]["label"], "Needs Response");
+        assert_eq!(data["rows"][0]["status"], "Blocked");
     }
 }

@@ -2,6 +2,7 @@ pub const COLLECTOR_BUILD_ID: &str = env!("AITM_BUILD_ID");
 
 pub mod hooks;
 pub mod ipc;
+pub mod locale;
 pub mod model;
 pub mod monitor_clients;
 pub mod store;

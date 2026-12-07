@@ -13,6 +13,12 @@ pub(super) struct View {
     task: Option<Task<()>>,
 }
 
+impl View {
+    pub(super) fn has_client(&self) -> bool {
+        self.client.is_some()
+    }
+}
+
 impl Board {
     fn fetch_usage(&mut self, query: &Query, c: &mut Context<Self>) {
         let view = &mut self.usage;
@@ -74,9 +80,9 @@ impl Board {
         self.usage.client = client;
         self.usage.page = 0;
         let placeholder = if self.usage.client.is_some() {
-            "세션·모델 검색"
+            t("세션·모델 검색", "Search sessions & models")
         } else {
-            "클라이언트 검색"
+            t("클라이언트 검색", "Search clients")
         };
         self.usage_search.update(c, |search, c| {
             search.set_value("", w, c);
@@ -112,7 +118,7 @@ impl Board {
             header = header
                 .child(button(
                     "usage-all",
-                    "모든 클라이언트",
+                    t("모든 클라이언트", "All clients"),
                     false,
                     c,
                     |b, w, c| b.usage_client(None, w, c),
@@ -122,13 +128,19 @@ impl Board {
         } else {
             header = header
                 .child(glyph("database", VIOLET, 18.))
-                .child(title("토큰 사용량"));
+                .child(title(t("토큰 사용량", "Token Usage")));
         }
         let caption = report.map_or_else(
-            || "전체 기간".into(),
+            || t("전체 기간", "All time").into(),
             |r| {
                 if query.client.is_some() {
-                    "전체 기간 · 추정 비용 포함".into()
+                    t(
+                        "전체 기간 · 추정 비용 포함",
+                        "All time · includes estimated cost",
+                    )
+                    .into()
+                } else if locale().is_en() {
+                    format!("All time · {} clients shown", r.clients.len())
                 } else {
                     format!("전체 기간 · 표시된 클라이언트 {}개", r.clients.len())
                 }
@@ -140,27 +152,45 @@ impl Board {
         if can_refresh {
             header = header.child(button(
                 "usage-refresh",
-                "새로 수집",
+                t("새로 수집", "Recollect"),
                 false,
                 c,
                 |b, _, _| b.usage.force = true,
             ));
         } else if scanning {
-            header = header.child(txt("수집 중", 12., SUB));
+            header = header.child(txt(t("수집 중", "Collecting…"), 12., SUB));
         }
 
         let mut body = col().flex_1().min_h_0();
         let status = if self.usage.error {
-            Some(("사용량 수집기에 연결할 수 없습니다", AMBER))
+            Some((
+                t(
+                    "사용량 수집기에 연결할 수 없습니다",
+                    "Could not connect to usage collector",
+                ),
+                AMBER,
+            ))
         } else {
             match report.map(|r| r.status) {
-                Some(Status::Disabled) => Some(("로컬 사용량 수집이 꺼져 있습니다", MUTED)),
+                Some(Status::Disabled) => Some((
+                    t(
+                        "로컬 사용량 수집이 꺼져 있습니다",
+                        "Local usage collection is disabled",
+                    ),
+                    MUTED,
+                )),
                 Some(Status::Unavailable) => Some((
-                    "로컬 사용량 수집기를 찾을 수 없습니다. 배포 패키지에 포함된 AITM을 실행해 주세요.",
+                    t(
+                        "로컬 사용량 수집기를 찾을 수 없습니다. 배포 패키지에 포함된 AITM을 실행해 주세요.",
+                        "Usage collector binary not found. Run AITM from a release bundle or install the usage helper.",
+                    ),
                     AMBER,
                 )),
                 Some(Status::Failed) => Some((
-                    "로컬 사용량을 수집하지 못했습니다. 새로 수집을 눌러 다시 시도하세요.",
+                    t(
+                        "로컬 사용량을 수집하지 못했습니다. 새로 수집을 눌러 다시 시도하세요.",
+                        "Could not collect local usage. Click Recollect to try again.",
+                    ),
                     AMBER,
                 )),
                 _ => None,
@@ -175,9 +205,12 @@ impl Board {
             body = body.child(
                 txt(
                     if scanning {
-                        "로컬 사용 기록을 읽고 있습니다"
+                        t(
+                            "로컬 사용 기록을 읽고 있습니다",
+                            "Reading local usage history…",
+                        )
                     } else {
-                        "사용량을 불러오는 중"
+                        t("사용량을 불러오는 중", "Loading usage…")
                     },
                     13.,
                     SUB,
@@ -195,18 +228,20 @@ impl Board {
     }
 }
 
-const COLUMNS: [(&str, f32); 6] = [
-    ("총 토큰", 94.),
-    ("입력", 71.),
-    ("출력", 71.),
-    ("캐시", 78.),
-    ("추론", 70.),
-    ("비용 (USD)", 94.),
-];
+fn columns() -> [(&'static str, f32); 6] {
+    [
+        (t("총 토큰", "Total"), 94.),
+        (t("입력", "Input"), 71.),
+        (t("출력", "Output"), 71.),
+        (t("캐시", "Cache"), 78.),
+        (t("추론", "Reasoning"), 78.),
+        (t("비용 (USD)", "Cost (USD)"), 94.),
+    ]
+}
 
 fn metric(values: [String; 6], color: u32, compact: bool) -> Div {
     row().flex_none().children(
-        COLUMNS
+        columns()
             .into_iter()
             .zip(values)
             .enumerate()
@@ -265,9 +300,9 @@ fn report_body(report: &ReportPage, query: &Query, compact: bool, c: &Context<Bo
         .child(
             txt(
                 if detail {
-                    "모델 / 세션"
+                    t("모델 / 세션", "Model / Session")
                 } else {
-                    "클라이언트"
+                    t("클라이언트", "Client")
                 },
                 12.,
                 SUB,
@@ -276,7 +311,7 @@ fn report_body(report: &ReportPage, query: &Query, compact: bool, c: &Context<Bo
             .flex_1(),
         )
         .child(metric(
-            COLUMNS.map(|(label, _)| label.to_owned()),
+            columns().map(|(label, _)| label.to_owned()),
             SUB,
             compact,
         ))
@@ -288,17 +323,30 @@ fn report_body(report: &ReportPage, query: &Query, compact: bool, c: &Context<Bo
         .flex_none()
         .border_b_1()
         .border_color(rgb(LINE))
-        .child(txt("전체 기간 합계", 12., TEXT).min_w_0().flex_1())
+        .child(
+            txt(t("전체 기간 합계", "All-time total"), 12., TEXT)
+                .min_w_0()
+                .flex_1(),
+        )
         .child(metric(values(report.summary), TEXT, compact))
         .child(div().w(px(14.)).flex_none());
     let mut list = col().w_full();
     if report.clients.is_empty() && report.entries.is_empty() {
         let message = if !query.search.is_empty() {
-            "검색에 일치하는 사용 기록이 없습니다"
+            t(
+                "검색에 일치하는 사용 기록이 없습니다",
+                "No usage records match your search",
+            )
         } else if detail {
-            "이 클라이언트의 로컬 사용 기록이 없습니다"
+            t(
+                "이 클라이언트의 로컬 사용 기록이 없습니다",
+                "No local usage records for this client",
+            )
         } else {
-            "로컬 사용 기록이 없습니다. 사용 기록을 남긴 뒤 새로 수집해 주세요."
+            t(
+                "로컬 사용 기록이 없습니다. 사용 기록을 남긴 뒤 새로 수집해 주세요.",
+                "No local usage history found. Click Recollect after using supported clients.",
+            )
         };
         list = list.child(txt(message, 13., SUB).px(px(18.)).py(px(20.)));
     }
@@ -325,23 +373,37 @@ fn report_body(report: &ReportPage, query: &Query, compact: bool, c: &Context<Bo
                     .truncate(),
             )
             .child(metric(values(client.amounts), SUB, compact))
-            .tooltip(tip(format!(
-                "캐시 읽기 {} · 쓰기 {}\n추론 {} 토큰",
-                client.amounts.cache_read, client.amounts.cache_write, client.amounts.reasoning,
-            )))
+            .tooltip(tip(if locale().is_en() {
+                format!(
+                    "Cache read {} · write {}\nReasoning {} tokens",
+                    client.amounts.cache_read, client.amounts.cache_write, client.amounts.reasoning,
+                )
+            } else {
+                format!(
+                    "캐시 읽기 {} · 쓰기 {}\n추론 {} 토큰",
+                    client.amounts.cache_read, client.amounts.cache_write, client.amounts.reasoning,
+                )
+            }))
             .child(glyph("chevron-right", MUTED, 14.)),
         );
     }
     for (i, entry) in report.entries.iter().enumerate() {
-        let id = entry.session_id.as_deref().unwrap_or("집계 기록");
+        let id = entry
+            .session_id
+            .as_deref()
+            .unwrap_or_else(|| t("집계 기록", "Aggregated"));
         let aggregate = entry.client == "warp" && entry.model == "aggregate-requests";
         let model = if aggregate {
-            "요청 집계".into()
+            t("요청 집계", "Aggregate requests").into()
         } else {
             entry.model.clone()
         };
         let detail = if aggregate {
-            format!("요청 {}건", entry.amounts.message_count)
+            if locale().is_en() {
+                format!("{} requests", entry.amounts.message_count)
+            } else {
+                format!("요청 {}건", entry.amounts.message_count)
+            }
         } else if entry.provider.is_empty() {
             id.to_owned()
         } else {
@@ -356,16 +418,29 @@ fn report_body(report: &ReportPage, query: &Query, compact: bool, c: &Context<Bo
                 .flex_none()
                 .border_b_1()
                 .border_color(rgb(LINE))
-                .tooltip(tip(format!(
-                    "{}\n{}\n입력 {} · 출력 {} · 추론 {}\n캐시 읽기 {} · 쓰기 {}",
-                    model,
-                    detail,
-                    entry.amounts.input,
-                    entry.amounts.output,
-                    entry.amounts.reasoning,
-                    entry.amounts.cache_read,
-                    entry.amounts.cache_write
-                )))
+                .tooltip(tip(if locale().is_en() {
+                    format!(
+                        "{}\n{}\nInput {} · Output {} · Reasoning {}\nCache read {} · write {}",
+                        model,
+                        detail,
+                        entry.amounts.input,
+                        entry.amounts.output,
+                        entry.amounts.reasoning,
+                        entry.amounts.cache_read,
+                        entry.amounts.cache_write
+                    )
+                } else {
+                    format!(
+                        "{}\n{}\n입력 {} · 출력 {} · 추론 {}\n캐시 읽기 {} · 쓰기 {}",
+                        model,
+                        detail,
+                        entry.amounts.input,
+                        entry.amounts.output,
+                        entry.amounts.reasoning,
+                        entry.amounts.cache_read,
+                        entry.amounts.cache_write
+                    )
+                }))
                 .child(
                     col()
                         .min_w_0()
@@ -386,11 +461,19 @@ fn report_body(report: &ReportPage, query: &Query, compact: bool, c: &Context<Bo
         .px(px(18.))
         .flex_none()
         .child(txt(
-            format!(
-                "{} 수집 · {}개 클라이언트 지원 · 비용은 추정치 포함",
-                clock(report.updated_at.unwrap_or_default()),
-                report.supported,
-            ),
+            if locale().is_en() {
+                format!(
+                    "Collected {} · {} clients supported · costs include estimates",
+                    clock(report.updated_at.unwrap_or_default()),
+                    report.supported,
+                )
+            } else {
+                format!(
+                    "{} 수집 · {}개 클라이언트 지원 · 비용은 추정치 포함",
+                    clock(report.updated_at.unwrap_or_default()),
+                    report.supported,
+                )
+            },
             11.,
             MUTED,
         ))
@@ -398,15 +481,23 @@ fn report_body(report: &ReportPage, query: &Query, compact: bool, c: &Context<Bo
     if report.pages > 1 {
         let page = report.page;
         if page > 0 {
-            footer = footer.child(button("usage-prev", "이전", false, c, move |b, _, _| {
-                b.usage.page = page - 1
-            }));
+            footer = footer.child(button(
+                "usage-prev",
+                t("이전", "Prev"),
+                false,
+                c,
+                move |b, _, _| b.usage.page = page - 1,
+            ));
         }
         footer = footer.child(txt(format!("{} / {}", page + 1, report.pages), 12., SUB));
         if page + 1 < report.pages {
-            footer = footer.child(button("usage-next", "다음", false, c, move |b, _, _| {
-                b.usage.page = page + 1
-            }));
+            footer = footer.child(button(
+                "usage-next",
+                t("다음", "Next"),
+                false,
+                c,
+                move |b, _, _| b.usage.page = page + 1,
+            ));
         }
     }
     col()

@@ -50,7 +50,7 @@ fn paint_bars(
 
 fn chart(values: &[(i64, f64)], color: u32, unit: &str, plot: Plot) -> Div {
     let Some(&(start, _)) = values.first() else {
-        return txt("측정값 없음", 12., MUTED);
+        return txt(t("측정값 없음", "No readings"), 12., MUTED);
     };
     let (end, last) = *values.last().unwrap();
     let max = values.iter().map(|(_, v)| *v).fold(0., f64::max);
@@ -110,13 +110,17 @@ fn chart(values: &[(i64, f64)], color: u32, unit: &str, plot: Plot) -> Div {
                 .child(txt(
                     format!(
                         "{}{last:.1} {unit}",
-                        if color == MUTED { "마지막 " } else { "" }
+                        if color == MUTED {
+                            t("마지막 ", "Last ")
+                        } else {
+                            ""
+                        }
                     ),
                     14.,
                     color,
                 ))
                 .child(div().flex_1())
-                .child(txt(format!("최대 {max:.1}"), 11., SUB)),
+                .child(txt(format!("{} {max:.1}", t("최대", "Peak")), 11., SUB)),
         )
         .child(
             row()
@@ -140,7 +144,7 @@ fn chart(values: &[(i64, f64)], color: u32, unit: &str, plot: Plot) -> Div {
 pub fn resource_charts(r: &Resource) -> Div {
     col()
         .gap(px(7.))
-        .child(section(format!("CPU · {}", r.name)))
+        .child(section(format!("CPU · {}", display_resource_name(&r.name))))
         .child(chart(
             &r.history
                 .iter()
@@ -269,7 +273,7 @@ impl Board {
                     .h(px(51.))
                     .px(px(18.))
                     .child(glyph("activity", GREEN, 18.))
-                    .child(title("소스와 세션 성능")),
+                    .child(title(t("소스와 세션 성능", "Source & Session Performance"))),
             )
             .child(line());
         let resource_map: std::collections::HashMap<&str, &Resource> = self
@@ -296,7 +300,9 @@ impl Board {
         let mut sources: Vec<_> = by_source
             .into_iter()
             .filter_map(|(src, mut sessions)| {
-                let source_matches = aitm::contains_lowercase(src, &query);
+                let display_src = display_resource_name(src);
+                let source_matches = aitm::contains_lowercase(src, &query)
+                    || aitm::contains_lowercase(&display_src, &query);
                 if !source_matches {
                     sessions.retain(|s| s.matches_search(&query));
                 }
@@ -330,16 +336,23 @@ impl Board {
                     TEXT,
                 ))
                 .child(txt(
-                    format!(
-                        "컨텍스트 주의 {}개",
-                        self.data
+                    {
+                        let warn_count = self
+                            .data
                             .sessions
                             .iter()
-                            .filter(|s| s.connected()
-                                && !s.phase().ended()
-                                && monitor::percent(s).is_some_and(|v| v >= 80.))
-                            .count()
-                    ),
+                            .filter(|s| {
+                                s.connected()
+                                    && !s.phase().ended()
+                                    && monitor::percent(s).is_some_and(|v| v >= 80.)
+                            })
+                            .count();
+                        if locale().is_en() {
+                            format!("Context warning: {warn_count}")
+                        } else {
+                            format!("컨텍스트 주의 {warn_count}개")
+                        }
+                    },
                     12.,
                     AMBER,
                 )),
@@ -355,19 +368,30 @@ impl Board {
                 .px(px(8.))
                 .h(px(30.))
                 .flex_none()
-                .child(txt("소스 / 세션", 12., MUTED).flex_1())
+                .child(txt(t("소스 / 세션", "Source / Session"), 12., MUTED).flex_1())
                 .children(
-                    ["CPU", "RAM", "세션 TPS", "컨텍스트"]
-                        .map(|s| metric_label(s, MUTED).w(column).flex_none()),
+                    [
+                        "CPU",
+                        "RAM",
+                        t("세션 TPS", "Session TPS"),
+                        t("컨텍스트", "Context"),
+                    ]
+                    .map(|s| metric_label(s, MUTED).w(column).flex_none()),
                 ),
         );
         if sources.is_empty() {
             list = list.child(
                 txt(
                     if query.is_empty() {
-                        "관측된 성능 데이터가 없습니다"
+                        t(
+                            "관측된 성능 데이터가 없습니다",
+                            "No performance data observed",
+                        )
                     } else {
-                        "검색과 일치하는 소스나 세션이 없습니다"
+                        t(
+                            "검색과 일치하는 소스나 세션이 없습니다",
+                            "No sources or sessions match your search",
+                        )
                     },
                     13.,
                     SUB,
@@ -378,6 +402,7 @@ impl Board {
         }
         for (src, ss) in sources {
             let usage = resource_map.get(src).copied();
+            let display_src = display_resource_name(src).into_owned();
             let src = src.to_owned();
             let expanded = self.expanded.contains(&src);
             let toggle = src.clone();
@@ -395,7 +420,11 @@ impl Board {
                 r = r.child(
                     control(
                         format!("expand-{src}"),
-                        format!("{src} 펼치기"),
+                        if locale().is_en() {
+                            format!("Expand {display_src}")
+                        } else {
+                            format!("{src} 펼치기")
+                        },
                         false,
                         c,
                         move |b, _, _| {
@@ -421,7 +450,7 @@ impl Board {
             r = r.child(
                 control(
                     format!("usage-{src}"),
-                    src.clone(),
+                    display_src.clone(),
                     false,
                     c,
                     move |b, _, _| {
@@ -437,7 +466,7 @@ impl Board {
                 .border_0()
                 .bg(rgb(RAISED))
                 .flex_1()
-                .child(txt(format!("{src}  ·  {}", ss.len()), 13., TEXT).truncate())
+                .child(txt(format!("{display_src}  ·  {}", ss.len()), 13., TEXT).truncate())
                 .when(usage.is_some(), |r| {
                     r.child(glyph("chart-no-axes-combined", MUTED, 13.))
                 }),
@@ -456,7 +485,7 @@ impl Board {
                     .child(metric_cell(
                         column,
                         peak.map_or("—".into(), |rate| {
-                            format!("최대 {}", monitor::format_speed(rate))
+                            format!("{} {}", t("최대", "Peak"), monitor::format_speed(rate))
                         }),
                         if peak.is_some() { GREEN } else { MUTED },
                         trend(
@@ -467,7 +496,7 @@ impl Board {
                     ))
                     .child(context_cell(
                         column,
-                        max.map_or("—".into(), |v| format!("최대 {v:.0}%")),
+                        max.map_or("—".into(), |v| format!("{} {v:.0}%", t("최대", "Peak"))),
                         max,
                     )),
             );
@@ -478,9 +507,9 @@ impl Board {
                     let live = monitor::live_speed(s, at);
                     let rate = live.map_or_else(
                         || {
-                            s.speeds
-                                .last()
-                                .map_or("—".into(), |(_, v)| format!("{v:.1} · 이전"))
+                            s.speeds.last().map_or("—".into(), |(_, v)| {
+                                format!("{v:.1} · {}", t("이전", "prev"))
+                            })
                         },
                         monitor::format_speed,
                     );
@@ -492,7 +521,9 @@ impl Board {
                         control(
                             format!("perf-{}-{}", s.source, s.id),
                             format!(
-                                "{name} · CPU {cpu} · RAM {ram} · 세션 TPS {rate} · 컨텍스트 {context}",
+                                "{name} · CPU {cpu} · RAM {ram} · {} {rate} · {} {context}",
+                                t("세션 TPS", "Session TPS"),
+                                t("컨텍스트", "Context"),
                             ),
                             false,
                             c,
@@ -506,12 +537,7 @@ impl Board {
                         .border_b_1()
                         .h(px(46.))
                         .px(px(8.))
-                        .child(
-                            txt(name, 13., TEXT)
-                                .pl(px(23.))
-                                .flex_1()
-                                .truncate(),
-                        )
+                        .child(txt(name, 13., TEXT).pl(px(23.)).flex_1().truncate())
                         .children(resource_cells(u, [cpu, ram], column, at))
                         .child(metric_cell(
                             column,
@@ -534,7 +560,10 @@ impl Board {
                 "resource-list",
                 list.child(
                     txt(
-                        "최근 5분 · 소스 TPS는 세션 최고값 · 공유 프로세스는 소스에서 한 번 집계",
+                        t(
+                            "최근 5분 · 소스 TPS는 세션 최고값 · 공유 프로세스는 소스에서 한 번 집계",
+                            "Last 5m · Source TPS shows session peak · Shared processes counted once per source",
+                        ),
                         12.,
                         MUTED,
                     )
@@ -548,13 +577,17 @@ impl Board {
             let side = scroll(
                 "resource-chart",
                 scroll_content()
-                    .child(row().child(title(r.name.clone()).flex_1()).child(button(
-                        "close-resource",
-                        "닫기",
-                        false,
-                        c,
-                        |b, _, _| b.resource = None,
-                    )))
+                    .child(
+                        row()
+                            .child(title(display_resource_name(&r.name).into_owned()).flex_1())
+                            .child(button(
+                                "close-resource",
+                                t("닫기", "Close"),
+                                false,
+                                c,
+                                |b, _, _| b.resource = None,
+                            )),
+                    )
                     .child(resource_charts(r)),
             );
             layout = layout.child(if compact {

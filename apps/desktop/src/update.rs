@@ -1,4 +1,7 @@
-use crate::{settings, style::now};
+use crate::{
+    settings,
+    style::{Locale, locale, now, t},
+};
 pub(super) use aitm::update::{
     AvailableUpdate, CheckOutcome, DISABLE_UPDATE_CHECK_ENV, Platform, RELEASES_FALLBACK_URL,
     StageProgress, StagedUpdate, UnsupportedReason, check_latest_release_for_version,
@@ -190,6 +193,15 @@ pub(super) fn home_banner_model(
     status: &Status,
     dismissed_version: Option<&str>,
 ) -> Option<HomeBannerModel> {
+    home_banner_model_for(status, dismissed_version, locale())
+}
+
+pub(super) fn home_banner_model_for(
+    status: &Status,
+    dismissed_version: Option<&str>,
+    loc: Locale,
+) -> Option<HomeBannerModel> {
+    let en = loc.is_en();
     match status {
         Status::Available(u) => {
             if is_version_dismissed(&u.tag_name, dismissed_version) {
@@ -197,24 +209,36 @@ pub(super) fn home_banner_model(
             }
             let (detail, primary_action) = if u.can_self_update() {
                 let detail = match &u.published_at {
+                    Some(date) if en => format!("Current v{} · {date}", u.current_version),
                     Some(date) => format!("현재 v{} · {date}", u.current_version),
+                    None if en => format!("Current v{}", u.current_version),
                     None => format!("현재 v{}", u.current_version),
                 };
                 (Some(detail), Some(BannerPrimaryAction::Install))
             } else {
                 let detail = match u.install_target.unsupported_reason() {
-                    Some(UnsupportedReason::DevelopmentBuild) => {
-                        "개발 빌드 경로 · 릴리즈 페이지에서 확인".into()
-                    }
-                    Some(UnsupportedReason::AppTranslocated) => {
-                        "임시 격리 경로 · 릴리즈 페이지에서 확인".into()
-                    }
-                    Some(UnsupportedReason::ReadOnlyLocation) => {
-                        "읽기 전용 경로 · 릴리즈 페이지에서 확인".into()
-                    }
-                    Some(_) => "수동 업데이트 필요 · 릴리즈 페이지에서 확인".into(),
-                    None => "현재 플랫폼 패키지 없음 · 릴리즈 페이지에서 확인".into(),
-                };
+                    Some(UnsupportedReason::DevelopmentBuild) => loc.pick(
+                        "개발 빌드 경로 · 릴리즈 페이지에서 확인",
+                        "Dev build path · check release page",
+                    ),
+                    Some(UnsupportedReason::AppTranslocated) => loc.pick(
+                        "임시 격리 경로 · 릴리즈 페이지에서 확인",
+                        "App Translocation · check release page",
+                    ),
+                    Some(UnsupportedReason::ReadOnlyLocation) => loc.pick(
+                        "읽기 전용 경로 · 릴리즈 페이지에서 확인",
+                        "Read-only path · check release page",
+                    ),
+                    Some(_) => loc.pick(
+                        "수동 업데이트 필요 · 릴리즈 페이지에서 확인",
+                        "Manual update required · check release page",
+                    ),
+                    None => loc.pick(
+                        "현재 플랫폼 패키지 없음 · 릴리즈 페이지에서 확인",
+                        "No asset for this platform · check release page",
+                    ),
+                }
+                .into();
                 (
                     Some(detail),
                     Some(BannerPrimaryAction::OpenRelease(u.html_url.clone())),
@@ -224,7 +248,11 @@ pub(super) fn home_banner_model(
                 tag_name: u.tag_name.clone(),
                 icon: "download",
                 tone: BannerTone::Accent,
-                headline: format!("새 버전 v{} 사용 가능", u.latest_version),
+                headline: if en {
+                    format!("Version v{} available", u.latest_version)
+                } else {
+                    format!("새 버전 v{} 사용 가능", u.latest_version)
+                },
                 detail,
                 progress_pct: None,
                 primary_action,
@@ -251,7 +279,7 @@ pub(super) fn home_banner_model(
                 headline: format!(
                     "v{} {}",
                     u.latest_version,
-                    download_progress_label(*downloaded, *total)
+                    download_progress_label_for(*downloaded, *total, loc)
                 ),
                 detail: None,
                 progress_pct,
@@ -267,7 +295,11 @@ pub(super) fn home_banner_model(
                 tag_name: u.tag_name.clone(),
                 icon: "shield-check",
                 tone: BannerTone::Progress,
-                headline: format!("v{} SHA-256 무결성 검증 중…", u.latest_version),
+                headline: if en {
+                    format!("Verifying v{} SHA-256…", u.latest_version)
+                } else {
+                    format!("v{} SHA-256 무결성 검증 중…", u.latest_version)
+                },
                 detail: None,
                 progress_pct: None,
                 primary_action: None,
@@ -282,7 +314,11 @@ pub(super) fn home_banner_model(
                 tag_name: u.tag_name.clone(),
                 icon: "package",
                 tone: BannerTone::Progress,
-                headline: format!("v{} 업데이트 준비 중…", u.latest_version),
+                headline: if en {
+                    format!("Preparing v{} update…", u.latest_version)
+                } else {
+                    format!("v{} 업데이트 준비 중…", u.latest_version)
+                },
                 detail: None,
                 progress_pct: None,
                 primary_action: None,
@@ -297,7 +333,11 @@ pub(super) fn home_banner_model(
                 tag_name: u.tag_name.clone(),
                 icon: "download",
                 tone: BannerTone::Success,
-                headline: format!("v{} 업데이트 적용 및 재시작 중…", u.latest_version),
+                headline: if en {
+                    format!("Applying v{} and restarting…", u.latest_version)
+                } else {
+                    format!("v{} 업데이트 적용 및 재시작 중…", u.latest_version)
+                },
                 detail: None,
                 progress_pct: None,
                 primary_action: None,
@@ -321,7 +361,11 @@ pub(super) fn home_banner_model(
                 tag_name: u.tag_name.clone(),
                 icon: "circle-alert",
                 tone: BannerTone::Warning,
-                headline: format!("v{} 업데이트 실패", u.latest_version),
+                headline: if en {
+                    format!("v{} update failed", u.latest_version)
+                } else {
+                    format!("v{} 업데이트 실패", u.latest_version)
+                },
                 detail: Some(message.clone()),
                 progress_pct: None,
                 primary_action,
@@ -525,7 +569,11 @@ impl Updater {
                         let u = update.clone();
                         entity.update(c, |updater, c| {
                             updater.status = Status::Error {
-                                message: "업데이트 작업이 예기치 않게 중단되었습니다.".into(),
+                                message: t(
+                                    "업데이트 작업이 예기치 않게 중단되었습니다.",
+                                    "Update task stopped unexpectedly.",
+                                )
+                                .into(),
                                 release_url: u.html_url.clone(),
                                 available: Some(u),
                             };
@@ -546,16 +594,25 @@ impl Updater {
 }
 
 pub(super) fn download_progress_label(downloaded: u64, total: Option<u64>) -> String {
+    download_progress_label_for(downloaded, total, locale())
+}
+
+pub(super) fn download_progress_label_for(
+    downloaded: u64,
+    total: Option<u64>,
+    loc: Locale,
+) -> String {
+    let prefix = loc.pick("다운로드 중…", "Downloading…");
     match total.filter(|&t| t > 0) {
         Some(total) => {
             let pct = ((downloaded.min(total) as f64 / total as f64) * 100.0).round() as u32;
             format!(
-                "다운로드 중… {} / {} ({pct}%)",
+                "{prefix} {} / {} ({pct}%)",
                 format_bytes(downloaded),
                 format_bytes(total)
             )
         }
-        None => format!("다운로드 중… {}", format_bytes(downloaded)),
+        None => format!("{prefix} {}", format_bytes(downloaded)),
     }
 }
 
@@ -747,5 +804,34 @@ mod tests {
         assert_eq!(load_dismissed_banner_version_in(&dir), None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn home_banner_and_progress_support_english_locale() {
+        let available = sample_update(
+            "0.2.0",
+            InstallTarget::MacosAppBundle {
+                app_path: PathBuf::from("/Applications/AITM.app"),
+            },
+        );
+        let en = home_banner_model_for(&Status::Available(available), None, Locale::En).unwrap();
+        assert_eq!(en.headline, "Version v0.2.0 available");
+        assert_eq!(en.primary_action, Some(BannerPrimaryAction::Install));
+        assert!(
+            !en.headline
+                .chars()
+                .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c))
+        );
+        if let Some(detail) = &en.detail {
+            assert!(
+                !detail
+                    .chars()
+                    .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c))
+            );
+        }
+        let progress =
+            download_progress_label_for(5 * 1024 * 1024, Some(10 * 1024 * 1024), Locale::En);
+        assert!(progress.starts_with("Downloading… "));
+        assert!(progress.contains("50%"));
     }
 }

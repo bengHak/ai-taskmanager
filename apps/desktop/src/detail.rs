@@ -17,9 +17,9 @@ impl HistoryFilter {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Waiting => "응답 대기",
-            Self::Results => "결과",
-            Self::Issues => "실패·끊김",
+            Self::Waiting => t("응답 대기", "Waiting"),
+            Self::Results => t("결과", "Results"),
+            Self::Issues => t("실패·끊김", "Failed & Gaps"),
         }
     }
 
@@ -52,16 +52,25 @@ fn timed_phase(phase: Phase) -> bool {
 }
 
 fn event_timing(mark: &aitm::Mark, newer: Option<&aitm::Mark>, recovered: bool) -> String {
+    event_timing_for(mark, newer, recovered, locale())
+}
+
+fn event_timing_for(
+    mark: &aitm::Mark,
+    newer: Option<&aitm::Mark>,
+    recovered: bool,
+    loc: Locale,
+) -> String {
     if timed_phase(mark.phase)
         && let Some(next) = newer
         && (mark.run == next.run || (next.phase == Phase::Gap && next.run.is_empty()))
         && next.at.saturating_sub(mark.at) >= 1000
     {
-        let span = elapsed(next.at.saturating_sub(mark.at));
+        let span = elapsed_for(next.at.saturating_sub(mark.at), loc);
         return if next.phase == Phase::Gap {
-            format!("공백 전 {span}")
+            format!("{} {span}", loc.pick("공백 전", "Before gap"))
         } else if recovered {
-            format!("재연결 후 {span}")
+            format!("{} {span}", loc.pick("재연결 후", "After reconnect"))
         } else {
             span
         };
@@ -99,7 +108,8 @@ fn event_trail(s: &Session, limit: usize, evidence_limit: usize) -> (Div, usize,
         } else {
             mark.phase.label().into()
         };
-        let evidence = match (mark.evidence.trim(), if tool { "" } else { call }) {
+        let raw_evidence = display_evidence(mark.evidence.trim());
+        let evidence = match (raw_evidence.as_ref(), if tool { "" } else { call }) {
             (evidence, "") | ("", evidence) => evidence.to_owned(),
             (evidence, call) => format!("{evidence} · {call}"),
         };
@@ -182,7 +192,11 @@ impl Board {
                     })
                     .and_then(|r| {
                         r.prompt.ok_or_else(|| {
-                            std::io::Error::other("Chrome 확장과 AITM을 업데이트해 주세요.").into()
+                            std::io::Error::other(t(
+                                "Chrome 확장과 AITM을 업데이트해 주세요.",
+                                "Update the Chrome extension and AITM.",
+                            ))
+                            .into()
                         })
                     })
                     .map_err(|e| e.to_string())
@@ -209,9 +223,9 @@ impl Board {
         let mut part = col()
             .gap(px(4.))
             .child(section(if s.phase().ended() || s.phase() == Phase::Ready {
-                "최근 프롬프트"
+                t("최근 프롬프트", "Recent prompt")
             } else {
-                "현재 프롬프트"
+                t("현재 프롬프트", "Current prompt")
             }))
             .child(
                 txt(preview.text.clone(), 13., TEXT)
@@ -223,7 +237,11 @@ impl Board {
                     .bg(rgb(BG)),
             );
         if preview.truncated {
-            part = part.child(txt("프롬프트 일부 표시", 11., SUB));
+            part = part.child(txt(
+                t("프롬프트 일부 표시", "Partial prompt shown"),
+                11.,
+                SUB,
+            ));
         }
         part
     }
@@ -233,9 +251,9 @@ impl Board {
             col()
                 .gap(px(4.))
                 .child(section(if s.phase().ended() || s.phase() == Phase::Ready {
-                    "최근 프롬프트"
+                    t("최근 프롬프트", "Recent prompt")
                 } else {
-                    "현재 프롬프트"
+                    t("현재 프롬프트", "Current prompt")
                 }));
         let target = self.prompt_target();
         let cache = self
@@ -254,7 +272,11 @@ impl Board {
                         .bg(rgb(BG)),
                 );
                 if p.truncated {
-                    part = part.child(txt("프롬프트 일부 표시", 11., SUB));
+                    part = part.child(txt(
+                        t("프롬프트 일부 표시", "Partial prompt shown"),
+                        11.,
+                        SUB,
+                    ));
                 }
             }
             Some(Err(e)) => {
@@ -262,7 +284,7 @@ impl Board {
                     .child(txt(e.clone(), 12., SUB))
                     .child(row().child(button(
                         "retry-prompt",
-                        "다시 확인",
+                        t("다시 확인", "Retry"),
                         false,
                         c,
                         |b, _, _| b.chrome_prompt = None,
@@ -271,9 +293,12 @@ impl Board {
             None => {
                 part = part.child(txt(
                     if target.is_some() {
-                        "Chrome 탭에서 확인 중…"
+                        t("Chrome 탭에서 확인 중…", "Reading from Chrome tab…")
                     } else {
-                        "Chrome 탭의 프롬프트를 확인할 수 없습니다."
+                        t(
+                            "Chrome 탭의 프롬프트를 확인할 수 없습니다.",
+                            "Unable to read prompt from Chrome tab.",
+                        )
                     },
                     12.,
                     SUB,
@@ -320,9 +345,9 @@ impl Board {
     ) {
         self.fallback = false;
         self.notice = if browser {
-            "Chrome 탭 확인 중"
+            t("Chrome 탭 확인 중", "Opening Chrome tab…")
         } else {
-            "터미널 확인 중"
+            t("터미널 확인 중", "Opening Terminal…")
         }
         .into();
         c.spawn(async move |this, c| {
@@ -332,9 +357,9 @@ impl Board {
                     b.fallback = browser && result.is_err();
                     b.notice = result.err().unwrap_or_else(|| {
                         if browser {
-                            "Chrome 탭으로 이동했습니다."
+                            t("Chrome 탭으로 이동했습니다.", "Switched to Chrome tab.")
                         } else {
-                            "터미널로 이동했습니다."
+                            t("터미널로 이동했습니다.", "Switched to Terminal.")
                         }
                         .into()
                     });
@@ -355,7 +380,7 @@ impl Board {
         if Self::original(s).is_some() {
             return Some(button(
                 id,
-                "크롬 탭으로 이동 ↗",
+                t("크롬 탭으로 이동 ↗", "Open Chrome tab ↗"),
                 primary,
                 c,
                 move |b, _, c| {
@@ -368,7 +393,7 @@ impl Board {
         if let Some(process) = Self::terminal_target(s) {
             return Some(button(
                 id,
-                "터미널 열기 ↗",
+                t("터미널 열기 ↗", "Open Terminal ↗"),
                 primary,
                 c,
                 move |b, _, c| {
@@ -400,7 +425,10 @@ impl Board {
         let url = self.fallback.then(|| Self::original(s)).flatten()?;
         Some(button(
             "fallback",
-            "기본 브라우저로 대화 주소 열기",
+            t(
+                "기본 브라우저로 대화 주소 열기",
+                "Open URL in default browser",
+            ),
             false,
             c,
             move |b, _, _| {
@@ -416,7 +444,7 @@ impl Board {
         let key = (parent.source.clone(), parent.id.clone());
         Some(button(
             "open-parent",
-            "상위 세션 열기",
+            t("상위 세션 열기", "Open parent session"),
             false,
             c,
             move |b, _, _| {
@@ -451,12 +479,20 @@ impl Board {
         results.sort_by_key(|(id, _)| {
             std::cmp::Reverse(s.result_observations.get(*id).map(|entry| entry.at))
         });
-        let mut review = col().child(section("관측된 결과").mt(px(4.)).mb_0());
+        let mut review = col().child(
+            section(t("관측된 결과", "Observed results"))
+                .mt(px(4.))
+                .mb_0(),
+        );
         for (position, (id, ack)) in results.into_iter().enumerate() {
             let color = if *ack { SUB } else { BLUE };
-            let state = if *ack { "확인함" } else { "미확인" };
+            let state = if *ack {
+                t("확인함", "Acknowledged")
+            } else {
+                t("미확인", "Unread")
+            };
             let label = if s.results.len() > 1 {
-                format!("결과 {} · {state}", position + 1)
+                format!("{} {} · {state}", t("결과", "Result"), position + 1)
             } else {
                 state.into()
             };
@@ -469,7 +505,11 @@ impl Board {
             if let Some(result) = s.result_observations.get(id) {
                 card = card.child(
                     txt(
-                        format!("{} · {}", clock(result.at), result.evidence),
+                        format!(
+                            "{} · {}",
+                            clock(result.at),
+                            display_evidence(&result.evidence)
+                        ),
                         12.,
                         SUB,
                     )
@@ -486,9 +526,9 @@ impl Board {
             }
             let (key, id, value) = ((s.source.clone(), s.id.clone()), id.clone(), !*ack);
             let action = if value {
-                "결과 확인함"
+                t("결과 확인함", "Acknowledge result")
             } else {
-                "확인 되돌리기"
+                t("확인 되돌리기", "Undo ack")
             };
             let button = button(format!("ack-{id}"), action, value, c, move |b, _, c| {
                 b.ack(&key, id.clone(), value, c)
@@ -496,7 +536,11 @@ impl Board {
             review = review
                 .when(position > 0, |p| p.child(line()))
                 .child(card.child(row().child(if s.results.len() > 1 {
-                    button.aria_label(format!("{action} · 결과 {}", position + 1))
+                    button.aria_label(format!(
+                        "{action} · {} {}",
+                        t("결과", "Result"),
+                        position + 1
+                    ))
                 } else {
                     button
                 })));
@@ -509,13 +553,15 @@ impl Board {
             aitm::setup::ChromeHostStatus::Registered {
                 binary_exists: true,
                 ..
-            } => "등록됨 (정상)".into(),
+            } => t("등록됨 (정상)", "Registered (OK)").into(),
             aitm::setup::ChromeHostStatus::Registered {
                 binary_exists: false,
                 ..
-            } => "실행 파일 재등록 필요".into(),
-            aitm::setup::ChromeHostStatus::Invalid(reason) => format!("설정 오류 · {reason}"),
-            aitm::setup::ChromeHostStatus::NotRegistered => "미등록".into(),
+            } => t("실행 파일 재등록 필요", "Binary re-registration needed").into(),
+            aitm::setup::ChromeHostStatus::Invalid(reason) => {
+                format!("{} · {reason}", t("설정 오류", "Config error"))
+            }
+            aitm::setup::ChromeHostStatus::NotRegistered => t("미등록", "Not registered").into(),
         }
     }
 
@@ -531,7 +577,7 @@ impl Board {
         } else if acked_issue {
             monitor::acknowledged_issue_label(s)
         } else if phase == Phase::Discovered {
-            "작업 상태 미확인"
+            t("작업 상태 미확인", "Status unverified")
         } else {
             phase.label()
         };
@@ -558,7 +604,11 @@ impl Board {
         let timing = if has_gap_state && !offline {
             monitor::last_signal(s, at)
         } else if !has_gap_state && !s.connected() && s.last > 0 {
-            Some(format!("마지막 관측 {}", clock(s.last)))
+            Some(format!(
+                "{} {}",
+                t("마지막 관측", "Last observed"),
+                clock(s.last)
+            ))
         } else if let Some(mark) =
             mark.filter(|_| !has_gap_state && !offline && s.connected() && timed_phase(phase))
             && mark.at > 0
@@ -570,9 +620,9 @@ impl Board {
             Some(format!(
                 "{} {}",
                 if recovered {
-                    "재연결 후"
+                    t("재연결 후", "After reconnect")
                 } else {
-                    "관측 경과"
+                    t("관측 경과", "Elapsed")
                 },
                 elapsed(at - mark.at)
             ))
@@ -583,9 +633,18 @@ impl Board {
             && !offline
             && let Some(activity) = s.local.as_ref().and_then(|d| d.activity_at)
         {
-            Some(format!("마지막 활동 {} 전", elapsed(at - activity)))
+            let span = elapsed(at - activity);
+            Some(if locale().is_en() {
+                format!("Last active {span} ago")
+            } else {
+                format!("마지막 활동 {span} 전")
+            })
         } else if s.last > 0 {
-            Some(format!("마지막 수신 {}", clock(s.last)))
+            Some(format!(
+                "{} {}",
+                t("마지막 수신", "Last signal"),
+                clock(s.last)
+            ))
         } else {
             None
         };
@@ -610,17 +669,25 @@ impl Board {
                     .when_some(timing, |r, timing| r.child(txt(timing, 11., SUB))),
             );
         if has_gap_state {
-            card = card.child(pair("마지막 작업 상태", phase.label()));
+            card = card.child(pair(t("마지막 작업 상태", "Last state"), phase.label()));
             if s.last > 0 && !offline {
-                card = card.child(pair("마지막 수신", clock(s.last)));
+                card = card.child(pair(t("마지막 수신", "Last signal"), clock(s.last)));
             }
         }
         if let Some(reason) = monitor::waiting_reason(s) {
-            card = card.child(pair("입력 대기 사유", reason.to_owned()).whitespace_normal());
+            card = card.child(
+                pair(t("입력 대기 사유", "Wait reason"), reason.to_owned()).whitespace_normal(),
+            );
         } else if !has_gap_state
             && let Some(operation) = s.local.as_ref().and_then(|d| d.last_operation.as_ref())
         {
-            card = card.child(pair("마지막 동작", operation.clone()).whitespace_normal());
+            card = card.child(
+                pair(
+                    t("마지막 동작", "Last action"),
+                    display_operation(operation).into_owned(),
+                )
+                .whitespace_normal(),
+            );
         }
         if has_gap_state
             && s.observation_lost()
@@ -630,17 +697,29 @@ impl Board {
                 .find(|(_, m)| m.phase == Phase::Gap)
         {
             card = card.child(
-                pair("연결 경로", format!("{} · {}", s.source, mark.evidence)).whitespace_normal(),
+                pair(
+                    t("연결 경로", "Connection"),
+                    format!("{} · {}", s.source, display_evidence(&mark.evidence)),
+                )
+                .whitespace_normal(),
             );
         }
         if cause == Some(monitor::IssueCause::BrowserLost) {
-            card =
-                card.child(pair("Chrome 브리지", self.chrome_host_summary()).whitespace_normal());
+            card = card.child(
+                pair(
+                    t("Chrome 브리지", "Chrome bridge"),
+                    self.chrome_host_summary(),
+                )
+                .whitespace_normal(),
+            );
         }
         if acked_issue {
             card = card.child(
                 txt(
-                    "이 문제는 확인 처리되어 관측 문제 목록에서 제외되었습니다. 새 끊김이나 실패가 발생하면 다시 표시됩니다.",
+                    t(
+                        "이 문제는 확인 처리되어 관측 문제 목록에서 제외되었습니다. 새 끊김이나 실패가 발생하면 다시 표시됩니다.",
+                        "This issue was acknowledged and hidden from Observation Issues. New gaps or failures will resurface.",
+                    ),
                     11.,
                     MUTED,
                 )
@@ -654,7 +733,7 @@ impl Board {
                 monitor::IssueCause::CollectorOffline => {
                     actions = actions.child(button(
                         "detail-restart-collector",
-                        "수집기 재시작",
+                        t("수집기 재시작", "Restart collector"),
                         true,
                         c,
                         |b, _, c| b.restart_collector(c),
@@ -667,7 +746,7 @@ impl Board {
                     actions = actions
                         .child(button(
                             "detail-resume-observe",
-                            "관측 재개",
+                            t("관측 재개", "Resume"),
                             true,
                             c,
                             move |b, _, c| b.resume_observation(resume_source.clone(), c),
@@ -675,9 +754,9 @@ impl Board {
                         .child(button(
                             "detail-ack-issue",
                             if acked_issue {
-                                "문제 확인 되돌리기"
+                                t("문제 확인 되돌리기", "Undo issue ack")
                             } else {
-                                "문제 확인함"
+                                t("문제 확인함", "Ack issue")
                             },
                             false,
                             c,
@@ -685,7 +764,7 @@ impl Board {
                         ))
                         .child(button(
                             "review-source",
-                            "연결 확인",
+                            t("연결 확인", "Check connection"),
                             false,
                             c,
                             move |b, _, _| b.recovery(review_source.clone()),
@@ -699,7 +778,7 @@ impl Board {
                         if can_repair {
                             actions = actions.child(button(
                                 "detail-repair-chrome-host",
-                                "브리지 다시 등록",
+                                t("브리지 다시 등록", "Re-register bridge"),
                                 true,
                                 c,
                                 |b, _, _| b.repair_chrome_host(),
@@ -707,7 +786,7 @@ impl Board {
                         } else {
                             actions = actions.child(button(
                                 "detail-chrome-setup",
-                                "Chrome 연결 설정",
+                                t("Chrome 연결 설정", "Chrome setup"),
                                 true,
                                 c,
                                 |b, _, _| {
@@ -725,9 +804,9 @@ impl Board {
                         .child(button(
                             "detail-resync-browser",
                             if self.browser_syncing.as_ref() == Some(&key) {
-                                "스냅샷 요청 중…"
+                                t("스냅샷 요청 중…", "Requesting snapshot…")
                             } else {
-                                "스냅샷 다시 받기"
+                                t("스냅샷 다시 받기", "Resync snapshot")
                             },
                             host_ready && !acked_issue,
                             c,
@@ -736,7 +815,7 @@ impl Board {
                         .when(Self::original(s).is_some(), |r| {
                             r.child(button(
                                 "detail-reopen-browser",
-                                "대화 다시 열기",
+                                t("대화 다시 열기", "Reopen chat"),
                                 false,
                                 c,
                                 move |b, _, c| b.reopen_browser(reopen_key.clone(), c),
@@ -745,9 +824,9 @@ impl Board {
                         .child(button(
                             "detail-ack-issue",
                             if acked_issue {
-                                "문제 확인 되돌리기"
+                                t("문제 확인 되돌리기", "Undo issue ack")
                             } else {
-                                "문제 확인함"
+                                t("문제 확인함", "Ack issue")
                             },
                             false,
                             c,
@@ -755,7 +834,7 @@ impl Board {
                         ))
                         .child(button(
                             "review-source",
-                            "연결 확인",
+                            t("연결 확인", "Check connection"),
                             false,
                             c,
                             move |b, _, _| b.recovery(review_source.clone()),
@@ -768,9 +847,9 @@ impl Board {
                         .child(button(
                             "detail-rescan-local",
                             if self.rescanning {
-                                "다시 스캔 중…"
+                                t("다시 스캔 중…", "Rescanning…")
                             } else {
-                                "다시 스캔"
+                                t("다시 스캔", "Rescan")
                             },
                             !acked_issue,
                             c,
@@ -779,9 +858,9 @@ impl Board {
                         .child(button(
                             "detail-ack-issue",
                             if acked_issue {
-                                "문제 확인 되돌리기"
+                                t("문제 확인 되돌리기", "Undo issue ack")
                             } else {
-                                "문제 확인함"
+                                t("문제 확인함", "Ack issue")
                             },
                             false,
                             c,
@@ -789,7 +868,7 @@ impl Board {
                         ))
                         .child(button(
                             "review-source",
-                            "연결 확인",
+                            t("연결 확인", "Check connection"),
                             false,
                             c,
                             move |b, _, _| b.recovery(review_source.clone()),
@@ -801,9 +880,9 @@ impl Board {
                         actions = actions.child(button(
                             "detail-ack-issue",
                             if acked_issue {
-                                "문제 확인 되돌리기"
+                                t("문제 확인 되돌리기", "Undo issue ack")
                             } else {
-                                "문제 확인함"
+                                t("문제 확인함", "Ack issue")
                             },
                             !acked_issue,
                             c,
@@ -813,9 +892,9 @@ impl Board {
                             actions = actions.child(button(
                                 "detail-rescan-local",
                                 if self.rescanning {
-                                    "다시 스캔 중…"
+                                    t("다시 스캔 중…", "Rescanning…")
                                 } else {
-                                    "다시 스캔"
+                                    t("다시 스캔", "Rescan")
                                 },
                                 false,
                                 c,
@@ -837,12 +916,12 @@ impl Board {
             let cmd = format!("claude --resume {}", s.id);
             card = card.child(row().child(button(
                 "resume",
-                "세션 복귀 명령 복사",
+                t("세션 복귀 명령 복사", "Copy resume command"),
                 false,
                 c,
                 move |b, _, c| {
                     c.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
-                    b.notice = "복귀 명령을 복사했습니다.".into();
+                    b.notice = t("복귀 명령을 복사했습니다.", "Copied resume command.").into();
                 },
             )));
         }
@@ -853,15 +932,23 @@ impl Board {
         let mut body = scroll_content();
         if self.editing {
             body = body
-                .child(Input::new(&self.rename).aria_label("세션 이름"))
+                .child(Input::new(&self.rename).aria_label(t("세션 이름", "Session name")))
                 .child(
                     row()
-                        .child(button("save", "이름 저장", true, c, |b, w, c| {
-                            b.save_title(w, c)
-                        }))
-                        .child(button("cancel-rename", "취소", false, c, |b, _, _| {
-                            b.editing = false
-                        })),
+                        .child(button(
+                            "save",
+                            t("이름 저장", "Save name"),
+                            true,
+                            c,
+                            |b, w, c| b.save_title(w, c),
+                        ))
+                        .child(button(
+                            "cancel-rename",
+                            t("취소", "Cancel"),
+                            false,
+                            c,
+                            |b, _, _| b.editing = false,
+                        )),
                 );
         } else {
             let name = s.name().to_string();
@@ -871,7 +958,7 @@ impl Board {
                     row()
                         .child(button(
                             "rename",
-                            "이름 편집",
+                            t("이름 편집", "Edit name"),
                             false,
                             c,
                             move |b, w, c| {
@@ -884,7 +971,7 @@ impl Board {
                         ))
                         .child(button(
                             "flow-open",
-                            "실행 흐름 열기",
+                            t("실행 흐름 열기", "Execution flow"),
                             s.results.is_empty(),
                             c,
                             |b, _, _| b.flow(),
@@ -893,7 +980,7 @@ impl Board {
         }
         if let Some(id) = s.parent_id() {
             let parent = parent_session(&self.data, s);
-            body = body.child(section("상위 세션")).child(
+            body = body.child(section(t("상위 세션", "Parent session"))).child(
                 txt(
                     parent.map_or_else(|| id.to_owned(), session_label),
                     13.,
@@ -905,7 +992,10 @@ impl Board {
                 body = body.child(row().child(link));
             } else {
                 body = body.child(txt(
-                    "AITM에서 이 세션을 아직 관측하지 않았습니다.",
+                    t(
+                        "AITM에서 이 세션을 아직 관측하지 않았습니다.",
+                        "AITM has not observed this parent session yet.",
+                    ),
                     12.,
                     SUB,
                 ));
@@ -922,7 +1012,7 @@ impl Board {
             .iter()
             .filter(|child| child.source == s.source && child.parent_id() == Some(&s.id));
         if let Some(first) = children.next() {
-            body = body.child(section("하위 세션"));
+            body = body.child(section(t("하위 세션", "Sub-sessions")));
             for child in std::iter::once(first).chain(children) {
                 let key = (child.source.clone(), child.id.clone());
                 let name = child.name().to_owned();
@@ -962,7 +1052,7 @@ impl Board {
         if measured {
             body = body
                 .child(line())
-                .child(section("세션 성능"))
+                .child(section(t("세션 성능", "Session performance")))
                 .children(usage)
                 .when(has_rate, |p| p.child(self.rate(s)));
         }
@@ -975,7 +1065,14 @@ impl Board {
         }
         body = body.child(self.details(s, c));
         if !measured {
-            body = body.child(txt("토큰·속도 정보 미제공", 11., MUTED).mt(px(8.)));
+            body = body.child(
+                txt(
+                    t("토큰·속도 정보 미제공", "Token & rate data unavailable"),
+                    11.,
+                    MUTED,
+                )
+                .mt(px(8.)),
+            );
         }
         panel()
             .child(
@@ -991,9 +1088,15 @@ impl Board {
                             .truncate(),
                     )
                     .children(self.return_button(s, "inspector-return", true, c))
-                    .child(button("dismiss", "닫기", false, c, |b, w, c| {
-                        b.close_detail(w, c);
-                    })),
+                    .child(button(
+                        "dismiss",
+                        t("닫기", "Close"),
+                        false,
+                        c,
+                        |b, w, c| {
+                            b.close_detail(w, c);
+                        },
+                    )),
             )
             .child(line())
             .child(scroll("inspector-body", body).track_scroll(&self.inspector_scroll))
@@ -1001,7 +1104,11 @@ impl Board {
     fn events_button(&self, count: usize, c: &Context<Self>) -> Control {
         button(
             "events-open",
-            format!("전체 이벤트 보기 ({count}개)"),
+            if locale().is_en() {
+                format!("All events ({count})")
+            } else {
+                format!("전체 이벤트 보기 ({count}개)")
+            },
             false,
             c,
             |b, _, _| {
@@ -1024,7 +1131,7 @@ impl Board {
                         .justify_between()
                         .flex_wrap()
                         .mb(px(4.))
-                        .child(section("최근 단계").mt_0().mb_0())
+                        .child(section(t("최근 단계", "Recent steps")).mt_0().mb_0())
                         .child(self.events_button(s.activity_marks().count(), c)),
                 )
                 .child(trail)
@@ -1035,15 +1142,22 @@ impl Board {
         let (trail, shown, more) = event_trail(s, self.event_limit, self.event_limit);
         col()
             .max_w(px(740.))
-            .child(section("전체 이벤트"))
+            .child(section(t("전체 이벤트", "All events")))
             .when(shown == 0, |p| {
-                p.child(txt("아직 관측된 이벤트가 없습니다.", 13., SUB).py(px(12.)))
+                p.child(
+                    txt(
+                        t("아직 관측된 이벤트가 없습니다.", "No events observed yet."),
+                        13.,
+                        SUB,
+                    )
+                    .py(px(12.)),
+                )
             })
             .child(trail)
             .when(more, |p| {
                 p.child(row().mt(px(8.)).child(button(
                     "events-more",
-                    "이전 이벤트 더 보기",
+                    t("이전 이벤트 더 보기", "Load older events"),
                     false,
                     c,
                     |b, _, _| b.event_limit += EVENT_PAGE_SIZE,
@@ -1056,21 +1170,40 @@ impl Board {
         let (desc, color) = if online && let Some((v, est)) = s.tps(n) {
             (
                 format!(
-                    "{}{} tok/s · 최근 5초 수신",
+                    "{}{} tok/s · {}",
                     if est { "≈" } else { "" },
-                    format_args!("{v:.1}")
+                    format_args!("{v:.1}"),
+                    t("최근 5초 수신", "last 5s receive")
                 ),
                 GREEN,
             )
         } else if online && let Some((v, ms)) = monitor::local_rate(s, n) {
             (
-                format!("≈{v:.1} tok/s · 최근 {} 출력 증가율", elapsed(ms)),
+                if locale().is_en() {
+                    format!("≈{v:.1} tok/s · output rate over {}", elapsed(ms))
+                } else {
+                    format!("≈{v:.1} tok/s · 최근 {} 출력 증가율", elapsed(ms))
+                },
                 GREEN,
             )
-        } else if let Some((t, _)) = s.speeds.last() {
-            (format!("현재 미측정 · 마지막 기록 {}", clock(*t)), MUTED)
+        } else if let Some((t_val, _)) = s.speeds.last() {
+            (
+                format!(
+                    "{} {}",
+                    t("현재 미측정 · 마지막 기록", "Idle · last recorded"),
+                    clock(*t_val)
+                ),
+                MUTED,
+            )
         } else {
-            ("세션 속도 · 현재 측정값 없음".into(), MUTED)
+            (
+                t(
+                    "세션 속도 · 현재 측정값 없음",
+                    "Session rate · no current reading",
+                )
+                .into(),
+                MUTED,
+            )
         };
         let mut p = col().gap(px(4.)).child(txt(desc, 12., color));
         if !s.speeds.is_empty() {
@@ -1079,7 +1212,7 @@ impl Board {
         if online {
             for ((run, call), v) in s.call_rates(n) {
                 p = p.child(pair(
-                    format!("호출 {call}"),
+                    format!("{} {call}", t("호출", "Call")),
                     format!("{v:.1} tok/s · {run}"),
                 ));
             }
@@ -1087,10 +1220,16 @@ impl Board {
         for r in s.runs.values() {
             for (call, rate) in &r.rates {
                 if let Some(v) = rate.engine {
-                    p = p.child(pair("엔진 평균", format!("{v:.1} tok/s · {call}")));
+                    p = p.child(pair(
+                        t("엔진 평균", "Engine avg"),
+                        format!("{v:.1} tok/s · {call}"),
+                    ));
                 }
                 if let Some(v) = rate.completed {
-                    p = p.child(pair("응답 평균", format!("{v:.1} tok/s · {call}")));
+                    p = p.child(pair(
+                        t("응답 평균", "Response avg"),
+                        format!("{v:.1} tok/s · {call}"),
+                    ));
                 }
             }
         }
@@ -1100,7 +1239,7 @@ impl Board {
         let Some(s) = self.chosen() else {
             return panel().flex_1().child(button(
                 "back-empty",
-                "돌아가기",
+                t("돌아가기", "Back"),
                 false,
                 c,
                 |b, w, c| b.leave(w, c),
@@ -1148,9 +1287,14 @@ impl Board {
             )
             .child(line());
         let mut tabs = row().px(px(18.)).py(px(8.));
-        for (i, name) in ["요약", "실행 흐름", "성능", "이벤트"]
-            .into_iter()
-            .enumerate()
+        for (i, name) in [
+            t("요약", "Summary"),
+            t("실행 흐름", "Execution Flow"),
+            t("성능", "Performance"),
+            t("이벤트", "Events"),
+        ]
+        .into_iter()
+        .enumerate()
         {
             tabs = tabs.child(
                 button(
@@ -1177,9 +1321,9 @@ impl Board {
                         } else if acked_issue {
                             monitor::acknowledged_issue_label(s)
                         } else if connected {
-                            "관측 정상"
+                            t("관측 정상", "Observing")
                         } else {
-                            "마지막 관측 기록"
+                            t("마지막 관측 기록", "Last recorded")
                         },
                         12.,
                         if lost { RED } else { SUB },
@@ -1193,22 +1337,24 @@ impl Board {
                     .flex_wrap()
                     .child(txt(
                         format!(
-                            "세션 TPS  {}{}   ·   관측 경과  {}   ·",
+                            "{}  {}{}   ·   {}  {}   ·",
+                            t("세션 TPS", "Session TPS"),
                             speed,
                             if speed == "—" {
                                 ""
                             } else if connected {
                                 " tok/s"
                             } else {
-                                " tok/s · 이전"
+                                t(" tok/s · 이전", " tok/s · prev")
                             },
+                            t("관측 경과", "Elapsed"),
                             elapsed(s.last - s.since)
                         ),
                         12.,
                         SUB,
                     ))
                     .child(txt(
-                        format!("컨텍스트  {}   ·", monitor::context(s)),
+                        format!("{}  {}   ·", t("컨텍스트", "Context"), monitor::context(s)),
                         12.,
                         SUB,
                     ))
@@ -1225,14 +1371,14 @@ impl Board {
                     .children(local::usage(s))
                     .child(row().child(button(
                         "flow-performance",
-                        "세션 성능 보기",
+                        t("세션 성능 보기", "View session performance"),
                         false,
                         c,
                         |b, _, _| b.open_flow_tab(2),
                     )));
                 if let Some(r) = self.data.dedicated(s) {
                     body = body.child(pair(
-                        "로컬 자원",
+                        t("로컬 자원", "Local resources"),
                         format!(
                             "CPU {} · RAM {} MiB",
                             r.cpu.map_or("—".into(), |n| format!("{n:.1}%")),
@@ -1246,7 +1392,12 @@ impl Board {
                 for (id, r) in &s.runs {
                     body = body.child(pair(
                         r.phase.label(),
-                        format!("요청 {} · 실행 {id}", r.request),
+                        format!(
+                            "{} {} · {} {id}",
+                            t("요청", "Request"),
+                            r.request,
+                            t("실행", "Run")
+                        ),
                     ));
                 }
             }
@@ -1257,11 +1408,23 @@ impl Board {
                         .mt(px(12.))
                         .mb(px(4.))
                         .flex_wrap()
-                        .child(section("관측된 실행 흐름").mt_0().mb_0().flex_1())
+                        .child(
+                            section(t("관측된 실행 흐름", "Observed execution flow"))
+                                .mt_0()
+                                .mb_0()
+                                .flex_1(),
+                        )
                         .when(n > 0, |r| r.child(self.events_button(n, c))),
                 );
                 if s.runs.is_empty() {
-                    body=body.child(txt("이 소스가 보고한 세션 상태만 있습니다. 요청이나 실행 단계는 아직 관측되지 않았습니다.",13.,SUB));
+                    body = body.child(txt(
+                        t(
+                            "이 소스가 보고한 세션 상태만 있습니다. 요청이나 실행 단계는 아직 관측되지 않았습니다.",
+                            "Only session status was reported by this source. No requests or execution steps have been observed yet.",
+                        ),
+                        13.,
+                        SUB,
+                    ));
                 }
                 for (id, r) in &s.runs {
                     body = body.child(self.graph(s, id, r, c));
@@ -1270,16 +1433,23 @@ impl Board {
             2 => {
                 body = body
                     .child(section(if s.local.is_some() {
-                        "세션 출력 증가율"
+                        t("세션 출력 증가율", "Session output rate")
                     } else {
-                        "세션 수신 TPS"
+                        t("세션 수신 TPS", "Session receive TPS")
                     }))
                     .child(self.rate(s))
                     .children(local::usage(s));
                 if let Some(r) = self.data.dedicated(s) {
                     body = body.child(performance::resource_charts(r));
                 } else {
-                    body = body.child(txt("세션 전용 프로세스 귀속 정보 없음", 12., MUTED));
+                    body = body.child(txt(
+                        t(
+                            "세션 전용 프로세스 귀속 정보 없음",
+                            "No dedicated process attributed to this session",
+                        ),
+                        12.,
+                        MUTED,
+                    ));
                 }
             }
             _ => body = body.child(self.events(s, c)),
@@ -1302,6 +1472,8 @@ impl Board {
             .filter(|(_, _, mark)| self.history_filter.is_none_or(|f| f.includes(mark.phase)))
             .collect();
         marks.sort_by_key(|(_, _, m)| std::cmp::Reverse(m.at));
+        let status_col = if locale().is_en() { 114. } else { 86. };
+        let source_col = if locale().is_en() { 134. } else { 120. };
         let mut body = scroll_content().gap_0();
         if marks.is_empty() {
             body = body.child(
@@ -1311,16 +1483,19 @@ impl Board {
                     .gap(px(12.))
                     .child(glyph("clock-3", MUTED, 28.))
                     .child(title(if !query.is_empty() {
-                        "검색과 일치하는 이벤트가 없습니다"
+                        t("검색과 일치하는 이벤트가 없습니다", "No matching events")
                     } else if self.history_filter.is_some() {
-                        "조건에 일치하는 이벤트가 없습니다"
+                        t(
+                            "조건에 일치하는 이벤트가 없습니다",
+                            "No events match this filter",
+                        )
                     } else {
-                        "아직 기록된 이벤트가 없습니다"
+                        t("아직 기록된 이벤트가 없습니다", "No events recorded yet")
                     }))
                     .when(!query.is_empty() || self.history_filter.is_some(), |p| {
                         p.child(button(
                             "clear-history",
-                            "전체 기록 보기",
+                            t("전체 기록 보기", "Show all history"),
                             false,
                             c,
                             |b, w, c| {
@@ -1336,11 +1511,11 @@ impl Board {
                 table_heading()
                     .px(px(8.))
                     .py(px(6.))
-                    .child(txt("시각", 12., MUTED).w(px(68.)))
-                    .child(txt("상태", 12., MUTED).w(px(86.)))
-                    .child(txt("세션", 12., MUTED).flex_1())
-                    .child(txt("소스", 12., MUTED).w(px(120.)))
-                    .child(txt("근거 / 호출", 12., MUTED).flex_1()),
+                    .child(txt(t("시각", "Time"), 12., MUTED).w(px(68.)))
+                    .child(txt(t("상태", "Status"), 12., MUTED).w(px(status_col)))
+                    .child(txt(t("세션", "Session"), 12., MUTED).flex_1())
+                    .child(txt(t("소스", "Source"), 12., MUTED).w(px(source_col)))
+                    .child(txt(t("근거 / 호출", "Evidence / Call"), 12., MUTED).flex_1()),
             );
         }
         let mut date = String::new();
@@ -1367,6 +1542,7 @@ impl Board {
                 );
             }
             let k = (s.source.clone(), s.id.clone());
+            let ev_text = display_evidence(&m.evidence);
             body = body.child(
                 control(
                     format!("event-{}-{}-{index}", s.source, s.id),
@@ -1376,7 +1552,7 @@ impl Board {
                         time,
                         m.phase.label(),
                         s.source,
-                        m.evidence
+                        ev_text
                     ),
                     false,
                     c,
@@ -1393,11 +1569,19 @@ impl Board {
                 .border_b_1()
                 .px(px(8.))
                 .child(txt(time, 12., MUTED).w(px(68.)))
-                .child(txt(m.phase.label(), 12., tone(m.phase)).w(px(86.)))
-                .child(txt(n.clone(), 13., TEXT).flex_1().truncate())
-                .child(txt(s.source.clone(), 12., SUB).w(px(120.)).truncate())
                 .child(
-                    txt(format!("{} {}", m.evidence, m.call), 12., MUTED)
+                    txt(m.phase.label(), 12., tone(m.phase))
+                        .w(px(status_col))
+                        .truncate(),
+                )
+                .child(txt(n.clone(), 13., TEXT).flex_1().truncate())
+                .child(
+                    txt(display_service_name(&s.source).into_owned(), 12., SUB)
+                        .w(px(source_col))
+                        .truncate(),
+                )
+                .child(
+                    txt(format!("{ev_text} {}", m.call), 12., MUTED)
                         .flex_1()
                         .truncate(),
                 ),
@@ -1410,7 +1594,7 @@ impl Board {
                     .px(px(18.))
                     .h(px(52.))
                     .child(glyph("clock-3", VIOLET, 18.))
-                    .child(title("기록").flex_1())
+                    .child(title(t("기록", "History")).flex_1())
                     .children(HistoryFilter::ALL.into_iter().map(|filter| {
                         let on = self.history_filter == Some(filter);
                         button(filter.label(), filter.label(), on, c, move |b, _, _| {
@@ -1469,6 +1653,22 @@ mod tests {
         assert_eq!(
             event_timing(&another, Some(&instant), false),
             clock(another.at)
+        );
+    }
+
+    #[test]
+    fn event_timing_for_english_formats_gap_and_reconnect_durations() {
+        let waiting = mark(Phase::Waiting, 1_000, "run");
+        let gap = mark(Phase::Gap, 26_000, "");
+        let recovered = mark(Phase::Generating, 86_000, "run");
+        let finished = mark(Phase::Completed, 96_000, "run");
+        assert_eq!(
+            super::event_timing_for(&waiting, Some(&gap), false, aitm::locale::Locale::En),
+            "Before gap 25s"
+        );
+        assert_eq!(
+            super::event_timing_for(&recovered, Some(&finished), true, aitm::locale::Locale::En),
+            "After reconnect 10s"
         );
     }
 }

@@ -177,21 +177,42 @@ impl Phase {
         )
     }
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Active => "실행 중",
-            Self::Inactive => "활성 실행 없음",
-            Self::AgentWaiting => "에이전트 대기",
-            Self::Blocked => "진행 차단",
-            Self::Discovered => "관측됨",
-            Self::Submitted => "요청 제출",
-            Self::Generating => "응답 생성",
-            Self::Tool => "도구 실행",
-            Self::Waiting => "확인 대기",
-            Self::Ready => "결과 준비",
-            Self::Completed => "완료",
-            Self::Failed => "실패",
-            Self::Interrupted => "중단",
-            Self::Gap => "관측 공백",
+        self.label_for(crate::locale::current())
+    }
+    pub fn label_for(self, locale: crate::locale::Locale) -> &'static str {
+        match locale {
+            crate::locale::Locale::Ko => match self {
+                Self::Active => "실행 중",
+                Self::Inactive => "활성 실행 없음",
+                Self::AgentWaiting => "에이전트 대기",
+                Self::Blocked => "진행 차단",
+                Self::Discovered => "관측됨",
+                Self::Submitted => "요청 제출",
+                Self::Generating => "응답 생성",
+                Self::Tool => "도구 실행",
+                Self::Waiting => "확인 대기",
+                Self::Ready => "결과 준비",
+                Self::Completed => "완료",
+                Self::Failed => "실패",
+                Self::Interrupted => "중단",
+                Self::Gap => "관측 공백",
+            },
+            crate::locale::Locale::En => match self {
+                Self::Active => "Running",
+                Self::Inactive => "No active run",
+                Self::AgentWaiting => "Agent waiting",
+                Self::Blocked => "Blocked",
+                Self::Discovered => "Observed",
+                Self::Submitted => "Submitted",
+                Self::Generating => "Generating",
+                Self::Tool => "Running tool",
+                Self::Waiting => "Waiting",
+                Self::Ready => "Result ready",
+                Self::Completed => "Completed",
+                Self::Failed => "Failed",
+                Self::Interrupted => "Interrupted",
+                Self::Gap => "Observation gap",
+            },
         }
     }
     pub fn ended(self) -> bool {
@@ -860,9 +881,12 @@ pub struct Service {
 
 impl Service {
     pub fn source_name(&self) -> &str {
-        self.source
-            .as_deref()
-            .unwrap_or_else(|| self.name.strip_suffix(" · 자동 감지").unwrap_or(&self.name))
+        self.source.as_deref().unwrap_or_else(|| {
+            self.name
+                .strip_suffix(" · 자동 감지")
+                .or_else(|| self.name.strip_suffix(" · Auto-discovered"))
+                .unwrap_or(&self.name)
+        })
     }
 }
 
@@ -919,5 +943,59 @@ impl Snapshot {
             .iter()
             .find(|p| p.source == s.source && p.session == s.id)
             .map(|p| &p.usage)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::locale::Locale;
+
+    #[test]
+    fn phase_labels_support_korean_default_and_english_locale() {
+        let all = [
+            (Phase::Active, "실행 중", "Running"),
+            (Phase::Inactive, "활성 실행 없음", "No active run"),
+            (Phase::AgentWaiting, "에이전트 대기", "Agent waiting"),
+            (Phase::Blocked, "진행 차단", "Blocked"),
+            (Phase::Discovered, "관측됨", "Observed"),
+            (Phase::Submitted, "요청 제출", "Submitted"),
+            (Phase::Generating, "응답 생성", "Generating"),
+            (Phase::Tool, "도구 실행", "Running tool"),
+            (Phase::Waiting, "확인 대기", "Waiting"),
+            (Phase::Ready, "결과 준비", "Result ready"),
+            (Phase::Completed, "완료", "Completed"),
+            (Phase::Failed, "실패", "Failed"),
+            (Phase::Interrupted, "중단", "Interrupted"),
+            (Phase::Gap, "관측 공백", "Observation gap"),
+        ];
+        for (phase, ko, en) in all {
+            assert_eq!(phase.label_for(Locale::Ko), ko);
+            assert_eq!(phase.label_for(Locale::En), en);
+            assert!(
+                !en.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                "hangul in English phase label: {en}"
+            );
+        }
+    }
+
+    #[test]
+    fn service_source_name_strips_korean_and_english_auto_discovery_suffixes() {
+        let ko = Service {
+            source: None,
+            name: "Codex · 자동 감지".into(),
+            connected: true,
+            sessions: 1,
+            at: 0,
+        };
+        let en = Service {
+            source: None,
+            name: "Codex · Auto-discovered".into(),
+            connected: true,
+            sessions: 1,
+            at: 0,
+        };
+        assert_eq!(ko.source_name(), "Codex");
+        assert_eq!(en.source_name(), "Codex");
     }
 }
