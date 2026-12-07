@@ -2,7 +2,7 @@
 //! provider session ID, an open session file, or an Orca row identifies a session.
 use crate::ProcessKey;
 use crate::monitor_clients::provider;
-use crate::telemetry::{Cache, Child};
+use crate::telemetry::{AntigravityTurnEnd, Cache, Child, OrcaDomainSnapshot};
 use crate::{
     AgentState,
     inventory::{Inventory, InventoryRow},
@@ -182,6 +182,7 @@ struct OrcaRow {
     agent: Option<String>,
     state: Option<AgentState>,
     workspace: Option<String>,
+    updated_at: Option<i64>,
 }
 #[derive(Deserialize)]
 struct Listing {
@@ -423,9 +424,10 @@ fn collect(
     cache: &mut Cache,
     ports: Option<&BTreeMap<u32, BTreeSet<u16>>>,
     orca_seen: &mut OrcaSessions,
+    orca_domain: Option<&OrcaDomainSnapshot>,
 ) -> BTreeMap<&'static str, ProviderRows> {
     let mut out = BTreeMap::new();
-    let mut managed = BTreeSet::new();
+    let mut managed = BTreeSet::<(&'static str, String)>::new();
     let mut orca_sources = BTreeSet::new();
     let listed = orca.and_then(|r| r.as_ref().ok());
     let orca_index: BTreeMap<(&'static str, String), &OrcaRow> = listed
@@ -450,7 +452,7 @@ fn collect(
             .and_then(|id| orca_index.get(&(p.source, id.clone())).copied());
         // Tools started inside an Orca terminal inherit its environment. Use the ID
         // for a new client only when Orca confirms that the session belongs to it.
-        let orca_id = p
+        let candidate_orca_id = p
             .managed
             .as_deref()
             .filter(|_| meta.is_some() || SOURCES.contains(&p.source));
@@ -467,7 +469,7 @@ fn collect(
             ids.insert(id.clone());
         }
         if ids.is_empty()
-            && let Some(id) = orca_id
+            && let Some(id) = candidate_orca_id
         {
             ids.insert(id.to_owned());
         }
@@ -476,15 +478,32 @@ fn collect(
             group.partial = true;
         }
         let single = ids.len() == 1;
-        if let Some(id) = orca_id.filter(|_| single) {
-            managed.insert((p.source, id));
+        if let Some(id) = candidate_orca_id.filter(|_| single) {
+            managed.insert((p.source, id.to_owned()));
         }
         for id in ids {
-            let state = if single {
-                meta.and_then(|r| r.state)
+            let row_orca_id = candidate_orca_id
+                .filter(|_| single)
+                .map(str::to_owned)
+                .or_else(|| {
+                    orca_domain
+                        .and_then(|d| d.orca_id_for_native(p.source, &id))
+                        .map(str::to_owned)
+                });
+            let row_meta = if single && row_orca_id.as_deref() == candidate_orca_id {
+                meta
             } else {
-                None
+                row_orca_id
+                    .as_deref()
+                    .and_then(|oid| orca_index.get(&(p.source, oid.to_owned())).copied())
             };
+            if row_meta.is_some() {
+                orca_sources.insert(p.source);
+            }
+            if let Some(oid) = &row_orca_id {
+                managed.insert((p.source, oid.clone()));
+            }
+            let state = row_meta.and_then(|r| r.state);
             let mut details = match (p.source, &p.home) {
                 ("Codex", Some(home)) => cache.codex(home, &id).ok(),
                 ("Antigravity", Some(home)) => cache
@@ -495,6 +514,9 @@ fn collect(
             .unwrap_or_default();
             if p.source == "Codex" {
                 details.codex_home.clone_from(&p.home);
+            }
+            if p.source == "Antigravity" {
+                details.antigravity_home.clone_from(&p.home);
             }
             if p.source == "OpenCode"
                 && let Some(home) = p.home.as_deref()
@@ -558,16 +580,18 @@ fn collect(
                 details.branch = cache.git_branch(project);
             }
             let title = label(
-                meta.and_then(|r| r.workspace.as_deref())
+                row_meta
+                    .and_then(|r| r.workspace.as_deref())
                     .or(details.project.as_deref()),
                 &id,
             );
             let state = state.or(details.state).or_else(|| {
-                (SOURCES.contains(&p.source) && !(p.managed.is_some() && orca_partial(orca)))
-                    .then_some(AgentState::Unknown)
+                (SOURCES.contains(&p.source)
+                    && !((p.managed.is_some() || row_orca_id.is_some()) && orca_partial(orca)))
+                .then_some(AgentState::Unknown)
             });
             let mut entry = row(id.clone(), state, title);
-            entry.orca_id = orca_id.filter(|_| single).map(str::to_owned);
+            entry.orca_id = row_orca_id;
             entry.details = Some(details);
             group.rows.insert(id, entry);
         }
@@ -605,15 +629,26 @@ fn collect(
                 continue;
             }
             seen.insert(key);
-            if managed.contains(&(source, id.as_str())) {
+            if managed.contains(&(source, id.clone())) {
+                continue;
+            }
+            let resolved_native = orca_domain
+                .and_then(|d| d.native_id_for_orca(source, &id))
+                .map(str::to_owned);
+            if let Some(native_id) = &resolved_native
+                && out
+                    .get(source)
+                    .is_some_and(|g| g.rows.contains_key(native_id))
+            {
                 continue;
             }
             let group = out.entry(source).or_insert_with(ProviderRows::default);
             group.present = true;
-            let title = label(r.workspace.as_deref(), &id);
-            let mut entry = row(id.clone(), r.state, title);
-            entry.orca_id = Some(id.clone());
-            group.rows.insert(id, entry);
+            let row_id = resolved_native.unwrap_or_else(|| id.clone());
+            let title = label(r.workspace.as_deref(), &row_id);
+            let mut entry = row(row_id.clone(), r.state, title);
+            entry.orca_id = Some(id);
+            group.rows.insert(row_id, entry);
         }
         if list.truncated {
             orca_seen.extend(seen);
@@ -733,6 +768,95 @@ fn listeners(_: &[Candidate]) -> Option<BTreeMap<u32, BTreeSet<u16>>> {
     None
 }
 
+fn reconcile_orca_done(
+    db: &Mutex<Store>,
+    listed: &Listing,
+    orca_domain: Option<&OrcaDomainSnapshot>,
+) -> Result<()> {
+    let pending = db.lock().unwrap().local_recovery_candidates()?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut done_rows = BTreeMap::<&'static str, BTreeMap<String, i64>>::new();
+    for r in &listed.agents {
+        if r.state != Some(AgentState::Done) {
+            continue;
+        }
+        let Some(updated_at) = r.updated_at.filter(|&ts| ts > 0) else {
+            continue;
+        };
+        let Some(source) = r.agent.as_deref().and_then(provider) else {
+            continue;
+        };
+        if source == "Hermes" && r.workspace.as_deref().is_some_and(hermes_model_probe) {
+            continue;
+        }
+        let Some(id) = r.orca_session_id.as_deref().and_then(uuid) else {
+            continue;
+        };
+        done_rows
+            .entry(source)
+            .or_default()
+            .entry(id)
+            .and_modify(|prev| *prev = (*prev).max(updated_at))
+            .or_insert(updated_at);
+    }
+    if done_rows.is_empty() {
+        return Ok(());
+    }
+    for s in pending {
+        let Some(by_id) = done_rows.get(s.source.as_str()) else {
+            continue;
+        };
+        let mut best = by_id.get(&s.id).copied();
+        let hosts = db
+            .lock()
+            .unwrap()
+            .alias_hosts_for_native(&s.source, &s.id)?;
+        for host in hosts {
+            if let Some(&ts) = by_id.get(&host) {
+                best = Some(best.map_or(ts, |prev| prev.max(ts)));
+            }
+        }
+        if let Some(oid) = orca_domain.and_then(|d| d.orca_id_for_native(&s.source, &s.id))
+            && let Some(&ts) = by_id.get(oid)
+        {
+            best = Some(best.map_or(ts, |prev| prev.max(ts)));
+        }
+        if let Some(updated_at) = best {
+            db.lock()
+                .unwrap()
+                .recover_orca_done(&s.source, &s.id, updated_at)?;
+        }
+    }
+    Ok(())
+}
+
+fn reconcile_orca_aliases(
+    db: &Mutex<Store>,
+    cache: &mut Cache,
+    domain_db: Option<&Path>,
+) -> Result<()> {
+    let Some(domain_path) = domain_db else {
+        return Ok(());
+    };
+    let pending = db.lock().unwrap().local_recovery_candidates()?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let Some(domain) = cache.orca_domain(domain_path) else {
+        return Ok(());
+    };
+    for s in pending {
+        if let Some(native_id) = domain.native_id_for_orca(&s.source, &s.id) {
+            db.lock()
+                .unwrap()
+                .reconcile_discovery_alias(&s.source, &s.id, native_id)?;
+        }
+    }
+    Ok(())
+}
+
 fn recover_codex(db: &Mutex<Store>, cache: &mut Cache, homes: &[PathBuf]) -> Result<()> {
     let pending = db.lock().unwrap().codex_recovery_candidates()?;
     cache.retain_live(&pending.iter().map(|s| s.id.clone()).collect());
@@ -750,6 +874,98 @@ fn recover_codex(db: &Mutex<Store>, cache: &mut Cache, homes: &[PathBuf]) -> Res
     Ok(())
 }
 
+fn recover_antigravity(db: &Mutex<Store>, cache: &mut Cache, homes: &[PathBuf]) -> Result<()> {
+    let pending = db.lock().unwrap().antigravity_recovery_candidates()?;
+    for s in pending {
+        let recorded_home = s.local.as_ref().and_then(|d| d.antigravity_home.as_ref());
+        let sources = recorded_home.map_or(homes, std::slice::from_ref);
+        let summary = sources
+            .iter()
+            .find_map(|home| cache.antigravity_summary_entry(home, &s.id));
+        if let Some(summary) = summary
+            && (summary.killed || summary.state == Some(AgentState::Done))
+        {
+            db.lock().unwrap().recover_antigravity_turn(
+                &s.id,
+                AntigravityTurnEnd {
+                    at: summary.modified_at,
+                    killed: summary.killed,
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn recover_orca_domain(
+    db: &Mutex<Store>,
+    cache: &mut Cache,
+    domain_db: Option<&Path>,
+) -> Result<()> {
+    let Some(domain_path) = domain_db else {
+        return Ok(());
+    };
+    let pending = db.lock().unwrap().local_recovery_candidates()?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let Some(domain) = cache.orca_domain(domain_path) else {
+        return Ok(());
+    };
+    for s in pending {
+        let mut end = domain
+            .get_by_orca(&s.source, &s.id)
+            .and_then(|record| record.last_turn_settled)
+            .or_else(|| {
+                domain
+                    .get_by_native(&s.source, &s.id)
+                    .and_then(|record| record.last_turn_settled)
+            });
+        if end.is_none() {
+            let hosts = db
+                .lock()
+                .unwrap()
+                .alias_hosts_for_native(&s.source, &s.id)?;
+            end = hosts
+                .into_iter()
+                .filter_map(|host| {
+                    domain
+                        .get_by_orca(&s.source, &host)
+                        .and_then(|record| record.last_turn_settled)
+                })
+                .max_by_key(|turn| turn.at);
+        }
+        if let Some(end) = end {
+            db.lock()
+                .unwrap()
+                .recover_orca_domain_turn(&s.source, &s.id, end)?;
+        }
+    }
+    Ok(())
+}
+
+fn recover_offline(
+    db: &Mutex<Store>,
+    cache: &mut Cache,
+    codex_homes: &[PathBuf],
+    agy_homes: &[PathBuf],
+    domain_db: Option<&Path>,
+) -> Result<()> {
+    if let Err(e) = reconcile_orca_aliases(db, cache, domain_db) {
+        eprintln!("Orca alias reconciliation: {e}");
+    }
+    if let Err(e) = recover_codex(db, cache, codex_homes) {
+        eprintln!("Codex recovery: {e}");
+    }
+    if let Err(e) = recover_antigravity(db, cache, agy_homes) {
+        eprintln!("Antigravity recovery: {e}");
+    }
+    if let Err(e) = recover_orca_domain(db, cache, domain_db) {
+        eprintln!("Orca domain recovery: {e}");
+    }
+    Ok(())
+}
+
 fn default_codex_homes() -> Vec<PathBuf> {
     let mut codex_homes: Vec<_> = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
@@ -763,10 +979,57 @@ fn default_codex_homes() -> Vec<PathBuf> {
     codex_homes
 }
 
-pub fn recover_codex_now(db: &Mutex<Store>) -> Result<()> {
-    let homes = default_codex_homes();
+fn default_antigravity_homes() -> Vec<PathBuf> {
+    let mut homes: Vec<_> = std::env::var_os("GEMINI_CLI_HOME")
+        .map(PathBuf::from)
+        .map(|h| h.join("antigravity-cli"))
+        .into_iter()
+        .collect();
+    if let Some(home) = base_home().map(|h| h.join(".gemini/antigravity-cli"))
+        && !homes.contains(&home)
+    {
+        homes.push(home);
+    }
+    homes
+}
+
+fn default_orca_domain_db() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("ORCA_DATA_DIR")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir).join("agent-session-domain.db"));
+    }
+    let base = BaseDirs::new()?;
+    let primary = base.data_dir().join("orca").join("agent-session-domain.db");
+    if primary.is_file() {
+        return Some(primary);
+    }
+    let local = base
+        .data_local_dir()
+        .join("orca")
+        .join("agent-session-domain.db");
+    if local.is_file() {
+        return Some(local);
+    }
+    Some(primary)
+}
+
+pub fn recover_offline_now(db: &Mutex<Store>) -> Result<()> {
+    let codex_homes = default_codex_homes();
+    let agy_homes = default_antigravity_homes();
+    let domain_db = default_orca_domain_db();
     let mut cache = Cache::default();
-    recover_codex(db, &mut cache, &homes)
+    recover_offline(
+        db,
+        &mut cache,
+        &codex_homes,
+        &agy_homes,
+        domain_db.as_deref(),
+    )
+}
+
+pub fn recover_codex_now(db: &Mutex<Store>) -> Result<()> {
+    recover_offline_now(db)
 }
 
 #[derive(Default)]
@@ -897,6 +1160,14 @@ fn hydrate_stored_prompts(
     }
 }
 
+struct RecoveryJob {
+    codex_homes: Vec<PathBuf>,
+    agy_homes: Vec<PathBuf>,
+    domain_db: Option<PathBuf>,
+    forced: bool,
+    done: Option<mpsc::SyncSender<()>>,
+}
+
 pub fn start(
     db: Arc<Mutex<Store>>,
     prompts: Arc<Mutex<crate::prompt::PromptStore>>,
@@ -905,29 +1176,34 @@ pub fn start(
         return None;
     }
     let (tx, rx) = mpsc::sync_channel::<Probe>(1);
-    let (recover_tx, recover_rx) =
-        mpsc::sync_channel::<(Vec<PathBuf>, bool, Option<mpsc::SyncSender<()>>)>(1);
+    let (recover_tx, recover_rx) = mpsc::sync_channel::<RecoveryJob>(1);
     let recovery_db = db.clone();
     let hydration_prompts = prompts.clone();
     thread::spawn(move || {
         let mut cache = Cache::default();
         let mut hydration = HydrationState::default();
-        for (homes, forced, done) in recover_rx {
-            if forced {
+        for job in recover_rx {
+            if job.forced {
                 cache.clear();
             }
-            if let Err(e) = recover_codex(&recovery_db, &mut cache, &homes) {
-                eprintln!("Codex recovery: {e}");
+            if let Err(e) = recover_offline(
+                &recovery_db,
+                &mut cache,
+                &job.codex_homes,
+                &job.agy_homes,
+                job.domain_db.as_deref(),
+            ) {
+                eprintln!("Offline recovery: {e}");
             }
             hydrate_stored_prompts(
                 &recovery_db,
                 &hydration_prompts,
                 &mut cache,
-                &homes,
+                &job.codex_homes,
                 &mut hydration,
-                forced,
+                job.forced,
             );
-            if let Some(done) = done {
+            if let Some(done) = job.done {
                 let _ = done.try_send(());
             }
         }
@@ -939,7 +1215,15 @@ pub fn start(
         let mut cache = Cache::default();
         let mut next_recovery = Instant::now();
         let codex_homes = default_codex_homes();
-        let _ = recover_tx.try_send((codex_homes.clone(), false, None));
+        let agy_homes = default_antigravity_homes();
+        let domain_db = default_orca_domain_db();
+        let _ = recover_tx.try_send(RecoveryJob {
+            codex_homes: codex_homes.clone(),
+            agy_homes: agy_homes.clone(),
+            domain_db: domain_db.clone(),
+            forced: false,
+            done: None,
+        });
         for Probe {
             candidates,
             orca_running,
@@ -954,6 +1238,9 @@ pub fn start(
                 .then(orca_executable)
                 .flatten()
                 .map(|p| orca_list(&p));
+            let orca_domain = domain_db
+                .as_deref()
+                .and_then(|path| cache.orca_domain(path));
             let files = open_sessions(&candidates);
             let ports = listeners(&candidates);
             let mut found = collect(
@@ -963,6 +1250,7 @@ pub fn start(
                 &mut cache,
                 ports.as_ref(),
                 &mut orca_seen,
+                orca_domain.as_deref(),
             );
             if let Err(e) = abtop::supplement(&candidates, &mut found, &mut cache) {
                 for name in ["Claude Code", "OpenCode"] {
@@ -1061,6 +1349,11 @@ pub fn start(
                     }
                 }
             }
+            if let Some(Ok(listed)) = orca.as_ref()
+                && let Err(e) = reconcile_orca_done(&db, listed, orca_domain.as_deref())
+            {
+                eprintln!("Orca recovery: {e}");
+            }
             if force_recovery || Instant::now() >= next_recovery {
                 let mut homes = codex_homes.clone();
                 for home in candidates
@@ -1072,23 +1365,52 @@ pub fn start(
                         homes.push(home.clone());
                     }
                 }
+                let mut agy = agy_homes.clone();
+                for home in candidates
+                    .iter()
+                    .filter(|p| p.source == "Antigravity")
+                    .filter_map(|p| p.home.as_ref())
+                {
+                    if !agy.contains(home) {
+                        agy.push(home.clone());
+                    }
+                }
                 if force_recovery {
                     let (done_tx, done_rx) = mpsc::sync_channel(1);
-                    match recover_tx.try_send((homes, true, Some(done_tx))) {
+                    let job = RecoveryJob {
+                        codex_homes: homes,
+                        agy_homes: agy,
+                        domain_db: domain_db.clone(),
+                        forced: true,
+                        done: Some(done_tx),
+                    };
+                    match recover_tx.try_send(job) {
                         Ok(()) => {
                             let _ = done_rx.recv_timeout(Duration::from_secs(2));
                         }
-                        Err(mpsc::TrySendError::Full((homes, _, _))) => {
+                        Err(mpsc::TrySendError::Full(job)) => {
                             let mut direct_cache = Cache::default();
-                            if let Err(e) = recover_codex(&db, &mut direct_cache, &homes) {
-                                eprintln!("Codex recovery: {e}");
+                            if let Err(e) = recover_offline(
+                                &db,
+                                &mut direct_cache,
+                                &job.codex_homes,
+                                &job.agy_homes,
+                                job.domain_db.as_deref(),
+                            ) {
+                                eprintln!("Offline recovery: {e}");
                             }
                         }
                         Err(mpsc::TrySendError::Disconnected(_)) => {}
                     }
                 } else {
                     // A slow provider log should not delay live discovery or its lease renewals.
-                    let _ = recover_tx.try_send((homes, false, None));
+                    let _ = recover_tx.try_send(RecoveryJob {
+                        codex_homes: homes,
+                        agy_homes: agy,
+                        domain_db: domain_db.clone(),
+                        forced: false,
+                        done: None,
+                    });
                 }
                 next_recovery = Instant::now() + Duration::from_secs(30);
             }
@@ -1224,6 +1546,7 @@ mod tests {
             &mut Cache::default(),
             None,
             &mut OrcaSessions::new(),
+            None,
         );
         assert!(!groups.contains_key("Hermes"));
         assert!(!hermes_model_probe(
@@ -1255,6 +1578,7 @@ mod tests {
                 agent: Some("codex".into()),
                 workspace: None,
                 state: Some(AgentState::Done),
+                updated_at: None,
             }],
         });
         let groups = collect(
@@ -1264,6 +1588,7 @@ mod tests {
             &mut Cache::default(),
             None,
             &mut OrcaSessions::new(),
+            None,
         );
         assert!(groups["Codex"].rows.is_empty());
     }
@@ -1278,6 +1603,7 @@ mod tests {
                     agent: Some(id.into()),
                     state: Some(state),
                     workspace: None,
+                    updated_at: None,
                 })
                 .collect()
         };
@@ -1295,6 +1621,7 @@ mod tests {
                 &mut Cache::default(),
                 None,
                 &mut tracked,
+                None,
             );
             if state == AgentState::Done && before == 0 {
                 assert!(groups.is_empty());
@@ -1345,6 +1672,7 @@ mod tests {
             &mut Cache::default(),
             None,
             &mut OrcaSessions::new(),
+            None,
         );
         let mut rows = groups["Copilot CLI"].rows.values();
         let session = rows.next().unwrap();
@@ -1382,6 +1710,556 @@ mod tests {
             Some(AgentState::Working)
         );
         drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn orca_done_recovers_direct_and_aliased_sessions_after_restart_without_orca_seen() {
+        let now = Utc::now();
+        let started = now - Duration::seconds(60);
+        let stale_done = started - Duration::seconds(5);
+        let fresh_done = now - Duration::seconds(10);
+
+        let direct_id = "040e82f1-453b-4363-b3ba-4cce8b382875";
+        let alias_host = "401872d5-1fd0-499e-a7b2-23a93b926db5";
+        let alias_native = "31bfba91-7355-4116-a543-c48daaf23d3f";
+        let unknown_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
+        let db = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
+        {
+            let mut store = db.lock().unwrap();
+            let ev = |seq, sid: &str, at| Event {
+                schema_version: 1,
+                event_id: format!("orca-rec-{sid}-{seq}"),
+                source_id: "Antigravity".into(),
+                session_id: sid.into(),
+                observer_id: "local-discovery".into(),
+                epoch: 1,
+                seq,
+                observed_at: at,
+                request_id: String::new(),
+                run_id: String::new(),
+                call_id: String::new(),
+                evidence: "fixture".into(),
+                change: Change::AgentState {
+                    state: AgentState::Working,
+                },
+            };
+            store.ingest(&ev(1, direct_id, started)).unwrap();
+            store.ingest(&ev(2, alias_native, started)).unwrap();
+            store
+                .reconcile_discovery_alias("Antigravity", alias_host, alias_native)
+                .unwrap();
+            // Simulate daemon restart disconnecting all live observers.
+            for id in [direct_id, alias_native] {
+                let active = store.session("Antigravity", id).unwrap();
+                store
+                    .disconnect(&active, "local-discovery", "수집기 재시작")
+                    .unwrap();
+            }
+        }
+
+        // Older updatedAt must NOT recover either session.
+        let stale_listing = Listing {
+            truncated: false,
+            agents: vec![
+                OrcaRow {
+                    orca_session_id: Some(direct_id.into()),
+                    agent: Some("antigravity".into()),
+                    state: Some(AgentState::Done),
+                    workspace: Some("repo".into()),
+                    updated_at: Some(stale_done.timestamp_millis()),
+                },
+                OrcaRow {
+                    orca_session_id: Some(alias_host.into()),
+                    agent: Some("antigravity".into()),
+                    state: Some(AgentState::Done),
+                    workspace: Some("repo".into()),
+                    updated_at: Some(stale_done.timestamp_millis()),
+                },
+                OrcaRow {
+                    orca_session_id: Some(unknown_id.into()),
+                    agent: Some("antigravity".into()),
+                    state: Some(AgentState::Done),
+                    workspace: Some("other".into()),
+                    updated_at: Some(fresh_done.timestamp_millis()),
+                },
+            ],
+        };
+        reconcile_orca_done(&db, &stale_listing, None).unwrap();
+        {
+            let store = db.lock().unwrap();
+            assert!(
+                store
+                    .session("Antigravity", direct_id)
+                    .unwrap()
+                    .observation_lost()
+            );
+            assert!(
+                store
+                    .session("Antigravity", alias_native)
+                    .unwrap()
+                    .observation_lost()
+            );
+            // Unknown Done row must never be imported.
+            assert!(
+                store
+                    .session("Antigravity", unknown_id)
+                    .unwrap()
+                    .id
+                    .is_empty()
+            );
+        }
+
+        // Newer updatedAt reconciles both direct and aliased sessions even with empty orca_seen.
+        let fresh_listing = Listing {
+            truncated: false,
+            agents: vec![
+                OrcaRow {
+                    orca_session_id: Some(direct_id.into()),
+                    agent: Some("antigravity".into()),
+                    state: Some(AgentState::Done),
+                    workspace: Some("repo".into()),
+                    updated_at: Some(fresh_done.timestamp_millis()),
+                },
+                OrcaRow {
+                    orca_session_id: Some(alias_host.into()),
+                    agent: Some("antigravity".into()),
+                    state: Some(AgentState::Done),
+                    workspace: Some("repo".into()),
+                    updated_at: Some(fresh_done.timestamp_millis()),
+                },
+            ],
+        };
+        reconcile_orca_done(&db, &fresh_listing, None).unwrap();
+        reconcile_orca_done(&db, &fresh_listing, None).unwrap();
+
+        let store = db.lock().unwrap();
+        for id in [direct_id, alias_native] {
+            let s = store.session("Antigravity", id).unwrap();
+            assert!(!s.observation_lost());
+            assert!(!s.connected());
+            assert_eq!(s.phase(), Phase::Inactive);
+            assert_eq!(
+                s.activity_marks().map(|(_, m)| m.phase).collect::<Vec<_>>(),
+                [Phase::Active, Phase::Gap, Phase::Inactive]
+            );
+            assert_eq!(
+                s.marks.last().unwrap().evidence,
+                "Orca 상태 목록에서 완료 확인"
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_offline_recovery_respects_status_timestamp_killed_and_preserves_gap() {
+        let dir = std::env::temp_dir().join(format!("aitm-agy-rec-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("conversation_summaries.db");
+        let native = Connection::open(&db_path).unwrap();
+        native
+            .execute_batch(
+                "CREATE TABLE conversation_summaries(
+                    conversation_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    killed NUMERIC NOT NULL DEFAULT 0,
+                    last_modified_time DATETIME NOT NULL
+                );",
+            )
+            .unwrap();
+
+        let now = Utc::now();
+        let started = now - Duration::seconds(40);
+        let older = started - Duration::seconds(10);
+        let finished = now - Duration::seconds(5);
+
+        let id_idle = "31bfba91-7355-4116-a543-c48daaf23d3f";
+        let id_running = "b06325d9-46ba-4ee5-a039-f8391398626f";
+        let id_killed = "47d8e35f-05be-4b35-9b09-5d34e3ba0474";
+
+        let db = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
+        {
+            let mut store = db.lock().unwrap();
+            for (seq, sid) in [(1, id_idle), (2, id_running), (3, id_killed)] {
+                store
+                    .ingest(&Event {
+                        schema_version: 1,
+                        event_id: format!("agy-{seq}"),
+                        source_id: "Antigravity".into(),
+                        session_id: sid.into(),
+                        observer_id: "local-discovery".into(),
+                        epoch: 1,
+                        seq,
+                        observed_at: started,
+                        request_id: String::new(),
+                        run_id: String::new(),
+                        call_id: String::new(),
+                        evidence: "fixture".into(),
+                        change: Change::AgentState {
+                            state: AgentState::Working,
+                        },
+                    })
+                    .unwrap();
+                let s = store.session("Antigravity", sid).unwrap();
+                store
+                    .disconnect(&s, "local-discovery", "수집기 재시작")
+                    .unwrap();
+            }
+        }
+
+        // Insert older IDLE for id_idle, RUNNING for id_running, killed=1 for id_killed.
+        native
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'CASCADE_RUN_STATUS_IDLE', 0, ?2)",
+                rusqlite::params![
+                    id_idle,
+                    older.format("%Y-%m-%d %H:%M:%S%.6f+00:00").to_string()
+                ],
+            )
+            .unwrap();
+        native
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'CASCADE_RUN_STATUS_RUNNING', 0, ?2)",
+                rusqlite::params![
+                    id_running,
+                    finished
+                        .format("%Y-%m-%d %H:%M:%S%.6f+00:00")
+                        .to_string()
+                ],
+            )
+            .unwrap();
+        native
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'CASCADE_RUN_STATUS_RUNNING', 1, '0001-01-01 00:00:00+00:00')",
+                rusqlite::params![id_killed],
+            )
+            .unwrap();
+
+        let homes = [dir.clone()];
+        let mut cache = Cache::default();
+        recover_antigravity(&db, &mut cache, &homes).unwrap();
+        {
+            let store = db.lock().unwrap();
+            // Older IDLE must NOT recover.
+            assert!(
+                store
+                    .session("Antigravity", id_idle)
+                    .unwrap()
+                    .observation_lost()
+            );
+            // Still RUNNING must NOT recover.
+            assert!(
+                store
+                    .session("Antigravity", id_running)
+                    .unwrap()
+                    .observation_lost()
+            );
+            // killed=1 recovers as Interrupted while preserving prior Gap mark.
+            let killed = store.session("Antigravity", id_killed).unwrap();
+            assert!(!killed.observation_lost());
+            assert!(!killed.connected());
+            assert_eq!(killed.phase(), Phase::Interrupted);
+            assert_eq!(
+                killed
+                    .activity_marks()
+                    .map(|(_, m)| m.phase)
+                    .collect::<Vec<_>>(),
+                [Phase::Active, Phase::Gap, Phase::Interrupted]
+            );
+        }
+
+        // Update id_idle to newer IDLE timestamp -> recovers cleanly.
+        native
+            .execute(
+                "UPDATE conversation_summaries SET last_modified_time=?2 WHERE conversation_id=?1",
+                rusqlite::params![
+                    id_idle,
+                    finished.format("%Y-%m-%d %H:%M:%S%.6f+00:00").to_string()
+                ],
+            )
+            .unwrap();
+        cache.clear();
+        recover_antigravity(&db, &mut cache, &homes).unwrap();
+        recover_antigravity(&db, &mut cache, &homes).unwrap();
+        {
+            let store = db.lock().unwrap();
+            let recovered = store.session("Antigravity", id_idle).unwrap();
+            assert!(!recovered.observation_lost());
+            assert!(!recovered.connected());
+            assert!(!recovered.unread());
+            assert_eq!(recovered.phase(), Phase::Completed);
+            assert_eq!(
+                recovered
+                    .activity_marks()
+                    .map(|(_, m)| m.phase)
+                    .collect::<Vec<_>>(),
+                [Phase::Active, Phase::Gap, Phase::Completed]
+            );
+            assert_eq!(
+                recovered.marks.last().unwrap().at,
+                finished.timestamp_millis()
+            );
+        }
+
+        drop(native);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn orca_domain_deduplicates_shared_provider_and_recovers_closed_and_unaliased_sessions() {
+        let dir = std::env::temp_dir().join(format!("aitm-domain-e2e-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("codex/sessions")).unwrap();
+        let domain_path = dir.join("agent-session-domain.db");
+        let now = Utc::now();
+        let started = now - Duration::seconds(60);
+        let finished = now - Duration::seconds(10);
+
+        let orca_agy_1 = "e909dc65-7e04-47a5-9c14-5247432a84e1";
+        let native_agy_1 = "47d8e35f-05be-4b35-9b09-5d34e3ba0474";
+        let orca_agy_2 = "0d734bf9-02c0-4b44-ad8c-2da1c06c079c";
+        let native_agy_2 = "98388975-71f8-4ae1-965b-d7776f550e82";
+        let orca_codex = "077a4570-df5e-4e97-9352-117847466cb7";
+        let native_codex = "01a23067-6e2f-7a92-886a-e84b5c8c36e1";
+        let closed_orca_only = "58d862c6-a94a-4b29-9ed7-102000d3b6a6";
+
+        let rollout = dir.join("codex/sessions/rollout.jsonl");
+        std::fs::write(
+            &rollout,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"timestamp": started, "type": "event_msg", "payload": {"type": "task_started"}}),
+                serde_json::json!({"timestamp": finished, "type": "event_msg", "payload": {"type": "task_complete"}})
+            ),
+        )
+        .unwrap();
+        {
+            let codex_db = Connection::open(dir.join("codex/state_5.sqlite")).unwrap();
+            codex_db
+                .execute_batch(
+                    "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, model TEXT, git_branch TEXT, tokens_used INTEGER)",
+                )
+                .unwrap();
+            codex_db
+                .execute(
+                    "INSERT INTO threads VALUES (?1, ?2, '/project', NULL, NULL, NULL)",
+                    rusqlite::params![native_codex, rollout.to_str().unwrap()],
+                )
+                .unwrap();
+        }
+        {
+            let dom_db = Connection::open(&domain_path).unwrap();
+            dom_db
+                .execute_batch(
+                    "CREATE TABLE agent_session_records (
+                        session_id TEXT PRIMARY KEY,
+                        record_json TEXT NOT NULL,
+                        adopted_native_id TEXT GENERATED ALWAYS AS (
+                            CASE WHEN json_valid(record_json) THEN COALESCE(
+                                json_extract(record_json,'$.providerHandleChain[#-1].handle.nativeId'),
+                                json_extract(record_json,'$.providerHandleChain[#-1].handle.sessionId'),
+                                json_extract(record_json,'$.providerHandleChain[#-1].handle.threadId')
+                            ) END
+                        ) VIRTUAL
+                    );",
+                )
+                .unwrap();
+            for (sid, provider, native_id) in [
+                (orca_agy_1, "antigravity", Some(native_agy_1)),
+                (orca_agy_2, "antigravity", Some(native_agy_2)),
+                (orca_codex, "codex", Some(native_codex)),
+                (closed_orca_only, "antigravity", None),
+            ] {
+                let mut obj = serde_json::json!({
+                    "provider": provider,
+                    "lastTurn": {
+                        "state": "settled",
+                        "outcome": "success",
+                        "at": finished.timestamp_millis()
+                    }
+                });
+                if let Some(nid) = native_id {
+                    obj["providerHandleChain"] = serde_json::json!([{"handle": {"nativeId": nid}}]);
+                }
+                dom_db
+                    .execute(
+                        "INSERT INTO agent_session_records(session_id, record_json) VALUES(?1, ?2)",
+                        rusqlite::params![sid, obj.to_string()],
+                    )
+                    .unwrap();
+            }
+        }
+
+        let mut cache = Cache::default();
+        let domain = cache.orca_domain(&domain_path).unwrap();
+
+        // 1. Live collect(): shared-provider `agy acp` (managed = None) with 2 open conversations
+        // links BOTH native IDs to their Orca IDs and emits ZERO duplicate Orca-UUID rows.
+        let shared_candidate = Candidate {
+            source: "Antigravity",
+            pid: 99,
+            start: 123,
+            managed: None,
+            home: None,
+            session_roots: vec![],
+            gateway: false,
+            session: None,
+            cwd: Some("/Users/dev".into()),
+            children: vec![],
+        };
+        let files = Ok(BTreeMap::from([(
+            99u32,
+            BTreeSet::from([native_agy_1.to_owned(), native_agy_2.to_owned()]),
+        )]));
+        let listing = Ok(Listing {
+            truncated: false,
+            agents: vec![
+                OrcaRow {
+                    orca_session_id: Some(orca_agy_1.into()),
+                    agent: Some("antigravity".into()),
+                    state: Some(AgentState::Working),
+                    workspace: Some("AI TaskManager 봇".into()),
+                    updated_at: Some(now.timestamp_millis()),
+                },
+                OrcaRow {
+                    orca_session_id: Some(orca_agy_2.into()),
+                    agent: Some("antigravity".into()),
+                    state: Some(AgentState::Working),
+                    workspace: Some("perf-optimization".into()),
+                    updated_at: Some(now.timestamp_millis()),
+                },
+            ],
+        });
+        let groups = collect(
+            &[shared_candidate],
+            Some(&listing),
+            &files,
+            &mut cache,
+            None,
+            &mut OrcaSessions::new(),
+            Some(domain.as_ref()),
+        );
+        let agy_rows = &groups["Antigravity"].rows;
+        assert_eq!(agy_rows.len(), 2);
+        assert_eq!(agy_rows[native_agy_1].orca_id.as_deref(), Some(orca_agy_1));
+        assert_eq!(agy_rows[native_agy_2].orca_id.as_deref(), Some(orca_agy_2));
+        assert!(!agy_rows.contains_key(orca_agy_1));
+        assert!(!agy_rows.contains_key(orca_agy_2));
+
+        // 2. Offline recovery:
+        //    - Duplicate historical Orca Antigravity row merges into its already-Done native twin
+        //    - Unaliased Orca Codex row renames to native Codex thread and recovers via rollout
+        //    - Closed-tab Orca-only row recovers via authoritative lastTurn
+        let db = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
+        {
+            let mut store = db.lock().unwrap();
+            let make_ev = |seq, src: &str, sid: &str, at, state| Event {
+                schema_version: 1,
+                event_id: format!("dom-off-{seq}"),
+                source_id: src.into(),
+                session_id: sid.into(),
+                observer_id: "local-discovery".into(),
+                epoch: 1,
+                seq,
+                observed_at: at,
+                request_id: String::new(),
+                run_id: String::new(),
+                call_id: String::new(),
+                evidence: "fixture".into(),
+                change: Change::AgentState { state },
+            };
+            // Native twin is already Done, duplicate host row is observation_lost.
+            store
+                .ingest(&make_ev(
+                    1,
+                    "Antigravity",
+                    native_agy_2,
+                    started,
+                    AgentState::Working,
+                ))
+                .unwrap();
+            store
+                .ingest(&make_ev(
+                    2,
+                    "Antigravity",
+                    native_agy_2,
+                    finished,
+                    AgentState::Done,
+                ))
+                .unwrap();
+            let done_native = store.session("Antigravity", native_agy_2).unwrap();
+            store
+                .disconnect(&done_native, "local-discovery", "수집기 재시작")
+                .unwrap();
+
+            for (seq, src, sid) in [
+                (3, "Antigravity", orca_agy_2),
+                (4, "Codex", orca_codex),
+                (5, "Antigravity", closed_orca_only),
+            ] {
+                store
+                    .ingest(&make_ev(seq, src, sid, started, AgentState::Working))
+                    .unwrap();
+                let s = store.session(src, sid).unwrap();
+                store
+                    .disconnect(&s, "local-discovery", "수집기 재시작")
+                    .unwrap();
+            }
+        }
+
+        recover_offline(
+            &db,
+            &mut cache,
+            &[dir.join("codex")],
+            &[],
+            Some(&domain_path),
+        )
+        .unwrap();
+
+        let store = db.lock().unwrap();
+        // Duplicate host row deleted & merged into Done native twin.
+        assert!(
+            store
+                .session("Antigravity", orca_agy_2)
+                .unwrap()
+                .id
+                .is_empty()
+        );
+        let merged_agy = store.session("Antigravity", native_agy_2).unwrap();
+        assert!(!merged_agy.observation_lost());
+        assert_eq!(merged_agy.phase(), Phase::Inactive);
+
+        // Unaliased Orca Codex row renamed to native Codex thread & recovered via rollout!
+        assert!(store.session("Codex", orca_codex).unwrap().id.is_empty());
+        let recovered_codex = store.session("Codex", native_codex).unwrap();
+        assert!(!recovered_codex.observation_lost());
+        assert_eq!(recovered_codex.phase(), Phase::Completed);
+        assert!(
+            recovered_codex
+                .marks
+                .iter()
+                .any(|m| m.evidence.contains("Codex 로컬 기록"))
+        );
+
+        // Closed-tab Orca-only row recovered via domain lastTurn while preserving Gap mark!
+        let recovered_closed = store.session("Antigravity", closed_orca_only).unwrap();
+        assert!(!recovered_closed.observation_lost());
+        assert_eq!(recovered_closed.phase(), Phase::Completed);
+        assert_eq!(
+            recovered_closed
+                .activity_marks()
+                .map(|(_, m)| m.phase)
+                .collect::<Vec<_>>(),
+            [Phase::Active, Phase::Gap, Phase::Completed]
+        );
+        assert!(
+            recovered_closed
+                .marks
+                .last()
+                .unwrap()
+                .evidence
+                .contains("Orca 세션 기록")
+        );
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

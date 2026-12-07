@@ -410,6 +410,10 @@ fn main() -> Result<()> {
                             db.ack_issue(&source, &session, acknowledged)?;
                             Ok(None)
                         }
+                        Request::AckAllIssues { sessions } => {
+                            db.ack_all_issues(sessions.as_deref())?;
+                            Ok(None)
+                        }
                     }
                 };
                 if want_prompt_revision && result.is_ok() {
@@ -456,6 +460,7 @@ fn main() -> Result<()> {
             let reply = match reply {
                 Ok(s) => Reply {
                     collector_version: s.as_ref().map(|_| env!("CARGO_PKG_VERSION").into()),
+                    collector_build: s.as_ref().map(|_| aitm::COLLECTOR_BUILD_ID.into()),
                     snapshot: s,
                     usage: usage_page,
                     error: None,
@@ -465,6 +470,7 @@ fn main() -> Result<()> {
                 },
                 Err(e) => Reply {
                     collector_version: None,
+                    collector_build: None,
                     snapshot: None,
                     usage: None,
                     error: Some(e.to_string()),
@@ -682,8 +688,8 @@ fn sample(
                 Err(_) => {}
             }
         } else if forced {
-            if let Err(e) = discovery::recover_codex_now(&store) {
-                eprintln!("Codex recovery: {e}");
+            if let Err(e) = discovery::recover_offline_now(&store) {
+                eprintln!("Offline recovery: {e}");
             }
             for waiter in waiters {
                 let _ = waiter.try_send(());

@@ -14,7 +14,7 @@ macOS arm64에서 Rust 네이티브 앱과 Chrome 확장을 실행해 확인했�
 | OpenClaw | 로컬 Gateway 2026.11.11에서 세션 0개 → 1개 → 연결 중단 → 재연결, 수집기 재시작 후 목록 복원 | 별도 인증과 데이터 디렉터리를 쓴 실제 Gateway. 모델 호출 없이 세션을 만들었다. |
 | Orca | 현재 저장소의 실제 로컬 세션 조회 및 수집기 재시작 후 복원 | 읽기 전용 CLI. 대기 상태가 승인 요청이나 미확인 결과를 만들지 않는 동작은 Rust 테스트로 확인했다. |
 | 저장소·복구 | 같은 이벤트의 재전송, ID 충돌, 이전 실행 세대, SQLite 쓰기 실패 후 롤백·재시도, 재시작 후 확인 상태와 관측 공백 보존 | Rust 회귀 테스트와 별도 프로세스 통합 시험. |
-| 관측 문제 해소 | 원인별 복구(일시 정지 인라인 재개, 수집기 즉시 재시작·재동기화, Chrome 브리지 재등록·원격 스냅샷 재요청·검증된 대화 다시 열기, `rescan`을 통한 로컬 즉시 재스캔 및 Codex 기록 복구), 관측 문제 확인/되돌리기의 SQLite 영속화·레거시 마이그레이션·새 끊김/실패 재노출, 모니터·탐색기·확인 목록·상단 바 분류 반영 | Rust 단위·수명주기 테스트, `tests/integration.py`, Chrome `extension/test/native.cjs`. |
+| 관측 문제 해소 | 원인별 복구(일시 정지 인라인 재개, 수집기 즉시 재시작·재동기화, 동일 SemVer 빌드 ID 기반 구 수집기 자동 교체, Chrome 브리지 재등록·원격 스냅샷 재요청·검증된 대화 다시 열기, `rescan` 및 주기 복구를 통한 Codex 롤아웃·Antigravity `conversation_summaries.db`·Orca `done` 목록·방어적 `agent-session-domain.db` 별칭/`lastTurn` 정산, Claude Code `Stop`의 `Tool` 단계 종료 정산), 관측 문제 개별·일괄(`모두 확인함`/`ack-all-issues`) 확인/되돌리기의 SQLite 영속화·레거시 마이그레이션·새 끊김/실패 재노출, 모니터·탐색기·확인 목록·상단 바 분류 반영 | Rust 단위·수명주기 테스트, `tests/integration.py`, `tests/desktop_e2e.py --local-only`, Chrome `extension/test/native.cjs`. |
 | 자동 업데이트 | SemVer·프리릴리즈 비교, 플랫폼 자산 선택(`AITM-macos-arm64.zip`, `AITM-macos-x64.zip`, `AITM-windows-x64.zip`), 신뢰된 GitHub HTTPS 호스트 및 리다이렉트 검증, SHA-256 무결성 검증, ZIP 경로 탐색·심볼릭 링크 차단 및 번들 구조 검사, 개발 경로·격리·읽기 전용 가드, macOS/Windows 교체 도우미 스크립트 및 `AITM_HOME` 시작 자동 확인 차단 | 오프라인 로컬 HTTP 목 서버 단위·통합 테스트 및 네이티브 데스크톱 UI E2E. |
 | Windows | x64 PE 실행 파일 세 개의 릴리스 교차 빌드와 native host·확장 포함 ZIP 생성 | Windows 11 실기기에서의 named pipe, HKCU 등록·제거, 첫 Chrome 연결, 실제 절전·복귀는 추가 검증 대상이다. |
 

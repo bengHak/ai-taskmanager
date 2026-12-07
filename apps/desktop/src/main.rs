@@ -336,6 +336,26 @@ impl Board {
             self.poll_collector(c);
         }
     }
+    fn ack_all_issues(&mut self, keys: Vec<Key>, c: &mut Context<Self>) {
+        if keys.is_empty() || self.status.is_some() {
+            return;
+        }
+        let ok = monitor::bulk_issue_ack_notice(keys.len());
+        if self.cmd(
+            Request::AckAllIssues {
+                sessions: Some(keys.clone()),
+            },
+            &ok,
+        ) {
+            self.edit_feed_sessions(c, &keys, |s| {
+                if s.has_unacknowledged_issue() {
+                    s.acknowledged_issue = s.current_issue();
+                }
+            });
+            self.reveal_selected_row(c);
+            self.poll_collector(c);
+        }
+    }
     fn rescan_local(&mut self, c: &mut Context<Self>) {
         if self.rescanning {
             return;
@@ -598,6 +618,22 @@ impl Board {
         let feed = c.global::<Desktop>().feed.clone();
         feed.update(c, |feed, c| {
             feed.data = Rc::new(feed.data.edit_session(source, id, edit));
+            self.data = feed.data.clone();
+            c.notify();
+        });
+        #[cfg(target_os = "macos")]
+        top_bar::refresh(feed.read(c));
+    }
+
+    fn edit_feed_sessions(
+        &mut self,
+        c: &mut Context<Self>,
+        keys: &[Key],
+        edit: impl Fn(&mut Session),
+    ) {
+        let feed = c.global::<Desktop>().feed.clone();
+        feed.update(c, |feed, c| {
+            feed.data = Rc::new(feed.data.edit_sessions(keys, edit));
             self.data = feed.data.clone();
             c.notify();
         });

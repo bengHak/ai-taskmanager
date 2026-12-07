@@ -9,6 +9,7 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -38,6 +39,8 @@ pub struct LocalDetails {
     pub activity_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codex_home: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub antigravity_home: Option<PathBuf>,
     #[serde(skip)]
     pub codex_turn_end: Option<CodexTurnEnd>,
     #[serde(skip)]
@@ -51,6 +54,51 @@ pub struct LocalDetails {
 pub struct CodexTurnEnd {
     pub at: i64,
     pub outcome: Outcome,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AntigravitySummary {
+    pub state: Option<crate::AgentState>,
+    pub killed: bool,
+    pub modified_at: Option<i64>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AntigravityTurnEnd {
+    pub at: Option<i64>,
+    pub killed: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrcaTurnEnd {
+    pub at: i64,
+    pub outcome: Outcome,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrcaDomainSession {
+    pub session_id: String,
+    pub source: &'static str,
+    pub adopted_native_id: Option<String>,
+    pub last_turn_settled: Option<OrcaTurnEnd>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OrcaDomainSnapshot {
+    pub by_orca: BTreeMap<&'static str, BTreeMap<String, OrcaDomainSession>>,
+    pub by_native: BTreeMap<&'static str, BTreeMap<String, Option<String>>>,
+}
+impl OrcaDomainSnapshot {
+    pub fn orca_id_for_native(&self, source: &str, native_id: &str) -> Option<&str> {
+        self.by_native.get(source)?.get(native_id)?.as_deref()
+    }
+    pub fn native_id_for_orca(&self, source: &str, orca_id: &str) -> Option<&str> {
+        self.get_by_orca(source, orca_id)?
+            .adopted_native_id
+            .as_deref()
+    }
+    pub fn get_by_orca(&self, source: &str, orca_id: &str) -> Option<&OrcaDomainSession> {
+        self.by_orca.get(source)?.get(orca_id)
+    }
+    pub fn get_by_native(&self, source: &str, native_id: &str) -> Option<&OrcaDomainSession> {
+        let orca_id = self.orca_id_for_native(source, native_id)?;
+        self.get_by_orca(source, orca_id)
+    }
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Child {
@@ -515,7 +563,8 @@ pub struct Cache {
     codex_dbs: BTreeMap<PathBuf, CodexDbCache>,
     agy: BTreeMap<PathBuf, (DbStamp, LocalDetails)>,
     agy_prompts: BTreeMap<PathBuf, (DbStamp, Option<crate::prompt::PromptPreview>)>,
-    agy_summaries: BTreeMap<PathBuf, (DbStamp, BTreeMap<String, Option<crate::AgentState>>)>,
+    agy_summaries: BTreeMap<PathBuf, (DbStamp, BTreeMap<String, AntigravitySummary>)>,
+    orca_domains: BTreeMap<PathBuf, (DbStamp, Option<Arc<OrcaDomainSnapshot>>)>,
     opencode_dbs: BTreeMap<PathBuf, OpenCodeDbCache>,
     hermes_dbs: BTreeMap<PathBuf, HermesDbCache>,
     hermes_routes: BTreeMap<PathBuf, HermesRoutesCache>,
@@ -530,6 +579,7 @@ impl Cache {
         self.agy.clear();
         self.agy_prompts.clear();
         self.agy_summaries.clear();
+        self.orca_domains.clear();
         self.opencode_dbs.clear();
         self.hermes_dbs.clear();
         self.hermes_routes.clear();
@@ -820,7 +870,11 @@ impl Cache {
         prompt
     }
 
-    pub fn antigravity_summary(&mut self, home: &Path, id: &str) -> Option<crate::AgentState> {
+    pub fn antigravity_summary_entry(
+        &mut self,
+        home: &Path,
+        id: &str,
+    ) -> Option<AntigravitySummary> {
         let db_path = home.join("conversation_summaries.db");
         let ver = db_stamp(&db_path);
         if ver.db.is_none() {
@@ -833,37 +887,99 @@ impl Cache {
             .is_none_or(|(prev, _)| *prev != ver);
         if needs_reload {
             let db = read_db(&db_path).ok()?;
-            let mut q = db
-                .prepare("SELECT conversation_id,status,killed FROM conversation_summaries")
-                .ok()?;
             let mut map = BTreeMap::new();
-            let mut rows = q.query([]).ok()?;
-            while let Ok(Some(r)) = rows.next() {
-                let Ok(conv_id) = r.get::<_, String>(0) else {
-                    continue;
-                };
-                let Ok(status) = r.get::<_, String>(1) else {
-                    continue;
-                };
-                let Ok(killed) = r.get::<_, bool>(2) else {
-                    continue;
-                };
-                let state = if killed {
-                    Some(crate::AgentState::Done)
-                } else {
-                    match status.as_str() {
-                        "CASCADE_RUN_STATUS_IDLE" => Some(crate::AgentState::Done),
-                        "CASCADE_RUN_STATUS_RUNNING" => Some(crate::AgentState::Working),
-                        _ => None,
+            let with_time = db
+                .prepare(
+                    "SELECT conversation_id,status,killed,last_modified_time FROM conversation_summaries",
+                )
+                .ok();
+            if let Some(mut q) = with_time {
+                if let Ok(mut rows) = q.query([]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        let Ok(conv_id) = r.get::<_, String>(0) else {
+                            continue;
+                        };
+                        let Ok(status) = r.get::<_, String>(1) else {
+                            continue;
+                        };
+                        let Ok(killed) = r
+                            .get::<_, bool>(2)
+                            .or_else(|_| r.get::<_, i64>(2).map(|n| n != 0))
+                        else {
+                            continue;
+                        };
+                        let modified_at = r.get_ref(3).ok().and_then(parse_antigravity_time);
+                        let state = antigravity_summary_state(&status, killed);
+                        map.insert(
+                            conv_id,
+                            AntigravitySummary {
+                                state,
+                                killed,
+                                modified_at,
+                            },
+                        );
                     }
-                };
-                map.insert(conv_id, state);
+                }
+            } else if let Ok(mut q) =
+                db.prepare("SELECT conversation_id,status,killed FROM conversation_summaries")
+                && let Ok(mut rows) = q.query([])
+            {
+                while let Ok(Some(r)) = rows.next() {
+                    let Ok(conv_id) = r.get::<_, String>(0) else {
+                        continue;
+                    };
+                    let Ok(status) = r.get::<_, String>(1) else {
+                        continue;
+                    };
+                    let Ok(killed) = r
+                        .get::<_, bool>(2)
+                        .or_else(|_| r.get::<_, i64>(2).map(|n| n != 0))
+                    else {
+                        continue;
+                    };
+                    let state = antigravity_summary_state(&status, killed);
+                    map.insert(
+                        conv_id,
+                        AntigravitySummary {
+                            state,
+                            killed,
+                            modified_at: None,
+                        },
+                    );
+                }
+            } else {
+                return None;
             }
             self.agy_summaries.insert(home.to_path_buf(), (ver, map));
         }
         self.agy_summaries
             .get(home)
-            .and_then(|(_, map)| map.get(id).copied().flatten())
+            .and_then(|(_, map)| map.get(id).copied())
+    }
+
+    pub fn antigravity_summary(&mut self, home: &Path, id: &str) -> Option<crate::AgentState> {
+        self.antigravity_summary_entry(home, id)
+            .and_then(|entry| entry.state)
+    }
+
+    pub fn orca_domain(&mut self, db_path: &Path) -> Option<Arc<OrcaDomainSnapshot>> {
+        let ver = db_stamp(db_path);
+        if ver.db.is_none() {
+            self.orca_domains.remove(db_path);
+            return None;
+        }
+        let needs_reload = self
+            .orca_domains
+            .get(db_path)
+            .is_none_or(|(prev, _)| *prev != ver);
+        if needs_reload {
+            let loaded = read_orca_domain(db_path).map(Arc::new);
+            self.orca_domains
+                .insert(db_path.to_path_buf(), (ver, loaded));
+        }
+        self.orca_domains
+            .get(db_path)
+            .and_then(|(_, snapshot)| snapshot.clone())
     }
 
     pub fn opencode(
@@ -1101,6 +1217,161 @@ impl Cache {
         self.git_branches.insert(head, (stamp, branch.clone()));
         branch
     }
+}
+
+fn antigravity_summary_state(status: &str, killed: bool) -> Option<crate::AgentState> {
+    if killed {
+        Some(crate::AgentState::Done)
+    } else {
+        match status {
+            "CASCADE_RUN_STATUS_IDLE" => Some(crate::AgentState::Done),
+            "CASCADE_RUN_STATUS_RUNNING" => Some(crate::AgentState::Working),
+            _ => None,
+        }
+    }
+}
+
+fn parse_antigravity_time(value: rusqlite::types::ValueRef<'_>) -> Option<i64> {
+    match value {
+        rusqlite::types::ValueRef::Text(bytes) => {
+            let text = std::str::from_utf8(bytes).ok()?.trim();
+            if text.is_empty() {
+                return None;
+            }
+            let dt = chrono::DateTime::parse_from_rfc3339(text)
+                .or_else(|_| chrono::DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f%:z"))
+                .or_else(|_| chrono::DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%:z"))
+                .ok()?;
+            let ms = dt.timestamp_millis();
+            // Ignore Go zero-time placeholders such as 0001-01-01 00:00:00+00:00.
+            (ms > 0).then_some(ms)
+        }
+        rusqlite::types::ValueRef::Integer(n) if n > 0 => {
+            Some(if n < 100_000_000_000 { n * 1000 } else { n })
+        }
+        rusqlite::types::ValueRef::Real(f) if f.is_finite() && f > 0.0 => {
+            let ms = if f < 100_000_000_000.0 {
+                (f * 1000.0) as i64
+            } else {
+                f as i64
+            };
+            (ms > 0).then_some(ms)
+        }
+        _ => None,
+    }
+}
+
+fn read_orca_domain(db_path: &Path) -> Option<OrcaDomainSnapshot> {
+    let db = read_db(db_path).ok()?;
+    let mut stmt = db
+        .prepare(
+            "SELECT session_id,
+                    adopted_native_id,
+                    json_extract(record_json,'$.provider'),
+                    json_extract(record_json,'$.lastTurn.state'),
+                    json_extract(record_json,'$.lastTurn.outcome'),
+                    json_extract(record_json,'$.lastTurn.at')
+             FROM agent_session_records
+             WHERE json_valid(record_json)",
+        )
+        .or_else(|_| {
+            db.prepare(
+                "SELECT session_id,
+                        COALESCE(
+                            json_extract(record_json,'$.providerHandleChain[#-1].handle.nativeId'),
+                            json_extract(record_json,'$.providerHandleChain[#-1].handle.sessionId'),
+                            json_extract(record_json,'$.providerHandleChain[#-1].handle.threadId')
+                        ),
+                        json_extract(record_json,'$.provider'),
+                        json_extract(record_json,'$.lastTurn.state'),
+                        json_extract(record_json,'$.lastTurn.outcome'),
+                        json_extract(record_json,'$.lastTurn.at')
+                 FROM agent_session_records
+                 WHERE json_valid(record_json)",
+            )
+        })
+        .ok()?;
+    let mut rows = stmt.query([]).ok()?;
+    let mut snapshot = OrcaDomainSnapshot::default();
+    while let Ok(Some(r)) = rows.next() {
+        let Some(raw_session_id) = r.get::<_, Option<String>>(0).ok().flatten() else {
+            continue;
+        };
+        let session_id = raw_session_id
+            .trim()
+            .trim_start_matches("orca_session_id:")
+            .to_owned();
+        if !crate::discovery::valid_id(&session_id) {
+            continue;
+        }
+        let Some(provider_name) = r.get::<_, Option<String>>(2).ok().flatten() else {
+            continue;
+        };
+        let Some(source) = crate::monitor_clients::provider(&provider_name) else {
+            continue;
+        };
+        let adopted_native_id = r
+            .get::<_, Option<String>>(1)
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_owned())
+            .filter(|id| crate::discovery::valid_id(id) && id != &session_id);
+        let state = r.get::<_, Option<String>>(3).ok().flatten();
+        let outcome = r.get::<_, Option<String>>(4).ok().flatten();
+        let at = r
+            .get::<_, Option<i64>>(5)
+            .ok()
+            .flatten()
+            .filter(|&ts| ts > 0);
+        let last_turn_settled = if state.as_deref() == Some("settled")
+            && let Some(at) = at
+        {
+            match outcome.as_deref() {
+                Some("success") => Some(OrcaTurnEnd {
+                    at,
+                    outcome: Outcome::Completed,
+                }),
+                Some("failure") => Some(OrcaTurnEnd {
+                    at,
+                    outcome: Outcome::Failed,
+                }),
+                Some("cancellation" | "interruption") => Some(OrcaTurnEnd {
+                    at,
+                    outcome: Outcome::Interrupted,
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(native_id) = &adopted_native_id {
+            let slot = snapshot
+                .by_native
+                .entry(source)
+                .or_default()
+                .entry(native_id.clone());
+            match slot {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert(Some(session_id.clone()));
+                }
+                std::collections::btree_map::Entry::Occupied(mut o) => {
+                    if o.get().as_deref() != Some(session_id.as_str()) {
+                        o.insert(None);
+                    }
+                }
+            }
+        }
+        snapshot.by_orca.entry(source).or_default().insert(
+            session_id.clone(),
+            OrcaDomainSession {
+                session_id,
+                source,
+                adopted_native_id,
+                last_turn_settled,
+            },
+        );
+    }
+    Some(snapshot)
 }
 // GeneratorMetadata field numbers documented by Tokscale's Antigravity CLI format notes.
 #[derive(Message)]
@@ -1954,6 +2225,200 @@ mod tests {
         assert_eq!(
             cache.git_branch(repo.to_str().unwrap()).as_deref(),
             Some("feat/perf")
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn antigravity_summary_reads_modified_time_killed_and_falls_back_on_legacy_schema() {
+        let dir = std::env::temp_dir().join(format!("aitm-agy-sum-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("conversation_summaries.db");
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE conversation_summaries(
+                conversation_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                killed NUMERIC NOT NULL DEFAULT 0,
+                last_modified_time DATETIME NOT NULL
+            );
+            INSERT INTO conversation_summaries VALUES
+                ('idle-ok', 'CASCADE_RUN_STATUS_IDLE', 0, '2026-12-06 12:19:15.116375+00:00'),
+                ('idle-zero', 'CASCADE_RUN_STATUS_IDLE', 0, '0001-01-01 00:00:00+00:00'),
+                ('running', 'CASCADE_RUN_STATUS_RUNNING', 0, '2026-12-06 12:20:00+00:00'),
+                ('killed-conv', 'CASCADE_RUN_STATUS_RUNNING', 1, '0001-01-01 00:00:00+00:00');",
+        )
+        .unwrap();
+
+        let mut cache = Cache::default();
+        let idle = cache.antigravity_summary_entry(&dir, "idle-ok").unwrap();
+        assert_eq!(idle.state, Some(crate::AgentState::Done));
+        assert!(!idle.killed);
+        assert!(idle.modified_at.is_some_and(|ms| ms > 1_700_000_000_000));
+
+        let zero = cache.antigravity_summary_entry(&dir, "idle-zero").unwrap();
+        assert_eq!(zero.state, Some(crate::AgentState::Done));
+        assert_eq!(zero.modified_at, None);
+
+        let running = cache.antigravity_summary_entry(&dir, "running").unwrap();
+        assert_eq!(running.state, Some(crate::AgentState::Working));
+        assert!(!running.killed);
+
+        let killed = cache
+            .antigravity_summary_entry(&dir, "killed-conv")
+            .unwrap();
+        assert_eq!(killed.state, Some(crate::AgentState::Done));
+        assert!(killed.killed);
+        assert_eq!(killed.modified_at, None);
+        drop(db);
+
+        // Legacy schema without last_modified_time degrades gracefully.
+        let legacy_dir = dir.join("legacy");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_db = Connection::open(legacy_dir.join("conversation_summaries.db")).unwrap();
+        legacy_db
+            .execute_batch(
+                "CREATE TABLE conversation_summaries(conversation_id TEXT, status TEXT, killed INTEGER);
+                 INSERT INTO conversation_summaries VALUES('c1', 'CASCADE_RUN_STATUS_IDLE', 0);",
+            )
+            .unwrap();
+        let legacy = cache.antigravity_summary_entry(&legacy_dir, "c1").unwrap();
+        assert_eq!(legacy.state, Some(crate::AgentState::Done));
+        assert_eq!(legacy.modified_at, None);
+        drop(legacy_db);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn orca_domain_reader_parses_handles_outcomes_and_handles_missing_or_altered_schemas() {
+        let dir = std::env::temp_dir().join(format!("aitm-orca-dom-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cache = Cache::default();
+
+        // Missing file -> graceful None.
+        assert!(cache.orca_domain(&dir.join("missing.db")).is_none());
+
+        // Altered schema without agent_session_records -> graceful None.
+        let wrong_path = dir.join("wrong.db");
+        {
+            let db = Connection::open(&wrong_path).unwrap();
+            db.execute("CREATE TABLE unrelated(id TEXT)", []).unwrap();
+        }
+        assert!(cache.orca_domain(&wrong_path).is_none());
+
+        // Schema without virtual adopted_native_id column still falls back to providerHandleChain.
+        let fallback_path = dir.join("fallback.db");
+        {
+            let db = Connection::open(&fallback_path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE agent_session_records(session_id TEXT PRIMARY KEY, record_json TEXT NOT NULL);",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO agent_session_records VALUES(?1, ?2)",
+                rusqlite::params![
+                    "0d734bf9-02c0-4b44-ad8c-2da1c06c079c",
+                    serde_json::json!({
+                        "provider": "antigravity",
+                        "providerHandleChain": [
+                            {"handle": {"nativeId": "98388975-71f8-4ae1-965b-d7776f550e82"}}
+                        ],
+                        "lastTurn": {"state": "settled", "outcome": "success", "at": 1796569499934i64}
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO agent_session_records VALUES(?1, ?2)",
+                rusqlite::params![
+                    "077a4570-df5e-4e97-9352-117847466cb7",
+                    serde_json::json!({
+                        "provider": "codex",
+                        "providerHandleChain": [
+                            {"handle": {"threadId": "01a23067-6e2f-7a92-886a-e84b5c8c36e1"}}
+                        ],
+                        "lastTurn": {"state": "settled", "outcome": "cancellation", "at": 1796108443755i64}
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO agent_session_records VALUES(?1, ?2)",
+                rusqlite::params![
+                    "fail-orca-id",
+                    serde_json::json!({
+                        "provider": "codex",
+                        "lastTurn": {"state": "settled", "outcome": "failure", "at": 1796108555000i64}
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO agent_session_records VALUES(?1, ?2)",
+                rusqlite::params![
+                    "open-orca-id",
+                    serde_json::json!({
+                        "provider": "antigravity",
+                        "lastTurn": {"state": "open", "outcome": null, "at": 1796108666000i64}
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+            // Invalid JSON row must be ignored without breaking valid rows.
+            db.execute(
+                "INSERT INTO agent_session_records VALUES('bad', '{not-json')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let snap = cache.orca_domain(&fallback_path).unwrap();
+        assert_eq!(
+            snap.native_id_for_orca("Antigravity", "0d734bf9-02c0-4b44-ad8c-2da1c06c079c"),
+            Some("98388975-71f8-4ae1-965b-d7776f550e82")
+        );
+        assert_eq!(
+            snap.orca_id_for_native("Antigravity", "98388975-71f8-4ae1-965b-d7776f550e82"),
+            Some("0d734bf9-02c0-4b44-ad8c-2da1c06c079c")
+        );
+        assert_eq!(
+            snap.get_by_orca("Antigravity", "0d734bf9-02c0-4b44-ad8c-2da1c06c079c")
+                .unwrap()
+                .last_turn_settled,
+            Some(OrcaTurnEnd {
+                at: 1796569499934,
+                outcome: Outcome::Completed
+            })
+        );
+        assert_eq!(
+            snap.get_by_orca("Codex", "077a4570-df5e-4e97-9352-117847466cb7")
+                .unwrap()
+                .last_turn_settled,
+            Some(OrcaTurnEnd {
+                at: 1796108443755,
+                outcome: Outcome::Interrupted
+            })
+        );
+        assert_eq!(
+            snap.get_by_orca("Codex", "fail-orca-id")
+                .unwrap()
+                .last_turn_settled,
+            Some(OrcaTurnEnd {
+                at: 1796108555000,
+                outcome: Outcome::Failed
+            })
+        );
+        assert_eq!(
+            snap.get_by_orca("Antigravity", "open-orca-id")
+                .unwrap()
+                .last_turn_settled,
+            None
         );
 
         std::fs::remove_dir_all(dir).unwrap();

@@ -159,10 +159,14 @@ fn main() -> Result<()> {
                 acknowledged,
             })?;
         }
+        Some("ack-all-issues") => {
+            ensure!(args.next().is_none(), "unexpected ack-all-issues argument");
+            send(Request::AckAllIssues { sessions: None })?;
+        }
         None => native()?,
         Some(origin) if origin.starts_with("chrome-extension://") => native()?,
         _ => anyhow::bail!(
-            "usage: aitm snapshot | rescan | monitor-clients | usage [--client ID] [--search TEXT] [--page N] [--refresh] | replay [--client ID] < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT | ack-issue/undo-issue SOURCE SESSION | focus/refresh-browser/reopen-browser SOURCE SESSION"
+            "usage: aitm snapshot | rescan | monitor-clients | usage [--client ID] [--search TEXT] [--page N] [--refresh] | replay [--client ID] < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT | ack-issue/undo-issue SOURCE SESSION | ack-all-issues | focus/refresh-browser/reopen-browser SOURCE SESSION"
         ),
     }
     Ok(())

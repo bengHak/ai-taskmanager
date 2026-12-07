@@ -319,7 +319,39 @@ impl Board {
                     c,
                 )
             }));
+        let issue_keys = if self.enabled(3) {
+            self.ackable_issue_keys(groups)
+        } else {
+            Vec::new()
+        };
+        let issue_bar = (!issue_keys.is_empty()).then(|| {
+            let count = issue_keys.len();
+            row()
+                .h(px(36.))
+                .flex_none()
+                .px(px(15.))
+                .gap(px(8.))
+                .bg(rgb(RAISED))
+                .border_t_1()
+                .border_color(rgb(LINE))
+                .child(dot(RED))
+                .child(txt(format!("관측 문제 {count}건"), 12., TEXT).font_weight(FontWeight::MEDIUM))
+                .child(div().flex_1())
+                .child(
+                    button(
+                        "explorer-ack-all-issues",
+                        "모두 확인함",
+                        false,
+                        c,
+                        move |b, _, c| b.ack_all_issues(issue_keys.clone(), c),
+                    )
+                    .tooltip(tip(format!(
+                        "관측 문제 {count}건을 모두 확인 처리합니다.\n공백·실패 이력은 보존되며 새 문제가 생기면 다시 표시됩니다."
+                    ))),
+                )
+        });
         board
+            .children(issue_bar)
             .child(columns.heading())
             .child(list)
             .children(current.map(|r| self.explorer_actions(r, c)))

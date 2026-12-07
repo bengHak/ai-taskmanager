@@ -288,6 +288,14 @@ pub(super) fn issue_ack_notice(session_name: Option<&str>, acknowledged: bool) -
     }
 }
 
+pub(super) fn bulk_issue_ack_notice(count: usize) -> String {
+    match count {
+        0 => "확인할 관측 문제가 없습니다.".into(),
+        1 => "관측 문제 1건을 확인 처리했습니다.".into(),
+        n => format!("관측 문제 {n}건을 모두 확인 처리했습니다."),
+    }
+}
+
 pub(super) fn next_list_selection(
     keys: &[Key],
     focused: Option<&Key>,
@@ -355,6 +363,17 @@ impl Board {
 
     pub(super) fn has_active_issue(&self, s: &Session) -> bool {
         self.collector_lost(s) || s.has_unacknowledged_issue()
+    }
+
+    pub(super) fn ackable_issue_keys(&self, groups: &[Vec<&Session>; 5]) -> Vec<Key> {
+        if self.status.is_some() {
+            return Vec::new();
+        }
+        groups[3]
+            .iter()
+            .filter(|s| s.has_unacknowledged_issue())
+            .map(|s| (s.source.clone(), s.id.clone()))
+            .collect()
     }
 
     pub(super) fn issue_cause(&self, s: &Session) -> Option<IssueCause> {
@@ -812,6 +831,11 @@ impl Board {
             }
             let (name, icon, color) = GROUPS[i];
             let closed = self.collapsed.contains(&i);
+            let issue_keys = if i == 3 {
+                self.ackable_issue_keys(&groups)
+            } else {
+                Vec::new()
+            };
             let heading = control(
                 format!("group-{i}"),
                 format!("{name} 그룹 · {}개", ss.len()),
@@ -827,7 +851,8 @@ impl Board {
             .rounded_none()
             .border_0()
             .h(px(44.))
-            .w_full()
+            .flex_1()
+            .min_w_0()
             .px(px(15.))
             .gap(px(9.))
             .child(
@@ -849,7 +874,32 @@ impl Board {
                 MUTED,
                 13.,
             ));
-            list = list.child(heading);
+            let header = if issue_keys.is_empty() {
+                heading.w_full().into_any_element()
+            } else {
+                let count = issue_keys.len();
+                row()
+                    .h(px(44.))
+                    .w_full()
+                    .flex_none()
+                    .pr(px(14.))
+                    .bg(rgb(SURFACE))
+                    .child(heading)
+                    .child(
+                        button(
+                            "timeline-ack-all-issues",
+                            "모두 확인함",
+                            false,
+                            c,
+                            move |b, _, c| b.ack_all_issues(issue_keys.clone(), c),
+                        )
+                        .tooltip(tip(format!(
+                            "관측 문제 {count}건을 모두 확인 처리합니다.\n공백·실패 이력은 보존되며 새 문제가 생기면 다시 표시됩니다."
+                        ))),
+                    )
+                    .into_any_element()
+            };
+            list = list.child(header);
             if closed {
                 continue;
             }
@@ -1631,6 +1681,18 @@ mod tests {
         assert_eq!(
             issue_ack_notice(None, false),
             "관측 문제 확인을 되돌렸습니다."
+        );
+        assert_eq!(
+            super::bulk_issue_ack_notice(0),
+            "확인할 관측 문제가 없습니다."
+        );
+        assert_eq!(
+            super::bulk_issue_ack_notice(1),
+            "관측 문제 1건을 확인 처리했습니다."
+        );
+        assert_eq!(
+            super::bulk_issue_ack_notice(5),
+            "관측 문제 5건을 모두 확인 처리했습니다."
         );
     }
 

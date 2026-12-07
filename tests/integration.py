@@ -19,11 +19,17 @@ DAEMON = BIN / ("aitm-daemon.exe" if os.name == "nt" else "aitm-daemon")
 def exercise(home):
     codex_home = Path(home) / "codex-home"
     (codex_home / "sessions").mkdir(parents=True, exist_ok=True)
+    gemini_home = Path(home) / "gemini-home"
+    (gemini_home / "antigravity-cli").mkdir(parents=True, exist_ok=True)
+    orca_data = Path(home) / "orca-data"
+    orca_data.mkdir(parents=True, exist_ok=True)
     env = {
         **os.environ,
         "AITM_HOME": home,
         "AITM_AUTO_DISCOVERY": "0",
         "CODEX_HOME": str(codex_home),
+        "GEMINI_CLI_HOME": str(gemini_home),
+        "ORCA_DATA_DIR": str(orca_data),
     }
 
     def cli(*args, stdin=None, check=True):
@@ -73,6 +79,13 @@ def exercise(home):
         hook("Stop")
         hook("UserPromptSubmit")
         assert len(find("test-cli")["runs"]) == 2
+        # Claude Code Stop directly from PreToolUse settles cleanly before SessionEnd.
+        for name in ("SessionStart", "UserPromptSubmit", "PreToolUse", "Stop", "SessionEnd"):
+            cli("hook", stdin=json.dumps({"session_id": "test-cli-tool-stop", "hook_event_name": name}).encode())
+        tool_stop = find("test-cli-tool-stop")
+        assert next(iter(tool_stop["runs"].values()))["phase"] == "Completed"
+        assert not any(tool_stop["observers"].values())
+        assert not any(m["phase"] == "Gap" for m in tool_stop["marks"])
         cli("ollama", "test-ollama", stdin=b'{"done":true,"eval_count":42,"eval_duration":1000000000,"total_duration":2000000000,"prompt_eval_count":91}\n')
         run = next(iter(find("test-ollama")["runs"].values()))
         assert run["rates"]["model"] == {"engine":42, "completed":21}
@@ -128,11 +141,71 @@ def exercise(home):
         before_rescan = find(codex_id)
         assert before_rescan["agent_state"] == "working"
         assert not before_rescan["observers"]["local-discovery"]
+        # Seed Antigravity summary & Orca domain DB recovery scenarios too.
+        agy_id = "31bfba91-7355-4116-a543-c48daaf23d3f"
+        with closing(sqlite3.connect(gemini_home / "antigravity-cli" / "conversation_summaries.db")) as adb, adb:
+            adb.execute(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT NOT NULL, killed NUMERIC NOT NULL DEFAULT 0, last_modified_time DATETIME NOT NULL)"
+            )
+            adb.execute(
+                "INSERT INTO conversation_summaries VALUES (?, 'CASCADE_RUN_STATUS_IDLE', 0, ?)",
+                (agy_id, finished.strftime("%Y-%m-%d %H:%M:%S.%f+00:00")),
+            )
+        orca_closed_id = "58d862c6-a94a-4b29-9ed7-102000d3b6a6"
+        with closing(sqlite3.connect(orca_data / "agent-session-domain.db")) as odb, odb:
+            odb.execute(
+                "CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT NOT NULL)"
+            )
+            odb.execute(
+                "INSERT INTO agent_session_records VALUES (?, ?)",
+                (
+                    orca_closed_id,
+                    json.dumps({
+                        "provider": "antigravity",
+                        "lastTurn": {
+                            "state": "settled",
+                            "outcome": "success",
+                            "at": int(finished.timestamp() * 1000),
+                        },
+                    }),
+                ),
+            )
+        for base_seq, prefix, sid in [(1, "agy-rescan", agy_id), (3, "orca-rescan", orca_closed_id)]:
+            for offset, kind, payload, observed_at in [
+                (0, "agent.state", {"state": "working"}, started),
+                (1, "observer.lost", None, started + dt.timedelta(seconds=5)),
+            ]:
+                seq = base_seq + offset
+                ev = dict(
+                    schema_version=1,
+                    event_id=f"{prefix}-{seq}",
+                    source_id="Antigravity",
+                    session_id=sid,
+                    observer_id="local-discovery",
+                    epoch=1,
+                    seq=seq,
+                    observed_at=observed_at.isoformat(),
+                    request_id="",
+                    run_id="",
+                    kind=kind,
+                    evidence="fixture",
+                )
+                if payload is not None:
+                    ev["payload"] = payload
+                cli("replay", stdin=(json.dumps(ev) + "\n").encode())
         cli("rescan")
         after_rescan = find(codex_id)
         assert after_rescan["recovered_outcome"] == "completed"
         assert any(m["phase"] == "Gap" for m in after_rescan["marks"])
         assert any(m["phase"] == "Completed" for m in after_rescan["marks"])
+        after_agy = find(agy_id)
+        assert after_agy["recovered_outcome"] == "completed"
+        assert any(m["phase"] == "Gap" for m in after_agy["marks"])
+        assert any(m["phase"] == "Completed" for m in after_agy["marks"])
+        after_orca = find(orca_closed_id)
+        assert after_orca["recovered_outcome"] == "completed"
+        assert any(m["phase"] == "Gap" for m in after_orca["marks"])
+        assert any(m["phase"] == "Completed" for m in after_orca["marks"])
         clients = json.loads(cli("monitor-clients").stdout)
         assert set(clients) == set(json.loads((ROOT / "adapters/tokscale/clients.json").read_text()))
         assert len(set(clients.values())) == len(clients) == 64
@@ -175,6 +248,11 @@ def exercise(home):
         acked_cli = find("test-cli")
         assert acked_cli["acknowledged_issue"]["kind"] == "observation_lost"
         assert any(m["phase"] == "Gap" for m in acked_cli["marks"])
+        cli("undo-issue", "Claude Code", "test-cli")
+        assert "acknowledged_issue" not in find("test-cli")
+        cli("ack-all-issues")
+        assert find("test-cli")["acknowledged_issue"]["kind"] == "observation_lost"
+        assert find("test-codex")["acknowledged_issue"]["kind"] == "failed"
         cli("undo-issue", "Claude Code", "test-cli")
         assert "acknowledged_issue" not in find("test-cli")
         cli("undo", e["source_id"], "test-web", "answer")

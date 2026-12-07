@@ -28,7 +28,6 @@ fn start_collector() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 fn version(value: &str) -> Option<[u32; 3]> {
     let mut parts = value.split('.');
     let out = [
@@ -39,19 +38,98 @@ fn version(value: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(out)
 }
 
+fn should_replace_collector(
+    running_version: Option<&str>,
+    running_build: Option<&str>,
+    bundled_version: &str,
+    bundled_build: &str,
+) -> bool {
+    // 0.1.0 did not include its version in snapshot responses.
+    let Some(installed) = version(running_version.unwrap_or("0.1.0")) else {
+        return false;
+    };
+    let Some(bundled) = version(bundled_version) else {
+        return false;
+    };
+    if installed < bundled {
+        return true;
+    }
+    if installed > bundled {
+        return false;
+    }
+    // Same semver: replace legacy daemons without a build ID or daemons built
+    // from a different `aitm` source fingerprint.
+    running_build != Some(bundled_build)
+}
+
+#[derive(Default)]
+struct ReplaceGuard {
+    awaiting_launch: bool,
+    launched_after_replace: bool,
+    blocked: bool,
+    consecutive_kills: u8,
+}
+
+impl ReplaceGuard {
+    fn may_replace(&self) -> bool {
+        !self.blocked && !self.launched_after_replace
+    }
+
+    fn note_replaced(&mut self) {
+        self.awaiting_launch = true;
+        self.consecutive_kills = self.consecutive_kills.saturating_add(1);
+        if self.consecutive_kills >= 3 {
+            self.blocked = true;
+        }
+    }
+
+    fn note_launched(&mut self) {
+        if self.awaiting_launch {
+            self.awaiting_launch = false;
+            self.launched_after_replace = true;
+        }
+    }
+
+    fn note_connected(&mut self, reply: &aitm::ipc::Reply) {
+        self.consecutive_kills = 0;
+        self.awaiting_launch = false;
+        if self.launched_after_replace {
+            let still_mismatched = should_replace_collector(
+                reply.collector_version.as_deref(),
+                reply.collector_build.as_deref(),
+                env!("CARGO_PKG_VERSION"),
+                aitm::COLLECTOR_BUILD_ID,
+            );
+            if still_mismatched {
+                // The sibling bundled daemon itself did not match our build ID;
+                // stop replacing to guarantee we never enter a restart loop.
+                self.blocked = true;
+            }
+            self.launched_after_replace = false;
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn replace_outdated_collector(
     peer_pid: std::io::Result<u32>,
     reply: &aitm::ipc::Reply,
+    allow_replace: bool,
 ) -> anyhow::Result<bool> {
     use anyhow::ensure;
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
 
-    // 0.1.0 did not include its version in snapshot responses.
-    let installed = version(reply.collector_version.as_deref().unwrap_or("0.1.0"));
-    if !installed
-        .zip(version(env!("CARGO_PKG_VERSION")))
-        .is_some_and(|(current, bundled)| current < bundled)
+    if !allow_replace
+        || !should_replace_collector(
+            reply.collector_version.as_deref(),
+            reply.collector_build.as_deref(),
+            env!("CARGO_PKG_VERSION"),
+            aitm::COLLECTOR_BUILD_ID,
+        )
     {
         return Ok(false);
     }
@@ -87,12 +165,15 @@ fn replace_outdated_collector(
     Ok(true)
 }
 
-fn changes(after: Option<aitm::Cursor>) -> anyhow::Result<Option<aitm::ipc::Reply>> {
+fn changes(
+    after: Option<aitm::Cursor>,
+    allow_replace: bool,
+) -> anyhow::Result<Option<aitm::ipc::Reply>> {
     let request = Request::Changes { after };
     #[cfg(target_os = "macos")]
     {
         let (reply, peer_pid) = aitm::ipc::send_with_collector_pid(request)?;
-        if replace_outdated_collector(peer_pid, &reply)
+        if replace_outdated_collector(peer_pid, &reply, allow_replace)
             .map_err(|e| anyhow::anyhow!("수집기를 업데이트하지 못했습니다. {e:#}"))?
         {
             return Ok(None);
@@ -100,7 +181,10 @@ fn changes(after: Option<aitm::Cursor>) -> anyhow::Result<Option<aitm::ipc::Repl
         Ok(Some(reply))
     }
     #[cfg(not(target_os = "macos"))]
-    send(request).map(Some)
+    {
+        let _ = allow_replace;
+        send(request).map(Some)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,9 +217,11 @@ fn is_collector_absent(error: &anyhow::Error) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn poll_once<F, L, S>(
     cursor: &mut Option<aitm::Cursor>,
     next_launch: &mut Instant,
+    replace_guard: &mut ReplaceGuard,
     now: Instant,
     force_restart: bool,
     fetch: &mut F,
@@ -143,18 +229,21 @@ fn poll_once<F, L, S>(
     sleep: &mut S,
 ) -> Result<(Snapshot, Option<u64>), String>
 where
-    F: FnMut(Option<aitm::Cursor>) -> anyhow::Result<Option<aitm::ipc::Reply>>,
+    F: FnMut(Option<aitm::Cursor>, bool) -> anyhow::Result<Option<aitm::ipc::Reply>>,
     L: FnMut() -> std::io::Result<()>,
     S: FnMut(Duration),
 {
     if force_restart {
         *cursor = None;
         *next_launch = now;
+        replace_guard.reset();
     }
-    let mut response = fetch(cursor.clone());
+    let allow_replace = replace_guard.may_replace();
+    let mut response = fetch(cursor.clone(), allow_replace);
     if matches!(response, Ok(None)) {
         *next_launch = now;
         *cursor = None;
+        replace_guard.note_replaced();
     }
     if let Err(error) = &response
         && (force_restart || is_collector_absent(error))
@@ -163,16 +252,19 @@ where
         *next_launch = now + Duration::from_secs(30);
         if let Err(err) = launch() {
             response = Err(err.into());
-        } else if force_restart {
-            for _ in 0..16 {
-                sleep(Duration::from_millis(150));
-                let retry = fetch(None);
-                if matches!(retry, Ok(Some(_))) {
-                    response = retry;
-                    break;
-                }
-                if retry.is_err() {
-                    response = retry;
+        } else {
+            replace_guard.note_launched();
+            if force_restart {
+                for _ in 0..16 {
+                    sleep(Duration::from_millis(150));
+                    let retry = fetch(None, false);
+                    if matches!(retry, Ok(Some(_))) {
+                        response = retry;
+                        break;
+                    }
+                    if retry.is_err() {
+                        response = retry;
+                    }
                 }
             }
         }
@@ -180,6 +272,7 @@ where
     let r = response
         .and_then(|r| match r {
             Some(reply) => {
+                replace_guard.note_connected(&reply);
                 let prompt_revision = reply.prompt_revision;
                 let snapshot = reply
                     .snapshot
@@ -248,6 +341,7 @@ pub fn subscribe() -> (mpsc::Receiver<Result<CollectorUpdate, String>>, Handle) 
         let mut last_prompt_revision = None;
         let mut last_paused = Vec::<String>::new();
         let mut next_launch = Instant::now();
+        let mut replace_guard = ReplaceGuard::default();
         let mut pending_restart = false;
         loop {
             let force_restart = std::mem::take(&mut pending_restart);
@@ -259,6 +353,7 @@ pub fn subscribe() -> (mpsc::Receiver<Result<CollectorUpdate, String>>, Handle) 
             let r = poll_once(
                 &mut cursor,
                 &mut next_launch,
+                &mut replace_guard,
                 Instant::now(),
                 force_restart,
                 &mut changes,
@@ -337,7 +432,7 @@ pub fn subscribe() -> (mpsc::Receiver<Result<CollectorUpdate, String>>, Handle) 
 
 #[cfg(test)]
 mod tests {
-    use super::{poll_once, should_fetch_prompts};
+    use super::{ReplaceGuard, poll_once, should_fetch_prompts, should_replace_collector};
     use aitm::Snapshot;
     use std::time::{Duration, Instant};
 
@@ -349,12 +444,13 @@ mod tests {
             revision: 7,
         });
         let mut next_launch = base;
+        let mut replace_guard = ReplaceGuard::default();
         let launches = std::cell::Cell::new(0usize);
         let mut seen_cursors = Vec::new();
         let mut fetch_attempt = 0;
 
         // First poll fails with ConnectionRefused -> launches daemon and starts 30s backoff.
-        let mut fetch = |after: Option<aitm::Cursor>| {
+        let mut fetch = |after: Option<aitm::Cursor>, _allow_replace: bool| {
             seen_cursors.push(after.map(|c| (c.instance, c.revision)));
             fetch_attempt += 1;
             if fetch_attempt <= 3 {
@@ -381,6 +477,7 @@ mod tests {
                     prompts: None,
                     prompt_revision: None,
                     collector_version: Some("0.1.1".into()),
+                    collector_build: Some(aitm::COLLECTOR_BUILD_ID.into()),
                 }))
             }
         };
@@ -395,6 +492,7 @@ mod tests {
             poll_once(
                 &mut cursor,
                 &mut next_launch,
+                &mut replace_guard,
                 base,
                 false,
                 &mut fetch,
@@ -410,6 +508,7 @@ mod tests {
             poll_once(
                 &mut cursor,
                 &mut next_launch,
+                &mut replace_guard,
                 base + Duration::from_secs(1),
                 false,
                 &mut fetch,
@@ -424,6 +523,7 @@ mod tests {
         let (snapshot, _) = poll_once(
             &mut cursor,
             &mut next_launch,
+            &mut replace_guard,
             base + Duration::from_secs(2),
             true,
             &mut fetch,
@@ -467,5 +567,238 @@ mod tests {
             &paused,
             &none
         ));
+    }
+
+    #[test]
+    fn collector_replacement_compares_semver_and_same_semver_build_id() {
+        // Legacy 0.1.0 without version header -> replace.
+        assert!(should_replace_collector(None, None, "0.1.1", "build-b"));
+        // Older semver -> replace.
+        assert!(should_replace_collector(
+            Some("0.1.0"),
+            Some("build-a"),
+            "0.1.1",
+            "build-b"
+        ));
+        // Newer semver -> never downgrade.
+        assert!(!should_replace_collector(
+            Some("0.2.0"),
+            Some("build-c"),
+            "0.1.1",
+            "build-b"
+        ));
+        // Same semver, legacy daemon missing build ID -> replace.
+        assert!(should_replace_collector(
+            Some("0.1.1"),
+            None,
+            "0.1.1",
+            "build-b"
+        ));
+        // Same semver, mismatched build ID -> replace.
+        assert!(should_replace_collector(
+            Some("0.1.1"),
+            Some("build-a"),
+            "0.1.1",
+            "build-b"
+        ));
+        // Same semver, identical build ID -> keep running.
+        assert!(!should_replace_collector(
+            Some("0.1.1"),
+            Some("build-b"),
+            "0.1.1",
+            "build-b"
+        ));
+    }
+
+    #[test]
+    fn replace_guard_replaces_once_and_prevents_infinite_loop_on_mismatched_sibling() {
+        let base = Instant::now();
+        let make_reply = |build: Option<&str>| aitm::ipc::Reply {
+            error: None,
+            snapshot: Some(Snapshot {
+                sync: Some(aitm::SessionSync {
+                    cursor: aitm::Cursor {
+                        instance: "inst".into(),
+                        revision: 1,
+                    },
+                    full: true,
+                    removed: vec![],
+                }),
+                ..Snapshot::default()
+            }),
+            usage: None,
+            prompt: None,
+            prompts: None,
+            prompt_revision: None,
+            collector_version: Some(env!("CARGO_PKG_VERSION").into()),
+            collector_build: build.map(str::to_owned),
+        };
+
+        // 1. Happy path: mismatched running daemon is replaced, bundled matches, no loop.
+        let mut cursor = None;
+        let mut next_launch = base;
+        let mut guard = ReplaceGuard::default();
+        let mut phase = 0;
+        let launches = std::cell::Cell::new(0usize);
+        let mut fetch = |_after: Option<aitm::Cursor>, allow_replace: bool| {
+            phase += 1;
+            match phase {
+                1 => {
+                    assert!(allow_replace);
+                    Ok(None) // Simulated kill of stale 0.1.1 daemon.
+                }
+                2 => Err(anyhow::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "restarting",
+                ))),
+                _ => Ok(Some(make_reply(Some(aitm::COLLECTOR_BUILD_ID)))),
+            }
+        };
+        let mut launch = || {
+            launches.set(launches.get() + 1);
+            Ok(())
+        };
+        let mut sleep = |_: Duration| {};
+
+        assert!(
+            poll_once(
+                &mut cursor,
+                &mut next_launch,
+                &mut guard,
+                base,
+                false,
+                &mut fetch,
+                &mut launch,
+                &mut sleep,
+            )
+            .is_err()
+        );
+        assert!(
+            poll_once(
+                &mut cursor,
+                &mut next_launch,
+                &mut guard,
+                base + Duration::from_secs(1),
+                false,
+                &mut fetch,
+                &mut launch,
+                &mut sleep,
+            )
+            .is_err()
+        );
+        assert_eq!(launches.get(), 1);
+        assert!(
+            poll_once(
+                &mut cursor,
+                &mut next_launch,
+                &mut guard,
+                base + Duration::from_secs(2),
+                false,
+                &mut fetch,
+                &mut launch,
+                &mut sleep,
+            )
+            .is_ok()
+        );
+        assert!(guard.may_replace());
+
+        // 2. Degenerate path: sibling binary itself has mismatched build ID -> never loops!
+        let mut cursor = None;
+        let mut next_launch = base;
+        let mut guard = ReplaceGuard::default();
+        let mut step = 0;
+        let kills = std::cell::Cell::new(0usize);
+        let launches2 = std::cell::Cell::new(0usize);
+        let mut fetch_stale = |_after: Option<aitm::Cursor>, allow_replace: bool| {
+            step += 1;
+            match step {
+                1 => {
+                    assert!(allow_replace);
+                    kills.set(kills.get() + 1);
+                    Ok(None)
+                }
+                2 => Err(anyhow::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "restarting",
+                ))),
+                _ => {
+                    let reply = make_reply(Some("stale-sibling-build"));
+                    if allow_replace
+                        && should_replace_collector(
+                            reply.collector_version.as_deref(),
+                            reply.collector_build.as_deref(),
+                            env!("CARGO_PKG_VERSION"),
+                            aitm::COLLECTOR_BUILD_ID,
+                        )
+                    {
+                        kills.set(kills.get() + 1);
+                        Ok(None)
+                    } else {
+                        Ok(Some(reply))
+                    }
+                }
+            }
+        };
+        let mut launch2 = || {
+            launches2.set(launches2.get() + 1);
+            Ok(())
+        };
+        assert!(
+            poll_once(
+                &mut cursor,
+                &mut next_launch,
+                &mut guard,
+                base,
+                false,
+                &mut fetch_stale,
+                &mut launch2,
+                &mut sleep,
+            )
+            .is_err()
+        );
+        assert!(
+            poll_once(
+                &mut cursor,
+                &mut next_launch,
+                &mut guard,
+                base + Duration::from_secs(1),
+                false,
+                &mut fetch_stale,
+                &mut launch2,
+                &mut sleep,
+            )
+            .is_err()
+        );
+        // Third poll connects without killing because we just launched our bundled binary.
+        assert!(
+            poll_once(
+                &mut cursor,
+                &mut next_launch,
+                &mut guard,
+                base + Duration::from_secs(2),
+                false,
+                &mut fetch_stale,
+                &mut launch2,
+                &mut sleep,
+            )
+            .is_ok()
+        );
+        // Fourth poll stays blocked from replacing so it cannot enter a kill loop.
+        assert!(!guard.may_replace());
+        assert!(
+            poll_once(
+                &mut cursor,
+                &mut next_launch,
+                &mut guard,
+                base + Duration::from_secs(3),
+                false,
+                &mut fetch_stale,
+                &mut launch2,
+                &mut sleep,
+            )
+            .is_ok()
+        );
+        assert_eq!(kills.get(), 1);
+        assert_eq!(launches2.get(), 1);
     }
 }

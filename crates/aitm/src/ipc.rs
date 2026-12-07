@@ -72,6 +72,10 @@ pub enum Request {
         session: String,
         acknowledged: bool,
     },
+    AckAllIssues {
+        #[serde(default)]
+        sessions: Option<Vec<(String, String)>>,
+    },
     Rescan,
     RefreshBrowser {
         source: String,
@@ -101,6 +105,8 @@ pub struct Reply {
     pub prompt_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collector_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collector_build: Option<String>,
 }
 pub fn dir() -> Result<PathBuf> {
     let path = if let Some(s) = std::env::var_os("AITM_HOME") {

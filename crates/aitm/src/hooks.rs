@@ -45,10 +45,15 @@ pub fn normalize(h: Hook, s: &Session) -> Result<Vec<Event>> {
                 reason: "approval".into(),
             }]
         }
-        "Stop" => vec![Change::Ready {
-            result_id: run.clone(),
-            historical: false,
-        }],
+        "Stop" => vec![
+            Change::Ready {
+                result_id: run.clone(),
+                historical: false,
+            },
+            Change::Ended {
+                outcome: Outcome::Completed,
+            },
+        ],
         "SessionStart" => vec![Change::Snapshot],
         "SessionEnd" => vec![Change::Lost],
         _ => vec![],

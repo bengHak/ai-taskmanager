@@ -870,3 +870,132 @@ fn issue_ack_propagates_through_session_cursor_and_alias_migration() {
     assert!(native.observation_lost());
     assert!(native.has_unacknowledged_issue());
 }
+
+#[test]
+fn claude_code_stop_hook_settles_tool_phase_before_session_end() {
+    let mut db = memory();
+    let send_hook = |db: &mut Store, name: &str| {
+        let s = db.session("Claude Code", "claude-tool").unwrap();
+        let hook = aitm::hooks::Hook {
+            process: None,
+            session_id: "claude-tool".into(),
+            hook_event_name: name.into(),
+            tool_use_id: (name == "PreToolUse").then(|| "tool-1".into()),
+            turn_id: None,
+            notification_type: None,
+            prompt: None,
+        };
+        for mut e in aitm::hooks::normalize(hook, &s).unwrap() {
+            e.seq = db.next_seq(&e.source_id, &e.observer_id, e.epoch).unwrap();
+            db.ingest(&e).unwrap();
+        }
+    };
+
+    send_hook(&mut db, "SessionStart");
+    send_hook(&mut db, "UserPromptSubmit");
+    send_hook(&mut db, "PreToolUse");
+    assert_eq!(
+        db.session("Claude Code", "claude-tool").unwrap().phase(),
+        Phase::Tool
+    );
+
+    // Stop fires directly from Phase::Tool and must settle the run while creating an unread result.
+    send_hook(&mut db, "Stop");
+    let after_stop = db.session("Claude Code", "claude-tool").unwrap();
+    assert_eq!(after_stop.phase(), Phase::Completed);
+    assert!(after_stop.unread());
+    assert!(!after_stop.has_unsettled_work());
+
+    // Subsequent SessionEnd disconnects without leaving a false observation_lost gap.
+    send_hook(&mut db, "SessionEnd");
+    let ended = db.session("Claude Code", "claude-tool").unwrap();
+    assert!(!ended.connected());
+    assert!(!ended.observation_lost());
+    assert!(!ended.has_unacknowledged_issue());
+    assert!(ended.unread());
+    assert!(!ended.marks.iter().any(|m| m.phase == Phase::Gap));
+}
+
+#[test]
+fn bulk_issue_ack_persists_preserves_marks_and_resurfaces_on_new_issue() {
+    let dir = std::env::temp_dir().join(format!("aitm-bulk-ack-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("events.sqlite3");
+
+    {
+        let mut db = Store::open(&path).unwrap();
+        // 1. Disconnected gap session
+        db.ingest(&event("gap-1", 0, Change::Generating)).unwrap();
+        db.ingest(&event("gap-1", 1, Change::Lost)).unwrap();
+        // 2. Failed session
+        db.ingest(&event("fail-1", 0, Change::Generating)).unwrap();
+        db.ingest(&event(
+            "fail-1",
+            1,
+            Change::Ended {
+                outcome: Outcome::Failed,
+            },
+        ))
+        .unwrap();
+        // 3. Healthy active session (must be untouched)
+        db.ingest(&event("healthy-1", 0, Change::Generating))
+            .unwrap();
+
+        let count = db.ack_all_issues(None).unwrap();
+        assert_eq!(count, 2);
+        // Repeating immediately acknowledges 0 more.
+        assert_eq!(db.ack_all_issues(None).unwrap(), 0);
+    }
+
+    // Reopen and verify persistence & preserved marks.
+    let mut db = Store::open(&path).unwrap();
+    let gap = db.session("source", "gap-1").unwrap();
+    assert!(gap.observation_lost());
+    assert!(gap.issue_acknowledged());
+    assert!(!gap.has_unacknowledged_issue());
+    assert_eq!(
+        gap.marks.iter().filter(|m| m.phase == Phase::Gap).count(),
+        1
+    );
+
+    let fail = db.session("source", "fail-1").unwrap();
+    assert_eq!(fail.phase(), Phase::Failed);
+    assert!(fail.issue_acknowledged());
+    assert!(!fail.has_unacknowledged_issue());
+    assert_eq!(
+        fail.marks
+            .iter()
+            .filter(|m| m.phase == Phase::Failed)
+            .count(),
+        1
+    );
+
+    let healthy = db.session("source", "healthy-1").unwrap();
+    assert!(healthy.connected());
+    assert!(!healthy.issue_acknowledged());
+
+    // New disconnect on gap-1 must resurface it automatically.
+    db.ingest(&event("gap-1", 2, Change::Snapshot)).unwrap();
+    db.ingest(&event("gap-1", 3, Change::Lost)).unwrap();
+    let resurfaced = db.session("source", "gap-1").unwrap();
+    assert!(resurfaced.has_unacknowledged_issue());
+    assert!(!resurfaced.issue_acknowledged());
+    assert_eq!(
+        resurfaced
+            .marks
+            .iter()
+            .filter(|m| m.phase == Phase::Gap)
+            .count(),
+        2
+    );
+
+    // Scoped bulk ack targets only the requested keys.
+    let scoped = db
+        .ack_all_issues(Some(&[("source".into(), "gap-1".into())]))
+        .unwrap();
+    assert_eq!(scoped, 1);
+    assert!(db.session("source", "gap-1").unwrap().issue_acknowledged());
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

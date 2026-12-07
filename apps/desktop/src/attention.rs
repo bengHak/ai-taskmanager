@@ -513,6 +513,55 @@ impl Attention {
         .detach();
     }
 
+    fn confirm_all_issues(&mut self, keys: Vec<Key>, c: &mut Context<Self>) {
+        if self.pending || keys.is_empty() {
+            return;
+        }
+        let count = keys.len();
+        self.pending = true;
+        self.error = None;
+        self.feedback = None;
+        c.notify();
+        let request_keys = keys.clone();
+        let task = c.background_executor().spawn(async move {
+            send(Request::AckAllIssues {
+                sessions: Some(request_keys),
+            })
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        });
+        c.spawn(async move |view, c| {
+            let reply = task.await;
+            let _ = view.update(c, |view, c| {
+                view.pending = false;
+                match reply {
+                    Ok(()) => {
+                        view.feed.update(c, |feed, c| {
+                            feed.data = Rc::new(feed.data.edit_sessions(&keys, |s| {
+                                if s.has_unacknowledged_issue() {
+                                    s.acknowledged_issue = s.current_issue();
+                                }
+                            }));
+                            c.notify();
+                        });
+                        c.global::<Desktop>().collector.poll_now();
+                        top_bar::refresh(view.feed.read(c));
+                        view.feedback = Some(monitor::bulk_issue_ack_notice(count));
+                        if let Some(item) = view.selected_item {
+                            view.scroll.scroll_to_item(item);
+                        }
+                    }
+                    Err(err) => {
+                        view.error =
+                            Some(format!("관측 문제를 모두 확인 처리하지 못했습니다. {err}"));
+                    }
+                }
+                c.notify();
+            });
+        })
+        .detach();
+    }
+
     fn on_key(&mut self, e: &KeyDownEvent, w: &mut Window, c: &mut Context<Self>) {
         let k = &e.keystroke;
         if k.key == "escape" {
@@ -552,6 +601,11 @@ impl Render for Attention {
             .flex_1()
             .overflow_y_scroll()
             .track_scroll(&self.scroll);
+        let recovery_keys: Vec<Key> = sessions
+            .iter()
+            .filter(|(group, s)| *group == Group::Recovery && s.has_unacknowledged_issue())
+            .map(|(_, s)| key(s))
+            .collect();
         let at = now();
         let mut last_group = None;
         for &(group, s) in &sessions {
@@ -561,13 +615,42 @@ impl Render for Attention {
                 Group::Result => BLUE,
             };
             if last_group != Some(group) {
-                list = list.child(
-                    row()
-                        .h(px(23.))
-                        .flex_none()
-                        .px(px(11.))
-                        .child(txt(group.label(), 12., SUB).font_weight(FontWeight::SEMIBOLD)),
-                );
+                let mut group_header = row()
+                    .h(px(23.))
+                    .flex_none()
+                    .px(px(11.))
+                    .child(txt(group.label(), 12., SUB).font_weight(FontWeight::SEMIBOLD));
+                if group == Group::Recovery && !recovery_keys.is_empty() {
+                    let click_keys = recovery_keys.clone();
+                    let ax_keys = recovery_keys.clone();
+                    let view = c.weak_entity();
+                    group_header = group_header.child(div().flex_1()).child(
+                        div()
+                            .id("attention-ack-all-issues")
+                            .role(Role::Button)
+                            .aria_label("모두 확인함")
+                            .px(px(7.))
+                            .py(px(1.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(rgb(CONTROL_BORDER))
+                            .bg(rgb(SURFACE))
+                            .text_size(px(11.))
+                            .text_color(rgb(SUB))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                            .on_click(c.listener(move |this, _, _, c| {
+                                this.confirm_all_issues(click_keys.clone(), c);
+                            }))
+                            .on_a11y_action(AccessibleAction::Click, move |_, _, c| {
+                                let _ = view.update(c, |this, c| {
+                                    this.confirm_all_issues(ax_keys.clone(), c);
+                                });
+                            })
+                            .child("모두 확인함"),
+                    );
+                }
+                list = list.child(group_header);
                 last_group = Some(group);
             }
             let id = key(s);

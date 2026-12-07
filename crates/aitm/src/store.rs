@@ -33,12 +33,19 @@ fn visible_session(s: &Session) -> bool {
             .is_some_and(discovery::hermes_model_probe))
 }
 
-fn pending_codex_recovery(s: &Session) -> bool {
-    s.source == "Codex"
-        && s.runs.is_empty()
+fn pending_local_recovery(s: &Session) -> bool {
+    s.runs.is_empty()
         && s.observers.len() == 1
         && s.observers.get("local-discovery") == Some(&false)
         && s.observation_lost()
+}
+
+fn pending_codex_recovery(s: &Session) -> bool {
+    s.source == "Codex" && pending_local_recovery(s)
+}
+
+fn pending_antigravity_recovery(s: &Session) -> bool {
+    s.source == "Antigravity" && pending_local_recovery(s)
 }
 
 pub struct Store(Connection);
@@ -65,6 +72,9 @@ impl Store {
  CREATE INDEX IF NOT EXISTS idx_sessions_local_live ON sessions(source,id,json_extract(body,'$.observed.local-discovery')) WHERE json_extract(body,'$.observers.local-discovery')=1;
  CREATE INDEX IF NOT EXISTS idx_sessions_web_live ON sessions(source,id) WHERE instr(json_extract(body,'$.observers'),':true')>0 AND substr(source,1,instr(source,' · ')-1) IN ('ChatGPT','Claude','Gemini','Grok') AND source NOT GLOB '*예시';
  CREATE INDEX IF NOT EXISTS idx_sessions_codex_recovery ON sessions(source,id) WHERE source='Codex' AND json_extract(body,'$.observers.local-discovery')=0 AND json_extract(body,'$.agent_state') IN ('working','blocked');
+ CREATE INDEX IF NOT EXISTS idx_sessions_antigravity_recovery ON sessions(source,id) WHERE source='Antigravity' AND json_extract(body,'$.observers.local-discovery')=0 AND json_extract(body,'$.agent_state') IN ('working','blocked');
+ CREATE INDEX IF NOT EXISTS idx_sessions_other_local_recovery ON sessions(source,id) WHERE source NOT IN ('Codex','Antigravity') AND json_extract(body,'$.observers.local-discovery')=0 AND json_extract(body,'$.agent_state') IN ('working','blocked');
+ CREATE INDEX IF NOT EXISTS idx_discovery_aliases_native ON discovery_aliases(source,native_id);
  INSERT INTO session_revisions(source,id) SELECT source,id FROM sessions s WHERE NOT EXISTS(SELECT 1 FROM session_revisions r WHERE r.source=s.source AND r.id=s.id);")?;
         Ok(Self(db))
     }
@@ -167,6 +177,83 @@ impl Store {
         save(&tx, &s)?;
         tx.commit()?;
         Ok(marker)
+    }
+    pub fn ack_all_issues(&mut self, targets: Option<&[(String, String)]>) -> Result<usize> {
+        let tx = self.0.transaction()?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let candidates: Vec<Session> = match targets {
+            Some(keys) => {
+                let mut seen = std::collections::BTreeSet::new();
+                let mut out = Vec::new();
+                for (source, id) in keys {
+                    if !seen.insert((source.as_str(), id.as_str())) {
+                        continue;
+                    }
+                    let s = load(&tx, source, id)?;
+                    if !s.id.is_empty() && visible_session(&s) {
+                        out.push(s);
+                    }
+                }
+                out
+            }
+            None => {
+                let mut q = tx.prepare_cached(
+                    "SELECT s.body,a.kind,a.mark_count,a.at,a.run_id,a.last_observed
+                     FROM sessions s
+                     LEFT JOIN issue_acknowledgements a ON a.source=s.source AND a.id=s.id
+                     ORDER BY s.source,s.id",
+                )?;
+                let rows = q.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<i64>>(5)?,
+                    ))
+                })?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let (body, kind, mark_count, at, run_id, last_observed) = row?;
+                    let mut session: Session = serde_json::from_str(&body)?;
+                    session.acknowledged_issue =
+                        parse_issue_marker(kind, mark_count, at, run_id, last_observed);
+                    if visible_session(&session) {
+                        out.push(session);
+                    }
+                }
+                out
+            }
+        };
+        let mut count = 0usize;
+        for mut s in candidates {
+            if !s.has_unacknowledged_issue() {
+                continue;
+            }
+            let Some(marker) = s.current_issue() else {
+                continue;
+            };
+            tx.execute(
+                "INSERT OR REPLACE INTO issue_acknowledgements(source,id,kind,mark_count,at,run_id,last_observed,acknowledged_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    s.source,
+                    s.id,
+                    marker.kind.as_str(),
+                    i64::try_from(marker.mark_count)?,
+                    marker.at,
+                    marker.run_id,
+                    marker.last_observed,
+                    now
+                ],
+            )?;
+            s.acknowledged_issue = Some(marker);
+            save(&tx, &s)?;
+            count += 1;
+        }
+        tx.commit()?;
+        Ok(count)
     }
 }
 fn record(tx: &rusqlite::Transaction, e: &Event) -> Result<bool> {
@@ -277,6 +364,33 @@ fn save(db: &Connection, s: &Session) -> Result<()> {
     Ok(())
 }
 impl Store {
+    pub(crate) fn local_recovery_candidates(&self) -> Result<Vec<Session>> {
+        let mut q = self.0.prepare_cached(
+            "SELECT body FROM sessions WHERE source='Codex'
+                AND json_extract(body,'$.observers.local-discovery')=0
+                AND json_extract(body,'$.agent_state') IN ('working','blocked')
+                AND NOT EXISTS (SELECT 1 FROM observation_settings o WHERE o.source=sessions.source AND o.enabled=0)
+             UNION ALL
+             SELECT body FROM sessions WHERE source='Antigravity'
+                AND json_extract(body,'$.observers.local-discovery')=0
+                AND json_extract(body,'$.agent_state') IN ('working','blocked')
+                AND NOT EXISTS (SELECT 1 FROM observation_settings o WHERE o.source=sessions.source AND o.enabled=0)
+             UNION ALL
+             SELECT body FROM sessions WHERE source NOT IN ('Codex','Antigravity')
+                AND json_extract(body,'$.observers.local-discovery')=0
+                AND json_extract(body,'$.agent_state') IN ('working','blocked')
+                AND NOT EXISTS (SELECT 1 FROM observation_settings o WHERE o.source=sessions.source AND o.enabled=0)",
+        )?;
+        let rows = q.query_map([], |r| r.get::<_, String>(0))?;
+        let sessions: Vec<Session> = rows
+            .map(|s| Ok(serde_json::from_str(&s?)?))
+            .collect::<Result<_>>()?;
+        Ok(sessions
+            .into_iter()
+            .filter(pending_local_recovery)
+            .collect())
+    }
+
     pub(crate) fn codex_recovery_candidates(&self) -> Result<Vec<Session>> {
         let mut q = self.0.prepare_cached(
             "SELECT body FROM sessions WHERE source='Codex'
@@ -292,6 +406,50 @@ impl Store {
             .into_iter()
             .filter(pending_codex_recovery)
             .collect())
+    }
+
+    pub(crate) fn antigravity_recovery_candidates(&self) -> Result<Vec<Session>> {
+        let mut q = self.0.prepare_cached(
+            "SELECT body FROM sessions WHERE source='Antigravity'
+            AND json_extract(body,'$.observers.local-discovery')=0
+            AND json_extract(body,'$.agent_state') IN ('working','blocked')
+            AND NOT EXISTS (SELECT 1 FROM observation_settings WHERE source='Antigravity' AND enabled=0)",
+        )?;
+        let rows = q.query_map([], |r| r.get::<_, String>(0))?;
+        let sessions: Vec<Session> = rows
+            .map(|s| Ok(serde_json::from_str(&s?)?))
+            .collect::<Result<_>>()?;
+        Ok(sessions
+            .into_iter()
+            .filter(pending_antigravity_recovery)
+            .collect())
+    }
+
+    pub(crate) fn alias_hosts_for_native(
+        &self,
+        source: &str,
+        native_id: &str,
+    ) -> Result<Vec<String>> {
+        let mut q = self.0.prepare_cached(
+            "SELECT host_id FROM discovery_aliases WHERE source=? AND native_id=?",
+        )?;
+        Ok(q.query_map(params![source, native_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn reconcile_discovery_alias(
+        &mut self,
+        source: &str,
+        host_id: &str,
+        native_id: &str,
+    ) -> Result<bool> {
+        if host_id == native_id || self.is_paused(source) {
+            return Ok(false);
+        }
+        let tx = self.0.transaction()?;
+        let changed = merge_discovery_alias(&tx, source, host_id, native_id)?;
+        tx.commit()?;
+        Ok(changed)
     }
 
     pub(crate) fn recover_codex_turn(
@@ -336,6 +494,175 @@ impl Store {
             run: String::new(),
             call: String::new(),
             evidence: format!("Codex 로컬 기록에서 턴 {} 확인", phase.label()),
+        });
+        session.marks.sort_by_key(|mark| mark.at);
+        save(&tx, &session)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub(crate) fn recover_antigravity_turn(
+        &mut self,
+        id: &str,
+        end: telemetry::AntigravityTurnEnd,
+    ) -> Result<bool> {
+        let tx = self.0.transaction()?;
+        let mut session = load(&tx, "Antigravity", id)?;
+        let settings: Option<(bool, i64)> = tx
+            .query_row(
+                "SELECT enabled,since FROM observation_settings WHERE source='Antigravity'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let now = chrono::Utc::now().timestamp_millis();
+        if !pending_antigravity_recovery(&session) {
+            return Ok(false);
+        }
+        let (at, outcome) = if end.killed {
+            let at = end
+                .at
+                .filter(|&ts| ts > session.agent_state_at && ts <= now)
+                .unwrap_or_else(|| now.max(session.last).max(session.agent_state_at));
+            if settings.is_some_and(|(enabled, since)| !enabled || at < since) {
+                return Ok(false);
+            }
+            (at, Outcome::Interrupted)
+        } else {
+            let Some(at) = end.at else {
+                return Ok(false);
+            };
+            if settings.is_some_and(|(enabled, since)| !enabled || at < since)
+                || at <= session.agent_state_at
+                || at > now
+                || session
+                    .local
+                    .as_ref()
+                    .and_then(|d| d.activity_at)
+                    .is_some_and(|act| at < act)
+            {
+                return Ok(false);
+            }
+            (at, Outcome::Completed)
+        };
+        session.agent_state = Some(AgentState::Done);
+        session.agent_state_at = at;
+        session.recovered_outcome = Some(outcome);
+        session.progress = session.progress.max(at);
+        let phase = Phase::from_outcome(outcome);
+        let local = session.local.get_or_insert_with(Default::default);
+        local.state = Some(AgentState::Done);
+        local.activity_at = Some(local.activity_at.map_or(at, |prev| prev.max(at)));
+        local.last_operation = Some(format!("턴 {}", phase.label()));
+        session.marks.push(Mark {
+            at,
+            phase,
+            run: String::new(),
+            call: String::new(),
+            evidence: format!("Antigravity 로컬 기록에서 턴 {} 확인", phase.label()),
+        });
+        session.marks.sort_by_key(|mark| mark.at);
+        save(&tx, &session)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub(crate) fn recover_orca_done(
+        &mut self,
+        source: &str,
+        id: &str,
+        updated_at: i64,
+    ) -> Result<bool> {
+        let tx = self.0.transaction()?;
+        let mut session = load(&tx, source, id)?;
+        let settings: Option<(bool, i64)> = tx
+            .query_row(
+                "SELECT enabled,since FROM observation_settings WHERE source=?",
+                [source],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if !pending_local_recovery(&session)
+            || settings.is_some_and(|(enabled, since)| !enabled || updated_at < since)
+            || updated_at <= session.agent_state_at
+            || updated_at > chrono::Utc::now().timestamp_millis()
+            || session
+                .local
+                .as_ref()
+                .and_then(|d| d.activity_at)
+                .is_some_and(|act| updated_at < act)
+        {
+            return Ok(false);
+        }
+        session.agent_state = Some(AgentState::Done);
+        session.agent_state_at = updated_at;
+        session.recovered_outcome = None;
+        session.progress = session.progress.max(updated_at);
+        if let Some(local) = session.local.as_mut() {
+            local.state = Some(AgentState::Done);
+            local.activity_at = Some(
+                local
+                    .activity_at
+                    .map_or(updated_at, |prev| prev.max(updated_at)),
+            );
+            local.last_operation = Some("Orca 완료 확인".into());
+        }
+        session.marks.push(Mark {
+            at: updated_at,
+            phase: Phase::Inactive,
+            run: String::new(),
+            call: String::new(),
+            evidence: "Orca 상태 목록에서 완료 확인".into(),
+        });
+        session.marks.sort_by_key(|mark| mark.at);
+        save(&tx, &session)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub(crate) fn recover_orca_domain_turn(
+        &mut self,
+        source: &str,
+        id: &str,
+        end: telemetry::OrcaTurnEnd,
+    ) -> Result<bool> {
+        let tx = self.0.transaction()?;
+        let mut session = load(&tx, source, id)?;
+        let settings: Option<(bool, i64)> = tx
+            .query_row(
+                "SELECT enabled,since FROM observation_settings WHERE source=?",
+                [source],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if !pending_local_recovery(&session)
+            || settings.is_some_and(|(enabled, since)| !enabled || end.at < since)
+            || end.at <= session.agent_state_at
+            || end.at > chrono::Utc::now().timestamp_millis()
+            || session
+                .local
+                .as_ref()
+                .and_then(|d| d.activity_at)
+                .is_some_and(|act| end.at < act)
+        {
+            return Ok(false);
+        }
+        session.agent_state = Some(AgentState::Done);
+        session.agent_state_at = end.at;
+        session.recovered_outcome = Some(end.outcome);
+        session.progress = session.progress.max(end.at);
+        let phase = Phase::from_outcome(end.outcome);
+        if let Some(local) = session.local.as_mut() {
+            local.state = Some(AgentState::Done);
+            local.activity_at = Some(local.activity_at.map_or(end.at, |prev| prev.max(end.at)));
+            local.last_operation = Some(format!("턴 {}", phase.label()));
+        }
+        session.marks.push(Mark {
+            at: end.at,
+            phase,
+            run: String::new(),
+            call: String::new(),
+            evidence: format!("Orca 세션 기록에서 턴 {} 확인", phase.label()),
         });
         session.marks.sort_by_key(|mark| mark.at);
         save(&tx, &session)?;
@@ -501,6 +828,70 @@ impl Store {
 // A host chat can acquire its provider thread ID after its first observation.
 // Only migrate rows wholly owned by automatic discovery. User names and prior
 // marks survive, and a stream/hook on the native ID keeps its runs and results.
+fn merge_discovery_alias(tx: &Connection, source: &str, host: &str, native: &str) -> Result<bool> {
+    if host == native {
+        return Ok(false);
+    }
+    tx.execute(
+        "INSERT INTO discovery_aliases VALUES(?,?,?) ON CONFLICT(source,host_id) DO UPDATE SET native_id=excluded.native_id WHERE native_id!=excluded.native_id",
+        params![source, host, native],
+    )?;
+    let fallback = load(tx, source, host)?;
+    if !fallback.id.is_empty()
+        && fallback.observers.keys().all(|o| o == "local-discovery")
+        && fallback.runs.is_empty()
+        && fallback.results.is_empty()
+    {
+        let mut target = load(tx, source, native)?;
+        if target.id.is_empty() {
+            target = fallback;
+            target.id = native.to_owned();
+        } else {
+            let fallback_unsettled = fallback.has_unsettled_work();
+            if target.title.is_none() {
+                target.title = fallback.title;
+            }
+            if target.discovered_name.is_none() {
+                target.discovered_name = fallback.discovered_name;
+            }
+            if target.acknowledged_issue.is_none() {
+                target.acknowledged_issue = fallback.acknowledged_issue;
+            }
+            if target.runs.is_empty()
+                && fallback.agent_state_at > target.agent_state_at
+                && fallback_unsettled
+                && !target.has_unsettled_work()
+            {
+                target.agent_state = fallback.agent_state;
+                target.agent_state_at = fallback.agent_state_at;
+                target.recovered_outcome = None;
+                target.last = target.last.max(fallback.last);
+                target.progress = target.progress.max(fallback.progress);
+            }
+            target.since = target.since.min(fallback.since);
+            target.marks.extend(fallback.marks);
+            target.marks.sort_by_key(|m| m.at);
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO issue_acknowledgements(source,id,kind,mark_count,at,run_id,last_observed,acknowledged_at)
+             SELECT source,?3,kind,mark_count,at,run_id,last_observed,acknowledged_at
+             FROM issue_acknowledgements WHERE source=?1 AND id=?2",
+            params![source, host, native],
+        )?;
+        tx.execute(
+            "DELETE FROM issue_acknowledgements WHERE source=? AND id=?",
+            params![source, host],
+        )?;
+        save(tx, &target)?;
+        tx.execute(
+            "DELETE FROM sessions WHERE source=? AND id=?",
+            params![source, host],
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn discovery_id(
     tx: &Connection,
     source: &str,
@@ -519,44 +910,7 @@ fn discovery_id(
             .optional()?
             .unwrap_or_else(|| row.id.clone()));
     }
-    tx.execute("INSERT INTO discovery_aliases VALUES(?,?,?) ON CONFLICT(source,host_id) DO UPDATE SET native_id=excluded.native_id WHERE native_id!=excluded.native_id",params![source,host,row.id])?;
-    let fallback = load(tx, source, host)?;
-    if !fallback.id.is_empty()
-        && fallback.observers.keys().all(|o| o == "local-discovery")
-        && fallback.runs.is_empty()
-        && fallback.results.is_empty()
-    {
-        let mut target = load(tx, source, &row.id)?;
-        if target.id.is_empty() {
-            target = fallback;
-            target.id.clone_from(&row.id);
-        } else {
-            if target.title.is_none() {
-                target.title = fallback.title;
-            }
-            if target.acknowledged_issue.is_none() {
-                target.acknowledged_issue = fallback.acknowledged_issue;
-            }
-            target.since = target.since.min(fallback.since);
-            target.marks.extend(fallback.marks);
-            target.marks.sort_by_key(|m| m.at);
-        }
-        tx.execute(
-            "INSERT OR IGNORE INTO issue_acknowledgements(source,id,kind,mark_count,at,run_id,last_observed,acknowledged_at)
-             SELECT source,?3,kind,mark_count,at,run_id,last_observed,acknowledged_at
-             FROM issue_acknowledgements WHERE source=?1 AND id=?2",
-            params![source, host, &row.id],
-        )?;
-        tx.execute(
-            "DELETE FROM issue_acknowledgements WHERE source=? AND id=?",
-            params![source, host],
-        )?;
-        save(tx, &target)?;
-        tx.execute(
-            "DELETE FROM sessions WHERE source=? AND id=?",
-            params![source, host],
-        )?;
-    }
+    merge_discovery_alias(tx, source, host, &row.id)?;
     Ok(row.id.clone())
 }
 impl Store {
@@ -1066,6 +1420,28 @@ mod tests {
         assert!(
             recovery.contains("idx_sessions_codex_recovery"),
             "codex_recovery_candidates query did not use idx_sessions_codex_recovery: {recovery}"
+        );
+
+        let agy_recovery = plan(
+            "SELECT body FROM sessions WHERE source='Antigravity'
+             AND json_extract(body,'$.observers.local-discovery')=0
+             AND json_extract(body,'$.agent_state') IN ('working','blocked')
+             AND NOT EXISTS (SELECT 1 FROM observation_settings WHERE source='Antigravity' AND enabled=0)",
+        );
+        assert!(
+            agy_recovery.contains("idx_sessions_antigravity_recovery"),
+            "antigravity_recovery_candidates query did not use idx_sessions_antigravity_recovery: {agy_recovery}"
+        );
+
+        let other_recovery = plan(
+            "SELECT body FROM sessions WHERE source NOT IN ('Codex','Antigravity')
+             AND json_extract(body,'$.observers.local-discovery')=0
+             AND json_extract(body,'$.agent_state') IN ('working','blocked')
+             AND NOT EXISTS (SELECT 1 FROM observation_settings o WHERE o.source=sessions.source AND o.enabled=0)",
+        );
+        assert!(
+            other_recovery.contains("idx_sessions_other_local_recovery"),
+            "other local recovery query did not use idx_sessions_other_local_recovery: {other_recovery}"
         );
     }
 

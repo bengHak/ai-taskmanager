@@ -221,6 +221,24 @@ impl FeedSnapshot {
         next
     }
 
+    pub fn edit_sessions(&self, keys: &[Key], edit: impl Fn(&mut Session)) -> Self {
+        let indices: Vec<usize> = keys
+            .iter()
+            .filter_map(|(source, id)| self.session_index.get(source)?.get(id).copied())
+            .collect();
+        if indices.is_empty() {
+            return self.clone();
+        }
+        let mut sessions = (*self.sessions).clone();
+        for idx in indices {
+            edit(Rc::make_mut(&mut sessions[idx]));
+        }
+        let mut next = self.clone();
+        next.sessions = Rc::new(sessions);
+        next.sessions_rev = self.sessions_rev.wrapping_add(1);
+        next
+    }
+
     pub fn set_paused(&self, source: &str, paused: bool) -> Self {
         let mut next = self.clone();
         next.paused.retain(|s| s != source);
@@ -531,5 +549,34 @@ mod tests {
         }));
         assert!(metric_only.changed);
         assert!(!metric_only.sessions_or_prompts_changed);
+    }
+
+    #[test]
+    fn edit_sessions_updates_only_requested_entries_and_bumps_revision() {
+        let initial = FeedSnapshot::from_snapshot(Snapshot {
+            sessions: vec![
+                sess("Codex", "a", 10),
+                sess("Antigravity", "b", 20),
+                sess("Codex", "c", 30),
+            ],
+            ..Default::default()
+        });
+        let c_ptr = initial.sessions[2].clone();
+        let edited = initial.edit_sessions(
+            &[
+                ("Codex".into(), "a".into()),
+                ("Antigravity".into(), "b".into()),
+                ("Missing".into(), "x".into()),
+            ],
+            |s| s.progress += 100,
+        );
+        assert_eq!(edited.sessions_rev, initial.sessions_rev + 1);
+        assert_eq!(edited.get_session("Codex", "a").unwrap().progress, 110);
+        assert_eq!(
+            edited.get_session("Antigravity", "b").unwrap().progress,
+            120
+        );
+        assert_eq!(edited.get_session("Codex", "c").unwrap().progress, 30);
+        assert!(Rc::ptr_eq(&c_ptr, &edited.sessions[2]));
     }
 }
