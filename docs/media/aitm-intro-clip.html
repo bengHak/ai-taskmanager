@@ -1,0 +1,902 @@
+<title>AITM — AI TaskManager Intro</title>
+<style>
+html,body{background:#090c11}
+html:not(.alpha) body.preview{background:#090c11}
+#stage{color:#eaf0f4}
+#shape{
+  box-shadow:
+    0 0 0 1px rgba(120,221,209,0.17),
+    0 24px 72px -12px rgba(0,0,0,0.8),
+    0 6px 20px -4px rgba(0,0,0,0.55);
+}
+#cursor{filter:drop-shadow(0 3px 6px rgba(0,0,0,0.58))}
+
+/* Scattered source chips orbiting before converging into AITM */
+.src-chip{
+  position:absolute;
+  height:46px;
+  padding:0 18px 0 14px;
+  border-radius:999px;
+  background:#151b23;
+  border:1px solid #2d3847;
+  color:#e2ebf2;
+  font-size:18px;
+  font-weight:500;
+  display:flex;
+  align-items:center;
+  gap:10px;
+  white-space:nowrap;
+  box-shadow:0 10px 26px rgba(0,0,0,0.45);
+  box-sizing:border-box;
+  transform-origin:50% 50%;
+}
+.src-dot{width:9px;height:9px;border-radius:50%;flex:none}
+
+/* Top bar */
+.topbar{
+  position:absolute;left:-660px;top:0;width:1320px;height:72px;
+  background:#141920;border-bottom:1px solid #26303c;box-sizing:border-box;
+}
+.nav-tab{
+  height:36px;padding:0 14px;border-radius:9px;
+  font-size:15px;font-weight:500;color:#96a6b4;
+  display:flex;align-items:center;gap:7px;box-sizing:border-box;
+}
+.nav-tab.act{
+  background:#1c3439;color:#78ddd1;border:1px solid rgba(120,221,209,0.3);font-weight:600;
+}
+.kbd{
+  display:inline-flex;align-items:center;justify-content:center;
+  min-width:24px;height:24px;padding:0 6px;border-radius:6px;
+  background:#1c242e;border:1px solid #344150;color:#c2cfd9;
+  font-size:13px;font-weight:600;box-sizing:border-box;
+}
+.kbd-xl{
+  display:inline-flex;align-items:center;justify-content:center;
+  min-width:50px;height:50px;padding:0 13px;border-radius:12px;
+  background:#1a222c;border:1.5px solid #3f5062;color:#eaf0f4;
+  font-size:24px;font-weight:600;box-sizing:border-box;
+  box-shadow:0 4px 0 #0c1016;
+}
+
+/* Status filter chips */
+.fchip{
+  height:32px;padding:0 9px;border-radius:8px;
+  font-size:13px;font-weight:600;display:flex;align-items:center;gap:6px;
+  box-sizing:border-box;white-space:nowrap;
+}
+.fchip .cnt{font-variant-numeric:tabular-nums;opacity:0.95}
+
+/* Monitor session rows (compact 76px height -> clean breathing room above footer) */
+.mrow{
+  position:absolute;left:-618px;width:1236px;height:76px;border-radius:11px;
+  box-sizing:border-box;border:1px solid transparent;
+}
+.mrow .ico{
+  position:absolute;left:14px;top:22px;width:30px;height:30px;border-radius:8px;
+  display:flex;align-items:center;justify-content:center;
+}
+.mrow .ttl{
+  position:absolute;left:56px;top:9px;width:400px;
+  font-size:17.5px;font-weight:600;color:#eaf0f4;letter-spacing:-0.015em;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.mrow .prm{
+  position:absolute;left:56px;top:32px;width:400px;
+  font-size:13.5px;font-weight:400;color:#97a8b6;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.mrow .src{
+  position:absolute;left:56px;top:53px;width:400px;
+  font-size:12px;font-weight:500;color:#738494;white-space:nowrap;
+}
+.mrow .st{
+  position:absolute;left:466px;top:15px;width:172px;text-align:right;
+  font-size:14.5px;font-weight:600;white-space:nowrap;
+}
+.mrow .mt{
+  position:absolute;left:466px;top:38px;width:172px;text-align:right;
+  font-size:13.5px;font-weight:500;color:#a0b1bf;white-space:nowrap;
+}
+.tl-track{
+  position:absolute;left:664px;top:22px;width:542px;height:32px;
+  border-radius:7px;background:#141920;overflow:hidden;
+}
+.tl-seg{
+  position:absolute;top:0;height:32px;box-sizing:border-box;
+  display:flex;align-items:center;padding:0 9px;
+  font-size:12.5px;font-weight:500;white-space:nowrap;overflow:hidden;
+}
+.tl-seg span{transition:none}
+.seg-green{background:rgba(87,212,154,0.14);color:#85e8ba;border-bottom:3px solid #57d49a}
+.seg-violet{background:rgba(179,184,249,0.15);color:#ced2fc;border-bottom:3px solid #b3b8f9}
+.seg-amber{background:rgba(240,178,74,0.17);color:#f7cc7d;border-bottom:3px solid #f0b24a}
+.seg-gap{
+  background:repeating-linear-gradient(
+    -45deg,
+    rgba(239,115,121,0.30) 0px,
+    rgba(239,115,121,0.30) 6px,
+    rgba(239,115,121,0.09) 6px,
+    rgba(239,115,121,0.09) 12px
+  );
+  color:#f9a8ac;border-bottom:3px solid #ef7379;
+}
+.res-cap{
+  position:absolute;top:7px;width:10px;height:18px;border-radius:5px;
+  background:#57d3f5;
+}
+
+/* Detail compact left list */
+.drow{
+  position:absolute;left:0;width:342px;height:82px;border-radius:11px;
+  background:#141920;border:1px solid #232d38;box-sizing:border-box;padding:10px 13px;
+}
+.drow.sel{
+  background:#1c3439;border:1.5px solid rgba(120,221,209,0.58);
+}
+.btn{
+  height:38px;padding:0 15px;border-radius:10px;
+  font-size:14.5px;font-weight:600;display:inline-flex;align-items:center;gap:8px;
+  box-sizing:border-box;white-space:nowrap;
+}
+.btn-pri{background:#1c3439;border:1.5px solid #78ddd1;color:#78ddd1}
+.btn-sec{background:#1b222b;border:1px solid #354352;color:#dce6ee}
+
+/* Flow nodes */
+.fnode{
+  position:absolute;border-radius:11px;background:#10141a;
+  border:1px solid #2d3845;box-sizing:border-box;padding:9px 12px;
+}
+.fnode .fn-t{font-size:14px;font-weight:600;color:#eaf0f4;white-space:nowrap}
+.fnode .fn-d{font-size:12.5px;color:#97a8b6;margin-top:3px;white-space:nowrap}
+.fnode.fn-g{border-bottom:3px solid #57d49a}
+.fnode.fn-v{border-bottom:3px solid #b3b8f9}
+.fnode.fn-a{
+  background:rgba(240,178,74,0.13);
+  border:1.5px solid #f0b24a;
+  border-bottom:3px solid #f0b24a;
+}
+
+/* Attention overlay rows */
+.arow{
+  position:absolute;left:-408px;width:816px;border-radius:14px;
+  background:#181f28;border:1px solid #2b3643;box-sizing:border-box;
+}
+.arow.asel{
+  background:#1c3439;border:1.5px solid rgba(120,221,209,0.68);
+}
+.origin-pill{
+  display:inline-flex;align-items:center;gap:7px;height:28px;padding:0 10px;
+  border-radius:7px;background:#10141a;border:1px solid #2c3846;
+  font-size:13px;color:#c2cfd9;white-space:nowrap;
+}
+</style>
+
+<div data-slot="world">
+  <!-- 7 scattered AI tools orbiting around the AITM pill before converging -->
+  <div class="src-chip" id="sc0"><span class="src-dot" style="background:#f0b24a"></span>Claude Code</div>
+  <div class="src-chip" id="sc1"><span class="src-dot" style="background:#57d49a"></span>Codex</div>
+  <div class="src-chip" id="sc2"><span class="src-dot" style="background:#78ddd1"></span>Antigravity</div>
+  <div class="src-chip" id="sc3"><span class="src-dot" style="background:#57d3f5"></span>ChatGPT</div>
+  <div class="src-chip" id="sc4"><span class="src-dot" style="background:#b3b8f9"></span>Gemini</div>
+  <div class="src-chip" id="sc5"><span class="src-dot" style="background:#ef7379"></span>Grok</div>
+  <div class="src-chip" id="sc6"><span class="src-dot" style="background:#57d49a"></span>OpenClaw</div>
+</div><!--/world-->
+
+<div data-slot="shape">
+  <!-- BEAT 1A: Hero Pill -->
+  <div class="L" id="Lpill">
+    <div class="row" style="transform:translate(-50%,-50%);gap:16px">
+      <div id="logoPill" style="width:62px;height:62px;flex:none"></div>
+      <div style="font-size:36px;font-weight:600;letter-spacing:-0.025em;color:#eaf0f4">AI TaskManager</div>
+      <span style="padding:5px 12px;border-radius:999px;background:#1c3439;border:1px solid rgba(120,221,209,0.42);color:#78ddd1;font-size:15px;font-weight:600;letter-spacing:0.02em">AITM</span>
+    </div>
+  </div>
+
+  <!-- PERSISTENT TOP BAR (Header -> Monitor -> Detail) -->
+  <div class="L" id="Ltopbar">
+    <div class="topbar">
+      <div class="row" style="left:46px;top:20px;gap:11px">
+        <div id="logoBar" style="width:32px;height:32px;flex:none"></div>
+        <div style="font-size:21px;font-weight:700;letter-spacing:-0.02em;color:#eaf0f4">AITM</div>
+      </div>
+      <div class="row" style="left:176px;top:18px;gap:6px">
+        <div class="nav-tab act" id="tabExp"><span id="icTabExp"></span>Explorer</div>
+        <div class="nav-tab"><span id="icTabPerf"></span>Performance</div>
+        <div class="nav-tab">Usage</div>
+        <div class="nav-tab">History</div>
+        <div class="nav-tab"><span id="icTabSet"></span>Settings</div>
+      </div>
+      <div class="row" style="left:878px;top:18px;gap:14px">
+        <div class="row" style="position:relative;width:214px;height:36px;padding:0 12px;border-radius:9px;background:#10141a;border:1px solid #2b3542;justify-content:space-between;box-sizing:border-box">
+          <span style="display:flex;align-items:center;gap:8px;font-size:14px;color:#8697a7"><span id="icSearch"></span>Search sessions</span>
+          <span class="kbd mono">⌘K</span>
+        </div>
+        <div class="row" style="position:relative;gap:8px;font-size:14px;font-weight:500;color:#c2cfd9">
+          <span style="width:9px;height:9px;border-radius:50%;background:#57d49a;display:inline-block"></span>
+          <span>Collector Live</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- BEAT 2: Unified Live Monitor & Attention Triage -->
+  <div class="L" id="Lmon">
+    <!-- Filter & Time Axis Bar -->
+    <div class="a" style="left:-640px;top:72px;width:1280px;height:62px;background:#12171e;border-bottom:1px solid #242e39;box-sizing:border-box"></div>
+    <div class="row" style="left:-612px;top:87px;gap:7px">
+      <div class="fchip" style="background:rgba(240,178,74,0.13);border:1px solid rgba(240,178,74,0.34);color:#f0b24a"><span id="icF0"></span><span>Needs Response</span><span class="cnt">1</span></div>
+      <div class="fchip" style="background:rgba(87,211,245,0.12);border:1px solid rgba(87,211,245,0.32);color:#57d3f5"><span id="icF1"></span><span>Unread Results</span><span class="cnt">1</span></div>
+      <div class="fchip" style="background:rgba(87,212,154,0.12);border:1px solid rgba(87,212,154,0.32);color:#57d49a"><span id="icF2"></span><span>Running</span><span class="cnt">3</span></div>
+      <div class="fchip" style="background:rgba(239,115,121,0.13);border:1px solid rgba(239,115,121,0.34);color:#ef7379"><span id="icF3"></span><span>Observation Issues</span><span class="cnt">1</span></div>
+    </div>
+    <!-- Shared Time Axis Labels (cleanly aligned strictly over timeline track +46..+588) -->
+    <div class="a mono" style="left:98px;top:94px;font-size:13px;color:#738494">14:15</div>
+    <div class="a mono" style="left:226px;top:94px;font-size:13px;color:#738494">14:18</div>
+    <div class="a mono" style="left:354px;top:94px;font-size:13px;color:#738494">14:21</div>
+    <div class="a mono" style="left:478px;top:94px;font-size:13px;color:#738494">14:24</div>
+    <div class="a mono" style="left:552px;top:88px;padding:4px 10px;border-radius:7px;background:#eaf0f4;color:#10141a;font-size:13.5px;font-weight:700">14:26</div>
+    <!-- Current-time Hairline -->
+    <div class="a" style="left:584px;top:118px;width:1.5px;height:570px;background:rgba(234,240,244,0.32)"></div>
+
+    <!-- 6 Session Rows (pitch 80px: 144, 224, 304, 384, 464, 544 -> bottom 620, 68px breathing zone before footer!) -->
+    <div class="mrow" id="mr0" style="top:144px">
+      <div class="ico" style="background:rgba(240,178,74,0.14)" id="mi0"></div>
+      <div class="ttl">Fix OAuth callback</div>
+      <div class="prm">Patch token refresh race in auth/session.rs and verify retry…</div>
+      <div class="src mono">Claude Code · main</div>
+      <div class="st" style="color:#f0b24a">Approval Wait</div>
+      <div class="mt mono">71% ctx</div>
+      <div class="tl-track">
+        <div class="tl-seg seg-green" id="b0a" style="left:0;width:0"><span>Submit</span></div>
+        <div class="tl-seg seg-violet" id="b0b" style="left:96px;width:0"><span>Tool · 2m 10s</span></div>
+        <div class="tl-seg seg-green" id="b0c" style="left:256px;width:0"><span>Generating</span></div>
+        <div class="tl-seg seg-amber" id="b0d" style="left:392px;width:0"><span>Awaiting Approval</span></div>
+      </div>
+    </div>
+
+    <div class="mrow" id="mr1" style="top:224px">
+      <div class="ico" style="background:rgba(87,211,245,0.14)" id="mi1"></div>
+      <div class="ttl">Release notes summary</div>
+      <div class="prm">Draft concise English changelog for v0.1.2 desktop updater…</div>
+      <div class="src mono">ChatGPT · Chrome</div>
+      <div class="st" style="color:#57d3f5">Unread Result</div>
+      <div class="mt mono">2m ago</div>
+      <div class="tl-track">
+        <div class="tl-seg seg-green" id="b1a" style="left:0;width:0"><span>Submit</span></div>
+        <div class="tl-seg seg-green" id="b1b" style="left:92px;width:0"><span>Generating · 1m 48s</span></div>
+        <div class="res-cap" id="b1cap" style="left:498px;opacity:0"></div>
+      </div>
+    </div>
+
+    <div class="mrow" id="mr2" style="top:304px">
+      <div class="ico" style="background:rgba(87,212,154,0.14)" id="mi2"></div>
+      <div class="ttl">Test hardening</div>
+      <div class="prm">Add replay tests for observation gap recovery and epochs…</div>
+      <div class="src mono">Codex · main</div>
+      <div class="st" style="color:#57d49a">Generating</div>
+      <div class="mt mono" id="mtCodex">42.6 tok/s · 75%</div>
+      <div class="tl-track">
+        <div class="tl-seg seg-green" id="b2a" style="left:0;width:0"><span>Submit</span></div>
+        <div class="tl-seg seg-violet" id="b2b" style="left:86px;width:0"><span>Tool · 2m 14s</span></div>
+        <div class="tl-seg seg-green" id="b2c" style="left:264px;width:0"><span>Generating · live</span></div>
+      </div>
+    </div>
+
+    <div class="mrow" id="mr3" style="top:384px">
+      <div class="ico" style="background:rgba(179,184,249,0.15)" id="mi3"></div>
+      <div class="ttl">Prompt preview UI</div>
+      <div class="prm">Show single-line last user prompt under session titles…</div>
+      <div class="src mono">Antigravity</div>
+      <div class="st" style="color:#b3b8f9">Tool Running</div>
+      <div class="mt mono">—</div>
+      <div class="tl-track">
+        <div class="tl-seg seg-green" id="b3a" style="left:0;width:0"><span>Submit</span></div>
+        <div class="tl-seg seg-green" id="b3b" style="left:92px;width:0"><span>Generating</span></div>
+        <div class="tl-seg seg-violet" id="b3c" style="left:294px;width:0"><span>Tool · 1m 52s</span></div>
+      </div>
+    </div>
+
+    <div class="mrow" id="mr4" style="top:464px">
+      <div class="ico" style="background:rgba(87,212,154,0.14)" id="mi4"></div>
+      <div class="ttl">Daily digest agent</div>
+      <div class="prm">Watch workspace PR queue and summarize review blockers…</div>
+      <div class="src mono">OpenClaw · Gateway</div>
+      <div class="st" style="color:#57d49a">Generating</div>
+      <div class="mt mono">18.0 tok/s</div>
+      <div class="tl-track">
+        <div class="tl-seg seg-green" id="b4a" style="left:44px;width:0"><span>Submit</span></div>
+        <div class="tl-seg seg-green" id="b4b" style="left:140px;width:0"><span>Generating · 3m 20s</span></div>
+      </div>
+    </div>
+
+    <div class="mrow" id="mr5" style="top:544px">
+      <div class="ico" style="background:rgba(239,115,121,0.14)" id="mi5"></div>
+      <div class="ttl">Competitor research</div>
+      <div class="prm">Compare desktop agent monitors and local IPC transport…</div>
+      <div class="src mono">Grok · Chrome</div>
+      <div class="st" style="color:#ef7379">Observation Gap</div>
+      <div class="mt mono" style="color:#ef7379">3m 03s</div>
+      <div class="tl-track">
+        <div class="tl-seg seg-green" id="b5a" style="left:0;width:0"><span>Submit</span></div>
+        <div class="tl-seg seg-green" id="b5b" style="left:92px;width:0"><span>Generating</span></div>
+        <div class="tl-seg seg-gap" id="b5c" style="left:286px;width:0"><span>Observation Gap · 3m 03s</span></div>
+      </div>
+    </div>
+
+    <!-- Dedicated clean callout pill in the open space below Row 5 (ZERO overlap!) -->
+    <div class="a row" id="gapNote" style="left:192px;top:634px;height:36px;padding:0 14px;border-radius:9px;background:#26161a;border:1px solid rgba(239,115,121,0.58);color:#f9a8ac;font-size:14px;font-weight:600;gap:8px;box-shadow:0 8px 20px rgba(0,0,0,0.42)">
+      <span id="icGap"></span><span>Hatched Observation Gap · Never guesses completion</span>
+    </div>
+
+    <!-- Footer Legend Bar -->
+    <div class="a" style="left:-640px;top:688px;width:1280px;height:52px;background:#12171e;border-top:1px solid #242e39;box-sizing:border-box"></div>
+    <div class="row" style="left:-612px;top:704px;gap:20px;font-size:13.5px;color:#9eb0be">
+      <span style="display:flex;align-items:center;gap:7px"><i style="width:9px;height:9px;border-radius:50%;background:#57d49a;display:inline-block"></i>Running</span>
+      <span style="display:flex;align-items:center;gap:7px"><i style="width:9px;height:9px;border-radius:50%;background:#b3b8f9;display:inline-block"></i>Tool</span>
+      <span style="display:flex;align-items:center;gap:7px"><i style="width:9px;height:9px;border-radius:50%;background:#f0b24a;display:inline-block"></i>Needs Response</span>
+      <span style="display:flex;align-items:center;gap:7px"><i style="width:9px;height:9px;border-radius:50%;background:#57d3f5;display:inline-block"></i>Unread Result</span>
+      <span style="display:flex;align-items:center;gap:7px"><i style="width:9px;height:9px;border-radius:50%;background:#ef7379;display:inline-block"></i>Observation Gap</span>
+    </div>
+    <div class="a mono" style="left:190px;top:705px;width:422px;text-align:right;font-size:13px;color:#8294a4">Zero model calls for observation · 6 sessions</div>
+  </div>
+
+  <!-- BEAT 3A: Session Detail (Execution Flow + Evidence + Telemetry + Actions) -->
+  <div class="L" id="Ldet">
+    <!-- Left compact session list rail (all 6 sessions cleanly filling rail height!) -->
+    <div class="a" style="left:-650px;top:72px;width:390px;height:676px;background:#12171e;border-right:1px solid #252f3b;box-sizing:border-box"></div>
+    <div class="a" style="left:-626px;top:92px;font-size:13px;font-weight:600;color:#8597a7;letter-spacing:0.05em;text-transform:uppercase">Active Sessions · 6</div>
+
+    <div class="a" style="left:-626px;top:122px">
+      <div class="drow sel" style="top:0">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <span style="font-size:16px;font-weight:600;color:#eaf0f4">Fix OAuth callback</span>
+          <span style="font-size:12.5px;font-weight:600;color:#f0b24a">Approval</span>
+        </div>
+        <div style="font-size:12.5px;color:#a8bcc8;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Patch token refresh race in auth/session.rs…</div>
+        <div class="mono" style="font-size:11.5px;color:#78ddd1;margin-top:5px">Claude Code · main · 71%</div>
+      </div>
+
+      <div class="drow" style="top:92px">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <span style="font-size:15.5px;font-weight:600;color:#dce6ee">Release notes summary</span>
+          <span style="font-size:12.5px;font-weight:600;color:#57d3f5">Unread</span>
+        </div>
+        <div style="font-size:12.5px;color:#8697a7;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Draft concise English changelog for v0.1.2…</div>
+        <div class="mono" style="font-size:11.5px;color:#708191;margin-top:5px">ChatGPT · Chrome</div>
+      </div>
+
+      <div class="drow" style="top:184px">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <span style="font-size:15.5px;font-weight:600;color:#dce6ee">Test hardening</span>
+          <span style="font-size:12.5px;font-weight:600;color:#57d49a">42.6 tok/s</span>
+        </div>
+        <div style="font-size:12.5px;color:#8697a7;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Add replay tests for observation gap recovery…</div>
+        <div class="mono" style="font-size:11.5px;color:#708191;margin-top:5px">Codex · main · 75%</div>
+      </div>
+
+      <div class="drow" style="top:276px">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <span style="font-size:15.5px;font-weight:600;color:#dce6ee">Prompt preview UI</span>
+          <span style="font-size:12.5px;font-weight:600;color:#b3b8f9">Tool</span>
+        </div>
+        <div style="font-size:12.5px;color:#8697a7;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Show single-line last user prompt under titles…</div>
+        <div class="mono" style="font-size:11.5px;color:#708191;margin-top:5px">Antigravity</div>
+      </div>
+
+      <div class="drow" style="top:368px">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <span style="font-size:15.5px;font-weight:600;color:#dce6ee">Daily digest agent</span>
+          <span style="font-size:12.5px;font-weight:600;color:#57d49a">18.0 tok/s</span>
+        </div>
+        <div style="font-size:12.5px;color:#8697a7;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Watch workspace PR queue every 15 minutes…</div>
+        <div class="mono" style="font-size:11.5px;color:#708191;margin-top:5px">OpenClaw · Gateway</div>
+      </div>
+
+      <div class="drow" style="top:460px">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <span style="font-size:15.5px;font-weight:600;color:#dce6ee">Competitor research</span>
+          <span style="font-size:12.5px;font-weight:600;color:#ef7379">Gap</span>
+        </div>
+        <div style="font-size:12.5px;color:#8697a7;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Compare desktop agent monitors and local IPC…</div>
+        <div class="mono" style="font-size:11.5px;color:#708191;margin-top:5px">Grok · Chrome</div>
+      </div>
+    </div>
+    <div class="a mono" style="left:-626px;top:698px;width:342px;display:flex;justify-content:space-between;font-size:12px;color:#738494">
+      <span>Local SQLite</span><span>0 model calls</span>
+    </div>
+
+    <!-- Right Session Detail Pane -->
+    <div class="a" style="left:-232px;top:92px;width:854px">
+      <!-- Detail Header -->
+      <div style="display:flex;align-items:center;justify-content:space-between">
+        <div style="display:flex;align-items:center;gap:10px">
+          <span class="mono" style="padding:4px 10px;border-radius:7px;background:#182029;border:1px solid #2e3b49;color:#c2cfd9;font-size:13px;font-weight:600">Claude Code · main</span>
+          <span style="display:inline-flex;align-items:center;gap:7px;padding:4px 11px;border-radius:999px;background:rgba(240,178,74,0.16);border:1px solid rgba(240,178,74,0.42);color:#f0b24a;font-size:13.5px;font-weight:600">● Waiting for Approval</span>
+        </div>
+        <span class="mono" style="font-size:13px;color:#8697a7">Observed 14:25:48 · hook</span>
+      </div>
+
+      <div style="font-size:30px;font-weight:600;letter-spacing:-0.025em;color:#eaf0f4;margin-top:10px">Fix OAuth callback</div>
+
+      <!-- Action Buttons -->
+      <div style="display:flex;align-items:center;gap:10px;margin-top:14px">
+        <div class="btn btn-pri" id="btnOrig"><span id="icExt"></span>Open Original</div>
+        <div class="btn btn-sec" id="btnRev"><span id="icCheckRev"></span>Mark Reviewed</div>
+        <div class="btn btn-sec" id="btnAck">Acknowledge</div>
+        <div class="mono" style="margin-left:auto;font-size:12.5px;color:#8a9cab;padding:6px 10px;border-radius:8px;background:#141920;border:1px solid #26303c">Terminal.app · tmux %4</div>
+      </div>
+
+      <!-- Execution Flow Graph Card -->
+      <div style="position:relative;margin-top:18px;width:854px;height:234px;border-radius:16px;background:#141920;border:1px solid #28323f;box-sizing:border-box">
+        <div style="position:absolute;left:18px;top:14px;font-size:14.5px;font-weight:600;color:#eaf0f4;display:flex;align-items:center;gap:8px">
+          <span id="icFlow"></span>Observed Execution Flow
+        </div>
+        <div class="mono" style="position:absolute;right:18px;top:16px;font-size:12.5px;color:#8697a7">req-409 · causal parent edges</div>
+
+        <!-- SVG edges between flow nodes -->
+        <svg style="position:absolute;left:0;top:0;width:854px;height:234px" viewBox="0 0 854 234">
+          <g fill="none" stroke="#4c5c6e" stroke-width="2" stroke-linecap="round">
+            <path id="fe0" d="M 142 132 L 176 132"/>
+            <path id="fe1" d="M 308 132 C 328 132, 326 91, 344 91"/>
+            <path id="fe2" d="M 308 132 C 328 132, 326 173, 344 173"/>
+            <path id="fe3" d="M 494 91 C 512 91, 510 132, 528 132"/>
+            <path id="fe4" d="M 494 173 C 512 173, 510 132, 528 132"/>
+            <path id="fe5" d="M 656 132 L 690 132" stroke="#f0b24a" stroke-width="2.2"/>
+          </g>
+        </svg>
+
+        <div class="fnode fn-g" id="fn0" style="left:18px;top:99px;width:124px;height:66px"><div class="fn-t">Request</div><div class="fn-d mono">14s</div></div>
+        <div class="fnode fn-v" id="fn1" style="left:176px;top:99px;width:132px;height:66px"><div class="fn-t">Read auth.rs</div><div class="fn-d mono">32s</div></div>
+        <div class="fnode fn-v" id="fn2" style="left:344px;top:60px;width:150px;height:62px"><div class="fn-t">Inspect tests</div><div class="fn-d mono">28s</div></div>
+        <div class="fnode fn-v" id="fn3" style="left:344px;top:142px;width:150px;height:62px"><div class="fn-t">Session diff</div><div class="fn-d mono">40s</div></div>
+        <div class="fnode fn-v" id="fn4" style="left:528px;top:99px;width:128px;height:66px"><div class="fn-t">Apply patch</div><div class="fn-d mono">1m 12s</div></div>
+        <div class="fnode fn-a" id="fn5" style="left:690px;top:99px;width:146px;height:66px"><div class="fn-t" style="color:#f7cc7d">Approval Wait</div><div class="fn-d mono" style="color:#f0b24a">input.required</div></div>
+      </div>
+
+      <!-- Bottom Split: Live Telemetry + Observed Evidence -->
+      <div style="display:flex;gap:16px;margin-top:16px">
+        <!-- Live Telemetry Card -->
+        <div style="position:relative;width:419px;height:228px;border-radius:16px;background:#141920;border:1px solid #28323f;box-sizing:border-box;padding:16px 20px">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <span style="font-size:14.5px;font-weight:600;color:#eaf0f4">Live Telemetry</span>
+            <span class="mono" style="font-size:12px;color:#8697a7">5s receive window</span>
+          </div>
+          <div style="display:flex;gap:26px;margin-top:12px;align-items:baseline">
+            <div>
+              <div class="mono" style="font-size:32px;font-weight:700;color:#78ddd1;letter-spacing:-0.02em">42.6 <span style="font-size:15px;font-weight:500;color:#9eb0be">tok/s</span></div>
+            </div>
+            <div>
+              <div class="mono" style="font-size:28px;font-weight:700;color:#eaf0f4">71% <span style="font-size:13.5px;font-weight:500;color:#9eb0be">context</span></div>
+            </div>
+          </div>
+          <!-- Context progress bar -->
+          <div style="margin-top:10px;width:100%;height:8px;border-radius:4px;background:#202934;overflow:hidden">
+            <div id="ctxFill" style="height:8px;width:0;border-radius:4px;background:#78ddd1"></div>
+          </div>
+          <div class="mono" style="display:flex;justify-content:space-between;margin-top:6px;font-size:12px;color:#8697a7">
+            <span>91k / 128k tokens</span>
+            <span>Peak 42.6 tok/s</span>
+          </div>
+          <!-- Miniature clean TPS curve -->
+          <svg style="margin-top:10px;width:379px;height:56px" viewBox="0 0 379 56">
+            <path d="M0 50 L48 44 L96 36 L146 28 L206 18 L272 15 L379 13 L379 56 L0 56 Z" fill="rgba(120,221,209,0.12)"/>
+            <path id="tpsLine" d="M0 50 L48 44 L96 36 L146 28 L206 18 L272 15 L379 13" fill="none" stroke="#78ddd1" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+
+        <!-- Observed Evidence Card -->
+        <div style="position:relative;width:419px;height:228px;border-radius:16px;background:#141920;border:1px solid #28323f;box-sizing:border-box;padding:16px 20px">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <span style="font-size:14.5px;font-weight:600;color:#eaf0f4">Observed Evidence</span>
+            <span class="mono" style="font-size:12px;color:#8697a7">SQLite event log</span>
+          </div>
+          <div style="margin-top:14px;display:flex;flex-direction:column;gap:11px">
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:13.5px">
+              <span style="display:flex;align-items:center;gap:8px;color:#f7cc7d;font-weight:600"><i style="width:8px;height:8px;border-radius:50%;background:#f0b24a;display:inline-block"></i><span class="mono">input.required</span> · approval</span>
+              <span class="mono" style="font-size:12px;color:#8697a7">14:25:48</span>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:13.5px">
+              <span style="display:flex;align-items:center;gap:8px;color:#ced2fc;font-weight:500"><i style="width:8px;height:8px;border-radius:50%;background:#b3b8f9;display:inline-block"></i><span class="mono">tool.finished</span> · apply_patch</span>
+              <span class="mono" style="font-size:12px;color:#8697a7">14:25:47</span>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:13.5px">
+              <span style="display:flex;align-items:center;gap:8px;color:#85e8ba;font-weight:500"><i style="width:8px;height:8px;border-radius:50%;background:#57d49a;display:inline-block"></i><span class="mono">request.submitted</span></span>
+              <span class="mono" style="font-size:12px;color:#8697a7">14:24:01</span>
+            </div>
+          </div>
+          <div style="margin-top:16px;padding:10px 12px;border-radius:10px;background:#10141a;border:1px solid #26303c">
+            <div style="font-size:11.5px;font-weight:600;color:#8697a7;text-transform:uppercase;letter-spacing:0.04em">Current Prompt · Memory-only</div>
+            <div style="font-size:13.5px;color:#e2ebf2;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Patch token refresh race in auth/session.rs…</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- BEAT 3B: Global Hotkey Pill (⌃⌥⌘A — one continuous morphing shape!) -->
+  <div class="L" id="Lhotkey">
+    <div class="row" id="hkGroup" style="transform:translate(-50%,-50%);gap:10px">
+      <span class="kbd-xl mono">⌃</span>
+      <span class="kbd-xl mono">⌥</span>
+      <span class="kbd-xl mono">⌘</span>
+      <span class="kbd-xl mono" style="color:#78ddd1;border-color:rgba(120,221,209,0.68);background:#1c3439">A</span>
+      <span style="margin-left:10px;font-size:24px;font-weight:600;letter-spacing:-0.02em;color:#eaf0f4">Attention List</span>
+    </div>
+  </div>
+
+  <!-- BEAT 3C: Global Attention List -->
+  <div class="L" id="Lattn">
+    <div class="a" style="left:-440px;top:0;width:880px;height:74px;background:#182029;border-bottom:1px solid #2a3542;box-sizing:border-box"></div>
+    <div class="row" style="left:-406px;top:21px;gap:12px">
+      <div id="logoAttn" style="width:32px;height:32px;flex:none"></div>
+      <span style="font-size:22px;font-weight:600;letter-spacing:-0.02em;color:#eaf0f4">Needs Attention</span>
+      <span style="padding:3px 9px;border-radius:999px;background:rgba(240,178,74,0.16);color:#f0b24a;font-size:13px;font-weight:600">3 items</span>
+    </div>
+    <div class="row" style="left:192px;top:24px;gap:6px">
+      <span class="kbd mono">⌃</span><span class="kbd mono">⌥</span><span class="kbd mono">⌘</span><span class="kbd mono">A</span>
+      <span style="font-size:13.5px;color:#9eb0be;margin-left:6px">Global Shortcut</span>
+    </div>
+
+    <!-- Priority Row 1: Approval Wait -> Terminal / tmux pane -->
+    <div class="arow asel" id="ar0" style="top:92px;height:108px;padding:16px 20px">
+      <div style="display:flex;align-items:center;justify-content:space-between">
+        <div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <span style="padding:3px 9px;border-radius:6px;background:rgba(240,178,74,0.18);color:#f0b24a;font-size:12.5px;font-weight:600">Needs Response</span>
+            <span style="font-size:19px;font-weight:600;color:#eaf0f4">Fix OAuth callback</span>
+            <span class="mono" style="font-size:13px;color:#78ddd1">Claude Code</span>
+          </div>
+          <div style="margin-top:10px;display:flex;align-items:center;gap:10px">
+            <span class="origin-pill mono"><span id="icTerm"></span>Terminal.app · tmux pane %4</span>
+            <span style="font-size:13px;color:#b2c4d0">Approval wait · 71% ctx</span>
+          </div>
+        </div>
+        <div id="btnJumpOrigin" style="height:40px;padding:0 16px;border-radius:10px;background:#78ddd1;color:#0d1419;font-size:14.5px;font-weight:700;display:flex;align-items:center;gap:8px;white-space:nowrap">
+          <span>Open Original</span><span class="mono" style="font-size:14px">↵</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Priority Row 2: Unread Result -> Chrome exact tab -->
+    <div class="arow" id="ar1" style="top:214px;height:104px;padding:16px 20px">
+      <div style="display:flex;align-items:center;justify-content:space-between">
+        <div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <span style="padding:3px 9px;border-radius:6px;background:rgba(87,211,245,0.16);color:#57d3f5;font-size:12.5px;font-weight:600">Unread Result</span>
+            <span style="font-size:18.5px;font-weight:600;color:#eaf0f4">Release notes summary</span>
+            <span class="mono" style="font-size:13px;color:#a0b1bf">ChatGPT</span>
+          </div>
+          <div style="margin-top:10px;display:flex;align-items:center;gap:10px">
+            <span class="origin-pill mono"><span id="icGlobe"></span>Chrome · Tab #142 · chatgpt.com</span>
+            <span style="font-size:13px;color:#a0b1bf">Completed 2m ago</span>
+          </div>
+        </div>
+        <div style="height:36px;padding:0 14px;border-radius:9px;background:#1b222b;border:1px solid #344252;color:#e2ebf2;font-size:13.5px;font-weight:600;display:flex;align-items:center;gap:7px">
+          <span>Acknowledge</span><span class="kbd mono" style="height:20px;min-width:20px;font-size:11.5px">R</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Priority Row 3: Observation Issue -->
+    <div class="arow" id="ar2" style="top:332px;height:96px;padding:15px 20px">
+      <div style="display:flex;align-items:center;justify-content:space-between">
+        <div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <span style="padding:3px 9px;border-radius:6px;background:rgba(239,115,121,0.16);color:#ef7379;font-size:12.5px;font-weight:600">Observation Issue</span>
+            <span style="font-size:18px;font-weight:600;color:#eaf0f4">Competitor research</span>
+            <span class="mono" style="font-size:13px;color:#a0b1bf">Grok · Chrome</span>
+          </div>
+          <div style="margin-top:8px;font-size:13.5px;color:#f58f94">Observation gap (3m 03s) · Reconnect or inspect history</div>
+        </div>
+        <div style="height:34px;padding:0 13px;border-radius:9px;background:#1b222b;border:1px solid #344252;color:#c2cfd9;font-size:13.5px;font-weight:600;display:flex;align-items:center">Inspect</div>
+      </div>
+    </div>
+
+    <!-- Attention Footer -->
+    <div class="a" style="left:-440px;top:444px;width:880px;height:48px;background:#12171e;border-top:1px solid #242e39;box-sizing:border-box"></div>
+    <div class="row" style="left:-406px;top:458px;gap:18px;font-size:13px;color:#9eb0be">
+      <span><b style="color:#eaf0f4">↑↓</b> Navigate</span>
+      <span><b style="color:#eaf0f4">↵</b> Open Original</span>
+      <span><b style="color:#eaf0f4">R</b> Acknowledge</span>
+      <span><b style="color:#eaf0f4">Esc</b> Close</span>
+    </div>
+    <div class="a" style="left:110px;top:459px;width:296px;text-align:right;font-size:13px;color:#78ddd1">Works even when Monitor is closed</div>
+  </div>
+
+  <!-- BEAT 3D: Returned Directly to Origin Confirmation -->
+  <div class="L" id="Ljump">
+    <div class="a" style="left:-380px;top:-66px;width:760px;display:flex;flex-direction:column;align-items:center;gap:20px">
+      <div style="display:flex;align-items:center;gap:14px">
+        <div id="icJumpCheck" style="width:44px;height:44px;border-radius:50%;background:rgba(120,221,209,0.16);border:1.5px solid #78ddd1;display:flex;align-items:center;justify-content:center"></div>
+        <div style="font-size:28px;font-weight:600;letter-spacing:-0.02em;color:#eaf0f4">Jumped Directly to Original Session</div>
+      </div>
+      <div style="display:flex;align-items:center;gap:14px">
+        <div class="mono" style="height:44px;padding:0 16px;border-radius:11px;background:#1c3439;border:1.5px solid rgba(120,221,209,0.62);color:#78ddd1;font-size:15px;font-weight:600;display:flex;align-items:center;gap:10px">
+          <span id="icJumpTerm"></span>Terminal.app · tmux pane %4
+        </div>
+        <div class="mono" style="height:44px;padding:0 16px;border-radius:11px;background:#182029;border:1px solid #32404f;color:#dce6ee;font-size:15px;font-weight:500;display:flex;align-items:center;gap:10px">
+          <span id="icJumpGlobe"></span>Chrome · Exact Tab &amp; URL
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- BEAT 4: Closing Card -->
+  <div class="L" id="Lclose">
+    <div class="a" style="left:-530px;top:-154px;width:1060px;display:flex;flex-direction:column;align-items:center;text-align:center">
+      <div id="logoClose" style="width:94px;height:94px"></div>
+      <div style="margin-top:26px;font-size:38px;font-weight:600;letter-spacing:-0.028em;color:#eaf0f4;white-space:nowrap">
+        AITM <span style="color:#78ddd1;font-weight:500">—</span> One Task Manager for Every AI Session
+      </div>
+      <div style="margin-top:22px;width:64px;height:3px;border-radius:2px;background:#3bcebb"></div>
+      <div style="margin-top:22px;display:flex;align-items:center;justify-content:center;gap:12px;font-size:18px;font-weight:500;color:#cad7e1;white-space:nowrap">
+        <span>macOS &amp; Windows</span>
+        <span style="color:#4ff0dc">·</span>
+        <span>Open Source</span>
+        <span style="color:#4ff0dc">·</span>
+        <span>Zero Model Calls for Observation</span>
+        <span style="color:#4ff0dc">·</span>
+        <span>Auto-Updates via GitHub Releases</span>
+      </div>
+    </div>
+  </div>
+</div><!--/shape-->
+
+<script>
+const $=id=>document.getElementById(id);
+
+// Extend M.IC with crisp 24-grid stroke icons matching motion-broll uniform stroke weight
+Object.assign(M.IC,{
+  activity:['M22 12h-4l-3 9L9 3l-3 9H2'],
+  alert:['M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Z','M12 8v4','M12 16h.01'],
+  inbox:['M22 12h-6l-2 3h-4l-2-3H2','M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z'],
+  unlink:['M18.84 12.25 20.56 10.53a5 5 0 0 0-7.07-7.07l-1.72 1.71','M5.17 11.75 3.45 13.47a5 5 0 0 0 7.07 7.07l1.71-1.71','M8 2v3','M2 8h3','M16 19v3','M19 16h3'],
+  ext:['M15 3h6v6','M10 14 21 3','M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6'],
+  globe:['M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Z','M2 12h20','M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z'],
+  git:['M6 3v12','M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z','M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z','M18 9a9 9 0 0 1-9 9'],
+  gauge:['m12 14 4-4','M3.34 19a10 10 0 1 1 17.32 0'],
+  sliders:['M4 21v-7','M4 10V3','M12 21v-9','M12 8V3','M20 21v-5','M20 12V3','M2 14h4','M10 8h4','M18 16h4'],
+});
+
+// Official AITM icon SVG (exact paths & gradients from apps/desktop/assets/icon/aitm.svg)
+const aitmLogo = (size, uid) => `
+<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="sl_${uid}" x2=".45" y2="1">
+      <stop stop-color="#283c45"/><stop offset=".58" stop-color="#141920"/><stop offset="1" stop-color="#10141a"/>
+    </linearGradient>
+    <linearGradient id="tr_${uid}" x1="0" y1="1" x2=".86" y2=".2">
+      <stop stop-color="#20c9b8"/><stop offset=".65" stop-color="#68f2de"/><stop offset="1" stop-color="#adfff0"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#sl_${uid})" stroke="#43505a" stroke-width=".6"
+        d="M18 .3H46C59.1 .3 63.7 4.9 63.7 18V46C63.7 59.1 59.1 63.7 46 63.7H18C4.9 63.7 .3 59.1 .3 46V18C.3 4.9 4.9 .3 18 .3Z"/>
+  <path fill="url(#tr_${uid})"
+        d="M7 47 23.8 16.3Q24.9 14.2 27.4 14.2H30Q31.8 14.2 32.7 16L40.2 30H55.5L52.2 36.4H37.8Q36.2 36.4 35.4 34.8L28.4 21.8 14.9 47Z"/>
+  <path fill="#3bcebb" d="M25.7 40.6H48.8L45.5 47H22.3Z"/>
+</svg>`;
+
+$('logoPill').innerHTML = aitmLogo(62,'pill');
+$('logoBar').innerHTML = aitmLogo(32,'bar');
+$('logoAttn').innerHTML = aitmLogo(32,'attn');
+$('logoClose').innerHTML = aitmLogo(94,'close');
+
+// Populate uniform stroke icons
+$('icTabExp').innerHTML = M.icon('activity',16,'#78ddd1',2.1);
+$('icTabPerf').innerHTML = M.icon('gauge',16,'#96a6b4',2.1);
+$('icTabSet').innerHTML = M.icon('sliders',16,'#96a6b4',2.1);
+$('icSearch').innerHTML = M.icon('search',15,'#8697a7',2.1);
+
+$('icF0').innerHTML = M.icon('alert',14,'#f0b24a',2.1);
+$('icF1').innerHTML = M.icon('inbox',14,'#57d3f5',2.1);
+$('icF2').innerHTML = M.icon('activity',14,'#57d49a',2.1);
+$('icF3').innerHTML = M.icon('unlink',14,'#ef7379',2.1);
+
+$('mi0').innerHTML = M.icon('alert',17,'#f0b24a',2.2);
+$('mi1').innerHTML = M.icon('inbox',17,'#57d3f5',2.2);
+$('mi2').innerHTML = M.icon('activity',17,'#57d49a',2.2);
+$('mi3').innerHTML = M.icon('chip',17,'#b3b8f9',2.2);
+$('mi4').innerHTML = M.icon('activity',17,'#57d49a',2.2);
+$('mi5').innerHTML = M.icon('unlink',17,'#ef7379',2.2);
+$('icGap').innerHTML = M.icon('unlink',15,'#ef7379',2.1);
+
+$('icExt').innerHTML = M.icon('ext',16,'#78ddd1',2.2);
+$('icCheckRev').innerHTML = M.icon('check',16,'#dce6ee',2.2);
+$('icFlow').innerHTML = M.icon('git',16,'#78ddd1',2.1);
+$('icTerm').innerHTML = M.icon('terminal',14,'#78ddd1',2.1);
+$('icGlobe').innerHTML = M.icon('globe',14,'#57d3f5',2.1);
+$('icJumpCheck').innerHTML = M.icon('check',22,'#78ddd1',2.6);
+$('icJumpTerm').innerHTML = M.icon('terminal',17,'#78ddd1',2.2);
+$('icJumpGlobe').innerHTML = M.icon('globe',17,'#57d3f5',2.2);
+
+// Scattered AI tool chip orbital positions (symmetrical, generous breathing room around pill)
+const CHIPS = [
+  {id:'sc0', x:-335, y:-166, tin:0.40}, // Claude Code
+  {id:'sc1', x:  12, y:-192, tin:0.48}, // Codex
+  {id:'sc2', x: 342, y:-162, tin:0.56}, // Antigravity
+  {id:'sc3', x:-412, y:  14, tin:0.64}, // ChatGPT
+  {id:'sc4', x:-296, y: 176, tin:0.72}, // Gemini
+  {id:'sc5', x:  42, y: 188, tin:0.80}, // Grok
+  {id:'sc6', x: 388, y: 112, tin:0.88}, // OpenClaw
+];
+const chipPull = CHIPS.map((c,i)=>M.track(0,[[1.66+i*0.025, 1, [18,0.88]]]));
+
+// Monitor timeline bar spring tracks (triggered as monitor opens at t=3.0)
+const barS = (t0, w, sp=[11,0.92]) => M.track(0,[[t0,w,sp]]);
+const BARS = [
+  // [id, trackFn, minLabelWidth]
+  ['b0a', barS(3.22,  92), 56], ['b0b', barS(3.34, 156), 90], ['b0c', barS(3.48, 132), 78], ['b0d', barS(3.64, 150), 108],
+  ['b1a', barS(3.28,  88), 56], ['b1b', barS(3.42, 396), 130],
+  ['b2a', barS(3.36,  82), 56], ['b2b', barS(3.50, 174), 90], ['b2c', barS(3.64, 224), 105],
+  ['b3a', barS(3.44,  88), 56], ['b3b', barS(3.58, 198), 80], ['b3c', barS(3.72, 214), 95],
+  ['b4a', barS(3.52,  92), 56], ['b4b', barS(3.66, 342), 130],
+  ['b5a', barS(3.60,  88), 56], ['b5b', barS(3.74, 190), 80], ['b5c', barS(3.90, 256), 145],
+];
+
+// Session Detail telemetry fills & flow edge animations
+const ctxW = M.track(0,[[8.55, 71, [12,0.9]]]);
+const edgeLen = [40, 66, 66, 66, 66, 40];
+const edgeEls = [0,1,2,3,4,5].map(i=>{
+  const el=$('fe'+i);
+  el.style.strokeDasharray = edgeLen[i];
+  return el;
+});
+const tpsEl = $('tpsLine');
+tpsEl.style.strokeDasharray = 420;
+
+// Micro-interactions
+const row0Sel = M.track(0,[[7.52, 1, M.FAST],[8.24, 0, M.FAST]]);
+const row5Hov = M.track(0,[[4.98, 1, M.FAST],[6.82, 0, M.FAST]]);
+const origHov = M.track(0,[[10.12, 1, M.FAST],[11.30, 0, M.FAST]]);
+const hkPress = M.track(0,[[11.88, 1, [42,1]],[12.04, 0, [22,0.78]]]);
+const jumpBtnP = M.track(0,[[14.43, 1, [40,1]],[14.56, 0, [22,0.8]]]);
+const closeLogoPop = M.track(0.84,[[16.12, 1, [15,0.76]]]);
+
+// Cursor choreography (world coordinates — unobstructed text & verified inside 1920x1080!)
+const CURSOR_KEYS = [
+  [0.00,  375,  215],
+  [0.95,  375,  215],
+  [1.56,  140,   24], // clean right-edge click on AI TaskManager pill -> Click at 1.70
+  [1.82,  140,   24],
+  [2.72, -438,    4], // dead-center on Explorer tab in header -> Click at 2.96
+  [3.12, -438,    4],
+  [4.92,  526,  228], // lower-right of Grok Observation Gap bar (text unobstructed!)
+  [6.65,  526,  228],
+  [7.92, -335, -182], // Fix OAuth callback row -> Click at 8.15
+  [8.30, -335, -182],
+  [9.45,  592,  -14], // lower-right edge of Approval Wait flow node (text unobstructed!)
+  [10.02, 592,  -14],
+  [10.52, -92, -162], // lower-right edge of Open Original button (text unobstructed!)
+  [11.35, -92, -162],
+  [11.80, 185,   26], // resting neatly beside ⌃⌥⌘A Attention List pill
+  [12.35, 185,   26],
+  [13.05, 145,   28], // scan Chrome Tab #142 row
+  [13.45, 145,   28],
+  [14.22, 368,  -88], // right edge of Open Original ↵ button -> Click at 14.50
+  [14.65, 368,  -88],
+  [16.25, 485,  240], // calm lower-right corner for closing card
+  [19.60, 485,  240],
+];
+
+M.scene({
+  W:1920, H:1080, bg:'#090c11', T:19.6, intro:0.12,
+  SH:{
+    pill:      {w:520,  h:112, r:56, bg:'#141920', cam:1.62},
+    header:    {w:1280, h:72,  r:20, bg:'#141920', cam:1.24},
+    monitor:   {w:1280, h:740, r:22, bg:'#10141a', cam:1.24},
+    detail:    {w:1300, h:748, r:22, bg:'#10141a', cam:1.24},
+    hotkey:    {w:492,  h:110, r:55, bg:'#141920', cam:1.64},
+    attention: {w:880,  h:492, r:26, bg:'#141920', cam:1.44},
+    jumped:    {w:860,  h:204, r:28, bg:'#141920', cam:1.48},
+    closing:   {w:1120, h:400, r:34, bg:'#141920', cam:1.34},
+  },
+  start:'pill',
+  SEQ:[
+    [1.72, 'header'],
+    [2.98, 'monitor'],
+    [8.18, 'detail'],
+    [11.46,'hotkey'],
+    [12.42,'attention'],
+    [14.52,'jumped'],
+    [16.08,'closing'],
+  ],
+  shapePress:[1.70, 11.95, 14.50],
+  layers:[
+    {el:'Lpill', tin:0.12, tout:1.72, o:{din:0.04, lin:0.22, lout:0.12}},
+    {el:'Ltopbar', tin:1.72, tout:11.46, anchor:'t', o:{din:0.08, lin:0.22, lout:0.12}, update:(t)=>{
+      const p = M.clamp(M.track(0,[[2.90,1,[40,1]],[3.02,0,[22,0.8]]])(t));
+      $('tabExp').style.transform = `scale(${(1-0.06*p).toFixed(4)})`;
+    }},
+    {el:'Lmon', tin:2.98, tout:8.18, anchor:'t', o:{din:0.08, lin:0.24, lout:0.12}, update:(t)=>{
+      for(let i=0;i<6;i++){
+        const el=$('mr'+i), v=M.vis(t, 3.04+i*0.07, null, {din:0, lin:0.22, blur:8});
+        el.style.opacity=v.o.toFixed(4);
+        el.style.transform=`translateY(${((1-v.a)*12).toFixed(2)}px)`;
+      }
+      for(const [id, fn, minW] of BARS){
+        let w = Math.max(0, fn(t));
+        if(id==='b2c' && t>4.0) w += Math.min(54, (t-4.0)*14);
+        if(id==='b3c' && t>4.1) w += Math.min(34, (t-4.1)*9);
+        if(id==='b4b' && t>4.1) w += Math.min(58, (t-4.1)*13);
+        const seg = $(id);
+        seg.style.width = w.toFixed(1)+'px';
+        // Smoothly reveal text only once the bar is wide enough (zero clipped partial letters!)
+        const lbl = seg.firstElementChild;
+        if(lbl) lbl.style.opacity = M.eo((w - minW*0.72)/(minW*0.32)).toFixed(3);
+      }
+      $('b1cap').style.opacity = M.eo((t-3.92)/0.24).toFixed(3);
+      const tps = (42.2 + 0.5*Math.sin(t*1.9)).toFixed(1);
+      M.setText($('mtCodex'), `${tps} tok/s · 75%`);
+      // Highlight row 5 (Grok Observation Gap) & clean non-overlapping callout below Row 5
+      const h5 = M.clamp(row5Hov(t));
+      $('mr5').style.background = `rgba(239,115,121,${(0.085*h5).toFixed(3)})`;
+      $('mr5').style.borderColor = `rgba(239,115,121,${(0.48*h5).toFixed(3)})`;
+      const gv = M.vis(t, 5.10, 6.80, {din:0, lin:0.20, lout:0.14, blur:6});
+      M.apply($('gapNote'), gv, ` translateY(${((1-gv.a)*8).toFixed(2)}px)`);
+      // Highlight row 0 (Fix OAuth callback) before clicking
+      const h0 = M.clamp(row0Sel(t));
+      $('mr0').style.background = `rgba(28,52,57,${(0.95*h0).toFixed(3)})`;
+      $('mr0').style.borderColor = `rgba(120,221,209,${(0.55*h0).toFixed(3)})`;
+    }},
+    {el:'Ldet', tin:8.18, tout:11.46, anchor:'t', o:{din:0.10, lin:0.24, lout:0.12}, update:(t)=>{
+      for(let i=0;i<6;i++){
+        const el=$('fn'+i), v=M.vis(t, 8.34+i*0.08, null, {din:0, lin:0.20, blur:6});
+        el.style.opacity=v.o.toFixed(4);
+        el.style.transform=`translateY(${((1-v.a)*8).toFixed(2)}px) scale(${v.s.toFixed(4)})`;
+      }
+      edgeEls.forEach((el,i)=>{
+        const p = M.eo((t - (8.48 + i*0.07))/0.26);
+        el.style.strokeDashoffset = (edgeLen[i]*(1-p)).toFixed(2);
+      });
+      $('ctxFill').style.width = M.clamp(ctxW(t), 0, 100).toFixed(2)+'%';
+      const tp = M.eo((t-8.65)/0.55);
+      tpsEl.style.strokeDashoffset = (420*(1-tp)).toFixed(2);
+      const oh = M.clamp(origHov(t));
+      $('btnOrig').style.background = oh>0.2 ? `rgba(120,221,209,${(0.18+0.12*oh).toFixed(3)})` : '#1c3439';
+    }},
+    {el:'Lhotkey', tin:11.46, tout:12.42, anchor:'c', o:{din:0.08, lin:0.20, lout:0.10}, update:(t)=>{
+      const p = M.clamp(hkPress(t));
+      $('hkGroup').style.transform = `translate(-50%,-50%) translateY(${(p*3.5).toFixed(2)}px) scale(${(1-0.045*p).toFixed(4)})`;
+    }},
+    {el:'Lattn', tin:12.42, tout:14.52, anchor:'t', o:{din:0.08, lin:0.22, lout:0.10}, update:(t)=>{
+      for(let i=0;i<3;i++){
+        const el=$('ar'+i), v=M.vis(t, 12.52+i*0.07, null, {din:0, lin:0.20, blur:6});
+        el.style.opacity=v.o.toFixed(4);
+        el.style.transform=`translateY(${((1-v.a)*10).toFixed(2)}px)`;
+      }
+      const jp = M.clamp(jumpBtnP(t));
+      $('btnJumpOrigin').style.transform = `scale(${(1-0.06*jp).toFixed(4)})`;
+    }},
+    {el:'Ljump', tin:14.52, tout:16.08, anchor:'c', o:{din:0.08, lin:0.22, lout:0.12}},
+    {el:'Lclose', tin:16.08, tout:null, anchor:'c', o:{din:0.10, lin:0.28}, update:(t)=>{
+      const s = closeLogoPop(t);
+      $('logoClose').style.transform = `scale(${s.toFixed(4)})`;
+    }},
+  ],
+  cursor:{
+    size:42,
+    clicks:[1.70, 2.96, 8.15, 14.50],
+    keys:CURSOR_KEYS,
+  },
+  extra:(t,g)=>{
+    // Orbiting AI tool chips -> spring-converge into the AITM window header on click!
+    for(let i=0;i<CHIPS.length;i++){
+      const c=CHIPS[i], el=$(c.id);
+      const v=M.vis(t, c.tin, 2.28, {din:0, lin:0.24, lout:0.18, blur:8});
+      const pull = M.clamp(chipPull[i](t), 0, 1.15);
+      const x = M.lerp(c.x, 0, M.clamp(pull));
+      const y = M.lerp(c.y, 0, M.clamp(pull));
+      const sc = v.s * (1 - 0.55*M.clamp(pull));
+      const op = v.o * (1 - M.eo((pull-0.55)/0.45));
+      if(op < 0.004){ el.style.display='none'; continue; }
+      el.style.display='';
+      el.style.left = x.toFixed(2)+'px';
+      el.style.top = y.toFixed(2)+'px';
+      el.style.opacity = op.toFixed(4);
+      el.style.filter = v.blur>0.05 ? `blur(${v.blur.toFixed(2)}px)` : 'none';
+      el.style.transform = `translate(-50%,-50%) scale(${sc.toFixed(4)})`;
+    }
+  }
+});
+</script>

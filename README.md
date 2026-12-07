@@ -2,6 +2,10 @@
 
 A desktop task manager that monitors Chrome chats, terminal agents, local models, and bots in a single window. Even after you close the window, the user-scoped collector keeps observing in the background. Select any session to inspect the evidence and timestamps behind tool executions, approval waits, and completed responses.
 
+[![AITM product introduction preview](docs/media/aitm-intro.gif)](docs/media/aitm-intro.mp4)
+
+*Product overview · [Watch full HD intro video (1080p MP4)](docs/media/aitm-intro.mp4)*
+
 ![AITM desktop displaying 9 sample sessions in timeline view](docs/screens/gpui/monitor.png)
 
 By default, Monitor displays a status-grouped session list. Enable **Settings → General → Show Timeline** to view activity bars for all sessions on a shared time axis. You can also toggle between the list and timeline from **Display Settings** in Monitor, and your choice persists across restarts. [Session Detail](docs/screens/gpui/inspector.png) · [Execution Flow](docs/screens/gpui/flow.png) · [Performance](docs/screens/gpui/performance.png)
