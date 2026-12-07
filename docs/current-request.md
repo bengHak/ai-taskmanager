@@ -1,64 +1,64 @@
-# 현재 요청 미리보기
+# Current Request Preview
 
-사용자가 AITM 모니터를 한 번 훑어 “각 에이전트가 마지막으로 어떤 요청을 받았는가?”를 확인한다. 좌측 세션 열의 각 세션 제목 바로 아래에 마지막 사용자 프롬프트를 작게 한 줄로 표시하고, 세션을 선택하면 상세에서 줄바꿈을 포함한 본문 일부를 읽을 수 있다. 세션명은 프로젝트나 장기 작업을 식별하고, 요청 미리보기는 턴이 바뀔 때 갱신된다.
+Lets users scan the AITM Monitor at a glance to answer "What was the last request each agent received?" The latest user prompt is shown as a subtle single line directly beneath each session title in the left session column, and selecting the session displays a multi-line preview inside Session Detail. The session name identifies the project or long-running task, while the request preview updates with each turn.
 
-## 화면과 조작
+## UI & Interaction
 
 ```text
-모니터 · 실행 중
+Monitor · Running
 
-byunghak · 0cb1b0d3                           실행 중     [──── 실행 중 ────]
-각 세션별로 마지막 프롬프트를 제목 하단에 표시해…     —
+byunghak · 0cb1b0d3                           Running     [──── Running ────]
+Show the last prompt beneath each title…      —
 Antigravity
 
-pencilstudio-app-redesign / 테스트 보강         실행 중     [──── 도구 실행 ────]
-실패한 결제 테스트 원인을 찾아줘…                   21%
+pencilstudio-app-redesign / Test hardening    Running     [──── Tool running ────]
+Find why the payment test is failing…         21%
 Codex / bengHak/pencilstudio-app-redesign
 ```
 
-- 모니터 타임라인과 세션 탐색기 트리 목록에서 각 세션 제목 바로 아래에 마지막 사용자 프롬프트를 작은 보조 텍스트(`11px`, 한 줄 말줄임)로 표시한다. 기존 소스·브랜치 메타데이터는 하단에 유지하며, 타임라인에서는 프롬프트·상위 세션 유무에 따라 좌측 행 높이와 우측 타임라인 막대 배치를 함께 동기화(`52px` / `66px` / `80px`)한다. 관측된 프롬프트가 없으면 프롬프트 줄을 생략한다. 820px 폭에서도 줄바꿈 없이 말줄임하여 상태·수치 열이나 타임라인과 겹치지 않는다.
-- 모니터의 **표시 설정 → 프롬프트 표시** 또는 **설정 → 일반 → 마지막 프롬프트 표시**에서 기본 켜짐 상태를 언제든 끌 수 있다. 끄면 모니터와 상세에서 프롬프트 본문을 즉시 숨긴다.
-- 세션 상세에는 **현재 프롬프트**(진행 중) 또는 **최근 프롬프트**(완료·유휴) 구역에 줄바꿈이 있는 일반 텍스트로 본문을 표시한다. 수집 한도를 넘으면 `프롬프트 일부 표시`를 함께 안내한다.
-- 본문을 담은 호버 툴팁 없이 기존 세션 행의 클릭·Enter로 상세에 접근한다. 접근성 트리의 행 버튼 라벨은 세션명·소스·상태·지표 중심으로 유지한다.
+- In both the Monitor timeline and Session Explorer tree, the latest user prompt appears directly below each session title in subtle secondary text (`11px`, single-line ellipsis). Existing source and branch metadata stay underneath, and in Timeline view the left-column row height and right-hand timeline bar alignment stay synchronized (`52px` / `66px` / `80px`) based on whether a prompt or parent session is present. If no prompt was observed, the prompt line is omitted. Even at `820px` width, text truncates cleanly without wrapping or overlapping status, metric columns, or timeline bars.
+- Prompt previews are enabled by default and can be turned off at any time under **Display Settings → Show Prompt** in Monitor or **Settings → General → Show Last Prompt**. Disabling immediately hides prompt text in both Monitor and Session Detail.
+- Session Detail displays the prompt body as multi-line plain text under **Current Prompt** (while in progress) or **Recent Prompt** (when completed or idle). If the capture limit was reached, it displays a `Partial prompt shown` notice.
+- Prompt text is never placed in hover tooltips; users access Session Detail via row click or `Enter`. Accessibility row button labels remain focused on session name, source, status, and metrics.
 
-| 상태 | 모니터 | 상세 |
+| State | Monitor | Detail |
 | --- | --- | --- |
-| 제출 확인·처리 중·도구 실행·승인 대기 | 입력 첫 줄과 실제 상태 | `현재 요청`과 미리보기. 제출만 확인됐으면 `요청 제출` |
-| 완료·실패·중단·유휴 | 마지막 작업 상태와 기존 메타데이터 | 현재 요청 구역을 닫고 해당 결과나 이력을 표시 |
-| 현재 요청은 감지됐으나 입력을 연결할 수 없음 | 기존 메타데이터 | `현재 요청의 입력을 확인할 수 없습니다` |
-| 지원되는 소스의 수집 설정이 꺼짐 | 기존 메타데이터 | 처리 중일 때만 `프롬프트 미리보기 꺼짐`과 설정으로 이동 |
-| 소스 또는 버전이 입력을 제공하지 않음 | 기존 메타데이터 | 처리 중일 때만 `이 소스에서 요청 미리보기를 제공하지 않습니다` |
-| 관측 끊김·관측 일시 정지 | 해당 관측 상태 | 연결 안내. 기존 요청 입력은 화면에서 제거 |
+| Submitted, processing, tool running, or awaiting approval | First line of input + live status | **Current Request** with preview (or `Request submitted` if only submission was observed) |
+| Completed, failed, aborted, or idle | Last task status + existing metadata | Collapses the current-request section and displays the corresponding result or history |
+| Active request detected, but input cannot be linked | Existing metadata | `Unable to inspect input for the current request` |
+| Collection disabled for a supported source | Existing metadata | Shown only while active: `Prompt preview is off` with link to Settings |
+| Source or version does not provide input | Existing metadata | Shown only while active: `This source does not provide request previews` |
+| Observation lost or paused | Corresponding observation status | Connection guidance; clears previously displayed request input from screen |
 
-시간축의 과거 막대나 기록에서 실행을 열 때는 그 실행의 근거와 기존 지표를 표시한다. 첨부만 있는 입력은 공급자가 확인한 경우에만 `첨부만 있는 요청`으로 표시한다.
+When opening a run from a historical timeline bar or from History, Detail displays that run's evidence and metrics. Attachment-only inputs display `Attachment-only request` only when explicitly confirmed by the provider.
 
-## 표시 범위와 보관
+## Scope & Retention
 
-- 기본으로 마지막 프롬프트 미리보기를 표시하며, 모니터의 **표시 설정 → 프롬프트 표시**와 **설정 → 일반 → 마지막 프롬프트 표시**로 즉시 켜고 끌 수 있다.
-- 사용자의 텍스트 조각만 읽는다. 표시 전에 양끝 공백, 제어 문자, 렌더링을 어지럽히는 양방향 제어 문자를 정리하고, `<environment_context>`·`# AGENTS.md`·`<orca_context>`·`<image>`·Orca 워커 프리앰블 같은 주입 시스템 문맥을 제거한다. 한국어·이모지 글자 클러스터 경계를 보존하며 최대 512개 글자 클러스터와 UTF-8 2KiB로 제한한다. 이미지, 첨부 파일, 시스템 지시, 응답 본문, 도구 인수는 수집 범위 밖이다.
-- 데몬과 GPUI의 메모리에만 제한된 크기(최대 1024개 세션)의 미리보기 캐시를 둔다. SQLite 이벤트·세션·WAL, CLI 스냅샷(`aitm snapshot`), 내보내기, 진단 로그, 브라우저 확장 재전송 큐에는 본문을 싣지 않는다.
-- 각 세션의 마지막 프롬프트는 완료·유휴 상태에서도 메모리에 유지한다. 해당 소스의 관측을 일시 정지하면 그 소스의 캐시를 즉시 비우며, 데몬 재시작 시 메모리 캐시는 초기화된다(로컬 세션 파일이 있는 소스는 자동 감지 활성화 시 다시 읽어 복원).
+- Last prompt preview is enabled by default and can be toggled immediately from **Display Settings → Show Prompt** in Monitor or **Settings → General → Show Last Prompt**.
+- Only the user's text fragment is read. Before display, AITM strips leading/trailing whitespace, control characters, bidirectional formatting characters that could distort rendering, and injected system context such as `<environment_context>`, `# AGENTS.md`, `<orca_context>`, `<image>`, and Orca worker preambles. Truncation preserves Korean and emoji grapheme-cluster boundaries up to a maximum of 512 grapheme clusters and 2 KiB of UTF-8. Images, attachments, system instructions, response bodies, and tool arguments are out of scope.
+- Preview text lives strictly in a bounded in-memory cache (up to 1024 sessions) shared by the daemon and GPUI. Prompt bodies are never written to SQLite events, sessions, or WAL files, CLI snapshots (`aitm snapshot`), exports, diagnostic logs, or browser extension retry queues.
+- Each session's last prompt remains in memory even in completed or idle states. Pausing observation for a source immediately purges that source's cached prompts, and restarting the daemon clears the in-memory cache (sources backed by local session files restore previews when auto-discovery re-reads them).
 
-## 소스별 입력 근거
+## Per-Source Input Extraction
 
-| 소스 | 구현된 입력 추출 및 연결 기준 |
+| Source | Implemented Extraction & Correlation Rules |
 | --- | --- |
-| Antigravity CLI / IDE Extension | 로컬 대화 DB(`conversations/<id>.db`)의 `steps` 테이블에서 최신 `USER_INPUT`(`step_type = 14`, `step_format = 0`) 레코드의 사용자 텍스트 필드(field 19 → 2, 폴백 3.1)만 읽는다. 첨부 미디어·작업공간 문맥 필드는 건너뛴다. |
-| Codex | 자동 감지에서 검증한 rollout JSONL의 `event_msg/user_message` 및 `response_item/message[role=user]`(`input_text`)에서 시스템 주입 문맥과 이미지 태그를 제외한 최신 사용자 텍스트를 추출한다. 2MiB 꼬리를 넘는 긴 턴은 제한된 역방향 스캔(최대 16MiB)과 `state_5.sqlite` `threads.preview`/`first_user_message` 폴백을 사용한다. |
-| Claude Code | `UserPromptSubmit` 훅의 `prompt`를 메모리 전용 캐시에 저장하고 SQLite 이벤트에는 싣지 않는다. 자동 감지 환경에서는 로컬 세션 JSONL(`projects/*/<id>.jsonl`)의 최신 비메타 사용자 메시지도 읽는다. |
-| Hermes | 로컬 `state.db`의 `messages` 테이블에서 내부 알림을 제외한 최신 `role = 'user'` 메시지를 읽는다. |
-| OpenCode | 로컬 `opencode.db`의 `message`·`part` 테이블에서 합성 파트를 제외한 최신 `role = 'user'` 텍스트 파트를 읽는다. |
-| ChatGPT 웹 | 기존 Chrome 확장의 `chatPrompt` DOM 판독 결과를 데몬 메모리 캐시로 연결한다. 턴이 바뀌면 이전 턴의 캐시를 즉시 제거하고 새 요청의 프롬프트를 비동기로 갱신한다. [현재의 DOM 식별 방식](../extension/src/detect.ts) |
+| Antigravity CLI / IDE Extension | Reads only the user text field (`field 19 → 2`, fallback `3.1`) from the latest `USER_INPUT` (`step_type = 14`, `step_format = 0`) row in the `steps` table of the local conversation DB (`conversations/<id>.db`). Skips media attachments and workspace context fields. |
+| Codex | Extracts the latest user text from `event_msg/user_message` and `response_item/message[role=user]` (`input_text`) in the auto-discovery-verified rollout JSONL, stripping injected system context and image tags. For long turns exceeding the 2 MiB tail, uses a bounded reverse scan (up to 16 MiB) and falls back to `threads.preview` / `first_user_message` in `state_5.sqlite`. |
+| Claude Code | Stores the `prompt` from the `UserPromptSubmit` hook in the memory-only cache without writing it to SQLite events. Under auto-discovery, also reads the latest non-meta user message from local session JSONL files (`projects/*/<id>.jsonl`). |
+| Hermes | Reads the latest `role = 'user'` message from the `messages` table in local `state.db`, excluding internal notifications. |
+| OpenCode | Reads the latest non-synthetic text part for `role = 'user'` from the `message` and `part` tables in local `opencode.db`. |
+| ChatGPT Web | Connects the Chrome extension's `chatPrompt` DOM reader to the daemon's in-memory cache. When a turn changes, the previous turn's cached entry is evicted immediately and the new request's prompt refreshes asynchronously. [Current DOM Detection Logic](../extension/src/detect.ts) |
 
-## Rust와 GPUI의 연결
+## Rust & GPUI Integration
 
-1. 로컬 자동 감지는 `LocalDetails`의 `#[serde(skip)]` 필드(`last_prompt`)로만 프롬프트를 전달해 SQLite `sessions` 테이블 및 `Request::Snapshot` 직렬화에서 원천 제외한다.
-2. 데몬은 별도의 메모리 전용 `PromptStore`와 인증된 로컬 IPC(`Request::Prompts`, `Request::UpdatePrompt`)를 제공한다. 일시 정지된 소스의 프롬프트는 저장·조회 모두 차단된다.
-3. GPUI(`collector.rs`)는 기존 1초 갱신 주기에 스냅샷 델타와 별개로 `Request::Prompts`를 조회해 `Feed.prompts`를 갱신하며, 구버전 수집기가 이 요청을 알지 못하더라도 스냅샷 수신은 중단되지 않는다.
+1. Local auto-discovery attaches prompts solely through `LocalDetails`'s `#[serde(skip)]` field (`last_prompt`), structurally excluding prompt text from both the SQLite `sessions` table and `Request::Snapshot` serialization.
+2. The daemon maintains a separate memory-only `PromptStore` exposed over authenticated local IPC (`Request::Prompts`, `Request::UpdatePrompt`). Both reads and writes are blocked for paused sources.
+3. GPUI (`collector.rs`) queries `Request::Prompts` alongside the existing 1-second snapshot delta cycle to update `Feed.prompts`; if connected to an older collector that does not recognize this request, snapshot streaming continues uninterrupted.
 
-## 구현 검증
+## Implementation Verification
 
-- Codex·Antigravity·Hermes 각각에서 같은 프로젝트의 연속 요청 두 건과 같은 프로젝트명의 서로 다른 세션을 재현한다. 각 행과 상세에는 정확한 세션의 현재 입력만 보여야 한다. 재시도와 병렬 실행 중에도 늦게 도착한 이전 입력이 현재 입력을 덮어쓰지 않아야 한다.
-- 동일한 요청이 도구 실행과 승인 대기를 오갈 때 미리보기를 유지한다. 완료, 중단, 유휴, 단절, 일시 정지, 설정 끄기와 데몬 재시작을 각각 재현해 이미 화면에 보였던 입력이 사라지는지 확인한다. 설정을 다시 켠 뒤에도 오래된 응답이나 과거 턴이 표시되지 않아야 한다.
-- 각 소스에 고유한 비식별 문자열을 보내고 SQLite·WAL, 일반 IPC 스냅샷, 로그, 브라우저 전송 큐에 문자열이 없는지 확인한다. 옵트인 전에는 그 문자열이 미리보기 경로에 들어오지 않아야 한다.
-- 1440px와 820px에서 긴 한글·이모지·여러 줄 코드·첨부만 있는 요청·본문이 없는 요청을 검증한다. 행, 수치, 타임라인 정렬을 유지하며 키보드로 상세와 펼치기·원본 동작에 접근할 수 있어야 한다.
+- Reproduce two consecutive requests in the same project and two distinct sessions sharing the same project name across Codex, Antigravity, and Hermes. Each row and Detail pane must show only its own session's current input, and delayed prior inputs must never overwrite the current input during retries or parallel runs.
+- Keep the preview intact while a single request transitions between tool execution and approval wait. Independently test completion, abort, idle, disconnection, pause, toggling the setting off, and restarting the daemon to confirm displayed inputs clear as specified, and confirm re-enabling the setting never surfaces stale responses or past turns.
+- Send unique anonymized sentinel strings through every source and assert those strings never appear in SQLite/WAL, standard IPC snapshots, logs, or browser retry queues, and never enter the preview path prior to opt-in.
+- Verify long Korean text, emoji, multi-line code, attachment-only requests, and empty-body requests at both `1440px` and `820px`. Row, metric, and timeline alignments must hold, and keyboard navigation must reach Detail, expand toggles, and return-to-origin actions cleanly.

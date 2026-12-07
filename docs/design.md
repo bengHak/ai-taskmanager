@@ -1,56 +1,56 @@
-# AITM 프로젝트 설계
+# AITM Architecture & Design
 
-Windows 작업관리자에서 프로세스를 찾듯이, 사용자가 맡겨 둔 AI 작업을 찾아 지금 할 일을 결정하는 도구다. 상주 봇이 정상인지, 그 봇에서 어떤 세션이 실행 중인지, 그중 어떤 요청이 내 답을 기다리는지를 각각 확인할 수 있어야 한다. 기본 관측에는 모델 호출이 필요 없다.
+Just as you inspect running processes in Windows Task Manager, AITM lets you find delegated AI tasks and decide what needs your attention next. You should be able to verify independently whether a persistent bot is healthy, which sessions are running on it, and which requests are waiting for your response. Baseline observation requires no model calls.
 
-## 데스크톱에서의 사용 흐름
+## Desktop Workflow
 
-| 화면 | 사용자가 확인하는 것 | 조작과 그 결과 |
+| Screen | What the User Checks | Interactions & Results |
 | --- | --- | --- |
-| 세션 탐색기 | 기본 트리는 세션, 도구·브랜치, 상태, 최근 활동을 표시한다. 접힌 상위 세션에는 하위 세션 수와 확인이 필요한 하위 세션 수를 표시한다. | 상단의 응답 필요·미확인 결과·관측 문제·실행 중으로 필터링한다. 하단에서 선택한 작업의 상세나 원본을 연다. 타임라인에서는 과거 구간을 살핀 뒤 ‘지금’을 눌러 실시간 추적을 재개한다. |
-| 세션 상세 | 요청별 실행 시도, 최근 이벤트와 근거, 도구와 하위 호출의 관계, 최초·최종 관측 시각을 본다. 부모 식별자가 있는 단계만 선으로 잇는다. | 목록에서 행을 선택해 상세를 열고 요청 또는 호출을 펼친다. 닫으면 검색어·필터·시간 범위·목록 위치를 복원한다. |
-| 성능 | 소스 행에 CPU·RAM·활성 세션 수·측정 가능한 활성 세션 중 최대 컨텍스트 점유율을 표시한다. 행을 펼치면 각 세션의 TPS·컨텍스트와 시계열을 본다. | 호출이 겹치면 ‘병렬 호출 2개’를 펼쳐 호출별 방식과 측정 구간을 확인한다. 공유 프로세스는 별도 행에서 한 번만 집계한다. |
-| 확인과 복구 | 승인 대기는 ‘원본 열기’, 새 결과는 ‘결과 열기’와 ‘확인함’, 관측 문제(관측 중단·실패)는 마지막 작업 상태·관측 시각·연결 사유를 표시한다. | 결과 확인과 관측 문제 확인(개별 ‘문제 확인함’ 및 일괄 ‘모두 확인함’)은 모두 되돌릴 수 있으며 공백·실패 이력은 보존한다. 원인에 따라 ‘관측 재개’, ‘수집기 재시작’, Chrome 브리지 재등록·‘스냅샷 다시 받기’·검증된 주소의 ‘대화 다시 열기’, 로컬 ‘다시 스캔’을 바로 실행하고, ‘연결 확인’으로 소스 진단을 점검한다. |
+| Session Explorer | Default tree shows session, tool/branch, status, and recent activity. Collapsed parent sessions show their total child count and how many child sessions need attention. | Filter at the top by Needs Response, Unread Results, Observation Issues, or Running. Open Session Detail or the original source from the footer for the selected task. In Timeline view, inspect historical ranges and click **Now** to resume live tracking. |
+| Session Detail | Inspects execution attempts per request, recent events and evidence, parent-child relationships between tools and sub-calls, and first/last observation timestamps. Only steps with a parent identifier are linked by edges. | Select a row in the list to open Detail and expand requests or calls. Closing Detail restores search query, filters, time range, and list scroll position. |
+| Performance | Source rows display CPU, RAM, active session count, and the highest context utilization among measurable active sessions. Expanding a row shows each session's TPS, context usage, and time-series charts. | When calls overlap, expand **2 parallel calls** to inspect each call's measurement method and window. Shared processes are aggregated once in a separate row. |
+| Attention & Recovery | Approval waits surface **Open original**; new results surface **Open result** and **Acknowledge**; observation issues (lost observation or failures) show the last task state, observation time, and connection reason. | Both result acknowledgements and observation-issue acknowledgements (individual **Acknowledge issue** and bulk **Acknowledge all**) are reversible while preserving gap and failure history. Depending on the cause, users can immediately run **Resume observation**, **Restart collector**, Chrome bridge re-registration, **Refresh snapshot**, **Reopen conversation** for verified URLs, or local **Rescan**, and inspect source diagnostics via **Check connection**. |
 
-상단에서 세션 탐색기·성능·사용량·기록·설정으로 이동한다. 설정에서는 왼쪽에서 일반·연결·관측을 고른다. 오른쪽에서 움직임을 줄이고, GitHub 최신 릴리즈 업데이트를 확인·적용하거나, 연결 절차를 확인하고 소스별 관측을 일시 정지할 수 있다. 새 릴리즈가 감지되면 세션 탐색기/모니터 상단에 한 줄 업데이트 배너를 표시해 바로 업데이트하거나 릴리즈 페이지 열기, 자세히(설정 → 일반), 버전별 닫기를 선택할 수 있으며, 더 새로운 릴리즈가 공개되면 배너가 다시 나타난다. 데스크톱과 `aitm update [--check] [--json] [--yes]` CLI는 `crates/aitm/src/update.rs`의 단일 업데이트 엔진을 공유한다. 업데이트 확인은 신뢰된 GitHub HTTPS 호스트만 허용하며, 다운로드 시 SHA-256 다이제스트·ZIP 경로 탐색 방지·플랫폼 번들 구조를 검증한 뒤 분리된 도우미로 안전하게 교체한다. 개발 빌드나 읽기 전용 경로에서는 자동 교체를 건너뛰고 검증된 릴리즈 페이지 주소를 안내하며, 테스트 환경(`AITM_HOME` 또는 `AITM_DISABLE_UPDATE_CHECK=1`)에서는 명시적 `AITM_UPDATE_API_URL`이 없는 한 시작 시 자동 확인을 비활성화한다. 모니터의 ‘연결 확인’은 해당 소스의 관측 설정을 연다. 서비스에는 ‘연결됨 · 진행 작업 0개’를 표시할 수 있다. 첫 연결 전에는 연결할 소스를 안내하고, 검색 결과가 비었으면 필터 해제를 제공한다. 작업 상태는 글자와 아이콘을 함께 쓰고 수치 열은 자릿수를 정렬한다.
+The top bar navigates between Session Explorer, Performance, Usage, History, and Settings. Inside Settings, choose General, Connections, or Observation on the left. On the right, reduce motion, check for and install the latest GitHub release, review connection instructions, or pause observation per source. When a new release is detected, a single-line update banner appears at the top of Session Explorer/Monitor so you can update immediately, open the release page, view details (**Settings → General**), or dismiss that version; the banner reappears when a newer release is published. The desktop app and the `aitm update [--check] [--json] [--yes]` CLI share a single update engine in `crates/aitm/src/update.rs`. Update checks allow only trusted GitHub HTTPS hosts, validate SHA-256 digests, guard against ZIP path traversal, verify platform bundle structure, and replace the installation safely via a detached helper. On development builds or read-only paths, automatic replacement is skipped and the verified release page URL is presented instead. In test environments (`AITM_HOME` or `AITM_DISABLE_UPDATE_CHECK=1`), startup auto-checks are disabled unless `AITM_UPDATE_API_URL` is explicitly set. Clicking **Check connection** in Monitor opens Observation settings for that source. Services can show `Connected · 0 active tasks`. Before any source is connected, AITM shows source setup guidance; when search yields no matches, it offers a one-click filter reset. Task statuses pair text labels with icons, and numeric columns use tabular alignment.
 
-관제 패널의 기본 행은 세션이다. 한 세션에 요청이 겹치면 대표 상태와 활성 요청 수를 표시하고 펼쳐서 요청을 선택한다. 세션은 한 번 나타난다. 탐색기에서 일치하는 하위 세션의 상위가 검색이나 상태 필터에서 제외되면 상위를 맥락으로 표시하고 하위 행을 펼친다. 타임라인은 상태별 그룹을 사용한다. 작업 결과를 확인하지 못한 채 관측이 끊겼거나 실패한 실행은 관측 문제로 분류한다. 사용자가 현재 관측 문제를 확인 처리하면 공백·실패 기록을 삭제하거나 완료로 추정하지 않은 채 관측 문제 그룹에서 제외하며, 이후 새 관측 끊김이나 새 실패 실행이 발생하면 다시 표시한다. 완료나 유휴가 확인된 상태에서 세션이 감지 목록을 벗어나면 마지막 작업 상태를 유지한다. 나머지는 사용자 입력 대기, 미확인 결과, 실행 중 순으로 대표 그룹을 정한다. 상태 필터를 여러 개 선택하면 선택한 그룹의 합집합을 표시한다. 상단 숫자는 검색어와 소스가 적용된 해당 그룹의 세션 수다. 시간 막대 길이는 관측된 경과 시간에 비례하며, 관측 공백은 빗금과 시간 범위로 표시한다.
+The default row in Monitor is a session. When requests overlap within one session, the row displays the representative status and active request count and expands to let you select individual requests. Each session appears once. In Session Explorer, if a matching child session's parent is excluded by search or status filters, the parent is rendered as context and its matching children are expanded. Timeline view groups sessions by status. Runs where observation was lost before confirming completion or where execution failed are classified as Observation Issues. When a user acknowledges a current observation issue, it leaves the Observation Issues group without deleting gap/failure history or assuming completion, and resurfaces if a new observation gap or new failed run occurs. When a session confirmed as completed or idle leaves the discovery list, it retains its last task status. All other sessions take their representative group in priority order: Waiting for User Input, Unread Results, then Running. Selecting multiple status filters shows the union of the selected groups. Header counts reflect sessions in each group after applying the current search query and source filter. Timeline bar lengths are proportional to observed elapsed time, and observation gaps are drawn with hatching and their time range.
 
-각 세션의 마지막 사용자 프롬프트 미리보기(메모리 전용, SQLite·일반 스냅샷 비저장)는 [현재 요청 미리보기 설계](current-request.md)를 따른다.
+Per-session last user prompt previews (memory-only; never written to SQLite or ordinary snapshots) follow [Current Request Preview Design](current-request.md).
 
-macOS의 화면 상단 상태 표시와 창을 닫은 뒤의 동작은 [Dynamic Island와 노치 패널 설계](macos-top-bar.md)를 따른다.
+macOS top-bar status display and background behavior after closing the window follow [Dynamic Island and Notch Panel Design](macos-top-bar.md).
 
-첫 실행 안내와 초기 소스 연결 흐름은 [온보딩 UX 설계](onboarding.md)를 따른다.
+First-run guidance and initial source setup follow [Onboarding UX Design](onboarding.md).
 
-## 실행 구조와 Cargo workspace
+## Runtime Architecture & Cargo Workspace
 
 ```text
-Chrome content script → 확장 worker → Rust native host ─┐
-Claude Code hook → Rust hook 수신기 ───────────────────┤
-                                                     ↓
-프로세스 샘플러 / 봇 어댑터 ───────────────────→ aitm-daemon → SQLite
-                                                     ↕ 로컬 IPC
-                                                aitm-desktop
+Chrome content script → Extension worker → Rust native host ─┐
+Claude Code hook → Rust hook receiver ───────────────────────┤
+                                                             ↓
+Process sampler / Bot adapters ───────────────────────→ aitm-daemon → SQLite
+                                                             ↕ Local IPC
+                                                        aitm-desktop
 ```
 
-| 제안 경로 | 책임과 경계 |
+| Proposed Path | Responsibilities & Boundaries |
 | --- | --- |
-| crates/protocol | serde 이벤트·스냅샷·명령 타입과 버전 규칙. 같은 타입에서 외부 어댑터용 JSON Schema를 내보낸다. |
-| crates/state | 이벤트와 이전 상태를 받아 새 상태를 만드는 순수 Rust 함수. 상태 전이, 관측 공백, 지표 계산을 재생 테스트로 검증한다. |
-| crates/daemon | Tokio 기반 수집, 어댑터 연결 관리, 명령 검증, 조회·구독. 사용자별 단일 인스턴스로 실행한다. |
-| crates/store | rusqlite 기반 SQLite 쓰기와 마이그레이션. 이벤트·투영 상태·소비 위치를 한 트랜잭션으로 반영한다. |
-| crates/process | OS 프로세스 샘플과 귀속 근거를 전달한다. OS 접근은 sysinfo 기반 구현 뒤에 둔다. |
-| crates/bridge | Chrome Native Messaging용 표준 입출력 호스트와 CLI hook 수신 진입점. 입력을 정규화해 데몬으로 보낸다. |
-| apps/desktop | GPUI 기반 Rust UI. 관측 구간을 시간축에 배치하고 상태 계산은 데몬에서 받는다. 창을 닫아도 수집은 계속된다. |
-| extension/ | Manifest V3와 TypeScript. 허용된 도메인에서 서비스별 DOM 신호를 읽고 확장 worker가 호스트에 전달한다. |
-| adapters/, fixtures/ | 서비스별 입력 매핑과 지원 버전, 기능 목록, 비식별 DOM·이벤트 예제. Rust 어댑터와 외부 JSON 이벤트 생산자에 같은 계약을 적용한다. |
+| crates/protocol | Serde event, snapshot, and command types plus versioning rules. Exports the JSON Schema for external adapters from the same types. |
+| crates/state | Pure Rust state transitions taking events and prior state to produce new state. Verified with replay tests covering transitions, observation gaps, and metric calculations. |
+| crates/daemon | Tokio-based ingestion, adapter connection lifecycle, command validation, queries, and subscriptions. Runs as a single per-user instance. |
+| crates/store | `rusqlite`-backed SQLite writes and migrations. Persists events, projected state, and consumer offsets within a single transaction. |
+| crates/process | Reports OS process samples and attribution evidence behind a `sysinfo`-based abstraction. |
+| crates/bridge | Stdio host for Chrome Native Messaging and CLI hook ingestion entrypoint. Normalizes inputs and forwards them to the daemon. |
+| apps/desktop | GPUI-based Rust UI. Plots observed spans on the timeline and receives computed state from the daemon. Collection continues after the window closes. |
+| extension/ | Manifest V3 + TypeScript. Reads service-specific DOM signals on allowed domains and forwards them from the extension worker to the native host. |
+| adapters/, fixtures/ | Per-service input mappings, supported versions, capability declarations, and anonymized DOM/event fixtures. Applies the same contract to Rust adapters and external JSON event producers. |
 
-데스크톱은 GPUI로 렌더링하며 수집기에서 로컬 IPC로 변경된 세션을 받는다. 첫 화면에서 한글 폰트, 키보드 탐색, 고배율 숫자 정렬, 긴 시간축 스크롤을 먼저 검증한다. 배포 첫 대상은 Windows 11 + Chrome이며, IPC는 사용자 전용 named pipe로 한정한다. macOS·Linux 포팅 시 동일 계약에 Unix domain socket을 붙인다.
+The desktop app renders with GPUI and receives changed sessions from the collector over local IPC. Initial bring-up verifies Korean font rendering, keyboard navigation, high-DPI tabular numeric alignment, and long timeline scrolling first. The primary target environment is Windows 11 + Chrome, scoped to a per-user named pipe for IPC; macOS and Linux ports bind the same contract over a Unix domain socket.
 
-## 식별과 이벤트 계약
+## Identifiers & Event Contract
 
-소스는 연결 인스턴스(예: 특정 Chrome 프로필의 ChatGPT), 세션은 대화나 CLI 스레드, 요청은 사용자 제출 한 건, 실행은 그 요청의 시도 한 번이다. 호출은 실행 안의 모델·도구 호출이다. 재시도는 새 실행 ID를, 새 프롬프트 제출은 새 요청 ID를 갖는다. 탭 ID는 현재 위치다. 안정적인 원본 대화·요청 ID가 확인될 때만 두 탭의 관측을 합치며 불분명한 연결은 별도로 유지한다.
+A **source** is a connected instance (e.g., ChatGPT in a specific Chrome profile), a **session** is a conversation or CLI thread, a **request** is one user submission, and a **run** is one execution attempt for that request. A **call** is a model or tool invocation inside a run. Retries receive a new `run_id`, and new prompt submissions receive a new `request_id`. Tab ID represents the current location; observations from two tabs are merged only when a stable upstream conversation/request ID is confirmed, keeping ambiguous bindings separate.
 
-다음은 hook이 승인 요청을 관측했을 때 데몬이 정규화하는 v1 이벤트 예다. ID와 시간은 예시다.
+Below is an example of a normalized v1 event emitted by the daemon when a hook observes an approval request (IDs and timestamp are illustrative):
 
 ```json
 {
@@ -71,69 +71,69 @@ Claude Code hook → Rust hook 수신기 ─────────────
 }
 ```
 
-서비스 heartbeat에는 작업 ID가 필요 없다. 요청 이벤트에는 세션·요청 ID, 실행 이벤트에는 실행 ID까지 필요하다. 어댑터 등록 시 버전, 지원 모드, 제공 지표, 근거 종류, 가능한 원본 이동·제어 기능을 협상한다. 원본 시각과 데몬 수신 시각을 구별하고, 소요 시간은 같은 관측자의 단조 시계에서 얻는다.
+Service heartbeats do not require task IDs. Request events require `session_id` and `request_id`; run events additionally require `run_id`. During adapter registration, adapters negotiate protocol version, supported modes, available metrics, evidence types, and supported return-to-origin or control capabilities. Upstream timestamps and daemon receipt timestamps are tracked separately, and durations are computed from the same observer's monotonic clock.
 
-| 입력 | 갱신할 상태 |
+| Input | State Update |
 | --- | --- |
-| request.submitted / generation.started / tool.started / input.required | 실행 단계를 제출·생성·도구 실행·입력 대기로 전환한다. 호출 단위 상태도 보존한다. |
-| response.ready | 결과 ID에 미확인 상태를 만든다. 진행 중인 하위 작업은 계속 추적한다. 최초 연결 스냅샷에서 발견한 과거 결과는 알림 대상에서 제외한다. |
-| run.ended | 명시된 성공·실패·중단 사유를 기록한다. 같은 실행의 늦은 출력은 종료 상태를 되돌릴 수 없다. |
-| observer.heartbeat / observer.lost | 마지막 관측 시각과 연결 상태를 갱신한다. 마지막 진척 시각은 의미 있는 작업 이벤트에서만 갱신한다. |
-| observer.snapshot | 재연결한 관측자의 현재 세션·실행을 대조한다. 끊긴 사이 완료된 결과는 ‘재연결 시 발견’으로 시각을 표시한다. |
-| result.acknowledged / result.unacknowledged | 해당 결과의 패널 확인 상태만 바꾼다. 새 결과가 오더라도 이전 결과 확인 기록은 보존한다. |
+| `request.submitted` / `generation.started` / `tool.started` / `input.required` | Transitions the run phase to submitted, generating, tool running, or waiting for input, while preserving per-call state. |
+| `response.ready` | Creates an unread state for the result ID. In-flight child work continues to be tracked. Historical results discovered in the initial connection snapshot are excluded from notifications. |
+| `run.ended` | Records the explicit success, failure, or abort reason. Late output for the same run cannot revert a terminal state. |
+| `observer.heartbeat` / `observer.lost` | Updates the last observation timestamp and connection status. Last progress timestamp advances only on meaningful work events. |
+| `observer.snapshot` | Reconciles the reconnected observer's live sessions and runs. Results completed during a gap are marked as "discovered on reconnect". |
+| `result.acknowledged` / `result.unacknowledged` | Toggles only the panel acknowledgement state for that result. New results do not erase prior acknowledgement records. |
 
-설치 후 뒤늦게 발견한 실행은 첫 관측부터 기록한다. 출력 정지, 탭 동결, 탭 닫힘, 프로세스 생존만으로 실행 결과를 확정하지 않는다. 같은 작업을 관측하던 탭이 둘이면 남은 관측 근거로 연결 상태를 결정한다.
+Runs discovered mid-flight after installation are recorded starting from first observation. Stalled output, frozen tabs, closed tabs, or process liveness alone never finalize a run outcome. When two tabs observe the same task, remaining observation evidence determines connectivity.
 
-## 저장·동기화·장애 복구
+## Storage, Synchronization & Fault Recovery
 
-- 데몬은 이벤트에 증가하는 로컬 커서를 부여한다. SQLite에는 events, observer_offsets, sessions, requests, runs, calls, results, observation_intervals, metric_samples를 둔다. 이벤트 ID와 (observer_id, epoch, seq)에 고유 제약을 두고 커밋 후 수신 확인한다.
-- 연결 수립 시 관측 세대를 발급한다. 동일 세대의 재전송은 원래 ID와 순서를 유지한다. 순서 누락은 재전송을 요청하고 복원할 수 없으면 공백을 기록해 스냅샷으로 동기화한다. 이전 세대의 늦은 이벤트는 현재 투영을 덮어쓰지 않는다.
-- UI는 동일 읽기 트랜잭션에서 초기 스냅샷과 커서를 받고 이후 커서의 변경분을 구독한다. 구독 재시작 시 마지막 적용 커서부터 재생한다. 보관 구간 밖의 커서는 새 스냅샷으로 교체한다.
-- SQLite는 WAL과 단일 쓰기 큐를 사용한다. 큐가 차면 같은 구간의 자원 샘플을 합치고 누락을 표시한다. 완료·승인·확인 이벤트는 커밋 확인까지 재시도하며, 저장 실패 상태를 UI에 노출한다. 원본 도구의 hook에는 대기 상한을 두고 전달 실패 시 다음 연결에서 재동기화한다.
-- 수집기 재시작 시 저장된 결과 확인 상태와 관측 문제 확인 상태(`issue_acknowledgements`)를 복원하고, 연결별 첫 스냅샷 전에는 마지막 관측 시각을 표시한다. 알림은 새 결과 ID별로 중복 억제한다.
+- The daemon assigns a monotonically increasing local cursor to each event. SQLite stores `events`, `observer_offsets`, `sessions`, `requests`, `runs`, `calls`, `results`, `observation_intervals`, and `metric_samples`. Unique constraints on `event_id` and `(observer_id, epoch, seq)` ensure idempotency, and acknowledgements are sent only after commit.
+- Establishing a connection issues an observation epoch. Replays within the same epoch preserve their original IDs and sequence numbers. Sequence gaps trigger a retransmission request; if unrecoverable, a gap is recorded and synchronized via snapshot. Late events from older epochs cannot overwrite the current projection.
+- The UI receives its initial snapshot and cursor within a single read transaction, then subscribes to deltas past that cursor. Resubscribing replays from the last applied cursor; cursors outside the retention window are replaced with a fresh snapshot.
+- SQLite uses WAL mode and a single writer queue. Under queue backpressure, resource samples for the same window are coalesced and drops are recorded. Completion, approval, and acknowledgement events are retried until committed, and storage failures are surfaced in the UI. Upstream tool hooks enforce a wait timeout and resync on the next connection if delivery fails.
+- On collector restart, persisted result acknowledgements and observation-issue acknowledgements (`issue_acknowledgements`) are restored, and last observation timestamps remain visible until each connection delivers its first snapshot. Notifications are deduplicated per new result ID.
 
-## 측정 규칙
+## Measurement Rules
 
-| 지표 | 계산과 표시 |
+| Metric | Calculation & Display |
 | --- | --- |
-| 실시간 수신 TPS | 한 세션에서 최근 5초 동안 받은 출력 토큰 증가량 / 5초. 첫 5초는 실제 관측 경과 시간을 분모로 쓰고 구간을 표시한다. 동일 이벤트 재수신은 제외한다. 텍스트 추정은 호출별 누적 텍스트를 같은 토크나이저로 계산해 청크 경계 오차를 줄이고 ≈를 붙인다. |
-| 엔진 TPS | 같은 호출의 엔진 생성 토큰 수 / 엔진 생성 초. 값의 출처·구간을 함께 표시한다. |
-| 완료 응답 평균 | 완료된 호출의 출력 토큰 수 / 확인된 응답 경과 초. 생성 구간을 모르면 요청부터 완료까지의 구간임을 명시한다. |
-| 병렬·대기·누락 | 세션의 실시간 수신량은 같은 창의 호출별 토큰 증가량을 합산할 수 있다. 엔진 평균이나 직전 응답 평균은 호출별로 보여 준다. 소스 행에는 TPS 수치를 두지 않는다. 도구 실행과 승인 대기는 상태명으로, 미측정은 ‘—’로, 끊긴 값은 마지막 관측 시각과 함께 표시한다. |
-| 컨텍스트 | 최근 요청의 확인된 컨텍스트 사용 토큰 / 해당 모델·모드의 한도. 한도가 없으면 토큰 수만 표시한다. 세션 누적 입력·출력 토큰은 별도 카운터로 유지한다. |
-| CPU·RAM | (호스트, PID, 프로세스 시작 시각)으로 프로세스를 식별한다. CPU는 샘플 간 CPU 시간 증가량 / 경과 시간으로 1코어를 100%로 표시하고, RAM은 접근 가능한 프로세스의 상주 메모리로 표시한다. 세션 전용 프로세스에만 세션 귀속을 허용한다. Chrome·공유 런타임은 별도 집합으로 중복 집계를 막는다. |
+| Live Receive TPS | Output token delta received within the last 5 seconds for a session divided by 5s. During the first 5 seconds, actual observed elapsed time is used as the denominator and the window is shown. Duplicate event redeliveries are excluded. Text-based estimates tokenize per-call cumulative text with a consistent tokenizer to reduce chunk-boundary drift and are prefixed with `≈`. |
+| Engine TPS | Engine-generated output tokens for a call divided by engine generation seconds, shown alongside its provenance and window. |
+| Completed Response Average | Output tokens of a completed call divided by confirmed elapsed response seconds. When the generation span is unknown, the metric explicitly notes that it covers request-to-completion elapsed time. |
+| Parallelism, Waiting & Missing Data | A session's live receive rate may sum per-call token increases over the same window. Engine averages and last-response averages are shown per call. Source rows do not display TPS values. Tool execution and approval waits show their phase name, unmeasured metrics show `—`, and disconnected values show their last observation timestamp. |
+| Context | Confirmed context tokens of the latest request divided by the model/mode limit; if the limit is unknown, only token count is shown. Cumulative session input/output tokens are maintained in separate counters. |
+| CPU & RAM | Processes are identified by `(host, PID, process start time)`. CPU is delta CPU time divided by elapsed time, with 1 core = 100%; RAM is resident memory of accessible processes. Per-session attribution is allowed only for session-dedicated processes. Chrome and shared runtimes are grouped separately to prevent double-counting. |
 
-예를 들어 한 소스에서 두 세션이 같은 5초 동안 각각 210개와 90개의 출력 토큰을 받으면 세션 행은 각각 42 tok/s와 18 tok/s를 표시한다. 어느 한쪽의 연결이 중간에 끊기면 그 공백을 가로지르는 실시간 값은 미측정으로 처리한다.
+For example, if two sessions under the same source receive 210 and 90 output tokens over the same 5-second window, their rows display `42 tok/s` and `18 tok/s`, respectively. If one session loses connectivity mid-window, live TPS across that gap is treated as unmeasured.
 
-## 어댑터와 공개 범위
+## Adapters & Rollout Scope
 
-| 대상 | 첫 연결 방식과 제공 범위 | 단계 |
+| Target | Initial Connection Method & Scope | Phase |
 | --- | --- | --- |
-| ChatGPT 웹 | 일반 텍스트 대화의 제출·생성·해당 응답의 종료 UI를 DOM에서 관측한다. 구조가 달라지면 ‘어댑터 확인 필요’를 표시한다. | 첫 실연동 |
-| Claude Code | 설치 버전의 hook에서 요청·도구·사용자 대기·응답 종료 신호를 매핑한다. 세부 신호의 가용성은 fixture와 실연동으로 확인한다. | 첫 실연동 |
-| Gemini 웹, OpenClaw | Gemini 일반 대화용 DOM 어댑터, OpenClaw 읽기 전용 Gateway 어댑터. 봇 서비스 생존과 세션 활동을 별도 관측한다. | 공개 알파 확장 |
-| Claude·Grok 웹, Codex·Gemini CLI, Hermes | 웹 모드별 관측, 관리 실행의 구조화 출력 또는 공식 hook·observer 연결. 설치 버전별 이벤트 표를 먼저 작성한다. | 후속 |
-| Orca | 로컬 CLI와 읽기 전용 세션 도메인 저장소에서 작업공간별 세션·네이티브 별칭·완료 상태를 읽는다. 대기·종료 상태를 소스가 보고한 그대로 표시하며, 수집기 재시작 후에도 완료가 확인된 기존 관측 끊김을 공백 이력을 보존한 채 정산한다. | 실연동 검증 |
+| ChatGPT Web | Observes submission, generation, and per-response completion UI in the DOM for standard text chats. Displays "Adapter check needed" if the DOM structure changes. | First live integration |
+| Claude Code | Maps request, tool, user-wait, and response-end signals from hooks in the installed version. Signal availability is validated via fixtures and live runs. | First live integration |
+| Gemini Web, OpenClaw | DOM adapter for standard Gemini chats and a read-only Gateway adapter for OpenClaw. Tracks bot service liveness and session activity separately. | Public alpha expansion |
+| Claude & Grok Web, Codex & Gemini CLI, Hermes | Mode-aware web observation, structured output from managed runs, or official hooks/observers. An event table per installed version is documented first. | Follow-up |
+| Orca | Reads per-workspace sessions, native aliases, and completion status from the local CLI and read-only session domain store. Displays waiting and ended states exactly as reported by the source, and reconciles previously lost observations once completion is confirmed after a collector restart while preserving gap history. | Live-verified |
 
-권한은 사용자별 IPC와 선택한 서비스 도메인으로 제한한다. 기본 저장 필드는 식별자·시각·상태·수치·근거다. hook 원문과 DOM 본문은 저장 전에 필요한 필드만 추출하고 진단 로그에도 같은 기준을 적용한다. OpenClaw 인증은 로컬 CLI의 기존 설정을 사용한다. 원본 이동은 등록된 소스의 검증된 위치로 제한한다. 알파의 조작 범위는 원본 이동·결과 확인·관측 관리다. 후속 취소 기능은 지원 어댑터에서만 노출하고 대상 실행·상태 버전·명령 만료를 재검사한다. 취소 요청과 원본의 취소 확인을 별도 이벤트로 기록한다.
+Permissions are restricted to per-user IPC and user-selected service domains. Default persisted fields are limited to identifiers, timestamps, states, numeric metrics, and evidence. Raw hook payloads and DOM text are stripped to required fields before storage, and diagnostic logs enforce the same boundary. OpenClaw authentication reuses the local CLI's existing configuration. Return-to-origin is restricted to verified locations on registered sources. Alpha control capabilities are limited to return-to-origin, result acknowledgement, and observation management. Future cancellation actions will be exposed only on supporting adapters and will re-verify target run, state version, and command expiry, logging cancellation requests and upstream confirmations as distinct events.
 
-## 구현 순서와 합격 기준
+## Implementation Sequence & Acceptance Criteria
 
-1. **Rust 상태 코어와 재생기.** 비식별 JSON 이벤트로 생성 → 도구 → 승인 → 결과 → 종료를 재생한다. 같은 프롬프트를 두 번 제출하면 요청이 둘이어야 하고, 같은 완료 이벤트를 두 번 전송하면 결과가 하나여야 한다. 종료 후 지연 출력, 응답 후 하위 작업, 병렬 호출의 TPS를 각각 검증한다.
-2. **수직 통합.** ChatGPT 탭 하나와 Claude Code 세션 하나를 실제 데몬과 SQLite에 연결해 GPUI 목록에서 동시에 본다. 승인 대기에서 원본으로 이동하고, 완료 결과를 확인한 뒤 데몬과 UI를 재시작해 확인 상태가 유지되는지 확인한다.
-3. **관제·성능 화면.** 같은 소스의 42·18 tok/s 예제를 독립된 행에 표시한다. 공유 Chrome 자원이 한 번만 집계되고 미측정 컨텍스트가 0%로 보이지 않아야 한다. 과거 시간축에서 상세를 열고 닫아도 필터와 위치가 같아야 한다.
-4. **복구와 배포.** 출력이 5분 멈춘 실행, 탭 동결, 확장 재시작, PC 절전, 디스크 쓰기 실패를 재현한다. 완료 오판·중복 알림 없이 마지막 관측과 공백을 표시해야 한다. Windows에서 native host 등록·제거, 첫 연결 권한, 데스크톱 창을 닫은 동안의 수집을 검증한 뒤 Gemini와 OpenClaw로 확대한다.
+1. **Rust State Core & Replayer.** Replay anonymized JSON events covering generation → tool → approval → result → end. Submitting the same prompt twice must create two requests; sending the same completion event twice must produce one result. Verify late post-end output, post-response sub-tasks, and parallel-call TPS independently.
+2. **Vertical Integration.** Connect one live ChatGPT tab and one Claude Code session to the real daemon and SQLite, viewing both simultaneously in the GPUI list. Return to origin from an approval wait, acknowledge a completed result, and restart both daemon and UI to confirm acknowledgement persistence.
+3. **Monitor & Performance Views.** Display the 42 / 18 tok/s example from the same source in independent rows. Confirm shared Chrome resources are counted once and unmeasured context never displays as `0%`. Confirm opening and closing Detail from a historical timeline range preserves filters and scroll position.
+4. **Recovery & Packaging.** Reproduce a 5-minute output stall, frozen tab, extension restart, machine sleep, and disk write failure. Ensure AITM reports last observation and gaps without false completions or duplicate alerts. Validate Windows native host registration/unregistration, first-run permissions, and background collection while the desktop window is closed before expanding to Gemini and OpenClaw.
 
-첫 마일스톤의 완료 증거는 실제 두 소스를 동시에 표시한 화면, 같은 상태 전이를 재현하는 비식별 fixture, 재시작 전후의 동일한 결과 확인 기록이다. 서비스별 지원 상태는 이 검증을 통과한 버전과 모드 단위로 공개한다.
+Exit evidence for the first milestone consists of a screenshot showing two live sources simultaneously, anonymized fixtures reproducing the same state transitions, and identical acknowledgement state before and after restart. Per-service support claims are published strictly by verified version and mode.
 
-## 첫 구현에서 선택한 구조
+## Initial Implementation Architecture
 
-데몬과 native host·CLI는 `crates/aitm`의 별도 바이너리다. 공통 계약·상태 전이·SQLite·IPC는 같은 Rust 라이브러리의 모듈로 시작했다. 데스크톱은 `apps/desktop`, Chrome 어댑터는 `extension`에 있다. UI는 첫 연결에 전체 스냅샷과 커서를 받고 이후 초당 한 번 변경된 세션과 현재 자원 측정값을 읽는다. 데몬 인스턴스가 바뀌면 전체 스냅샷을 다시 받는다. SQLite 이벤트 원장과 세션별 상태는 한 트랜잭션으로 갱신한다. 세션 상세에서 바꾼 표시 이름은 로컬에 저장되고 검색에도 쓰인다.
+The daemon, native host, and CLI are separate binaries inside `crates/aitm`, sharing protocol types, state transitions, SQLite persistence, and IPC as modules in a single Rust library crate. The desktop app lives in `apps/desktop`, and the Chrome adapter lives in `extension`. On initial connect, the UI fetches a full snapshot and cursor, then polls changed sessions and live resource readings once per second. If the daemon instance changes, the UI fetches a fresh full snapshot. The SQLite event log and per-session projections update in a single transaction. Custom session display names edited in Session Detail are stored locally and indexed by search.
 
-Chrome은 처음 연결할 때와 15초마다 현재 턴의 상태를 보내며, 빠르게 끝난 새 응답과 최초 연결에서 찾은 과거 응답을 구분한다. 사용자가 결과를 확인한 후 같은 상태를 다시 받아도 확인 표시는 유지된다. 서비스 목록을 읽는 Orca·OpenClaw 어댑터는 로컬 CLI를 통해 동작한다. 외부 이벤트 생산자는 `aitm schema`로 v1 JSON Schema를 얻을 수 있다.
+The Chrome extension reports current turn status on initial attach and every 15 seconds, distinguishing newly completed fast responses from historical responses present on initial connect. Receiving the same state again after a user acknowledges a result preserves the acknowledged status. The Orca and OpenClaw adapters operate through their local CLIs. External event producers can obtain the v1 JSON Schema via `aitm schema`.
 
-## GPUI 보드
+## GPUI Board
 
-어두운 보드 위에 그룹별로 세션을 정렬한다. 공통 시간축의 밝은 현재 배지와 세로선은 보이는 모든 행에 같은 시각을 가리킨다. 행 아래의 가는 선은 실행·생성·도구 활동을 나타낸다. 막대에는 AITM이 실제 관측한 구간을 표시한다.
+Sessions are grouped on a dark board. The bright current-time badge and vertical hairline on the shared timeline align every visible row to the same instant. Thin lines beneath each row indicate execution, generation, and tool activity, and bars depict the exact intervals observed by AITM.
 
-창 배경은 `#10141a`, 보드 표면은 `#141920`, 선택 행은 `#1c3439`를 사용한다. 청록은 선택과 주요 동작에, 보라는 도구에, 녹색은 실행에, 호박색은 응답 대기에, 하늘색은 결과에, 붉은색은 관측 공백과 실패에 사용한다. 상태에는 한국어 이름을 함께 표시한다. 모니터에서 구간을 누르면 해당 세션의 흐름이 열리고, 그래프 노드를 누르면 관측된 선후 관계를 따라 강조한다. 1020px 미만의 창에서는 상세가 중앙 영역을 사용한다. 전역 확인 목록은 응답 필요, 관측 문제, 미확인 결과 순으로 보여준다. 원본을 열 수 있는 행은 Enter로 복귀하고 위치를 알 수 없는 행은 상세를 연다. R로 최근 결과를 확인하면 남은 결과 건수를 보여주고, 관측 문제 항목에서는 R로 현재 문제를 확인 처리할 수 있다.
+Window background uses `#10141a`, board surface uses `#141920`, and selected rows use `#1c3439`. Teal indicates selection and primary actions, violet indicates tools, green indicates running, amber indicates waiting for response, sky blue indicates results, and red indicates observation gaps and failures. Statuses are displayed with Korean labels alongside color in the current UI. Clicking a timeline span in Monitor opens that session's Execution Flow, and clicking a graph node highlights its observed causal ancestry and descendants. Below `1020px` window width, Detail occupies the central pane. The global attention list orders groups by Needs Response, Observation Issues, and Unread Results. Rows with a resolvable origin jump straight to it on `Enter`, while rows without a known location open Session Detail. Pressing `R` acknowledges the latest result (showing the remaining result count) or acknowledges the current observation issue when focused on an issue item.

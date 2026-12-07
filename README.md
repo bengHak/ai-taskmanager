@@ -1,99 +1,101 @@
 # AITM · AI Task Manager
 
-Chrome 대화, 터미널 에이전트, 로컬 모델, 봇의 작업 상태를 한 창에 표시하는 데스크톱 작업관리자. 창을 닫아도 사용자 계정의 수집기가 관측을 계속한다. 세션을 선택하면 도구 실행·승인 대기·응답 완료의 근거와 시간을 확인할 수 있다.
+A desktop task manager that monitors Chrome chats, terminal agents, local models, and bots in a single window. Even after you close the window, the user-scoped collector keeps observing in the background. Select any session to inspect the evidence and timestamps behind tool executions, approval waits, and completed responses.
 
-![AITM 데스크톱에서 예시 세션 9개를 타임라인으로 표시한 화면](docs/screens/gpui/monitor.png)
+![AITM desktop displaying 9 sample sessions in timeline view](docs/screens/gpui/monitor.png)
 
-모니터는 기본으로 상태별 세션 목록을 보여 준다. **설정 → 일반 → 타임라인 표시**를 켜면 모든 세션의 활동 막대를 같은 시간축에서 볼 수 있다. 모니터의 **표시 설정**에서도 목록과 타임라인을 바꿀 수 있으며 선택은 앱을 다시 열어도 적용된다. [세션 상세](docs/screens/gpui/inspector.png) · [실행 흐름](docs/screens/gpui/flow.png) · [성능](docs/screens/gpui/performance.png)
+By default, Monitor displays a status-grouped session list. Enable **Settings → General → Show Timeline** to view activity bars for all sessions on a shared time axis. You can also toggle between the list and timeline from **Display Settings** in Monitor, and your choice persists across restarts. [Session Detail](docs/screens/gpui/inspector.png) · [Execution Flow](docs/screens/gpui/flow.png) · [Performance](docs/screens/gpui/performance.png)
 
-## 실행
+> **Note:** The desktop app's in-app UI labels are currently displayed in Korean. UI paths in this documentation use their English equivalents, with exact in-app strings quoted where helpful.
 
-Apple Silicon Mac에서는 `target/AITM-macos-arm64.zip`을 풀고 **AITM.app**을 연다. 앱이 사용자 수집기를 자동으로 시작한다. **AITM Demo.command**를 열면 9개 예시 세션으로 목록과 실행 흐름을 살펴볼 수 있다. 배포본의 일반 실행과 데모에는 Rust·Python 설치가 필요 없다. 이 macOS 빌드는 로컬 ad-hoc 서명을 사용하며 Apple 공증은 받지 않았다.
+## Running
 
-macOS에서 **설정 → 일반 → 화면 상단 작업 상태**를 켜면 노치 양옆이나 메뉴 막대에 작업 상태를 표시한다. 상태 카드를 선택해 세션을 좁혀 볼 수 있고, 모니터 창을 닫은 뒤에도 상태를 확인할 수 있다. 데모에서는 `자동`으로 시작한다. 데모를 끝낼 때는 메뉴 막대의 AITM 아이콘을 우클릭한 뒤 **AITM 종료**를 선택한다. [화면 상단 작업 상태 설계](docs/macos-top-bar.md)
+On Apple Silicon Macs, unzip `target/AITM-macos-arm64.zip` and open **AITM.app**. The app starts the user collector automatically. Open **AITM Demo.command** to explore the session list and execution flow with 9 sample sessions. Standard runs and demos from a release bundle do not require Rust or Python. This macOS build uses local ad-hoc signing and is not notarized by Apple.
 
-macOS에서 **Control+Option+Command+A**를 누르면 **확인 필요** 목록의 `응답 필요`와 `미확인 결과`를 볼 수 있다. `↑`/`↓` 또는 `j`/`k`로 고르고 `Enter`로 원본 세션을 연다. `R`로 선택한 세션의 가장 최근 미확인 결과를 확인 처리하고, `Shift+Enter`로 상세에서 결과별로 확인하거나 되돌릴 수 있다. `Esc`는 목록을 닫는다. Chrome은 관측한 프로필의 탭 ID와 대화 주소가 일치하는 탭을 연다. 터미널은 실행 중인 프로세스로 확인한 Terminal.app 탭이나 그 안의 tmux pane을 연다. 첫 Terminal 이동은 macOS 자동화 권한이 필요할 수 있다. 복귀 실패 시 목록에 원인과 상세 열기가 표시된다. 단축키는 모니터 창을 닫은 상태에서도 동작하며 **설정 → 일반 → 확인 필요 전역 단축키**에서 끌 수 있다.
+On macOS, enable **Settings → General → Top-bar Task Status** to display task status alongside the notch or in the menu bar. Select a status card to filter sessions, and keep tracking status even after closing the Monitor window. Demo mode starts with `Auto` enabled. To end a demo session, right-click the AITM icon in the menu bar and choose **Quit AITM**. [Top-bar Task Status Design](docs/macos-top-bar.md)
 
-새 macOS 앱을 열면 같은 데이터 디렉터리의 이전 버전 수집기를 확인한 뒤 번들에 포함된 수집기로 교체한다. 기존 세션과 확인한 결과는 로컬 DB에 남는다. Chrome 확장을 이미 설치했다면 기존 확장 폴더의 파일을 새 버전으로 교체하고 `chrome://extensions`에서 확장을 새로고침한다.
+On macOS, press **Control+Option+Command+A** to view `Needs Response` and `Unread Results` in the **Needs Attention** list. Navigate with `↑`/`↓` or `j`/`k` and press `Enter` to open the original session. Press `R` to acknowledge the selected session's latest unread result, or `Shift+Enter` to inspect and acknowledge or unacknowledge individual results in Session Detail. Press `Esc` to close the list. For Chrome, AITM opens the exact tab matching both the observed profile's tab ID and conversation URL. For terminals, it opens the Terminal.app tab or tmux pane matched by the running process; the first jump to Terminal may prompt for macOS Automation permission. If returning to the origin fails, the list shows the reason and an option to open Session Detail. The shortcut works even when the Monitor window is closed and can be disabled under **Settings → General → Global Attention Shortcut**.
 
-새 GitHub 릴리즈가 있으면 모니터 상단의 한 줄 업데이트 배너와 **설정 → 일반 → 업데이트**에서 변경 사항을 확인하고 안전하게 업데이트할 수 있다. 터미널에서도 `aitm update --check`(또는 `--json`)로 최신 릴리즈를 확인하고, 설치된 배포본에서 `aitm update`로 SHA-256 검증 후 업데이트를 적용할 수 있다. 개발 빌드 경로(`target/`)나 읽기 전용 설치 경로에서는 작업공간을 수정하지 않고 검증된 릴리즈 주소를 안내한다.
+When you launch a newer macOS app build, it checks for an older collector using the same data directory and replaces it with the collector bundled in the app. Existing sessions and acknowledged results remain in the local DB. If you already have the Chrome extension installed, replace the files in your existing extension folder with the new version and reload the extension at `chrome://extensions`.
 
-소스에서 실행할 때는 저장소에 고정한 Rust 도구 체인(rustup)과 Python 3가 있는 macOS 또는 Windows에서 저장소 루트에서 실행한다.
+When a new GitHub release is available, you can review release notes and update safely from the single-line update banner at the top of Monitor or from **Settings → General → Updates**. From a terminal, run `aitm update --check` (or `--json`) to check for the latest release, and run `aitm update` in an installed release bundle to verify the SHA-256 digest and apply the update. From development build paths (`target/`) or read-only install locations, AITM leaves the workspace untouched and points you to the verified release URL instead.
+
+To run from source on macOS or Windows with the repository's pinned Rust toolchain (via rustup) and Python 3 installed, run from the repository root:
 
 ```sh
 python3 scripts/start.py --demo
 ```
 
-임시 SQLite와 9개 예시 세션이 열린다. Codex 예시 두 행은 각각 별도의 출력 토큰 스트림을 받는다. ‘테스트 보강’ 행을 선택해 실행 흐름을 열거나 ‘성능’에서 소스를 펼쳐 볼 수 있다. 창을 닫으면 이 데모의 수집기와 임시 DB도 정리된다.
+This opens a temporary SQLite database with 9 sample sessions. The two Codex sample rows each receive a separate output token stream. Select the `테스트 보강` ("Test hardening") row to open its execution flow, or expand sources under **Performance**. Closing the window cleans up the demo collector and temporary DB.
 
 ```sh
 python3 scripts/start.py
 ```
 
-평상시 실행은 사용자 앱 데이터 디렉터리에 저장한다. Windows에서는 위 명령의 `python3` 대신 `py`를 쓸 수 있다. 수집기와 데스크톱을 별도 터미널에서 실행하려면 각각 `cargo run --bin aitm-daemon`, `cargo run --bin aitm-desktop`을 사용한다. `AITM_HOME`을 지정하면 같은 경로를 사용하는 프로세스끼리 연결된다.
+Normal runs store data in the user's application data directory. On Windows, you can use `py` instead of `python3` in the commands above. To run the collector and desktop app in separate terminals, use `cargo run --bin aitm-daemon` and `cargo run --bin aitm-desktop`, respectively. Setting `AITM_HOME` connects processes that share the same directory.
 
-Windows 배포본은 ZIP 전체를 한 폴더에 풀고 `Start AITM.cmd`를 실행한다. 패키지에는 AITM, 로컬 관측 및 사용량 수집 도구, Chrome 확장, Hermes 플러그인, 연결 설정 도구가 들어 있다.
+For the Windows release bundle, extract the entire ZIP into a single folder and run `Start AITM.cmd`. The package includes AITM, local observation and usage collection tools, the Chrome extension, the Hermes plugin, and the connection configuration helper.
 
-### 토큰 사용량
+### Token Usage
 
-**사용량** 탭에서 전체 기간의 클라이언트별 입력·출력·캐시·추론 토큰과 추정 비용(USD)을 확인한다. 클라이언트를 선택하면 세션과 모델별 집계를 보고 검색할 수 있다. **새로 수집**을 누르면 로컬 기록을 다시 읽는다.
+In the **Usage** tab, view all-time input, output, cache, and reasoning tokens along with estimated cost (USD) per client. Select a client to inspect and search per-session and per-model breakdowns. Click **Recollect** to re-read local history.
 
-macOS와 Windows x64 배포본은 64개 클라이언트의 사용량을 각 앱의 로컬 로그와 기존 캐시에서 오프라인으로 읽는다. Cursor·Warp·Hindsight·Capy처럼 별도 계정 동기화가 필요한 소스는 동기화된 로컬 캐시가 있어야 표시된다. Warp는 집계된 요청 수를 표시하며, 비용은 사용량 보고서에 있는 경우 표시한다. 실시간 작업 상태와 노치 알림은 아래 표의 관측 연결을 사용한다.
+The macOS and Windows x64 release bundles read usage for 64 clients offline from each app's local logs and existing caches. Sources that require separate account synchronization—such as Cursor, Warp, Hindsight, and Capy—appear once their local cache is synced. Warp displays aggregated request counts, and cost is shown when present in usage reports. Live task status and notch notifications rely on the observation connections listed in the table below.
 
-소스 빌드에서는 `python3 scripts/install_tokscale.py target/debug`로 고정 버전 바이너리를 내려받을 수 있다. 이미 설치한 같은 버전을 사용하려면 수집기를 시작할 때 `AITM_TOKSCALE_BIN`에 실행 파일의 절대 경로를 지정한다. `AITM_TOKSCALE=0`으로 사용량 수집을 끌 수 있다.
+For source builds, run `python3 scripts/install_tokscale.py target/debug` to download the pinned helper binary. To use an already-installed matching version, set `AITM_TOKSCALE_BIN` to the absolute path of the executable when starting the collector. Set `AITM_TOKSCALE=0` to disable usage collection.
 
-## 이미 실행 중인 세션 보기
+## Viewing Already-Running Sessions
 
-**AITM → 모니터**를 열면 수집기가 로컬 세션과 Orca에서 관측한 세션을 표시한다. 행을 선택하고 **로컬 세션 추적**에서 클라이언트가 제공한 프로젝트, 모델, 마지막 동작 또는 토큰을 확인한다. 프로젝트 이름·모델·Git 브랜치로 검색할 수 있다. `⌘K`로 검색한 뒤 `↓`를 누르면 첫 세션으로 이동한다. `Enter`는 상세, `Shift+Enter`는 실행 흐름을 연다.
+Open **AITM → Monitor** to see local sessions and sessions observed through Orca. Select a row and inspect **Local Session Tracking** for the project, model, last action, or token counts reported by the client. You can search by project name, model, or Git branch. Press `⌘K` to search, then `↓` to jump to the first session. Press `Enter` to open Session Detail or `Shift+Enter` to open Execution Flow.
 
-Codex·OpenCode·Hermes의 로컬 메타데이터에 상위 세션 ID가 있는 세션은 모니터와 **확인 필요** 목록에 **상위 세션**을 표시한다. 상위 세션도 관측했다면 이름이 표시되며 상세에서 해당 세션을 열 수 있다. 아직 관측하지 않은 상위 세션은 ID로 표시한다.
+Sessions from Codex, OpenCode, or Hermes whose local metadata includes a parent session ID display **Parent Session** in Monitor and the **Needs Attention** list. If the parent session has also been observed, its name is shown and you can jump to it from Session Detail; otherwise, its ID is shown.
 
-- **Codex**는 열린 rollout과 스레드 ID를 대조해 컨텍스트 사용률, 입력·출력·캐시 토큰, 계정 한도와 초기화 시각을 표시한다.
-- **Antigravity**는 열린 대화 DB의 응답별 사용량을 집계한다. 동일 응답의 중복 기록을 제외한다.
-- **Hermes**는 현재 Gateway 연결에 등록된 세션을 표시한다. 활성 턴을 확인할 수 있으면 작업 중으로 표시한다. 그 외에는 마지막 활동 시각과 상태 확인 여부를 보여 준다.
-- **Copilot CLI·Gemini CLI·Cursor IDE·Droid·Pi·Qwen CLI·Grok Build 등**은 해당 클라이언트 프로세스와 함께 확인된 세션 파일에서 감지한다. 파일이 잠깐만 열리는 클라이언트는 프로세스가 시작된 뒤 최근 2분 안에 갱신된 세션 파일을 확인한다. 파일로 세션만 확인되면 `관측됨`으로 표시한다.
-- **Orca**가 클라이언트의 세션과 작업 상태를 제공하면 해당 클라이언트 이름으로 모니터에 표시한다. 실행과 대기를 구분하고, 이미 관측한 세션의 종료 신호도 반영한다.
-- 프로세스 하나를 세션 하나에 귀속할 수 있으면 PID, 자식 프로세스와 수신 중인 TCP 포트를 확인할 수 있다. 공유 프로세스의 자원은 성능 화면에서 소스 단위로 본다.
+- **Codex** matches open rollouts against thread IDs to show context usage percentage, input/output/cache tokens, account limits, and reset times.
+- **Antigravity** aggregates per-response usage from open conversation databases while deduplicating repeated records for the same response.
+- **Hermes** displays sessions registered with the current Gateway connection. When an active turn can be confirmed, it is shown as running; otherwise, the last activity timestamp and status verification state are shown.
+- **Copilot CLI, Gemini CLI, Cursor IDE, Droid, Pi, Qwen CLI, Grok Build, and others** are detected from session files correlated with running client processes. For clients that only keep files open briefly, AITM checks session files updated within the last 2 minutes after process startup. Sessions identified only through files are labeled `Observed` (`관측됨`).
+- When **Orca** reports a client's sessions and task states, AITM displays them in Monitor under that client's name, distinguishes running from waiting states, and reflects termination signals for already-observed sessions.
+- When a single process can be attributed to a single session, AITM displays its PID, child processes, and listening TCP ports. Resource usage for shared processes is shown per source in Performance.
 
-수집기는 약 8초마다 다시 확인한다. 로컬 카운터 기반 tok/s는 두 관측 사이 실제 출력 증가량이다. 세밀한 도구·승인 이벤트가 필요하면 아래 hook 또는 스트림을 함께 사용한다. 데모는 별도 DB에서 예시 세션만 보여 준다.
+The collector re-scans roughly every 8 seconds. Local counter-based tok/s measures the actual output token increase between two observations. For finer-grained tool and approval events, combine auto-discovery with the hooks or streams below. Demo mode shows only sample sessions from a separate DB.
 
-### 외부 클라이언트의 세션 상태 연결
+### Connecting External Client Session State
 
-`aitm monitor-clients`에서 64개 클라이언트 ID와 모니터에 표시되는 이름을 확인할 수 있다. 자체 관측기나 로컬 hook이 있는 클라이언트는 [`aitm schema`](protocol/event-v1.schema.json)의 세션 이벤트를 `aitm replay --client CLIENT_ID < events.jsonl`로 전달한다. `--client`로 지정하면 `source_id`는 생략할 수 있다. 사용량 집계만 제공하는 소스는 모니터에 표시하려면 별도의 세션 이벤트가 필요하다.
+Run `aitm monitor-clients` to list the 64 client IDs and their display names in Monitor. Clients with custom observers or local hooks can feed session events conforming to [`aitm schema`](protocol/event-v1.schema.json) via `aitm replay --client CLIENT_ID < events.jsonl`. When `--client` is specified, `source_id` may be omitted. Sources that only provide usage summaries require separate session events to appear in Monitor.
 
-## 실제 소스 연결
+## Connecting Live Sources
 
-| 소스 | 연결 방법 | 관측 범위 |
+| Source | Connection Method | Observation Scope |
 | --- | --- | --- |
-| ChatGPT | Chrome 확장과 native host | 일반 텍스트 대화의 생성·완료, 탭 연결과 관측 공백. 현재 ChatGPT 레이아웃과 이전 turn 레이아웃을 인식한다. |
-| Gemini·Claude·Grok 웹 | 같은 확장의 사이트별 DOM 어댑터 | 실험 지원. 식별 가능한 응답 요소, 생성 중 신호와 해당 응답의 복사 UI를 사용한다. 서비스·모드에 따라 지원 범위가 달라진다. |
-| Claude Code | 배포본의 세션 자동 감지 또는 Claude Code 설정에 AITM hook 추가 | 제출·도구·승인·응답·세션 종료. hook을 실행한 네이티브 Claude 프로세스의 PID·시작 시각과 단일 세션 귀속을 확인하면 해당 행에 CPU·RAM을 표시한다. 패널에서 기존 터미널용 세션 복귀 명령을 복사할 수 있다. |
-| Codex CLI | macOS 자동 감지. 선택 사항으로 기존 `codex exec --json …` 출력 파이프에 `aitm codex` 연결 | 스레드·명령·턴 성공/실패, 완료 사용량, 수집 구간의 응답 평균. 실시간 수신 측정에는 실제 출력 토큰 이벤트가 필요하다. |
-| Antigravity CLI | macOS에서 자동 감지 | 실행 중인 CLI의 대화 ID, 상태, 모델, 입력·출력·캐시 토큰과 전용 프로세스 정보. |
-| Ollama | 기존 `/api/chat` 또는 `/api/generate` 응답의 JSONL을 `aitm ollama SESSION`으로 전달 | 스트리밍 텍스트의 cl100k_base 추정 수신 TPS, 마지막 청크의 엔진 TPS·요청 평균·토큰 사용량. 토크나이저는 어댑터 메모리에서 동작한다. |
-| OpenClaw | 설정된 OpenClaw CLI가 있는 환경에서 `aitm openclaw` 실행 | 5초마다 읽기 전용 Gateway sessions.list RPC를 호출한다. 서비스 연결, 세션 목록, 공급자가 노출한 활성 실행 ID를 읽는다. |
-| Hermes | Gateway는 자동 감지. 상세 이벤트는 배포본의 `adapters/hermes/aitm-observer`를 사용자 플러그인 폴더에 설치·활성화 | 현재 라우팅 세션, 모델·사용량, 활성 턴을 조회한다. 선택적 observer hook의 세션·턴·모델 호출·도구·사람 입력 상태를 수집한다. `AITM_BIN`에 aitm 실행 파일의 절대 경로를 지정한다. |
-| Orca | `aitm orca`, 특정 작업공간만 보려면 `aitm orca --worktree "path:$PWD"` | 로컬 Orca CLI에서 세션과 작업·대기·종료 상태를 읽는다. |
-| OpenCode | 배포본의 세션 자동 감지 | 실행 중인 프로세스에 연결된 세션의 상태·모델·사용량. |
-| 로컬 프로세스 | 데몬의 OS 프로세스 샘플러 | 식별 가능한 실행 파일의 CPU·상주 메모리. |
+| ChatGPT | Chrome extension and native host | Generation and completion of standard text conversations, tab binding, and observation gaps. Recognizes both the current ChatGPT layout and the previous turn layout. |
+| Gemini, Claude, Grok Web | Site-specific DOM adapters in the same extension | Experimental support. Uses identifiable response elements, generating signals, and each response's copy UI. Coverage varies by service and mode. |
+| Claude Code | Auto-discovery in release bundles, or add AITM hooks to Claude Code settings | Submissions, tools, approvals, responses, and session end. When the PID, start time, and single-session attribution of the native Claude process running the hook are verified, CPU and RAM are displayed on that row. You can copy a session-resume command for an existing terminal from the panel. |
+| Codex CLI | macOS auto-discovery. Optionally pipe `codex exec --json …` output to `aitm codex` | Thread, command, and turn success/failure, completion usage, and per-collection-window response average. Live receive-rate measurement requires actual output token events. |
+| Antigravity CLI | Auto-discovery on macOS | Conversation ID, status, model, input/output/cache tokens, and dedicated process info for running CLI instances. |
+| Ollama | Pipe JSONL output from `/api/chat` or `/api/generate` into `aitm ollama SESSION` | Estimated live receive TPS for streaming text using `cl100k_base`, plus engine TPS, request average, and token usage from the final chunk. Tokenization runs in-memory inside the adapter. |
+| OpenClaw | Run `aitm openclaw` in an environment with a configured OpenClaw CLI | Calls the read-only Gateway `sessions.list` RPC every 5 seconds. Reads service connectivity, session list, and provider-exposed active run IDs. |
+| Hermes | Gateway is auto-discovered. For detailed events, install and enable `adapters/hermes/aitm-observer` from the release bundle in your user plugins folder | Queries currently routed sessions, model/usage, and active turns. Collects session, turn, model call, tool, and human-input states from the optional observer hook. Set `AITM_BIN` to the absolute path of the `aitm` executable. |
+| Orca | `aitm orca`, or `aitm orca --worktree "path:$PWD"` to scope to a specific workspace | Reads sessions and running, waiting, and ended states from the local Orca CLI. |
+| OpenCode | Auto-discovery in release bundles | Status, model, and usage of sessions attached to running processes. |
+| Local Processes | Daemon's OS process sampler | CPU and resident memory for identifiable executables. |
 
-위의 `aitm`은 빌드한 `target/debug/aitm` 또는 Windows의 `aitm.exe`다. 소스 연결과 시험 범위는 [검증 기록](docs/verification.md)에 있다.
+In the commands above, `aitm` refers to the compiled `target/debug/aitm` binary (or `aitm.exe` on Windows). Source integration and test coverage are documented in the [Verification Log](docs/verification.md).
 
 ### Chrome
 
-AITM 앱에서는 **설정 → 연결 → Chrome 연결 방법**에서 확장 경로를 복사하고 native host를 등록할 수 있다. 등록 후 Chrome에서 기존 ChatGPT 대화를 열면 앱에 `ChatGPT 탭 감지됨`이 표시된다. **원본 탭 열기 테스트**를 눌러 해당 탭이 활성화되는지 확인한다.
+In the AITM app, go to **Settings → Connections → How to Connect Chrome** to copy the extension path and register the native host. After registering, open an existing ChatGPT conversation in Chrome; the app shows `ChatGPT tab detected` (`ChatGPT 탭 감지됨`). Click **Test opening original tab** to verify that the tab comes into focus.
 
-1. `chrome://extensions`에서 개발자 모드를 켜고 ‘압축해제된 확장 프로그램을 로드’로 저장소의 `extension` 폴더를 선택한다. 실행용 JavaScript가 포함돼 있다.
-2. 해당 확장 ID로 사용자 계정에 native host를 등록한다. 아래의 `EXTENSION_ID`를 실제 값으로 바꾸고 Windows 빌드에서는 바이너리 경로에 `.exe`를 붙인다.
-3. 수집기를 시작하고 관측할 대화를 연다. 확장은 이미 열린 대화 탭에도 연결한다. 모니터에는 대화 제목을 표시하고, 처음 발견한 과거 응답은 확인된 결과로 기록한다. **크롬 탭으로 이동**은 관측한 프로필에서 해당 탭을 활성화한다. 탭을 찾지 못하면 기본 브라우저로 주소를 여는 선택지가 나타난다.
+1. Open `chrome://extensions`, enable Developer mode, click **Load unpacked**, and select the repository's `extension` folder (which already contains compiled JavaScript).
+2. Register the native host for your user account using that extension ID. Replace `EXTENSION_ID` below with the actual ID, and append `.exe` to the binary path on Windows.
+3. Start the collector and open a conversation to observe. The extension also attaches to already-open conversation tabs. Monitor displays the conversation title, and historical responses discovered on initial attach are recorded as already acknowledged. **Open Chrome tab** activates the tab in the observed profile; if the tab cannot be found, an option appears to open the URL in your default browser.
 
-ChatGPT 세션 상세를 열면 선택한 대화 탭의 현재 또는 최근 프롬프트를 읽는다. 본문은 최대 512글자 묶음과 2KiB 범위에서 표시하며 AITM 이벤트 DB나 확장 저장소에는 저장하지 않는다.
+Opening Session Detail for a ChatGPT session reads the current or most recent prompt from that conversation tab. The text is displayed up to 512 grapheme clusters and 2 KiB, and is never persisted to the AITM event DB or extension storage.
 
 ```sh
 python3 scripts/configure.py chrome --binary target/debug/aitm --extension-id EXTENSION_ID --register
 ```
 
-등록 도구는 manifest 경로를 출력한다. macOS에서는 Chrome이 실행할 브리지를 사용자 Application Support 폴더에 설치한다. 제거할 때는 `python3 scripts/configure.py chrome --unregister`를 실행하고 Chrome에서 확장을 제거한다. Windows에서도 같은 명령이 사용자 레지스트리 등록을 정리한다. 어댑터 개발 시에는 `cd extension && npm ci && npm run build`로 스크립트를 다시 빌드한다.
+The setup helper prints the manifest path. On macOS, it installs the bridge executed by Chrome under your user Application Support directory. To remove it, run `python3 scripts/configure.py chrome --unregister` and uninstall the extension from Chrome. On Windows, the same command cleans up the user registry entry. When developing adapters, rebuild the scripts with `cd extension && npm ci && npm run build`.
 
 ### Claude Code
 
@@ -102,13 +104,13 @@ python3 scripts/configure.py claude --binary target/debug/aitm --output aitm-hoo
 claude --settings ./aitm-hooks.json
 ```
 
-설정 파일에 실행 파일의 절대 경로가 들어간다. 다른 디렉터리에서 Claude Code를 시작할 때는 설정 파일도 절대 경로로 지정한다. 기본 수집 필드는 상태·시간·식별자·수치다. hook이 전달한 프롬프트, 도구 인수, 응답 본문은 DB에 저장하지 않는다.
+The generated settings file embeds the absolute path to the `aitm` binary. When launching Claude Code from another directory, pass the absolute path to the settings file as well. Default collected fields are limited to status, timestamps, identifiers, and numeric metrics. Prompts, tool arguments, and response bodies passed to hooks are never stored in the DB.
 
-## 개발 및 검증
+## Development and Verification
 
-소스에서 macOS 또는 Windows 배포본을 만들 때는 검증 워크플로에 있는 릴리스 빌드, 보조 수집기 설치, 운영체제별 패키징 명령을 사용한다. [배포 빌드 절차](.github/workflows/verify.yml)
+To build macOS or Windows release bundles from source, follow the release build, helper installation, and OS-specific packaging steps in the verification workflow. [Release Build Workflow](.github/workflows/verify.yml)
 
-macOS 배포용 서명과 공증에는 Developer ID Application 인증서, `notarytool` 키체인 프로필, Python 3.11 이상이 필요하다. 릴리스 바이너리를 빌드한 Mac에서 다음 명령으로 서명과 공증 티켓이 포함된 ZIP을 만든다. 배포 스크립트는 앱 서명과 공증 티켓을 검사한다. [Apple 공증 문서](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+Signing and notarizing macOS releases requires a Developer ID Application certificate, a `notarytool` keychain profile, and Python 3.11 or newer. On a Mac with compiled release binaries, run the following command to produce a signed and notarized ZIP. The packaging script verifies both the app signature and the notarization ticket. [Apple Notarization Documentation](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
 
 ```sh
 python3 scripts/package_macos.py --abtop target/helper/bin/abtop \
@@ -123,8 +125,8 @@ cargo build --workspace
 python3 tests/integration.py
 ```
 
-- [설계와 이벤트 계약](docs/design.md) · [Rust 타입에서 생성한 이벤트 JSON Schema](protocol/event-v1.schema.json) (`aitm schema`)
-- [원본 화면 시안](docs/reference/monitor.jpg) · [실행 흐름](docs/reference/flow.jpg) · [관측 복구](docs/reference/recovery.jpg) · [성능](docs/reference/performance.jpg)
-- [동작 검증 기록](docs/verification.md) · [재생할 수 있는 이벤트 예제](fixtures/session.jsonl)
+- [Architecture and Event Contract](docs/design.md) · [Event JSON Schema generated from Rust types](protocol/event-v1.schema.json) (`aitm schema`)
+- [Original UI Mockups](docs/reference/monitor.jpg) · [Execution Flow](docs/reference/flow.jpg) · [Observation Recovery](docs/reference/recovery.jpg) · [Performance](docs/reference/performance.jpg)
+- [Verification Log](docs/verification.md) · [Replayable Event Fixture](fixtures/session.jsonl)
 
-프로젝트 코드의 라이선스는 MIT다. 배포 구성 요소의 라이선스는 배포본에 동봉한다. 사용자가 제공한 화면 시안은 설계 참조 자료다.
+Project source code is licensed under the MIT License. Licenses for bundled components are included in each release package. User-provided UI mockups are design reference materials.
