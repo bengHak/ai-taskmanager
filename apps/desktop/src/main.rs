@@ -310,17 +310,18 @@ impl Board {
         }
     }
     fn ack_issue(&mut self, key: &Key, acknowledged: bool, c: &mut Context<Self>) {
+        let name = self
+            .data
+            .get_session(&key.0, &key.1)
+            .map(|s| s.name().to_owned());
+        let ok = monitor::issue_ack_notice(name.as_deref(), acknowledged);
         if self.cmd(
             Request::AckIssue {
                 source: key.0.clone(),
                 session: key.1.clone(),
                 acknowledged,
             },
-            if acknowledged {
-                "관측 문제를 확인 처리했습니다."
-            } else {
-                "관측 문제 확인을 되돌렸습니다."
-            },
+            &ok,
         ) {
             self.edit_feed_session(c, &key.0, &key.1, |s| {
                 s.acknowledged_issue = if acknowledged {
@@ -329,6 +330,9 @@ impl Board {
                     None
                 };
             });
+            if self.selected.as_ref() == Some(key) {
+                self.reveal_selected_row(c);
+            }
             self.poll_collector(c);
         }
     }
@@ -536,25 +540,41 @@ impl Board {
         self.pinned = None;
         self.hovered = None;
     }
-    fn leave(&mut self) {
+    fn close_detail(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        self.detail = false;
+        self.editing = false;
+        self.sync_selected_row(w, c);
+    }
+    fn leave(&mut self, w: &mut Window, c: &mut Context<Self>) {
         if self.page == Page::Onboarding {
             self.skip_onboarding();
             return;
         }
         if self.editing {
             self.editing = false;
+            self.notice.clear();
         } else if self.display {
             self.display = false;
+            self.notice.clear();
         } else if self.pinned.take().is_some() {
+            self.notice.clear();
         } else if self.page == Page::Flow {
             (self.page, self.detail) = self.back;
+            self.notice.clear();
+            if self.page == Page::Monitor && !self.detail {
+                self.sync_selected_row(w, c);
+            }
         } else if self.connection_source.take().is_some() {
             self.page = Page::Monitor;
             self.detail = true;
-        } else if self.resource.take().is_none() {
-            self.detail = false;
+            self.notice.clear();
+        } else if self.resource.take().is_some() {
+            self.notice.clear();
+        } else if self.detail {
+            self.close_detail(w, c);
+        } else {
+            self.notice.clear();
         }
-        self.notice.clear();
     }
     fn cmd(&mut self, request: Request, ok: &str) -> bool {
         match send(request) {
@@ -597,6 +617,11 @@ impl Board {
     }
 
     fn ack(&mut self, key: &Key, id: String, value: bool, c: &mut Context<Self>) {
+        let name = self
+            .data
+            .get_session(&key.0, &key.1)
+            .map(|s| s.name().to_owned());
+        let ok = monitor::result_ack_notice(name.as_deref(), value, 0);
         if self.cmd(
             Request::Ack {
                 source: key.0.clone(),
@@ -604,15 +629,19 @@ impl Board {
                 result: id.clone(),
                 value,
             },
-            if value {
-                "결과를 확인했습니다."
-            } else {
-                "미확인으로 되돌렸습니다."
-            },
+            &ok,
         ) {
+            let mut remaining = 0;
             self.edit_feed_session(c, &key.0, &key.1, |s| {
                 s.results.insert(id, value);
+                remaining = unread_count(s);
             });
+            if value && remaining > 0 {
+                self.notice = monitor::result_ack_notice(name.as_deref(), true, remaining);
+            }
+            if self.selected.as_ref() == Some(key) {
+                self.reveal_selected_row(c);
+            }
         }
     }
     fn save_title(&mut self, w: &mut Window, c: &mut Context<Self>) {
@@ -665,6 +694,8 @@ impl Board {
             && self.observation_search.focus_handle(c).is_focused(w);
         let search = self.active_search().focus_handle(c).is_focused(w);
         let extension_focused = self.extension.focus_handle(c).is_focused(w);
+        let compact = f32::from(w.viewport_size().width) < 1020.;
+        let list_visible = !compact || !self.detail;
         if (k.modifiers.platform || k.modifiers.control)
             && key == "k"
             && self.page != Page::Onboarding
@@ -674,44 +705,58 @@ impl Board {
             if search || source_search || extension_focused {
                 self.root.focus(w, c);
             } else {
-                self.leave();
+                self.leave(w, c);
             }
         } else if self.editing || extension_focused || self.page == Page::Onboarding {
             return;
         } else if self.page == Page::Monitor
+            && list_visible
             && ((search && key == "down") || (!search && matches!(key, "down" | "up" | "j" | "k")))
         {
+            self.ensure_row_focus(c);
             let keys = self.visible_keys(c);
-            if !keys.is_empty() {
-                let current = keys
-                    .iter()
-                    .position(|k| self.row_focus.get(k).is_some_and(|f| f.is_focused(w)));
-                let i = if search {
-                    self.first_explorer_match(c)
-                        .filter(|_| !self.timeline)
-                        .and_then(|key| keys.iter().position(|candidate| *candidate == key))
-                        .unwrap_or(0)
-                } else if matches!(key, "up" | "k") {
-                    current.unwrap_or(1).saturating_sub(1)
-                } else {
-                    current.map_or(0, |i| (i + 1).min(keys.len() - 1))
-                };
-                if let Some(f) = self.row_focus.get(&keys[i]) {
+            let focused = keys
+                .iter()
+                .find(|k| self.row_focus.get(*k).is_some_and(|f| f.is_focused(w)));
+            let first_match = (search && !self.timeline)
+                .then(|| self.first_explorer_match(c))
+                .flatten();
+            if let Some(i) = monitor::next_list_selection(
+                &keys,
+                focused,
+                self.selected.as_ref(),
+                search,
+                first_match.as_ref(),
+                matches!(key, "up" | "k"),
+            ) {
+                let target = &keys[i];
+                if let Some(f) = self.row_focus.get(target) {
                     f.focus(w, c);
                 }
-                self.board_scroll
-                    .scroll_to_item(self.row_index(&keys[i], c));
+                if !self.detail {
+                    self.selected = Some(target.clone());
+                }
+                if let Some(index) = self.visible_row_index(target, c) {
+                    self.board_scroll.scroll_to_item(index);
+                }
             }
         } else if !search
             && self.page == Page::Monitor
+            && list_visible
             && key == "enter"
-            && let Some((id, _)) = self.row_focus.iter().find(|(_, f)| f.is_focused(w))
+            && let Some(id) = self
+                .row_focus
+                .iter()
+                .find(|(_, f)| f.is_focused(w))
+                .map(|(id, _)| id.clone())
         {
             let restore = self.detail;
-            self.select(id.clone());
+            self.select(id);
             if k.modifiers.shift {
                 self.detail = restore;
                 self.flow();
+            } else if compact && self.detail {
+                self.root.focus(w, c);
             }
         } else if !search
             && self.page == Page::Monitor
@@ -817,6 +862,9 @@ impl Render for Board {
         begin_text_frame();
         self.update_chrome_prompt(c);
         let compact = f32::from(w.viewport_size().width) < 1020.;
+        if compact && self.detail && self.row_focus.values().any(|f| f.is_focused(w)) {
+            self.root.focus(w, c);
+        }
         let mut center = row().items_stretch().gap(px(8.)).flex_1().min_h_0();
         if !compact || !self.detail {
             let content = match self.page {
@@ -927,7 +975,11 @@ enum Route {
 }
 
 impl Route {
-    fn apply(self, board: &mut Board) {
+    fn apply(
+        self,
+        board: &mut Board,
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] c: &App,
+    ) {
         board.go(Page::Monitor);
         match self {
             Self::Monitor => {}
@@ -937,6 +989,7 @@ impl Route {
             Self::Session(key) => {
                 if board.data.get_session(&key.0, &key.1).is_some() {
                     board.select(key);
+                    board.reveal_selected_row(c);
                 } else {
                     board.notice = "세션을 더 이상 관측할 수 없습니다.".into();
                 }
@@ -952,7 +1005,7 @@ fn open_board(c: &mut App, route: Option<Route>) {
         let opened = window.update(c, |_, w, c| {
             if let Some(route) = route.take() {
                 board.update(c, |board, c| {
-                    route.apply(board);
+                    route.apply(board, c);
                     board.root.focus(w, c);
                     c.notify();
                 });
@@ -999,7 +1052,7 @@ fn open_new_board(c: &mut App, route: Option<Route>) {
             c.new(|c| {
                 let mut board = Board::new(w, c, &feed, &updater);
                 if let Some(route) = route {
-                    route.apply(&mut board);
+                    route.apply(&mut board, c);
                 }
                 board
             })

@@ -991,9 +991,8 @@ impl Board {
                             .truncate(),
                     )
                     .children(self.return_button(s, "inspector-return", true, c))
-                    .child(button("dismiss", "닫기", false, c, |b, _, _| {
-                        b.detail = false;
-                        b.editing = false;
+                    .child(button("dismiss", "닫기", false, c, |b, w, c| {
+                        b.close_detail(w, c);
                     })),
             )
             .child(line())
@@ -1104,7 +1103,7 @@ impl Board {
                 "돌아가기",
                 false,
                 c,
-                |b, _, _| b.leave(),
+                |b, w, c| b.leave(w, c),
             ));
         };
         let online = self.status.is_none();
@@ -1130,9 +1129,12 @@ impl Board {
                         format!("‹  {}", self.back.0.name()),
                         false,
                         c,
-                        |b, _, _| {
+                        |b, w, c| {
                             (b.page, b.detail) = b.back;
                             b.pinned = None;
+                            if b.page == Page::Monitor && !b.detail {
+                                b.sync_selected_row(w, c);
+                            }
                         },
                     ))
                     .child(
@@ -1378,7 +1380,12 @@ impl Board {
                     ),
                     false,
                     c,
-                    move |b, _, _| b.select(k.clone()),
+                    move |b, w, c| {
+                        b.select(k.clone());
+                        if f32::from(w.viewport_size().width) < 1020. {
+                            b.root.focus(w, c);
+                        }
+                    },
                 )
                 .h(px(42.))
                 .rounded_none()

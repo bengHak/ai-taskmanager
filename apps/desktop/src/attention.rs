@@ -388,6 +388,7 @@ impl Attention {
         let Some((result, _)) = latest_unread(s) else {
             return;
         };
+        let session_name = s.name().to_owned();
         let result = result.to_owned();
         if self.pending {
             return;
@@ -427,11 +428,11 @@ impl Attention {
                             remaining
                         });
                         top_bar::refresh(view.feed.read(c));
-                        view.feedback = Some(if remaining > 0 {
-                            format!("최근 결과 확인함 · {remaining}건 남음")
-                        } else {
-                            "최근 결과 확인함".into()
-                        });
+                        view.feedback = Some(monitor::result_ack_notice(
+                            Some(&session_name),
+                            true,
+                            remaining,
+                        ));
                         if let Some(item) = view.selected_item {
                             view.scroll.scroll_to_item(item);
                         }
@@ -461,9 +462,10 @@ impl Attention {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        let Some((Group::Recovery, _)) = selected_entry(self.feed.read(c), &id) else {
+        let Some((Group::Recovery, s)) = selected_entry(self.feed.read(c), &id) else {
             return;
         };
+        let session_name = s.name().to_owned();
         if self.pending {
             return;
         }
@@ -496,7 +498,7 @@ impl Attention {
                         });
                         c.global::<Desktop>().collector.poll_now();
                         top_bar::refresh(view.feed.read(c));
-                        view.feedback = Some("관측 문제를 확인 처리했습니다.".into());
+                        view.feedback = Some(monitor::issue_ack_notice(Some(&session_name), true));
                         if let Some(item) = view.selected_item {
                             view.scroll.scroll_to_item(item);
                         }

@@ -282,7 +282,11 @@ impl Board {
         let rows = self.explorer_rows_from(data, groups, reveal);
         let current = rows
             .iter()
-            .find(|r| self.row_focus[&r.key()].is_focused(w))
+            .find(|r| {
+                self.row_focus
+                    .get(&r.key())
+                    .is_some_and(|f| f.is_focused(w))
+            })
             .or_else(|| {
                 self.selected
                     .as_ref()
@@ -473,14 +477,22 @@ impl Board {
             .border_1()
             .border_color(gpui::transparent_black())
             .on_click(c.listener(move |b, _, w, c| {
-                b.row_focus[&click_key].focus(w, c);
                 b.select(click_key.clone());
+                if f32::from(w.viewport_size().width) < 1020. {
+                    b.root.focus(w, c);
+                } else if let Some(focus) = b.row_focus.get(&click_key) {
+                    focus.focus(w, c);
+                }
                 c.notify();
             }))
             .on_a11y_action(AccessibleAction::Click, move |_, w, c| {
                 let _ = entity.update(c, |b, c| {
-                    b.row_focus[&ax_key].focus(w, c);
                     b.select(ax_key.clone());
+                    if f32::from(w.viewport_size().width) < 1020. {
+                        b.root.focus(w, c);
+                    } else if let Some(focus) = b.row_focus.get(&ax_key) {
+                        focus.focus(w, c);
+                    }
                     c.notify();
                 });
             })
@@ -645,8 +657,11 @@ impl Board {
                 "상세 열기",
                 !active_issue && !acked_issue && source_action.is_none(),
                 c,
-                move |b, _, _| {
+                move |b, w, c| {
                     b.select(detail.clone());
+                    if f32::from(w.viewport_size().width) < 1020. {
+                        b.root.focus(w, c);
+                    }
                 },
             ));
         if active_issue {

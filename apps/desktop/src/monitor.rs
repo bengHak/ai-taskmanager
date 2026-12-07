@@ -244,6 +244,78 @@ impl RowLayout {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AttentionEntryCopy {
+    pub label: &'static str,
+    pub shortcut: Option<&'static str>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn attention_entry_copy(compact: bool, hotkey_registered: bool) -> AttentionEntryCopy {
+    AttentionEntryCopy {
+        label: "확인 목록",
+        shortcut: (hotkey_registered && !compact).then_some("⌃⌥⌘A"),
+    }
+}
+
+pub(super) fn result_ack_notice(
+    session_name: Option<&str>,
+    acknowledged: bool,
+    remaining_unread: usize,
+) -> String {
+    let name = session_name.map(str::trim).filter(|name| !name.is_empty());
+    let base = match (name, acknowledged) {
+        (Some(name), true) => format!("{name}의 결과를 확인했습니다."),
+        (Some(name), false) => format!("{name}의 결과를 미확인으로 되돌렸습니다."),
+        (None, true) => "결과를 확인했습니다.".into(),
+        (None, false) => "미확인으로 되돌렸습니다.".into(),
+    };
+    if acknowledged && remaining_unread > 0 {
+        format!("{base} · {remaining_unread}건 남음")
+    } else {
+        base
+    }
+}
+
+pub(super) fn issue_ack_notice(session_name: Option<&str>, acknowledged: bool) -> String {
+    let name = session_name.map(str::trim).filter(|name| !name.is_empty());
+    match (name, acknowledged) {
+        (Some(name), true) => format!("{name}의 관측 문제를 확인 처리했습니다."),
+        (Some(name), false) => format!("{name}의 관측 문제 확인을 되돌렸습니다."),
+        (None, true) => "관측 문제를 확인 처리했습니다.".into(),
+        (None, false) => "관측 문제 확인을 되돌렸습니다.".into(),
+    }
+}
+
+pub(super) fn next_list_selection(
+    keys: &[Key],
+    focused: Option<&Key>,
+    selected: Option<&Key>,
+    from_search: bool,
+    first_match: Option<&Key>,
+    backward: bool,
+) -> Option<usize> {
+    if keys.is_empty() {
+        return None;
+    }
+    if from_search {
+        return Some(
+            first_match
+                .and_then(|key| keys.iter().position(|candidate| candidate == key))
+                .unwrap_or(0),
+        );
+    }
+    let current = focused
+        .and_then(|key| keys.iter().position(|candidate| candidate == key))
+        .or_else(|| selected.and_then(|key| keys.iter().position(|candidate| candidate == key)));
+    Some(if backward {
+        current.unwrap_or(1).saturating_sub(1)
+    } else {
+        current.map_or(0, |i| (i + 1).min(keys.len() - 1))
+    })
+}
+
 pub(super) fn row_prompt_text(preview: Option<&aitm::prompt::PromptPreview>) -> Option<String> {
     let text = aitm::prompt::single_line_preview(preview?);
     (!text.is_empty()).then_some(text)
@@ -344,13 +416,12 @@ impl Board {
             .flat_map(|i| groups[i].iter().map(|s| (s.source.clone(), s.id.clone())))
             .collect()
     }
-    pub(super) fn row_index(&self, key: &Key, c: &App) -> usize {
+    pub(super) fn visible_row_index(&self, key: &Key, c: &App) -> Option<usize> {
         if !self.timeline {
             return self
                 .explorer_rows(c)
                 .iter()
-                .position(|r| r.matches_key(key))
-                .unwrap_or(0);
+                .position(|r| r.matches_key(key));
         }
         let mut n = 0;
         let groups = self.groups_of(c);
@@ -365,14 +436,15 @@ impl Board {
             }
             for s in ss {
                 if key.0 == s.source && key.1 == s.id {
-                    return n;
+                    return Some(n);
                 }
                 n += 1;
             }
         }
-        0
+        None
     }
-    pub(super) fn monitor(&mut self, compact: bool, w: &mut Window, c: &mut Context<Self>) -> Div {
+
+    pub(super) fn ensure_row_focus(&mut self, c: &mut Context<Self>) {
         if self.reconciled_sessions_rev != self.data.sessions_rev {
             self.reconciled_sessions_rev = self.data.sessions_rev;
             let data = &self.data;
@@ -387,6 +459,38 @@ impl Board {
                     .or_insert_with(|| c.focus_handle().tab_stop(true));
             }
         }
+    }
+
+    pub(super) fn reveal_selected_row(&mut self, c: &App) {
+        if self.page != Page::Monitor {
+            return;
+        }
+        if let Some(key) = self.selected.as_ref()
+            && let Some(index) = self.visible_row_index(key, c)
+        {
+            self.board_scroll.scroll_to_item(index);
+        }
+    }
+
+    pub(super) fn sync_selected_row(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if self.page != Page::Monitor {
+            return;
+        }
+        self.ensure_row_focus(c);
+        if let Some(key) = self.selected.clone()
+            && let Some(index) = self.visible_row_index(&key, c)
+        {
+            if let Some(focus) = self.row_focus.get(&key) {
+                focus.focus(w, c);
+            }
+            self.board_scroll.scroll_to_item(index);
+            return;
+        }
+        self.root.focus(w, c);
+    }
+
+    pub(super) fn monitor(&mut self, compact: bool, w: &mut Window, c: &mut Context<Self>) -> Div {
+        self.ensure_row_focus(c);
         let data = self.data.clone();
         let query = self.query(c);
         let groups = self.groups_for(&data, &query);
@@ -408,7 +512,10 @@ impl Board {
                     format!("{label}   {n}"),
                     self.groups[i],
                     c,
-                    move |b, _, _| b.groups[i] = !b.groups[i],
+                    move |b, _, c| {
+                        b.groups[i] = !b.groups[i];
+                        b.reveal_selected_row(c);
+                    },
                 )
                 .aria_selected(self.groups[i])
                 .px(px(8.))
@@ -424,6 +531,7 @@ impl Board {
         top = top.child(div().flex_1());
         #[cfg(target_os = "macos")]
         {
+            let entry = attention_entry_copy(compact, attention::registered());
             top = top.child(
                 control(
                     "attention-open",
@@ -435,15 +543,10 @@ impl Board {
                 .px(px(8.))
                 .gap(px(6.))
                 .child(glyph("inbox", ACCENT, 14.))
-                .child(txt(
-                    if attention::registered() && !compact {
-                        "⌃⌥⌘A"
-                    } else {
-                        "확인 목록"
-                    },
-                    12.,
-                    SUB,
-                )),
+                .child(entry.label)
+                .when_some(entry.shortcut, |btn, shortcut| {
+                    btn.child(txt(shortcut, 11., MUTED))
+                }),
             );
         }
         top = top.child(button(
@@ -890,8 +993,12 @@ impl Board {
             .aria_label(label)
             .on_a11y_action(AccessibleAction::Click, move |_, w, c| {
                 let _ = entity.update(c, |b, c| {
-                    b.row_focus[&ax_key].focus(w, c);
                     b.select(ax_key.clone());
+                    if f32::from(w.viewport_size().width) < 1020. {
+                        b.root.focus(w, c);
+                    } else if let Some(focus) = b.row_focus.get(&ax_key) {
+                        focus.focus(w, c);
+                    }
                     c.notify();
                 });
             })
@@ -925,8 +1032,13 @@ impl Board {
             .cursor_pointer()
             .focus_visible(|s| s.border_1().border_color(rgb(ACCENT)))
             .hover(|s| s.bg(rgb(HOVER)))
-            .on_click(c.listener(move |b, _, _, c| {
+            .on_click(c.listener(move |b, _, w, c| {
                 b.select(k.clone());
+                if f32::from(w.viewport_size().width) < 1020. {
+                    b.root.focus(w, c);
+                } else if let Some(focus) = b.row_focus.get(&k) {
+                    focus.focus(w, c);
+                }
                 c.notify();
             }));
         let prompt = row_prompt_text(self.session_prompt(s));
@@ -1199,11 +1311,14 @@ impl Board {
         if let Some(label) = action {
             let id = format!("action-{}-{}", s.source, s.id);
             actions = actions.child(
-                button(id, label, false, c, move |b, _, c| {
+                button(id, label, false, c, move |b, w, c| {
                     if lost {
                         match cause {
                             Some(IssueCause::CollectorOffline) => {
                                 b.select(key.clone());
+                                if f32::from(w.viewport_size().width) < 1020. {
+                                    b.root.focus(w, c);
+                                }
                                 b.restart_collector(c);
                             }
                             Some(IssueCause::Paused) => {
@@ -1218,6 +1333,9 @@ impl Board {
                         b.ack_issue(&key, true, c);
                     } else {
                         b.select(key.clone());
+                        if f32::from(w.viewport_size().width) < 1020. {
+                            b.root.focus(w, c);
+                        }
                         if browser && matches!(kind, 0 | 1 | 4) {
                             b.open_original(key.clone(), c);
                         }
@@ -1432,6 +1550,257 @@ mod tests {
             }))
             .as_deref(),
             Some("잘린 프롬프트…")
+        );
+    }
+
+    #[test]
+    fn attention_entry_copy_always_shows_label_and_wide_shortcut_when_registered() {
+        use super::{AttentionEntryCopy, attention_entry_copy};
+
+        assert_eq!(
+            attention_entry_copy(false, true),
+            AttentionEntryCopy {
+                label: "확인 목록",
+                shortcut: Some("⌃⌥⌘A"),
+            }
+        );
+        assert_eq!(
+            attention_entry_copy(false, false),
+            AttentionEntryCopy {
+                label: "확인 목록",
+                shortcut: None,
+            }
+        );
+        assert_eq!(
+            attention_entry_copy(true, true),
+            AttentionEntryCopy {
+                label: "확인 목록",
+                shortcut: None,
+            }
+        );
+        assert_eq!(
+            attention_entry_copy(true, false),
+            AttentionEntryCopy {
+                label: "확인 목록",
+                shortcut: None,
+            }
+        );
+    }
+
+    #[test]
+    fn ack_notices_capture_acted_session_name_and_remaining_unread_count() {
+        use super::{issue_ack_notice, result_ack_notice};
+
+        assert_eq!(
+            result_ack_notice(Some("코드 리뷰"), true, 0),
+            "코드 리뷰의 결과를 확인했습니다."
+        );
+        assert_eq!(
+            result_ack_notice(Some("코드 리뷰"), true, 2),
+            "코드 리뷰의 결과를 확인했습니다. · 2건 남음"
+        );
+        assert_eq!(
+            result_ack_notice(Some("코드 리뷰"), false, 0),
+            "코드 리뷰의 결과를 미확인으로 되돌렸습니다."
+        );
+        assert_eq!(
+            result_ack_notice(Some("코드 리뷰"), false, 1),
+            "코드 리뷰의 결과를 미확인으로 되돌렸습니다."
+        );
+        assert_eq!(
+            result_ack_notice(Some("   "), true, 0),
+            "결과를 확인했습니다."
+        );
+        assert_eq!(
+            result_ack_notice(None, false, 0),
+            "미확인으로 되돌렸습니다."
+        );
+
+        assert_eq!(
+            issue_ack_notice(Some("경쟁 제품 조사"), true),
+            "경쟁 제품 조사의 관측 문제를 확인 처리했습니다."
+        );
+        assert_eq!(
+            issue_ack_notice(Some("경쟁 제품 조사"), false),
+            "경쟁 제품 조사의 관측 문제 확인을 되돌렸습니다."
+        );
+        assert_eq!(
+            issue_ack_notice(None, true),
+            "관측 문제를 확인 처리했습니다."
+        );
+        assert_eq!(
+            issue_ack_notice(None, false),
+            "관측 문제 확인을 되돌렸습니다."
+        );
+    }
+
+    #[test]
+    fn next_list_selection_continues_from_selected_session_id_across_resorts_and_filters() {
+        use super::{GROUP_ORDER, Key, category, next_list_selection, sort_sessions};
+        use crate::explorer::outline;
+        use aitm::AgentState;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let make =
+            |source: &str, id: &str, state: AgentState, connected: bool, progress: i64| Session {
+                source: source.into(),
+                id: id.into(),
+                title: Some(id.into()),
+                agent_state: Some(state),
+                observers: BTreeMap::from([("demo".into(), connected)]),
+                progress,
+                ..Session::default()
+            };
+        let mut sessions = vec![
+            make(
+                "OpenClaw · 예시",
+                "뉴스 요약 봇",
+                AgentState::Blocked,
+                true,
+                900,
+            ),
+            make(
+                "Claude Code · 예시",
+                "로그인 오류 수정",
+                AgentState::Blocked,
+                true,
+                890,
+            ),
+            Session {
+                results: BTreeMap::from([("r-doc".into(), false)]),
+                ..make("Gemini · 예시", "문서 초안", AgentState::Done, true, 880)
+            },
+            Session {
+                results: BTreeMap::from([("r-review".into(), false)]),
+                ..make("Claude · 예시", "코드 리뷰", AgentState::Done, true, 870)
+            },
+            make(
+                "Grok · 예시",
+                "경쟁 제품 조사",
+                AgentState::Working,
+                false,
+                860,
+            ),
+            make(
+                "Codex · 예시",
+                "마이그레이션 검토",
+                AgentState::Working,
+                true,
+                850,
+            ),
+            make(
+                "Codex · 예시",
+                "테스트 보강",
+                AgentState::Working,
+                true,
+                840,
+            ),
+            make("Hermes · 예시", "자료 수집", AgentState::Working, true, 830),
+            make(
+                "ChatGPT · 예시",
+                "시장 조사",
+                AgentState::Working,
+                true,
+                820,
+            ),
+        ];
+
+        let order = |sessions: &[Session], only_group: Option<usize>| -> Vec<Key> {
+            let mut groups: [Vec<&Session>; 5] = Default::default();
+            for s in sessions {
+                groups[category(s)].push(s);
+            }
+            for g in &mut groups {
+                sort_sessions(g);
+            }
+            let rows = outline(
+                sessions,
+                GROUP_ORDER
+                    .into_iter()
+                    .filter(|&g| only_group.is_none_or(|only| only == g))
+                    .flat_map(|g| groups[g].iter().copied()),
+                &BTreeSet::new(),
+                only_group.is_some(),
+                |s| s.has_unacknowledged_issue() || matches!(category(s), 0 | 2 | 3),
+            );
+            rows.into_iter().map(|r| r.key()).collect()
+        };
+
+        let review_key: Key = ("Claude · 예시".into(), "코드 리뷰".into());
+        let doc_key: Key = ("Gemini · 예시".into(), "문서 초안".into());
+        let before = order(&sessions, None);
+        assert_eq!(before.iter().position(|k| k == &review_key), Some(3));
+
+        // Acknowledge both unread results so '코드 리뷰' re-sorts into Completed at position 8 (9th row).
+        sessions[2].results.insert("r-doc".into(), true);
+        sessions[3].results.insert("r-review".into(), true);
+        let after_ack = order(&sessions, None);
+        assert_eq!(after_ack.len(), 9);
+        assert_eq!(after_ack.iter().position(|k| k == &doc_key), Some(7));
+        assert_eq!(after_ack.iter().position(|k| k == &review_key), Some(8));
+
+        // Even before row focus is explicitly set, Up/Down starts from selected session ID ('코드 리뷰').
+        assert_eq!(
+            next_list_selection(&after_ack, None, Some(&review_key), false, None, true),
+            Some(7)
+        );
+        assert_eq!(
+            next_list_selection(&after_ack, None, Some(&review_key), false, None, false),
+            Some(8)
+        );
+
+        // When filtered to '응답 필요', '코드 리뷰' is absent so arrow keys fall back to the first visible row.
+        let waiting_only = order(&sessions, Some(0));
+        assert_eq!(waiting_only.len(), 2);
+        assert_eq!(
+            next_list_selection(&waiting_only, None, Some(&review_key), false, None, false),
+            Some(0)
+        );
+        assert_eq!(
+            next_list_selection(&waiting_only, None, Some(&review_key), false, None, true),
+            Some(0)
+        );
+
+        // Undoing '코드 리뷰' moves it back to unread results (index 2), and Up/Down continues from index 2.
+        sessions[3].results.insert("r-review".into(), false);
+        let after_undo = order(&sessions, None);
+        assert_eq!(after_undo.iter().position(|k| k == &review_key), Some(2));
+        assert_eq!(
+            next_list_selection(&after_undo, None, Some(&review_key), false, None, true),
+            Some(1)
+        );
+        assert_eq!(
+            next_list_selection(&after_undo, None, Some(&review_key), false, None, false),
+            Some(3)
+        );
+
+        // Explicit focused row wins over selected row (split-pane list navigation), and search jumps to first match.
+        let focused = &after_undo[5];
+        assert_eq!(
+            next_list_selection(
+                &after_undo,
+                Some(focused),
+                Some(&review_key),
+                false,
+                None,
+                true
+            ),
+            Some(4)
+        );
+        assert_eq!(
+            next_list_selection(
+                &after_undo,
+                Some(focused),
+                Some(&review_key),
+                true,
+                Some(&after_undo[1]),
+                false
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            next_list_selection(&[], None, Some(&review_key), false, None, false),
+            None
         );
     }
 }
