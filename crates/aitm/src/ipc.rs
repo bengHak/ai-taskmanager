@@ -24,6 +24,10 @@ pub enum Request {
     RecordToolCalls {
         records: Vec<crate::tool_calls::ToolCallRecord>,
     },
+    BrowserCoverage {
+        source: Option<String>,
+        session: Option<String>,
+    },
     ListenBrowser {
         profile: String,
     },
@@ -85,6 +89,10 @@ pub enum Request {
         #[serde(default)]
         sessions: Option<Vec<(String, String)>>,
     },
+    ReconcileSession {
+        source: String,
+        session: String,
+    },
     Rescan,
     RefreshBrowser {
         source: String,
@@ -102,6 +110,8 @@ pub struct Envelope {
 }
 #[derive(Default, Serialize, Deserialize)]
 pub struct Reply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_coverage: Option<crate::navigation::BrowserCoverage>,
     pub error: Option<String>,
     pub snapshot: Option<Snapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

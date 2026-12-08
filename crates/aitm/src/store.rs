@@ -40,12 +40,32 @@ fn pending_local_recovery(s: &Session) -> bool {
         && s.observation_lost()
 }
 
+pub(crate) fn pending_orca_recovery(s: &Session) -> bool {
+    pending_local_recovery(s)
+        || (s.source == "Orca"
+            && s.runs.is_empty()
+            && s.observation_lost()
+            && s.observers.len() == 1
+            && s.observers
+                .keys()
+                .any(|id| id == "agent-list" || id.starts_with("agent-list/")))
+}
+
 fn pending_codex_recovery(s: &Session) -> bool {
     s.source == "Codex" && pending_local_recovery(s)
 }
 
 fn pending_antigravity_recovery(s: &Session) -> bool {
     s.source == "Antigravity" && pending_local_recovery(s)
+}
+
+fn fresh_terminal_time(s: &Session, at: i64) -> bool {
+    at > s.agent_state_at.max(s.since).max(s.progress)
+        && at <= chrono::Utc::now().timestamp_millis()
+        && s.local
+            .as_ref()
+            .and_then(|d| d.activity_at)
+            .is_none_or(|active| at >= active)
 }
 
 pub struct Store(Connection, u64);
@@ -484,13 +504,7 @@ impl Store {
             .optional()?;
         if !pending_codex_recovery(&session)
             || settings.is_some_and(|(enabled, since)| !enabled || end.at < since)
-            || end.at <= session.agent_state_at
-            || end.at > chrono::Utc::now().timestamp_millis()
-            || session
-                .local
-                .as_ref()
-                .and_then(|d| d.activity_at)
-                .is_some_and(|at| end.at < at)
+            || !fresh_terminal_time(&session, end.at)
         {
             return Ok(false);
         }
@@ -531,41 +545,23 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let now = chrono::Utc::now().timestamp_millis();
-        if !pending_antigravity_recovery(&session) {
+        let Some(at) = end.at else {
+            return Ok(false);
+        };
+        if !pending_antigravity_recovery(&session)
+            || session.recovered_outcome.is_some()
+            || settings.is_some_and(|(enabled, since)| !enabled || at < since)
+            || !fresh_terminal_time(&session, at)
+        {
             return Ok(false);
         }
-        let (at, outcome) = if end.killed {
-            let at = end
-                .at
-                .filter(|&ts| ts > session.agent_state_at && ts <= now)
-                .unwrap_or_else(|| now.max(session.last).max(session.agent_state_at));
-            if settings.is_some_and(|(enabled, since)| !enabled || at < since) {
-                return Ok(false);
-            }
-            (at, Outcome::Interrupted)
-        } else {
-            let Some(at) = end.at else {
-                return Ok(false);
-            };
-            if settings.is_some_and(|(enabled, since)| !enabled || at < since)
-                || at <= session.agent_state_at
-                || at > now
-                || session
-                    .local
-                    .as_ref()
-                    .and_then(|d| d.activity_at)
-                    .is_some_and(|act| at < act)
-            {
-                return Ok(false);
-            }
-            (at, Outcome::Completed)
-        };
+        let outcome = end.killed.then_some(Outcome::Interrupted);
         session.agent_state = Some(AgentState::Done);
         session.agent_state_at = at;
-        session.recovered_outcome = Some(outcome);
+        session.recovered_outcome = outcome;
         session.progress = session.progress.max(at);
-        let phase = Phase::from_outcome(outcome);
+        // An IDLE summary proves there is no active turn. It carries no execution outcome.
+        let phase = outcome.map_or(Phase::Inactive, Phase::from_outcome);
         let local = session.local.get_or_insert_with(Default::default);
         local.state = Some(AgentState::Done);
         local.activity_at = Some(local.activity_at.map_or(at, |prev| prev.max(at)));
@@ -598,15 +594,10 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if !pending_local_recovery(&session)
+        if !pending_orca_recovery(&session)
             || settings.is_some_and(|(enabled, since)| !enabled || updated_at < since)
-            || updated_at <= session.agent_state_at
-            || updated_at > chrono::Utc::now().timestamp_millis()
-            || session
-                .local
-                .as_ref()
-                .and_then(|d| d.activity_at)
-                .is_some_and(|act| updated_at < act)
+            || session.recovered_outcome.is_some()
+            || !fresh_terminal_time(&session, updated_at)
         {
             return Ok(false);
         }
@@ -651,15 +642,9 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if !pending_local_recovery(&session)
+        if !pending_orca_recovery(&session)
             || settings.is_some_and(|(enabled, since)| !enabled || end.at < since)
-            || end.at <= session.agent_state_at
-            || end.at > chrono::Utc::now().timestamp_millis()
-            || session
-                .local
-                .as_ref()
-                .and_then(|d| d.activity_at)
-                .is_some_and(|act| end.at < act)
+            || !fresh_terminal_time(&session, end.at)
         {
             return Ok(false);
         }
@@ -970,6 +955,19 @@ fn discovery_id(
 }
 impl Store {
     pub fn inventory(&mut self, report: &crate::inventory::Inventory) -> Result<()> {
+        let coverage = match (&report.rows, report.complete) {
+            (Some(_), false) => Some(DiscoveryState::Partial),
+            (Some(rows), true) if rows.is_empty() => Some(DiscoveryState::Idle),
+            _ => None,
+        };
+        self.discovery_inventory(report, coverage)
+    }
+
+    pub(crate) fn discovery_inventory(
+        &mut self,
+        report: &crate::inventory::Inventory,
+        discovery: Option<DiscoveryState>,
+    ) -> Result<()> {
         use std::collections::BTreeSet;
         let tx = self.0.transaction()?;
         let enabled = tx
@@ -1060,13 +1058,46 @@ impl Store {
             resolved.extend(keys.into_values());
         }
         if report.rows.is_some() {
-            let rows = &resolved;
-            for row in rows {
+            for row in &mut resolved {
                 ensure!(
                     seen.insert(row.id.as_str()),
                     "duplicate session in source inventory"
                 );
                 let mut existing = load(&tx, &report.source, &row.id)?;
+                // A sampled provider file/list can race a new active turn. Read
+                // the projection again under this transaction before applying idle.
+                let orca_listing = report.source == "Orca"
+                    && (report.observer == "agent-list"
+                        || report.observer.starts_with("agent-list/"));
+                if (orca_listing || (report.observer == "local-discovery" && discovery.is_some()))
+                    && row.state == Some(AgentState::Done)
+                    && existing.has_unsettled_work()
+                {
+                    let latest = existing
+                        .agent_state_at
+                        .max(existing.progress)
+                        .max(existing.since)
+                        .max(
+                            existing
+                                .local
+                                .as_ref()
+                                .and_then(|l| l.activity_at)
+                                .unwrap_or(0),
+                        );
+                    let proof = row.details.as_ref().and_then(|d| {
+                        if orca_listing {
+                            d.activity_at
+                        } else {
+                            d.idle_proof_at
+                        }
+                    });
+                    if proof.is_none_or(|at| at <= latest || at > now.timestamp_millis()) {
+                        row.state = None;
+                        if let Some(d) = &mut row.details {
+                            d.state = existing.agent_state;
+                        }
+                    }
+                }
                 let automatic = report.observer == "local-discovery";
                 let same_epoch = previous == Some(report.epoch);
                 let connected = existing.observers.get(&report.observer) == Some(&true);
@@ -1114,6 +1145,7 @@ impl Store {
                     }
                     if let Some(details) = &row.details {
                         let mut d = details.clone();
+                        d.idle_proof_at = None;
                         d.parent_session_id = d
                             .parent_session_id
                             .filter(|parent| parent != &row.id && discovery::valid_id(parent))
@@ -1219,6 +1251,7 @@ impl Store {
             .optional()?
             .unwrap_or_default();
         let status = Service {
+            discovery,
             source: Some(report.source.clone()),
             name: report.service.clone(),
             at: now.timestamp_millis(),

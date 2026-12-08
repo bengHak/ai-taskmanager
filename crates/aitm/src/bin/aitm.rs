@@ -2,6 +2,121 @@ use aitm::{ipc::*, *};
 use anyhow::{Context, Result, ensure};
 use std::io::{self, BufRead, Read, Write};
 
+const DOCTOR_HELP: &str = "Usage: aitm doctor [--source SOURCE] [--session ID] [--json] [--fix | --repair ACTION]
+Inspect local observation without changing anything. Use the exact source shown in AITM.
+--fix runs one safe repair for the selected session. It never resumes, restarts or opens tabs.
+--repair accepts restart, resume, rescan, resync, or register-host. Rescan and resync require a session.
+Exit 0 for a diagnostic or verified action, 2 for an unavailable or unverified action.";
+
+fn doctor_command(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let mut target = doctor::Target::default();
+    let mut action = None;
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{DOCTOR_HELP}");
+                return Ok(());
+            }
+            "--source" | "--session" => {
+                let value = args
+                    .next()
+                    .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                    .context("missing option value")?;
+                let field = if arg == "--source" {
+                    &mut target.source
+                } else {
+                    &mut target.session
+                };
+                ensure!(field.replace(value).is_none(), "duplicate selector");
+            }
+            "--json" => json = true,
+            "--fix" | "--repair" => {
+                ensure!(action.is_none(), "select one repair");
+                action = Some(if arg == "--fix" {
+                    doctor::Action::Fix
+                } else {
+                    let value = args.next().context("missing repair name")?;
+                    doctor::Action::ALL
+                        .into_iter()
+                        .find(|a| a.flag() == value && *a != doctor::Action::Fix)
+                        .context("unknown repair; see aitm doctor --help")?
+                });
+            }
+            _ => anyhow::bail!("unknown doctor option; see aitm doctor --help"),
+        }
+    }
+    let report = if let Some(a) = action {
+        if a == doctor::Action::Fix {
+            ensure!(
+                target.source.is_some() && target.session.is_some(),
+                "--fix requires --source and --session"
+            );
+        }
+        if !json {
+            eprintln!("Requested {}", a.flag());
+        }
+        doctor::repair(target, a)?
+    } else {
+        doctor::diagnose(target)?
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        let loc = locale::Locale::En;
+        println!(
+            "Observation Doctor · {} · app {} ({})",
+            report.checked_at, report.app_version, report.app_build
+        );
+        if let Some(v) = &report.collector_version {
+            println!(
+                "Collector {} ({})",
+                v,
+                report.collector_build.as_deref().unwrap_or("unknown build")
+            );
+        }
+        for c in &report.checks {
+            println!(
+                "{} · {}{}",
+                c.component,
+                c.finding.label(loc),
+                c.at.map(|at| format!(" · {at}")).unwrap_or_default()
+            );
+        }
+        for hint in &report.guidance {
+            println!("{}", hint.label(loc));
+        }
+        for action in &report.actions {
+            println!(
+                "{} · {}",
+                action.label(loc),
+                if *action == doctor::Action::Fix {
+                    "--fix".into()
+                } else {
+                    format!("--repair {}", action.flag())
+                }
+            );
+        }
+        if let Some(f) = report.repair {
+            println!("{}", f.label(loc));
+        }
+    }
+    if report.repair.is_some_and(|f| {
+        !matches!(
+            f,
+            doctor::Finding::NewSignal
+                | doctor::Finding::RestoredIdle
+                | doctor::Finding::ConfirmedEnd
+                | doctor::Finding::Resumed
+                | doctor::Finding::Registered
+                | doctor::Finding::FreshCollector
+        )
+    }) {
+        std::process::exit(2);
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
@@ -51,6 +166,7 @@ fn main() -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&schemars::schema_for!(Event))?
         ),
+        Some("doctor") => doctor_command(args)?,
         Some("snapshot") => println!(
             "{}",
             serde_json::to_string_pretty(&send(Request::Snapshot)?.snapshot)?
@@ -170,7 +286,7 @@ fn main() -> Result<()> {
         None => native()?,
         Some(origin) if origin.starts_with("chrome-extension://") => native()?,
         _ => anyhow::bail!(
-            "usage: aitm snapshot | rescan | monitor-clients | usage [--client ID] [--search TEXT] [--page N] [--refresh] | tool-calls [--source S] [--session ID] [--tool NAME] [--canonical] [--status ST] [--since 1h|24h|7d|30d|all] [--search TEXT] [--limit N] [--offset N] [--stats] [--json] | replay [--client ID] < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT | ack-issue/undo-issue SOURCE SESSION | ack-all-issues | focus/refresh-browser/reopen-browser SOURCE SESSION | update [--check] [--json] [--yes]"
+            "usage: aitm doctor [--source SOURCE] [--session ID] [--json] [--fix | --repair ACTION] | snapshot | rescan | monitor-clients | usage [--client ID] [--search TEXT] [--page N] [--refresh] | tool-calls [--source S] [--session ID] [--tool NAME] [--canonical] [--status ST] [--since 1h|24h|7d|30d|all] [--search TEXT] [--limit N] [--offset N] [--stats] [--json] | replay [--client ID] < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT | ack-issue/undo-issue SOURCE SESSION | ack-all-issues | focus/refresh-browser/reopen-browser SOURCE SESSION | update [--check] [--json] [--yes]"
         ),
     }
     Ok(())

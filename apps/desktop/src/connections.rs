@@ -732,6 +732,7 @@ impl Board {
     }
 
     pub(super) fn observation_settings(&self, mut body: Div, c: &Context<Self>) -> Div {
+        body = body.child(self.doctor_panel(c));
         let scoped = self.connection_source.as_deref();
         let offline = self.status.is_some();
         let mut sources = BTreeMap::<&str, ObservedSource>::new();
@@ -878,7 +879,7 @@ impl Board {
                 .any(|(_, info)| info.sessions.iter().any(|s| s.browser_site().is_some()));
             if scoped_browser && !self.chrome_host.is_ready() {
                 body = body.child(self.chrome_host_banner(c));
-            } else if !scoped_browser {
+            } else if !scoped_browser && self.doctor.target.session.is_none() {
                 body = body.child(row().child(button(
                     "observation-rescan",
                     if self.rescanning {
@@ -1000,6 +1001,16 @@ impl Board {
                     .child(dot(color))
                     .child(txt(status, 12., color)),
             );
+        if !scoped && open {
+            let source = source.to_owned();
+            header = header.child(button(
+                format!("doctor-{source}"),
+                t("소스 진단", "Inspect source"),
+                false,
+                c,
+                move |b, _, c| b.open_doctor(source.clone(), None, c),
+            ));
+        }
         if !offline {
             let paused = info.paused;
             let action = if paused {
@@ -1026,6 +1037,9 @@ impl Board {
                             b.set_feed_paused(c, &source, !paused);
                             b.notice = format!("{source} · {}", b.notice);
                             b.poll_collector(c);
+                            if b.connection_source.as_deref() == Some(source.as_str()) {
+                                b.run_doctor(None, c);
+                            }
                         }
                     }
                 })
@@ -1202,6 +1216,7 @@ mod tests {
     #[test]
     fn stopped_auto_discovery_is_history_until_there_is_unsettled_work() {
         let service = Service {
+            discovery: None,
             name: "Hermes · 자동 감지".into(),
             source: Some("Hermes".into()),
             connected: false,

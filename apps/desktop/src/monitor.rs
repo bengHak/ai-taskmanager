@@ -2120,7 +2120,7 @@ impl Board {
                             }
                             _ => {
                                 b.select(key.clone());
-                                b.recovery(key.0.clone());
+                                b.open_doctor(key.0.clone(), Some(key.1.clone()), c);
                             }
                         }
                     } else if kind == 3 {

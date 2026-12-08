@@ -41,6 +41,10 @@ pub struct LocalDetails {
     pub codex_home: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub antigravity_home: Option<PathBuf>,
+    // Origin time of a local provider's idle evidence. Used only while applying
+    // the inventory so the collector never restamps stale records as current.
+    #[serde(skip)]
+    pub idle_proof_at: Option<i64>,
     #[serde(skip)]
     pub codex_turn_end: Option<CodexTurnEnd>,
     #[serde(skip)]

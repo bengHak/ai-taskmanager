@@ -275,6 +275,7 @@ impl Board {
                 c,
                 |b, w, c| {
                     b.connection_source = None;
+                    b.clear_doctor();
                     b.observation_search
                         .update(c, |input, c| input.set_value("", w, c));
                     b.notice.clear();

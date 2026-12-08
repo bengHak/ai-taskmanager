@@ -66,6 +66,9 @@ def exercise(home):
         assert len(out) == 4 + struct.unpack("=I", out[:4])[0]
         return json.loads(out[4:])["ok"]
 
+    offline = json.loads(cli("doctor", "--source", "Orca", "--json").stdout)
+    assert {"offline", "missing"} <= {row["finding"] for row in offline["checks"]}
+    assert not (Path(home) / "events.sqlite3").exists() and not (Path(home) / "ipc.key").exists()
     daemon = start()
     try:
         e = dict(schema_version=1, event_id="ready", source_id="ChatGPT · fixture", session_id="test-web",
@@ -196,16 +199,40 @@ def exercise(home):
                 if payload is not None:
                     ev["payload"] = payload
                 cli("replay", stdin=(json.dumps(ev) + "\n").encode())
+        args = ("doctor", "--source", "Antigravity", "--session", agy_id, "--json")
+        before_fix = find(agy_id)
+        diagnosis = cli(*args)
+        assert "fix" in json.loads(diagnosis.stdout)["actions"]
+        assert agy_id.encode() not in diagnosis.stdout and find(agy_id) == before_fix
+        fixed = json.loads(cli(*args, "--fix").stdout)
+        assert fixed["repair"] == "restored_idle"
+        assert {"gap_unknown", "session_idle"} <= {r["finding"] for r in fixed["checks"]}
+        assert not find(agy_id).get("acknowledged_issue")
+        assert find(codex_id)["agent_state"] == "working"  # scoped fix left the other issue alone
+        assert cli(*args, "--fix", check=False).returncode == 2
+        # Standalone Orca inventory uses the host ID directly. Its domain's
+        # settled turn outranks a generic idle state.
+        for seq, kind in enumerate(["agent.state", "observer.lost"], 1):
+            event = dict(schema_version=1, event_id=f"direct-orca-{seq}", source_id="Orca",
+                         session_id=orca_closed_id, observer_id="agent-list", epoch=1,
+                         seq=seq, observed_at=(started+dt.timedelta(seconds=seq)).isoformat(),
+                         evidence="direct fixture", kind=kind)
+            if seq == 1:
+                event["payload"] = {"state":"working"}
+            cli("replay", stdin=(json.dumps(event)+"\n").encode())
+        direct = json.loads(cli("doctor", "--source", "Orca", "--session", orca_closed_id,
+                                "--fix", "--json").stdout)
+        assert direct["repair"] == "confirmed_end", direct
         cli("rescan")
         after_rescan = find(codex_id)
         assert after_rescan["recovered_outcome"] == "completed"
         assert any(m["phase"] == "Gap" for m in after_rescan["marks"])
         assert any(m["phase"] == "Completed" for m in after_rescan["marks"])
         after_agy = find(agy_id)
-        assert after_agy["recovered_outcome"] == "completed"
+        assert after_agy.get("recovered_outcome") is None and after_agy["agent_state"] == "done"
         assert any(m["phase"] == "Gap" for m in after_agy["marks"])
-        assert any(m["phase"] == "Completed" for m in after_agy["marks"])
-        after_orca = find(orca_closed_id)
+        assert any(m["phase"] == "Inactive" for m in after_agy["marks"])
+        after_orca = next(s for s in snap() if s["source"] == "Antigravity" and s["id"] == orca_closed_id)
         assert after_orca["recovered_outcome"] == "completed"
         assert any(m["phase"] == "Gap" for m in after_orca["marks"])
         assert any(m["phase"] == "Completed" for m in after_orca["marks"])
@@ -440,6 +467,9 @@ def exercise(home):
     finally:
         daemon.terminate()
         daemon.wait(timeout=8)
+    offline = cli("doctor", "--source", "Antigravity", "--session", agy_id, "--json")
+    assert {"cached", "gap_unknown", "session_idle"} <= {row["finding"] for row in json.loads(offline.stdout)["checks"]}
+    assert agy_id.encode() not in offline.stdout and str(home).encode() not in offline.stdout
 
 
 def exercise_legacy_v017_migration(home):

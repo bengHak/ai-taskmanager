@@ -182,6 +182,12 @@ async function test() {
       () => read("test-chat")?.results["answer-1"] === true,
     );
     const source = read("test-chat").source;
+    await eventually("read-only Doctor identified the matching profile and tab", () => {
+      const output = cli("doctor", "--source", source, "--session", "test-chat", "--json");
+      const findings = JSON.parse(output).checks.map(c => c.finding);
+      assert(!output.includes("test-chat") && !output.includes(conversationTitle));
+      return findings.includes("bridge") && findings.includes("matching_tab");
+    });
     assert.equal(read("test-chat").discovered_name, conversationTitle);
     const addTurn = (html) =>
       page.evaluate(
@@ -401,7 +407,25 @@ async function test() {
       "suspended observer before remote refresh",
       () => !Object.values(read("test-chat").observers).includes(true),
     );
-    cli("refresh-browser", source, "test-chat");
+    // A matching tab can ACK while delivering no snapshot. Keep the real
+    // native messaging round-trip and suppress only this fixture's refresh.
+    const repairArgs = ["doctor", "--source", source, "--session", "test-chat", "--fix", "--json"];
+    await (await worker()).evaluate(() => {
+      self.savedSendMessage = chrome.tabs.sendMessage.bind(chrome.tabs);
+      chrome.tabs.sendMessage = (id, message, ...args) => message.type === "aitm.refresh"
+        ? Promise.resolve({ observing: true })
+        : self.savedSendMessage(id, message, ...args);
+    });
+    const noSignal = spawnSync(bin("aitm"), repairArgs, { env, encoding: "utf8", timeout: 15000 });
+    assert.equal(noSignal.status, 2, noSignal.stderr);
+    assert.equal(JSON.parse(noSignal.stdout).repair, "no_change");
+    assert.equal(read("test-chat").runs["user-4"].phase, "Generating");
+    assert(!Object.values(read("test-chat").observers).includes(true));
+    await (await worker()).evaluate(() => {
+      chrome.tabs.sendMessage = self.savedSendMessage;
+      delete self.savedSendMessage;
+    });
+    assert.equal(JSON.parse(cli(...repairArgs)).repair, "new_signal");
     await eventually("remote refresh resumed observer", () =>
       Object.values(read("test-chat").observers).includes(true),
     );

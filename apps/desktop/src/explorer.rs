@@ -912,7 +912,11 @@ impl Board {
                                     }
                                     _ => {
                                         b.select(action_key.clone());
-                                        b.recovery(action_key.0.clone());
+                                        b.open_doctor(
+                                            action_key.0.clone(),
+                                            Some(action_key.1.clone()),
+                                            c,
+                                        );
                                     }
                                 }
                             } else if kind == 3 {

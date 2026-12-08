@@ -40,6 +40,22 @@ Normal runs store data in the user's application data directory. On Windows, you
 
 For the Windows release bundle, extract the entire ZIP into a single folder and run `Start AITM.cmd`. The package includes AITM, local observation and usage collection tools, the Chrome extension, the Hermes plugin, and the connection configuration helper.
 
+### Observation Doctor
+
+Open **Observation Issues**, select a session, and choose **Check connection**. Settings → Observation opens Doctor with that session selected. **Run Doctor** checks the collector, version and build, source discovery, and the last observer or run evidence. For Chrome it checks host registration separately from a profile response, matching tab, and observed traffic. Older extensions can answer a profile ping without identifying a tab. **Copy report** copies the same redacted fields as CLI JSON, including timestamps in Unix milliseconds.
+
+```sh
+aitm doctor
+aitm doctor --source Codex --session SESSION_ID --json
+aitm doctor --source Antigravity --session SESSION_ID --fix
+aitm doctor --source 'ChatGPT · PROFILE8' --session CONVERSATION_ID --repair resync
+aitm doctor --help
+```
+
+Use the exact source from the app, including the eight-character profile suffix for a Chrome source. Plain diagnosis leaves preferences and history untouched and can read saved history with the collector offline. **Repair this session** (CLI `--fix`) rechecks the selected local session against its provider records, or requests a snapshot from an already-open matching Chrome tab. A newer, authoritative idle record can move a session out of Observation Issues while keeping its Gap marks. A confirmed completion or failure keeps its own outcome. Missing tabs, quiet hooks, and missing files cannot establish what happened during a gap.
+
+Choose `--repair rescan` to run local discovery and verify the selected session afterward. `--repair restart` uses the bundled collector's platform-specific reconnect/start controls. `--repair resume` explicitly enables the selected paused source. `--repair register-host` reuses an existing extension ID when available. For first-time registration or to open a conversation, use the existing Connections or session controls. A repair exits with status 0 after verification and 2 when the action is unavailable or recovery cannot be verified. The report states what was verified, such as a resumed preference, a responding collector, a fresh observer signal, or a persisted session outcome.
+
 ### Token Usage
 
 In the **Usage** tab, view all-time input, output, cache, and reasoning tokens along with estimated cost (USD) per client. Select a client to inspect and search per-session and per-model breakdowns. Click **Recollect** to re-read local history.

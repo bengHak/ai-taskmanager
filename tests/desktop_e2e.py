@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import sqlite3
+import datetime as dt
 import time
 import subprocess
 import tempfile
@@ -16,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/debug")
+    parser.add_argument("--doctor-only", action="store_true", help="Exercise scoped Doctor and verified idle reconciliation")
     parser.add_argument("--local-only", action="store_true", help="Exercise local discovery using synthetic metadata")
     parser.add_argument("--onboarding-only", action="store_true", help="Exercise onboarding flow and empty monitor only")
     parser.add_argument("--captures", type=Path, help="Save screenshots of the native window")
@@ -268,10 +271,45 @@ def main():
             print("Passed native local discovery filters, metrics, unknown state, paused service diagnostics, and timeline/performance running-only empty states.")
 
         try:
-            if args.local_only:
+            if args.local_only or args.doctor_only:
                 env["AITM_SKIP_ONBOARDING"] = "1"
+            if args.doctor_only:
+                env.update(AITM_LOCALE="en", GEMINI_CLI_HOME=directory, ORCA_DATA_DIR=directory)
+                provider = Path(directory) / "antigravity-cli"
+                provider.mkdir()
             start("aitm-daemon")
             desktop = start("aitm-desktop")
+            if args.doctor_only:
+                wait("Local connected")
+                sid = "1567b53e-591b-43bd-9949-46e42b549867"
+                when = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=1)
+                for seq, kind in enumerate(["agent.state", "observer.lost"], 1):
+                    event = dict(schema_version=1, event_id=f"doctor-{seq}", source_id="Antigravity",
+                                 session_id=sid, epoch=1, seq=seq, observer_id="local-discovery",
+                                 observed_at=(when+dt.timedelta(seconds=seq)).isoformat(), evidence="fixture", kind=kind)
+                    if seq == 1:
+                        event["payload"] = {"state":"working"}
+                    subprocess.run([binaries/"aitm","replay"], env=env, text=True,
+                                   input=json.dumps(event)+"\n", check=True)
+                wait("Observation Issues   1")
+                click(r"button .*Observation Issues   1")
+                click(r"button .*" + sid[:8])
+                wait("Check connection")
+                button("Check connection")
+                wait("Observation Doctor")
+                wait("Repair this session")
+                with sqlite3.connect(provider/"conversation_summaries.db") as db:
+                    db.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, status TEXT, killed INTEGER, last_modified_time TEXT)")
+                    db.execute("INSERT INTO conversation_summaries VALUES (?, 'CASCADE_RUN_STATUS_IDLE', 0, ?)", (sid,dt.datetime.now(dt.timezone.utc).isoformat()))
+                button("Repair this session")
+                wait("Verified idle state and cleared observation issue")
+                saved = json.loads(cli("snapshot"))["sessions"][0]
+                assert saved["agent_state"]=="done" and saved["marks"][-1]["phase"]=="Inactive"
+                assert any(m["phase"]=="Gap" for m in saved["marks"]) and not saved.get("acknowledged_issue")
+                button("‹  Explorer")
+                wait("Observation Issues   0")
+                print("Passed desktop Doctor entry, scoped idle repair, and issue-list refresh.")
+                return
             wait("로컬 연결 정상")
             if args.local_only:
                 wait("관측된 세션이 없습니다")
