@@ -83,6 +83,12 @@ fn is_collector_absent(error: &anyhow::Error) -> bool {
     })
 }
 
+struct PollData {
+    snapshot: Snapshot,
+    prompt_revision: Option<u64>,
+    tool_calls_revision: Option<u64>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn poll_once<F, L, S>(
     cursor: &mut Option<aitm::Cursor>,
@@ -93,7 +99,7 @@ fn poll_once<F, L, S>(
     fetch: &mut F,
     launch: &mut L,
     sleep: &mut S,
-) -> Result<(Snapshot, Option<u64>), String>
+) -> Result<PollData, String>
 where
     F: FnMut(Option<aitm::Cursor>, bool) -> anyhow::Result<Option<aitm::ipc::Reply>>,
     L: FnMut() -> std::io::Result<()>,
@@ -140,10 +146,15 @@ where
             Some(reply) => {
                 replace_guard.note_connected(&reply);
                 let prompt_revision = reply.prompt_revision;
+                let tool_calls_revision = reply.tool_calls_revision;
                 let snapshot = reply
                     .snapshot
                     .ok_or_else(|| anyhow::anyhow!("missing snapshot"))?;
-                Ok((snapshot, prompt_revision))
+                Ok(PollData {
+                    snapshot,
+                    prompt_revision,
+                    tool_calls_revision,
+                })
             }
             None => Err(anyhow::anyhow!(t(
                 "수집기를 업데이트하는 중입니다.",
@@ -151,8 +162,12 @@ where
             ))),
         })
         .map_err(|e| format!("{e:#}"));
-    if let Ok((s, _)) = &r {
-        *cursor = s.sync.as_ref().map(|sync| sync.cursor.clone());
+    if let Ok(polled) = &r {
+        *cursor = polled
+            .snapshot
+            .sync
+            .as_ref()
+            .map(|sync| sync.cursor.clone());
     }
     r
 }
@@ -160,6 +175,7 @@ where
 pub(super) struct CollectorUpdate {
     pub snapshot: Snapshot,
     pub prompts: Option<feed::PromptMap>,
+    pub tool_calls_revision: Option<u64>,
 }
 
 fn should_fetch_prompts(
@@ -230,7 +246,11 @@ pub fn subscribe() -> (mpsc::Receiver<Result<CollectorUpdate, String>>, Handle) 
                 &mut thread::sleep,
             );
             let update = match r {
-                Ok((snapshot, prompt_revision)) => {
+                Ok(PollData {
+                    snapshot,
+                    prompt_revision,
+                    tool_calls_revision,
+                }) => {
                     let mut sessions_changed = false;
                     match &snapshot.sync {
                         Some(sync) if !sync.full => {
@@ -274,7 +294,11 @@ pub fn subscribe() -> (mpsc::Receiver<Result<CollectorUpdate, String>>, Handle) 
                     } else {
                         None
                     };
-                    Ok(CollectorUpdate { snapshot, prompts })
+                    Ok(CollectorUpdate {
+                        snapshot,
+                        prompts,
+                        tool_calls_revision,
+                    })
                 }
                 Err(err) => {
                     last_prompt_revision = None;
@@ -390,7 +414,7 @@ mod tests {
         assert_eq!(launches.get(), 1);
 
         // User-triggered restart 2s later resets cursor, relaunches immediately, and resyncs.
-        let (snapshot, _) = poll_once(
+        let polled = poll_once(
             &mut cursor,
             &mut next_launch,
             &mut replace_guard,
@@ -401,6 +425,7 @@ mod tests {
             &mut sleep,
         )
         .unwrap();
+        let snapshot = polled.snapshot;
         assert_eq!(launches.get(), 2);
         assert!(sleeps.get() >= 1);
         assert!(snapshot.sync.as_ref().unwrap().full);

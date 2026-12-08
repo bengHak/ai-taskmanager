@@ -1,0 +1,3303 @@
+use super::*;
+use aitm::tool_calls::{
+    DEFAULT_LIST_LIMIT, ListPage, ListQuery, ModelToolRow, SortOrder, SourceToolRow, StatsQuery,
+    StatsResponse, TimeWindow, ToolBreakdownRow, ToolCallRecord, ToolCallStatus, ToolCategory,
+};
+use std::collections::HashSet;
+
+const FALLBACK_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum LayoutMode {
+    #[default]
+    Split,
+    Stats,
+    Log,
+}
+
+impl LayoutMode {
+    const ALL_WIDE: [Self; 3] = [Self::Split, Self::Stats, Self::Log];
+    const ALL_COMPACT: [Self; 2] = [Self::Stats, Self::Log];
+
+    pub(super) fn effective(self, compact: bool) -> Self {
+        if compact && self == Self::Split {
+            Self::Stats
+        } else {
+            self
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Split => "tc-layout-split",
+            Self::Stats => "tc-layout-stats",
+            Self::Log => "tc-layout-log",
+        }
+    }
+
+    fn label_for(self, loc: Locale) -> &'static str {
+        match self {
+            Self::Split => loc.pick("분할", "Split"),
+            Self::Stats => loc.pick("통계", "Stats"),
+            Self::Log => loc.pick("로그", "Log"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum StatsTab {
+    #[default]
+    Tool,
+    Source,
+    Model,
+}
+
+impl StatsTab {
+    const ALL: [Self; 3] = [Self::Tool, Self::Source, Self::Model];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Tool => "tc-stats-tab-tool",
+            Self::Source => "tc-stats-tab-source",
+            Self::Model => "tc-stats-tab-model",
+        }
+    }
+
+    fn label_for(self, loc: Locale) -> &'static str {
+        match self {
+            Self::Tool => loc.pick("도구별", "By Tool"),
+            Self::Source => loc.pick("소스별", "By Source"),
+            Self::Model => loc.pick("모델별", "By Model"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum StatusFilter {
+    #[default]
+    All,
+    Running,
+    WaitingApproval,
+    Failed,
+}
+
+impl StatusFilter {
+    const ALL_GLOBAL: [Self; 4] = [
+        Self::All,
+        Self::Running,
+        Self::WaitingApproval,
+        Self::Failed,
+    ];
+    const ALL_SESSION: [Self; 2] = [Self::All, Self::Failed];
+
+    fn as_status(self) -> Option<ToolCallStatus> {
+        match self {
+            Self::All => None,
+            Self::Running => Some(ToolCallStatus::Running),
+            Self::WaitingApproval => Some(ToolCallStatus::WaitingApproval),
+            Self::Failed => Some(ToolCallStatus::Failed),
+        }
+    }
+
+    fn id_suffix(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Running => "running",
+            Self::WaitingApproval => "waiting",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn label_for(self, loc: Locale) -> &'static str {
+        match self {
+            Self::All => loc.pick("전체", "All"),
+            Self::Running => loc.pick("실행", "Running"),
+            Self::WaitingApproval => loc.pick("대기", "Waiting"),
+            Self::Failed => loc.pick("오류", "Failed"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ListScope {
+    source: Option<String>,
+    session_id: Option<String>,
+    tool_name: Option<String>,
+    canonical_name: Option<String>,
+    status: Option<ToolCallStatus>,
+    model: Option<String>,
+    search: String,
+    window: TimeWindow,
+    order: SortOrder,
+}
+
+impl ListScope {
+    fn to_query(&self, offset: usize, limit: usize) -> ListQuery {
+        ListQuery {
+            source: self.source.clone(),
+            session_id: self.session_id.clone(),
+            tool_name: self.tool_name.clone(),
+            canonical_name: self.canonical_name.clone(),
+            category: None,
+            status: self.status,
+            model: self.model.clone(),
+            search: self.search.clone(),
+            window: self.window,
+            order: self.order,
+            offset,
+            limit,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FetchError {
+    UnsupportedDaemon,
+    Transport(String),
+}
+
+fn classify_ipc_error(err: &anyhow::Error) -> FetchError {
+    let msg = err.to_string();
+    if is_unsupported_daemon_error(&msg) {
+        FetchError::UnsupportedDaemon
+    } else {
+        FetchError::Transport(msg)
+    }
+}
+
+pub(super) fn is_unsupported_daemon_error(msg: &str) -> bool {
+    msg.contains("unknown variant `tool_calls`")
+        || msg.contains("unknown variant `tool_call_stats`")
+        || msg.contains("missing tool_calls")
+        || msg.contains("missing tool_call_stats")
+}
+
+#[derive(Default)]
+struct PagedListCache {
+    scope: Option<ListScope>,
+    items: Vec<ToolCallRecord>,
+    total: usize,
+    has_more: bool,
+    revision: u64,
+    loading_more: bool,
+}
+
+impl PagedListCache {
+    fn clear(&mut self) {
+        self.scope = None;
+        self.items.clear();
+        self.total = 0;
+        self.has_more = false;
+        self.revision = 0;
+        self.loading_more = false;
+    }
+
+    fn apply_page(&mut self, scope: ListScope, page: ListPage, append: bool) {
+        if append && self.scope.as_ref() == Some(&scope) {
+            let mut seen: HashSet<(String, String, String)> = self
+                .items
+                .iter()
+                .map(|r| (r.source.clone(), r.session_id.clone(), r.call_uid.clone()))
+                .collect();
+            for item in page.items {
+                let key = (
+                    item.source.clone(),
+                    item.session_id.clone(),
+                    item.call_uid.clone(),
+                );
+                if seen.insert(key) {
+                    self.items.push(item);
+                }
+            }
+        } else {
+            self.scope = Some(scope);
+            self.items = page.items;
+        }
+        self.total = page.total.max(self.items.len());
+        self.has_more = page.has_more && self.items.len() < self.total;
+        self.revision = page.revision;
+        self.loading_more = false;
+    }
+
+    fn remaining(&self) -> usize {
+        self.total.saturating_sub(self.items.len())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct GlobalState {
+    pub window: TimeWindow,
+    pub source_filter: Option<String>,
+    pub source_picker_open: bool,
+    pub group_by_canonical: bool,
+    pub layout: LayoutMode,
+    pub stats_tab: StatsTab,
+    pub selected_tool: Option<String>,
+    pub selected_canonical: Option<String>,
+    pub selected_source_cross: Option<String>,
+    pub selected_model: Option<String>,
+    pub session_filter: Option<(Key, String)>,
+    pub status_filter: StatusFilter,
+    pub order: SortOrder,
+    pub expanded_call: Option<String>,
+    force_refresh: bool,
+    last_stats_key: Option<(StatsQuery, Option<u64>, Instant)>,
+    last_list_key: Option<(ListScope, Option<u64>, Instant)>,
+    stats: Option<StatsResponse>,
+    list: PagedListCache,
+    error: Option<FetchError>,
+    stats_task: Option<Task<()>>,
+    list_task: Option<Task<()>>,
+}
+
+impl GlobalState {
+    pub(super) fn has_active_filters(&self, search: &str) -> bool {
+        self.source_filter.is_some()
+            || self.selected_tool.is_some()
+            || self.selected_canonical.is_some()
+            || self.selected_source_cross.is_some()
+            || self.selected_model.is_some()
+            || self.session_filter.is_some()
+            || self.status_filter != StatusFilter::All
+            || !search.trim().is_empty()
+    }
+
+    pub(super) fn reset_filters(&mut self) {
+        self.source_filter = None;
+        self.source_picker_open = false;
+        self.selected_tool = None;
+        self.selected_canonical = None;
+        self.selected_source_cross = None;
+        self.selected_model = None;
+        self.session_filter = None;
+        self.status_filter = StatusFilter::All;
+        self.expanded_call = None;
+    }
+
+    pub(super) fn toggle_canonical(&mut self) {
+        self.group_by_canonical = !self.group_by_canonical;
+        if self.group_by_canonical {
+            if let Some(raw) = self.selected_tool.take() {
+                let (canonical, _) = aitm::tool_calls::classify(&raw);
+                self.selected_canonical = Some(canonical);
+            }
+        } else {
+            self.selected_canonical = None;
+        }
+    }
+
+    pub(super) fn click_tool_row(&mut self, name: &str, canonical: &str, compact: bool) {
+        let switched_on = if self.group_by_canonical {
+            if self.selected_canonical.as_deref() == Some(canonical) {
+                self.selected_canonical = None;
+                false
+            } else {
+                self.selected_canonical = Some(canonical.to_owned());
+                self.selected_tool = None;
+                true
+            }
+        } else if self.selected_tool.as_deref() == Some(name) {
+            self.selected_tool = None;
+            false
+        } else {
+            self.selected_tool = Some(name.to_owned());
+            self.selected_canonical = None;
+            true
+        };
+        if switched_on && (compact || self.layout == LayoutMode::Stats) {
+            self.layout = LayoutMode::Log;
+        }
+    }
+
+    pub(super) fn click_source_row(&mut self, source: &str, compact: bool) {
+        let switched_on = if self.selected_source_cross.as_deref() == Some(source) {
+            self.selected_source_cross = None;
+            false
+        } else {
+            self.selected_source_cross = Some(source.to_owned());
+            true
+        };
+        if switched_on && (compact || self.layout == LayoutMode::Stats) {
+            self.layout = LayoutMode::Log;
+        }
+    }
+
+    pub(super) fn click_model_row(&mut self, model: &str, compact: bool) {
+        let switched_on = if self.selected_model.as_deref() == Some(model) {
+            self.selected_model = None;
+            false
+        } else {
+            self.selected_model = Some(model.to_owned());
+            true
+        };
+        if switched_on && (compact || self.layout == LayoutMode::Stats) {
+            self.layout = LayoutMode::Log;
+        }
+    }
+
+    fn effective_stats_source(&self) -> Option<String> {
+        self.session_filter
+            .as_ref()
+            .map(|((src, _), _)| src.clone())
+            .or_else(|| self.source_filter.clone())
+    }
+
+    fn effective_list_source(&self) -> Option<String> {
+        self.session_filter
+            .as_ref()
+            .map(|((src, _), _)| src.clone())
+            .or_else(|| self.selected_source_cross.clone())
+            .or_else(|| self.source_filter.clone())
+    }
+
+    fn stats_query(&self, search: &str) -> StatsQuery {
+        StatsQuery {
+            source: self.effective_stats_source(),
+            session_id: self.session_filter.as_ref().map(|((_, id), _)| id.clone()),
+            window: self.window,
+            group_by_canonical: self.group_by_canonical,
+            search: search.trim().to_owned(),
+        }
+    }
+
+    fn list_scope(&self, search: &str) -> ListScope {
+        ListScope {
+            source: self.effective_list_source(),
+            session_id: self.session_filter.as_ref().map(|((_, id), _)| id.clone()),
+            tool_name: self.selected_tool.clone(),
+            canonical_name: self.selected_canonical.clone(),
+            status: self.status_filter.as_status(),
+            model: self.selected_model.clone(),
+            search: search.trim().to_owned(),
+            window: self.window,
+            order: self.order,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SessionState {
+    pub key: Option<Key>,
+    pub tool_filter: Option<String>,
+    pub status_filter: StatusFilter,
+    pub order: SortOrder,
+    pub expanded_call: Option<String>,
+    force_refresh: bool,
+    last_stats_key: Option<(StatsQuery, Option<u64>, Instant)>,
+    last_list_key: Option<(ListScope, Option<u64>, Instant)>,
+    stats: Option<StatsResponse>,
+    list: PagedListCache,
+    error: Option<FetchError>,
+    stats_task: Option<Task<()>>,
+    list_task: Option<Task<()>>,
+}
+
+impl SessionState {
+    pub(super) fn reset_for_session(&mut self, key: Option<Key>) {
+        if self.key == key {
+            return;
+        }
+        self.key = key;
+        self.tool_filter = None;
+        self.status_filter = StatusFilter::All;
+        self.order = SortOrder::NewestFirst;
+        self.expanded_call = None;
+        self.force_refresh = false;
+        self.last_stats_key = None;
+        self.last_list_key = None;
+        self.stats = None;
+        self.list.clear();
+        self.error = None;
+        self.stats_task = None;
+        self.list_task = None;
+    }
+
+    fn has_active_filters(&self, search: &str) -> bool {
+        self.tool_filter.is_some()
+            || self.status_filter != StatusFilter::All
+            || !search.trim().is_empty()
+    }
+
+    fn stats_query(&self, key: &Key) -> StatsQuery {
+        StatsQuery {
+            source: Some(key.0.clone()),
+            session_id: Some(key.1.clone()),
+            window: TimeWindow::All,
+            group_by_canonical: false,
+            search: String::new(),
+        }
+    }
+
+    fn list_scope(&self, key: &Key, search: &str) -> ListScope {
+        ListScope {
+            source: Some(key.0.clone()),
+            session_id: Some(key.1.clone()),
+            tool_name: self.tool_filter.clone(),
+            canonical_name: None,
+            status: self.status_filter.as_status(),
+            model: None,
+            search: search.trim().to_owned(),
+            window: TimeWindow::All,
+            order: self.order,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct View {
+    pub global: GlobalState,
+    pub session: SessionState,
+}
+
+impl View {
+    pub(super) fn on_session_selected(&mut self, key: Option<Key>) {
+        self.session.reset_for_session(key);
+    }
+
+    pub(super) fn on_collector_reconnected(&mut self) {
+        self.global.error = None;
+        self.global.force_refresh = true;
+        self.session.error = None;
+        self.session.force_refresh = true;
+    }
+}
+
+fn should_refetch<Q: PartialEq>(
+    last: Option<&(Q, Option<u64>, Instant)>,
+    query: &Q,
+    revision: Option<u64>,
+    force: bool,
+    had_error: bool,
+) -> bool {
+    if force {
+        return true;
+    }
+    let Some((prev_query, prev_rev, at)) = last else {
+        return true;
+    };
+    if prev_query != query {
+        return true;
+    }
+    if had_error {
+        return at.elapsed() >= FALLBACK_RETRY_COOLDOWN;
+    }
+    match (prev_rev, revision) {
+        (Some(a), Some(b)) => *a != b,
+        (None, Some(_)) => true,
+        (Some(_), None) => true,
+        (None, None) => at.elapsed() >= FALLBACK_RETRY_COOLDOWN,
+    }
+}
+
+pub(super) fn is_unsupported_source(s: &Session) -> bool {
+    s.browser_site().is_some()
+        || matches!(
+            s.source.split(" · ").next(),
+            Some("ChatGPT" | "Claude" | "Gemini" | "Grok")
+        )
+}
+
+pub(super) fn category_color(category: ToolCategory) -> u32 {
+    match category {
+        ToolCategory::Shell => AMBER,
+        ToolCategory::Read => BLUE,
+        ToolCategory::Edit => GREEN,
+        ToolCategory::Search => ACCENT,
+        ToolCategory::Web => VIOLET,
+        ToolCategory::Agent => VIOLET_SOFT,
+        ToolCategory::Mcp => BLUE,
+        ToolCategory::Other => MUTED,
+    }
+}
+
+pub(super) fn category_label_for(category: ToolCategory, loc: Locale) -> &'static str {
+    match category {
+        ToolCategory::Shell => loc.pick("셸", "Shell"),
+        ToolCategory::Read => loc.pick("읽기", "Read"),
+        ToolCategory::Edit => loc.pick("편집", "Edit"),
+        ToolCategory::Search => loc.pick("검색", "Search"),
+        ToolCategory::Web => loc.pick("웹", "Web"),
+        ToolCategory::Agent => loc.pick("에이전트", "Agent"),
+        ToolCategory::Mcp => "MCP",
+        ToolCategory::Other => loc.pick("기타", "Other"),
+    }
+}
+
+pub(super) fn status_color(status: ToolCallStatus) -> u32 {
+    match status {
+        ToolCallStatus::Running => VIOLET,
+        ToolCallStatus::WaitingApproval => AMBER,
+        ToolCallStatus::Completed => GREEN,
+        ToolCallStatus::Failed | ToolCallStatus::Interrupted => RED,
+        ToolCallStatus::Unknown => MUTED,
+    }
+}
+
+pub(super) fn status_label_for(status: ToolCallStatus, loc: Locale) -> &'static str {
+    match status {
+        ToolCallStatus::Running => loc.pick("실행 중", "Running"),
+        ToolCallStatus::WaitingApproval => loc.pick("승인 대기", "Waiting"),
+        ToolCallStatus::Completed => loc.pick("완료", "Completed"),
+        ToolCallStatus::Failed => loc.pick("실패", "Failed"),
+        ToolCallStatus::Interrupted => loc.pick("중단", "Interrupted"),
+        ToolCallStatus::Unknown => loc.pick("미확인", "Unknown"),
+    }
+}
+
+pub(super) fn window_label_for(window: TimeWindow, loc: Locale) -> &'static str {
+    match window {
+        TimeWindow::Hour1 => "1h",
+        TimeWindow::Hours24 => "24h",
+        TimeWindow::Days7 => "7d",
+        TimeWindow::Days30 => "30d",
+        TimeWindow::All => loc.pick("전체", "All"),
+    }
+}
+
+fn window_id(window: TimeWindow) -> &'static str {
+    match window {
+        TimeWindow::Hour1 => "tc-win-1h",
+        TimeWindow::Hours24 => "tc-win-24h",
+        TimeWindow::Days7 => "tc-win-7d",
+        TimeWindow::Days30 => "tc-win-30d",
+        TimeWindow::All => "tc-win-all",
+    }
+}
+
+pub(super) fn format_duration_ms(ms: Option<i64>) -> String {
+    let Some(ms) = ms.filter(|&v| v >= 0) else {
+        return "—".into();
+    };
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else if ms < 3_600_000 {
+        let mins = ms / 60_000;
+        let secs = (ms % 60_000) / 1_000;
+        if secs == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {secs}s")
+        }
+    } else {
+        let hours = ms / 3_600_000;
+        let mins = (ms % 3_600_000) / 60_000;
+        if mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {mins}m")
+        }
+    }
+}
+
+pub(super) fn format_duration_exact(ms: Option<i64>) -> String {
+    let Some(ms) = ms.filter(|&v| v >= 0) else {
+        return "—".into();
+    };
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.2}s ({ms}ms)", ms as f64 / 1000.0)
+    } else {
+        format!("{} ({ms}ms)", format_duration_ms(Some(ms)))
+    }
+}
+
+pub(super) fn format_error_rate(
+    error_rate_pct: Option<f64>,
+    failed: u64,
+    outcome_known: u64,
+) -> String {
+    if outcome_known == 0 {
+        return "—".into();
+    }
+    let pct = error_rate_pct.unwrap_or(0.0);
+    format!("{pct:.1}% ({failed}/{outcome_known})")
+}
+
+pub(super) fn visible_target(rec: &ToolCallRecord, show_tool_targets: bool) -> Option<&str> {
+    if !show_tool_targets {
+        return None;
+    }
+    rec.target_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn record_clock(rec: &ToolCallRecord) -> String {
+    rec.started_at
+        .or(rec.ended_at)
+        .filter(|&ts| ts > 0)
+        .map(clock)
+        .unwrap_or_else(|| "—".into())
+}
+
+fn record_session_label(data: &feed::FeedSnapshot, rec: &ToolCallRecord) -> String {
+    if let Some(session) = data.get_session(&rec.source, &rec.session_id) {
+        return session_label(session);
+    }
+    rec.session_name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let short = rec.session_id.get(..12).unwrap_or(&rec.session_id);
+            short.to_owned()
+        })
+}
+
+fn load_more_label_for(remaining: usize, loc: Locale) -> String {
+    if loc.is_en() {
+        format!("Load more ({remaining} remaining)")
+    } else {
+        format!("이전 툴콜 더 보기 ({remaining}개 남음)")
+    }
+}
+
+fn daemon_unsupported_notice(loc: Locale) -> &'static str {
+    loc.pick(
+        "실행 중인 수집기가 툴콜 조회를 아직 지원하지 않습니다. 수집기를 재시작해 주세요.",
+        "The running collector does not support tool calls yet. Restart the collector to upgrade.",
+    )
+}
+
+fn timed_coverage_tooltip(timed: u64, total: u64, loc: Locale) -> String {
+    if loc.is_en() {
+        format!("Timed: {timed} / {total} calls")
+    } else {
+        format!("소요 시간 측정됨: {timed} / {total}건")
+    }
+}
+
+fn outcome_coverage_tooltip(known: u64, total: u64, loc: Locale) -> String {
+    if loc.is_en() {
+        format!("Outcome observed: {known} / {total} calls")
+    } else {
+        format!("결과 확인됨: {known} / {total}건")
+    }
+}
+
+fn call_detail_drawer(rec: &ToolCallRecord, show_tool_targets: bool, loc: Locale) -> Div {
+    let accent = category_color(rec.category);
+    let status_text = status_label_for(rec.status, loc);
+    let category_text = category_label_for(rec.category, loc);
+    let mut drawer = col()
+        .w_full()
+        .min_w_0()
+        .ml(px(10.))
+        .pl(px(9.))
+        .pr(px(8.))
+        .py(px(6.))
+        .gap(px(3.))
+        .rounded_r(px(6.))
+        .bg(rgb(BG))
+        .border_l_2()
+        .border_color(tint(accent, 0.55))
+        .child(
+            row()
+                .flex_wrap()
+                .gap(px(10.))
+                .child(
+                    row()
+                        .gap(px(4.))
+                        .child(txt(loc.pick("상태", "Status"), 10.5, MUTED))
+                        .child(
+                            txt(status_text, 11., status_color(rec.status))
+                                .font_weight(FontWeight::SEMIBOLD),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(px(4.))
+                        .child(txt(loc.pick("그룹", "Group"), 10.5, MUTED))
+                        .child(mono(
+                            format!("{} · {}", category_text, rec.canonical_name),
+                            10.5,
+                            SUB,
+                        )),
+                )
+                .when_some(rec.model.as_deref(), |r, model| {
+                    r.child(
+                        row()
+                            .gap(px(4.))
+                            .child(txt(loc.pick("모델", "Model"), 10.5, MUTED))
+                            .child(mono(model.to_owned(), 10.5, TEXT_SOFT)),
+                    )
+                })
+                .when(rec.subagent, |r| {
+                    r.child(tag(loc.pick("서브에이전트", "Subagent"), VIOLET_SOFT))
+                }),
+        );
+
+    if let Some(err) = rec
+        .error_summary
+        .as_deref()
+        .filter(|e| !e.trim().is_empty())
+    {
+        drawer = drawer.child(
+            row()
+                .items_start()
+                .gap(px(6.))
+                .child(txt(loc.pick("오류", "Error"), 10.5, RED).flex_none())
+                .child(
+                    mono(err.to_owned(), 10.5, RED_SOFT)
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal(),
+                ),
+        );
+    }
+
+    if let Some(target) = visible_target(rec, show_tool_targets) {
+        drawer = drawer.child(
+            row()
+                .items_start()
+                .gap(px(6.))
+                .child(txt(loc.pick("대상", "Target"), 10.5, MUTED).flex_none())
+                .child(
+                    mono(target.to_owned(), 10.5, TEXT_SOFT)
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal(),
+                ),
+        );
+    }
+
+    drawer.child(
+        row()
+            .flex_wrap()
+            .gap(px(10.))
+            .child(
+                row()
+                    .gap(px(4.))
+                    .child(txt(loc.pick("호출 ID", "Call ID"), 10.5, MUTED))
+                    .child(mono(rec.call_uid.clone(), 10.5, DIM)),
+            )
+            .child(
+                row()
+                    .gap(px(4.))
+                    .child(txt(loc.pick("소요", "Duration"), 10.5, MUTED))
+                    .child(mono(format_duration_exact(rec.duration_ms), 10.5, SUB)),
+            )
+            .when_some(rec.started_at.filter(|&ts| ts > 0), |r, ts| {
+                r.child(
+                    row()
+                        .gap(px(4.))
+                        .child(txt(loc.pick("시작", "Started"), 10.5, MUTED))
+                        .child(mono(clock(ts), 10.5, DIM)),
+                )
+            }),
+    )
+}
+
+impl Board {
+    pub(super) fn open_tool_calls_for_session(
+        &mut self,
+        key: Key,
+        label: String,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        self.go(Page::ToolCalls);
+        self.tool_calls.global.reset_filters();
+        self.tool_calls.global.session_filter = Some((key, label));
+        self.tool_calls.global.window = TimeWindow::All;
+        self.tool_calls.global.force_refresh = true;
+        self.tool_calls_search
+            .update(c, |input, c| input.set_value("", w, c));
+        c.notify();
+    }
+
+    fn open_session_from_tool_call(
+        &mut self,
+        source: String,
+        session_id: String,
+        session_name: String,
+        c: &mut Context<Self>,
+    ) {
+        let key = (source, session_id);
+        if self.data.get_session(&key.0, &key.1).is_some() {
+            self.select(key);
+        } else {
+            self.tool_calls.global.session_filter = Some((key, session_name));
+            self.tool_calls.global.force_refresh = true;
+            self.notice = t(
+                "현재 활성 스냅샷에 없는 세션입니다. 해당 세션으로 로그를 필터링했습니다.",
+                "Session is not in the active snapshot. Filtered log to this session.",
+            )
+            .into();
+        }
+        c.notify();
+    }
+
+    pub(super) fn sync_session_tool_calls(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        let Some(s) = self.chosen() else {
+            self.tool_calls.session.reset_for_session(None);
+            return;
+        };
+        let key = (s.source.clone(), s.id.clone());
+        let unsupported = is_unsupported_source(s);
+        if self.tool_calls.session.key.as_ref() != Some(&key) {
+            self.tool_calls.session.reset_for_session(Some(key.clone()));
+            if !self.session_tool_calls_search.read(c).value().is_empty() {
+                self.session_tool_calls_search
+                    .update(c, |input, c| input.set_value("", w, c));
+            }
+        }
+        if unsupported || self.status.is_some() {
+            return;
+        }
+        let rev = self.tool_calls_revision;
+        let search = self.session_tool_calls_search.read(c).value().to_string();
+        let stats_query = self.tool_calls.session.stats_query(&key);
+        let list_scope = self.tool_calls.session.list_scope(&key, &search);
+        let force = std::mem::take(&mut self.tool_calls.session.force_refresh);
+        let had_error = self.tool_calls.session.error.is_some();
+
+        if self.tool_calls.session.stats_task.is_none()
+            && should_refetch(
+                self.tool_calls.session.last_stats_key.as_ref(),
+                &stats_query,
+                rev,
+                force,
+                had_error,
+            )
+        {
+            self.tool_calls.session.last_stats_key =
+                Some((stats_query.clone(), rev, Instant::now()));
+            let req_query = stats_query.clone();
+            let req_key = key.clone();
+            self.tool_calls.session.stats_task = Some(c.spawn(async move |this, c| {
+                let result = c
+                    .background_executor()
+                    .spawn(async move {
+                        send(Request::ToolCallStats { query: req_query })
+                            .map_err(|e| classify_ipc_error(&e))
+                            .and_then(|reply| {
+                                reply.tool_call_stats.ok_or(FetchError::UnsupportedDaemon)
+                            })
+                    })
+                    .await;
+                let _ = this.update(c, |b, c| {
+                    b.tool_calls.session.stats_task = None;
+                    if b.tool_calls.session.key.as_ref() != Some(&req_key) {
+                        return;
+                    }
+                    match result {
+                        Ok(stats) => {
+                            b.tool_calls.session.stats = Some(stats);
+                            b.tool_calls.session.error = None;
+                        }
+                        Err(err) => {
+                            b.tool_calls.session.error = Some(err);
+                        }
+                    }
+                    c.notify();
+                });
+            }));
+        }
+
+        if self.tool_calls.session.list_task.is_none()
+            && should_refetch(
+                self.tool_calls.session.last_list_key.as_ref(),
+                &list_scope,
+                rev,
+                force,
+                had_error,
+            )
+        {
+            self.fetch_session_tool_calls_page(key, list_scope, 0, false, rev, c);
+        }
+    }
+
+    fn fetch_session_tool_calls_page(
+        &mut self,
+        key: Key,
+        scope: ListScope,
+        offset: usize,
+        append: bool,
+        rev: Option<u64>,
+        c: &mut Context<Self>,
+    ) {
+        if self.tool_calls.session.list_task.is_some() {
+            return;
+        }
+        if append {
+            self.tool_calls.session.list.loading_more = true;
+        } else {
+            self.tool_calls.session.last_list_key = Some((scope.clone(), rev, Instant::now()));
+        }
+        let query = scope.to_query(offset, DEFAULT_LIST_LIMIT);
+        self.tool_calls.session.list_task = Some(c.spawn(async move |this, c| {
+            let result = c
+                .background_executor()
+                .spawn(async move {
+                    send(Request::ToolCalls { query })
+                        .map_err(|e| classify_ipc_error(&e))
+                        .and_then(|reply| reply.tool_calls.ok_or(FetchError::UnsupportedDaemon))
+                })
+                .await;
+            let _ = this.update(c, |b, c| {
+                b.tool_calls.session.list_task = None;
+                b.tool_calls.session.list.loading_more = false;
+                if b.tool_calls.session.key.as_ref() != Some(&key) {
+                    return;
+                }
+                match result {
+                    Ok(page) => {
+                        b.tool_calls.session.list.apply_page(scope, page, append);
+                        b.tool_calls.session.error = None;
+                    }
+                    Err(err) => {
+                        b.tool_calls.session.error = Some(err);
+                    }
+                }
+                c.notify();
+            });
+        }));
+    }
+
+    fn load_more_session_tool_calls(&mut self, c: &mut Context<Self>) {
+        let Some(key) = self.tool_calls.session.key.clone() else {
+            return;
+        };
+        let search = self.session_tool_calls_search.read(c).value().to_string();
+        let scope = self.tool_calls.session.list_scope(&key, &search);
+        let offset = self.tool_calls.session.list.items.len();
+        let rev = self.tool_calls_revision;
+        self.fetch_session_tool_calls_page(key, scope, offset, true, rev, c);
+    }
+
+    fn sync_global_tool_calls(&mut self, c: &mut Context<Self>) {
+        if self.status.is_some() {
+            return;
+        }
+        let rev = self.tool_calls_revision;
+        let search = self.tool_calls_search.read(c).value().to_string();
+        let stats_query = self.tool_calls.global.stats_query(&search);
+        let list_scope = self.tool_calls.global.list_scope(&search);
+        let force = std::mem::take(&mut self.tool_calls.global.force_refresh);
+        let had_error = self.tool_calls.global.error.is_some();
+
+        if self.tool_calls.global.stats_task.is_none()
+            && should_refetch(
+                self.tool_calls.global.last_stats_key.as_ref(),
+                &stats_query,
+                rev,
+                force,
+                had_error,
+            )
+        {
+            self.tool_calls.global.last_stats_key =
+                Some((stats_query.clone(), rev, Instant::now()));
+            let req_query = stats_query.clone();
+            self.tool_calls.global.stats_task = Some(c.spawn(async move |this, c| {
+                let result = c
+                    .background_executor()
+                    .spawn(async move {
+                        send(Request::ToolCallStats { query: req_query })
+                            .map_err(|e| classify_ipc_error(&e))
+                            .and_then(|reply| {
+                                reply.tool_call_stats.ok_or(FetchError::UnsupportedDaemon)
+                            })
+                    })
+                    .await;
+                let _ = this.update(c, |b, c| {
+                    b.tool_calls.global.stats_task = None;
+                    match result {
+                        Ok(stats) => {
+                            b.tool_calls.global.stats = Some(stats);
+                            b.tool_calls.global.error = None;
+                        }
+                        Err(err) => {
+                            b.tool_calls.global.error = Some(err);
+                        }
+                    }
+                    c.notify();
+                });
+            }));
+        }
+
+        if self.tool_calls.global.list_task.is_none()
+            && should_refetch(
+                self.tool_calls.global.last_list_key.as_ref(),
+                &list_scope,
+                rev,
+                force,
+                had_error,
+            )
+        {
+            self.fetch_global_tool_calls_page(list_scope, 0, false, rev, c);
+        }
+    }
+
+    fn fetch_global_tool_calls_page(
+        &mut self,
+        scope: ListScope,
+        offset: usize,
+        append: bool,
+        rev: Option<u64>,
+        c: &mut Context<Self>,
+    ) {
+        if self.tool_calls.global.list_task.is_some() {
+            return;
+        }
+        if append {
+            self.tool_calls.global.list.loading_more = true;
+        } else {
+            self.tool_calls.global.last_list_key = Some((scope.clone(), rev, Instant::now()));
+        }
+        let query = scope.to_query(offset, DEFAULT_LIST_LIMIT);
+        self.tool_calls.global.list_task = Some(c.spawn(async move |this, c| {
+            let result = c
+                .background_executor()
+                .spawn(async move {
+                    send(Request::ToolCalls { query })
+                        .map_err(|e| classify_ipc_error(&e))
+                        .and_then(|reply| reply.tool_calls.ok_or(FetchError::UnsupportedDaemon))
+                })
+                .await;
+            let _ = this.update(c, |b, c| {
+                b.tool_calls.global.list_task = None;
+                b.tool_calls.global.list.loading_more = false;
+                match result {
+                    Ok(page) => {
+                        b.tool_calls.global.list.apply_page(scope, page, append);
+                        b.tool_calls.global.error = None;
+                    }
+                    Err(err) => {
+                        b.tool_calls.global.error = Some(err);
+                    }
+                }
+                c.notify();
+            });
+        }));
+    }
+
+    fn load_more_global_tool_calls(&mut self, c: &mut Context<Self>) {
+        let search = self.tool_calls_search.read(c).value().to_string();
+        let scope = self.tool_calls.global.list_scope(&search);
+        let offset = self.tool_calls.global.list.items.len();
+        let rev = self.tool_calls_revision;
+        self.fetch_global_tool_calls_page(scope, offset, true, rev, c);
+    }
+
+    /// Self-contained, reusable per-session Tool Calls section mounted inside the
+    /// right-side Session Detail sidebar.
+    pub(super) fn session_tool_calls_section(&self, s: &Session, c: &Context<Self>) -> Div {
+        let loc = locale();
+        if is_unsupported_source(s) {
+            return row()
+                .w_full()
+                .min_w_0()
+                .px(px(density::CARD_PAD))
+                .py(px(8.))
+                .gap(px(6.))
+                .rounded(px(density::CARD_RADIUS))
+                .bg(rgb(SURFACE))
+                .border_1()
+                .border_color(rgb(BORDER_CARD))
+                .child(glyph("wrench", MUTED, 12.5))
+                .child(
+                    txt(loc.pick("툴콜", "Tool Calls"), 12., TEXT)
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(mono("—", 11., MUTED))
+                .child(
+                    txt(
+                        loc.pick(
+                            "이 소스는 개별 툴콜 기록을 제공하지 않습니다",
+                            "Individual tool calls unavailable for this source",
+                        ),
+                        11.,
+                        MUTED,
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_normal(),
+                );
+        }
+
+        let state = &self.tool_calls.session;
+        let summary = state.stats.as_ref().map(|r| &r.summary);
+        let total_calls = summary
+            .map(|sum| sum.total_calls)
+            .unwrap_or(state.list.total as u64);
+        let failed_calls = summary.map(|sum| sum.failed_count).unwrap_or(0);
+        let avg_ms = summary.and_then(|sum| sum.avg_duration_ms);
+        let timed_count = summary.map(|sum| sum.timed_count).unwrap_or(0);
+
+        let open_key = (s.source.clone(), s.id.clone());
+        let open_label = session_label(s);
+        let header = row()
+            .min_h(px(28.))
+            .flex_wrap()
+            .gap(px(5.))
+            .child(glyph("wrench", VIOLET, 13.))
+            .child(
+                txt(
+                    format!(
+                        "{} {}",
+                        loc.pick("툴콜", "Tool Calls"),
+                        exact_tokens(total_calls)
+                    ),
+                    12.,
+                    TEXT,
+                )
+                .font_weight(FontWeight::SEMIBOLD),
+            )
+            .when(failed_calls > 0, |r| {
+                r.child(tag(
+                    format!("{} {}", loc.pick("실패", "Failed"), failed_calls),
+                    RED,
+                ))
+            })
+            .child(
+                mono(
+                    format!("{} {}", loc.pick("평균", "Avg"), format_duration_ms(avg_ms)),
+                    10.5,
+                    MUTED,
+                )
+                .id("session-tc-avg")
+                .tooltip(tip(timed_coverage_tooltip(
+                    timed_count,
+                    total_calls,
+                    loc,
+                ))),
+            )
+            .child(div().flex_1())
+            .child(
+                button(
+                    "session-tool-calls-open-global",
+                    loc.pick("전체 보기 ↗", "Open in Tool Calls ↗"),
+                    false,
+                    c,
+                    move |b, w, c| {
+                        b.open_tool_calls_for_session(open_key.clone(), open_label.clone(), w, c);
+                    },
+                )
+                .h(px(22.))
+                .px(px(7.))
+                .text_size(px(11.)),
+            );
+
+        let mut card = col()
+            .w_full()
+            .min_w_0()
+            .p(px(density::CARD_PAD))
+            .gap(px(6.))
+            .rounded(px(density::CARD_RADIUS))
+            .bg(rgb(SURFACE))
+            .border_1()
+            .border_color(rgb(BORDER_CARD))
+            .child(header);
+
+        if let Some(FetchError::UnsupportedDaemon) = &state.error {
+            return card.child(
+                row()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child(
+                        txt(daemon_unsupported_notice(loc), 11.5, AMBER)
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal(),
+                    )
+                    .child(button(
+                        "session-tc-restart-collector",
+                        loc.pick("수집기 재시작", "Restart collector"),
+                        true,
+                        c,
+                        |b, _, c| b.restart_collector(c),
+                    )),
+            );
+        }
+
+        // Top 4 clickable tool mini-bar chips
+        if let Some(stats) = &state.stats
+            && !stats.by_tool.is_empty()
+        {
+            let max_count = stats
+                .by_tool
+                .first()
+                .map(|r| r.call_count.max(1))
+                .unwrap_or(1);
+            let mut chips = row().flex_wrap().gap(px(4.));
+            for (idx, tool_row) in stats.by_tool.iter().take(4).enumerate() {
+                let active = state.tool_filter.as_deref() == Some(tool_row.name.as_str());
+                let name = tool_row.name.clone();
+                let color = category_color(tool_row.category);
+                let ratio = (tool_row.call_count as f32 / max_count as f32).clamp(0.12, 1.0);
+                chips = chips.child(
+                    raw_control(
+                        format!("session-tc-chip-{idx}"),
+                        format!("{} {}", tool_row.name, tool_row.call_count),
+                        active,
+                        c,
+                        move |b, _, _| {
+                            if b.tool_calls.session.tool_filter.as_deref() == Some(name.as_str()) {
+                                b.tool_calls.session.tool_filter = None;
+                            } else {
+                                b.tool_calls.session.tool_filter = Some(name.clone());
+                            }
+                            b.tool_calls.session.expanded_call = None;
+                        },
+                    )
+                    .aria_selected(active)
+                    .h(px(24.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .bg(if active { tint(color, 0.20) } else { rgb(BG) })
+                    .border_color(if active {
+                        tint(color, 0.65)
+                    } else {
+                        rgb(BORDER_NODE)
+                    })
+                    .hover(move |s| {
+                        s.bg(tint(color, if active { 0.26 } else { 0.14 }))
+                            .border_color(tint(color, 0.55))
+                    })
+                    .child(
+                        col()
+                            .gap(px(2.))
+                            .child(
+                                row()
+                                    .gap(px(4.))
+                                    .child(
+                                        mono(
+                                            tool_row.name.clone(),
+                                            10.5,
+                                            if active { TEXT } else { color },
+                                        )
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                                    .child(mono(
+                                        tool_row.call_count.to_string(),
+                                        10.,
+                                        if active { ACCENT } else { MUTED },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(2.))
+                                    .rounded_full()
+                                    .bg(rgb(TRACK))
+                                    .overflow_hidden()
+                                    .child(div().h_full().w(relative(ratio)).bg(rgb(color))),
+                            ),
+                    ),
+                );
+            }
+            if stats.by_tool.len() > 4 {
+                chips = chips.child(
+                    mono(format!("+{}", stats.by_tool.len() - 4), 10., MUTED)
+                        .px(px(5.))
+                        .py(px(2.))
+                        .rounded(px(5.))
+                        .bg(rgb(BG))
+                        .border_1()
+                        .border_color(rgb(BORDER_SUBTLE)),
+                );
+            }
+            card = card.child(chips);
+        }
+
+        // Compact filter / search toolbar (shown when tool calls exist or a local filter is active)
+        let search_val = self.session_tool_calls_search.read(c).value().to_string();
+        let has_filters = state.has_active_filters(&search_val);
+        if total_calls > 0 || has_filters || !state.list.items.is_empty() {
+            let search_input = Input::new(&self.session_tool_calls_search)
+                .small()
+                .appearance(false)
+                .bordered(false)
+                .aria_label(loc.pick("세션 툴콜 필터", "Filter session tool calls"))
+                .prefix(glyph("search", MUTED, 11.5))
+                .cleanable(true);
+
+            let mut toolbar = row().gap(px(4.)).items_center().child(
+                row()
+                    .h(px(24.))
+                    .flex_1()
+                    .min_w(px(80.))
+                    .px(px(5.))
+                    .rounded(px(6.))
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(rgb(BORDER_NODE))
+                    .child(div().flex_1().min_w_0().child(search_input)),
+            );
+            for status_f in StatusFilter::ALL_SESSION {
+                let active = state.status_filter == status_f;
+                toolbar = toolbar.child(
+                    button(
+                        format!("session-tc-status-{}", status_f.id_suffix()),
+                        status_f.label_for(loc),
+                        active,
+                        c,
+                        move |b, _, _| {
+                            b.tool_calls.session.status_filter = status_f;
+                            b.tool_calls.session.expanded_call = None;
+                        },
+                    )
+                    .aria_selected(active)
+                    .h(px(24.))
+                    .px(px(6.))
+                    .text_size(px(11.)),
+                );
+            }
+            let sort_label = match state.order {
+                SortOrder::NewestFirst => loc.pick("↓최신", "↓New"),
+                SortOrder::OldestFirst => loc.pick("↑오래된", "↑Old"),
+            };
+            toolbar = toolbar.child(
+                button(
+                    "session-tc-sort",
+                    sort_label,
+                    state.order == SortOrder::OldestFirst,
+                    c,
+                    |b, _, _| {
+                        b.tool_calls.session.order = match b.tool_calls.session.order {
+                            SortOrder::NewestFirst => SortOrder::OldestFirst,
+                            SortOrder::OldestFirst => SortOrder::NewestFirst,
+                        };
+                    },
+                )
+                .h(px(24.))
+                .px(px(6.))
+                .text_size(px(11.)),
+            );
+            card = card.child(toolbar);
+        }
+
+        // Full paginated list
+        if state.list.items.is_empty() {
+            let loading = state.list_task.is_some() || state.stats_task.is_some();
+            if loading {
+                card = card.child(txt(
+                    loc.pick("툴콜을 불러오는 중…", "Loading tool calls…"),
+                    11.5,
+                    MUTED,
+                ));
+            } else if has_filters {
+                card = card.child(
+                    row()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .child(txt(
+                            loc.pick(
+                                "필터와 일치하는 툴콜이 없습니다",
+                                "No tool calls match the current filter",
+                            ),
+                            11.5,
+                            MUTED,
+                        ))
+                        .child(
+                            button(
+                                "session-tc-clear-filters",
+                                loc.pick("필터 초기화", "Clear filters"),
+                                false,
+                                c,
+                                |b, w, c| {
+                                    b.tool_calls.session.tool_filter = None;
+                                    b.tool_calls.session.status_filter = StatusFilter::All;
+                                    b.session_tool_calls_search
+                                        .update(c, |input, c| input.set_value("", w, c));
+                                },
+                            )
+                            .h(px(22.))
+                            .px(px(7.))
+                            .text_size(px(11.)),
+                        ),
+                );
+            } else {
+                card = card.child(txt(
+                    loc.pick("관측된 툴콜이 없습니다", "No tool calls recorded yet"),
+                    11.5,
+                    MUTED,
+                ));
+            }
+            return card;
+        }
+
+        let mut list_rows = col().w_full().gap(px(2.));
+        for (idx, rec) in state.list.items.iter().enumerate() {
+            let expanded = state.expanded_call.as_deref() == Some(rec.call_uid.as_str());
+            let uid = rec.call_uid.clone();
+            let cat_color = category_color(rec.category);
+            let st_color = status_color(rec.status);
+            let target = visible_target(rec, self.show_tool_targets);
+            let aria = match target {
+                Some(t_str) => format!(
+                    "{} · {} · {}",
+                    rec.tool_name,
+                    t_str,
+                    status_label_for(rec.status, loc)
+                ),
+                None => format!("{} · {}", rec.tool_name, status_label_for(rec.status, loc)),
+            };
+            let mut item_row = raw_control(
+                format!("session-tc-row-{idx}"),
+                aria,
+                expanded,
+                c,
+                move |b, _, _| {
+                    if b.tool_calls.session.expanded_call.as_deref() == Some(uid.as_str()) {
+                        b.tool_calls.session.expanded_call = None;
+                    } else {
+                        b.tool_calls.session.expanded_call = Some(uid.clone());
+                    }
+                },
+            )
+            .w_full()
+            .min_w_0()
+            .h(px(28.))
+            .px(px(6.))
+            .gap(px(5.))
+            .bg(if expanded {
+                rgb(SELECTED)
+            } else {
+                gpui::transparent_black().into()
+            })
+            .border_color(if expanded {
+                tint(ACCENT, 0.35)
+            } else {
+                gpui::transparent_black().into()
+            })
+            .hover(move |s| {
+                if expanded {
+                    s.bg(tint(ACCENT, 0.20))
+                } else {
+                    s.bg(rgb(RAISED))
+                }
+            })
+            .child(dot(st_color))
+            .child(
+                mono(rec.tool_name.clone(), 11., cat_color)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .max_w(px(110.))
+                    .truncate(),
+            );
+
+            if let Some(target_text) = target {
+                item_row = item_row.child(
+                    mono(target_text.to_owned(), 10.5, SUB)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                );
+            } else {
+                item_row = item_row.child(div().flex_1());
+            }
+
+            item_row = item_row
+                .child(mono(format_duration_ms(rec.duration_ms), 10.5, TEXT_SOFT))
+                .child(mono(record_clock(rec), 10., DIM));
+
+            list_rows = list_rows.child(item_row);
+            if expanded {
+                list_rows = list_rows.child(call_detail_drawer(rec, self.show_tool_targets, loc));
+            }
+        }
+
+        if state.list.has_more {
+            let remaining = state.list.remaining();
+            let loading_more = state.list.loading_more;
+            list_rows = list_rows.child(
+                row().pt(px(4.)).justify_center().child(
+                    button(
+                        "session-tc-load-more",
+                        if loading_more {
+                            loc.pick("불러오는 중…", "Loading…").into()
+                        } else {
+                            load_more_label_for(remaining, loc)
+                        },
+                        false,
+                        c,
+                        |b, _, c| b.load_more_session_tool_calls(c),
+                    )
+                    .h(px(24.))
+                    .px(px(10.))
+                    .text_size(px(11.)),
+                ),
+            );
+        }
+
+        card.child(
+            div()
+                .id("session-tool-calls-list")
+                .w_full()
+                .max_h(px(340.))
+                .overflow_y_scroll()
+                .child(list_rows),
+        )
+    }
+
+    /// Unified top-level Tool Calls page (Option 3): KPI strip + clickable Tool/Source/Model
+    /// stats table + synchronized cross-filtered full log; collapses to Stats | Log below 1020px.
+    pub(super) fn tool_calls_page(
+        &mut self,
+        viewport_width: f32,
+        viewport_height: f32,
+        compact: bool,
+        c: &mut Context<Self>,
+    ) -> Div {
+        self.sync_global_tool_calls(c);
+        let loc = locale();
+        let pad_x = if compact {
+            density::PAGE_PAD_X_COMPACT
+        } else {
+            density::PAGE_PAD_X
+        };
+        let board_w = board_available_width(viewport_width, self.detail);
+        let narrow_pane = compact || board_w < COMPACT_BREAKPOINT;
+        let effective_layout = self.tool_calls.global.layout.effective(narrow_pane);
+        let search_val = self.tool_calls_search.read(c).value().to_string();
+
+        // 1. Subheader (38px)
+        let mut subheader = row()
+            .h(px(density::TOOLBAR_H))
+            .flex_none()
+            .px(px(pad_x))
+            .gap(px(if narrow_pane { 4. } else { 6. }))
+            .bg(rgb(SURFACE_DIM))
+            .border_b_1()
+            .border_color(rgb(BORDER_SUBTLE));
+
+        if !narrow_pane {
+            subheader = subheader
+                .child(icon_badge(
+                    "wrench",
+                    VIOLET,
+                    density::ICON_BADGE_ROW,
+                    density::ICON_GLYPH_ROW,
+                ))
+                .child(title(loc.pick("툴콜", "Tool Calls")).mr(px(4.)));
+        }
+
+        // Time-window pills: 1h / 24h / 7d / All
+        for win in [
+            TimeWindow::Hour1,
+            TimeWindow::Hours24,
+            TimeWindow::Days7,
+            TimeWindow::All,
+        ] {
+            let active = self.tool_calls.global.window == win;
+            subheader = subheader.child(
+                button(
+                    window_id(win),
+                    window_label_for(win, loc),
+                    active,
+                    c,
+                    move |b, _, _| {
+                        b.tool_calls.global.window = win;
+                        b.tool_calls.global.expanded_call = None;
+                    },
+                )
+                .aria_selected(active)
+                .h(px(24.))
+                .px(px(if narrow_pane { 6. } else { 8. }))
+                .text_size(px(11.5)),
+            );
+        }
+
+        // Source filter selector
+        let source_label_text = match &self.tool_calls.global.source_filter {
+            Some(src) => format!(
+                "{}: {} ▾",
+                loc.pick("소스", "Source"),
+                display_service_name(src)
+            ),
+            None => format!(
+                "{}: {} ▾",
+                loc.pick("소스", "Source"),
+                loc.pick("전체", "All")
+            ),
+        };
+        subheader = subheader.child(
+            button(
+                "tc-source-toggle",
+                source_label_text,
+                self.tool_calls.global.source_filter.is_some()
+                    || self.tool_calls.global.source_picker_open,
+                c,
+                |b, _, _| {
+                    b.tool_calls.global.source_picker_open =
+                        !b.tool_calls.global.source_picker_open;
+                },
+            )
+            .h(px(24.))
+            .px(px(if narrow_pane { 6. } else { 8. }))
+            .text_size(px(11.5)),
+        );
+
+        // Canonical groups toggle
+        let canonical_on = self.tool_calls.global.group_by_canonical;
+        subheader = subheader.child(
+            button(
+                "tc-canonical-toggle",
+                loc.pick("표준 그룹", "Canonical groups"),
+                canonical_on,
+                c,
+                |b, _, _| b.tool_calls.global.toggle_canonical(),
+            )
+            .aria_selected(canonical_on)
+            .h(px(24.))
+            .px(px(if narrow_pane { 6. } else { 8. }))
+            .text_size(px(11.5)),
+        );
+
+        subheader = subheader.child(div().flex_1());
+
+        // Layout mode segmented toggle: [Split | Stats | Log] on wide, [Stats | Log] on compact
+        let modes: &[LayoutMode] = if narrow_pane {
+            &LayoutMode::ALL_COMPACT
+        } else {
+            &LayoutMode::ALL_WIDE
+        };
+        let mut mode_group = row()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(7.))
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(BORDER_SUBTLE));
+        for &mode in modes {
+            let active = effective_layout == mode;
+            mode_group = mode_group.child(
+                raw_control(mode.id(), mode.label_for(loc), active, c, move |b, _, _| {
+                    b.tool_calls.global.layout = mode;
+                })
+                .aria_selected(active)
+                .h(px(22.))
+                .px(px(if narrow_pane { 7. } else { 9. }))
+                .rounded(px(5.))
+                .border_0()
+                .bg(if active {
+                    rgb(SELECTED)
+                } else {
+                    gpui::transparent_black().into()
+                })
+                .text_size(px(11.5))
+                .text_color(rgb(if active { ACCENT } else { MUTED }))
+                .child(mode.label_for(loc)),
+            );
+        }
+        subheader = subheader.child(mode_group);
+
+        let mut page = panel().flex_1().child(subheader);
+
+        // Optional Source picker bar
+        if self.tool_calls.global.source_picker_open {
+            let mut sources: BTreeSet<String> = self
+                .data
+                .sessions
+                .iter()
+                .filter(|s| !is_unsupported_source(s))
+                .map(|s| s.source.clone())
+                .collect();
+            if let Some(stats) = &self.tool_calls.global.stats {
+                for row_src in &stats.by_source {
+                    sources.insert(row_src.source.clone());
+                }
+            }
+            if let Some(active_src) = &self.tool_calls.global.source_filter {
+                sources.insert(active_src.clone());
+            }
+            let mut bar = row()
+                .flex_none()
+                .flex_wrap()
+                .px(px(pad_x))
+                .py(px(5.))
+                .gap(px(5.))
+                .bg(rgb(SURFACE))
+                .border_b_1()
+                .border_color(rgb(BORDER_SUBTLE))
+                .child(
+                    button(
+                        "tc-source-all",
+                        loc.pick("모든 소스", "All sources"),
+                        self.tool_calls.global.source_filter.is_none(),
+                        c,
+                        |b, _, _| {
+                            b.tool_calls.global.source_filter = None;
+                            b.tool_calls.global.source_picker_open = false;
+                        },
+                    )
+                    .h(px(22.))
+                    .px(px(7.))
+                    .text_size(px(11.)),
+                );
+            for src in sources {
+                let active = self.tool_calls.global.source_filter.as_deref() == Some(src.as_str());
+                let label = display_service_name(&src).into_owned();
+                let target_src = src.clone();
+                bar = bar.child(
+                    control(
+                        format!("tc-source-opt-{src}"),
+                        label.clone(),
+                        active,
+                        c,
+                        move |b, _, _| {
+                            b.tool_calls.global.source_filter = Some(target_src.clone());
+                            b.tool_calls.global.source_picker_open = false;
+                        },
+                    )
+                    .h(px(22.))
+                    .px(px(7.))
+                    .gap(px(4.))
+                    .text_size(px(11.))
+                    .children(provider_icon::source_icon_opt(&src, 11.5))
+                    .child(label),
+                );
+            }
+            page = page.child(bar);
+        }
+
+        // Daemon unsupported or transport error banner
+        if let Some(err) = &self.tool_calls.global.error {
+            let (msg, show_restart) = match err {
+                FetchError::UnsupportedDaemon => (daemon_unsupported_notice(loc).to_owned(), true),
+                FetchError::Transport(e) => (
+                    if loc.is_en() {
+                        format!("Could not query tool calls. {e}")
+                    } else {
+                        format!("툴콜을 조회하지 못했습니다. {e}")
+                    },
+                    false,
+                ),
+            };
+            page = page.child(
+                row()
+                    .flex_none()
+                    .px(px(pad_x))
+                    .py(px(6.))
+                    .gap(px(8.))
+                    .bg(rgb(SURFACE_DIM))
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .child(txt(msg, 11.5, AMBER).flex_1().min_w_0().whitespace_normal())
+                    .when(show_restart, |r| {
+                        r.child(button(
+                            "tc-restart-collector",
+                            loc.pick("수집기 재시작", "Restart collector"),
+                            true,
+                            c,
+                            |b, _, c| b.restart_collector(c),
+                        ))
+                    }),
+            );
+        }
+
+        // 2. KPI strip (34px)
+        let kpi_strip = self.tool_calls_kpi_strip(pad_x, narrow_pane, loc);
+        page = page.child(kpi_strip);
+
+        // 3. Main panes according to effective_layout
+        match effective_layout {
+            LayoutMode::Split => {
+                let stats_h = ((viewport_height - 142.) * 0.40).clamp(210., 300.);
+                page = page
+                    .child(
+                        self.tool_calls_stats_pane(pad_x, narrow_pane, false, loc, c)
+                            .flex_none()
+                            .h(px(stats_h))
+                            .border_b_1()
+                            .border_color(rgb(LINE)),
+                    )
+                    .child(
+                        self.tool_calls_log_pane(pad_x, narrow_pane, &search_val, loc, c)
+                            .flex_1()
+                            .min_h_0(),
+                    );
+            }
+            LayoutMode::Stats => {
+                page = page.child(
+                    self.tool_calls_stats_pane(pad_x, narrow_pane, true, loc, c)
+                        .flex_1()
+                        .min_h_0(),
+                );
+            }
+            LayoutMode::Log => {
+                page = page.child(
+                    self.tool_calls_log_pane(pad_x, narrow_pane, &search_val, loc, c)
+                        .flex_1()
+                        .min_h_0(),
+                );
+            }
+        }
+
+        page
+    }
+
+    fn tool_calls_kpi_strip(&self, pad_x: f32, compact: bool, loc: Locale) -> Div {
+        let summary = self
+            .tool_calls
+            .global
+            .stats
+            .as_ref()
+            .map(|r| &r.summary)
+            .cloned()
+            .unwrap_or_default();
+        let error_text = format_error_rate(
+            summary.error_rate_pct,
+            summary.failed_count,
+            summary.outcome_known_count,
+        );
+        let error_color = if summary.failed_count > 0 {
+            RED_SOFT
+        } else if summary.outcome_known_count > 0 {
+            SUB
+        } else {
+            MUTED
+        };
+        let avg_text = format_duration_ms(summary.avg_duration_ms);
+        let p95_text = format_duration_ms(summary.p95_duration_ms);
+        let timed_tip = timed_coverage_tooltip(summary.timed_count, summary.total_calls, loc);
+        let outcome_tip =
+            outcome_coverage_tooltip(summary.outcome_known_count, summary.total_calls, loc);
+
+        let kpi = |label: &'static str, value: String, value_color: u32| {
+            row()
+                .flex_none()
+                .gap(px(5.))
+                .child(txt(label, 11., MUTED))
+                .child(mono(value, 12., value_color).font_weight(FontWeight::SEMIBOLD))
+        };
+        let sep = || {
+            div()
+                .w(px(1.))
+                .h(px(14.))
+                .flex_none()
+                .bg(rgb(BORDER_SUBTLE))
+        };
+
+        let mut strip = row()
+            .h(px(34.))
+            .flex_none()
+            .px(px(pad_x))
+            .gap(px(if compact { 8. } else { 12. }))
+            .bg(rgb(SURFACE))
+            .border_b_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .child(kpi(
+                loc.pick("총 호출", "Total calls"),
+                exact_tokens(summary.total_calls),
+                TEXT,
+            ))
+            .child(sep())
+            .child(kpi(
+                loc.pick("고유 도구", "Unique tools"),
+                exact_tokens(summary.unique_tools),
+                TEXT_SOFT,
+            ))
+            .child(sep())
+            .child(kpi(
+                loc.pick("세션", "Sessions"),
+                exact_tokens(summary.session_count),
+                TEXT_SOFT,
+            ))
+            .child(sep())
+            .child(
+                kpi(loc.pick("오류율", "Error rate"), error_text, error_color)
+                    .id("tc-kpi-error")
+                    .tooltip(tip(outcome_tip)),
+            )
+            .child(sep())
+            .child(
+                row()
+                    .id("tc-kpi-latency")
+                    .tooltip(tip(timed_tip))
+                    .flex_none()
+                    .gap(px(6.))
+                    .child(txt(loc.pick("평균", "Avg"), 11., MUTED))
+                    .child(mono(avg_text, 12., TEXT_SOFT).font_weight(FontWeight::SEMIBOLD))
+                    .child(txt("·", 11., DIM))
+                    .child(txt("P95", 11., MUTED))
+                    .child(mono(p95_text, 12., TEXT_SOFT).font_weight(FontWeight::SEMIBOLD)),
+            );
+
+        if !compact && let Some(cpm) = summary.calls_per_minute {
+            strip = strip.child(sep()).child(kpi(
+                loc.pick("분당", "Calls/min"),
+                format!("{cpm:.1}"),
+                ACCENT,
+            ));
+        }
+
+        strip
+    }
+
+    fn active_filter_pills(
+        &self,
+        prefix: &'static str,
+        loc: Locale,
+        c: &Context<Self>,
+    ) -> Vec<Control> {
+        let mut pills = Vec::new();
+        if let Some(tool) = &self.tool_calls.global.selected_tool {
+            let label = format!("{}: {tool} ✕", loc.pick("도구", "Tool"));
+            pills.push(
+                button(
+                    format!("tc-{prefix}-pill-tool"),
+                    label,
+                    true,
+                    c,
+                    |b, _, _| {
+                        b.tool_calls.global.selected_tool = None;
+                    },
+                )
+                .h(px(22.))
+                .px(px(7.))
+                .text_size(px(11.)),
+            );
+        }
+        if let Some(canon) = &self.tool_calls.global.selected_canonical {
+            let label = format!("{}: {canon} ✕", loc.pick("그룹", "Group"));
+            pills.push(
+                button(
+                    format!("tc-{prefix}-pill-canonical"),
+                    label,
+                    true,
+                    c,
+                    |b, _, _| {
+                        b.tool_calls.global.selected_canonical = None;
+                    },
+                )
+                .h(px(22.))
+                .px(px(7.))
+                .text_size(px(11.)),
+            );
+        }
+        if let Some(src) = &self.tool_calls.global.selected_source_cross {
+            let label = format!(
+                "{}: {} ✕",
+                loc.pick("소스", "Source"),
+                display_service_name(src)
+            );
+            pills.push(
+                button(
+                    format!("tc-{prefix}-pill-source"),
+                    label,
+                    true,
+                    c,
+                    |b, _, _| {
+                        b.tool_calls.global.selected_source_cross = None;
+                    },
+                )
+                .h(px(22.))
+                .px(px(7.))
+                .text_size(px(11.)),
+            );
+        }
+        if let Some(model) = &self.tool_calls.global.selected_model {
+            let label = format!("{}: {model} ✕", loc.pick("모델", "Model"));
+            pills.push(
+                button(
+                    format!("tc-{prefix}-pill-model"),
+                    label,
+                    true,
+                    c,
+                    |b, _, _| {
+                        b.tool_calls.global.selected_model = None;
+                    },
+                )
+                .h(px(22.))
+                .px(px(7.))
+                .text_size(px(11.)),
+            );
+        }
+        if let Some((_, sess_label)) = &self.tool_calls.global.session_filter {
+            let label = format!("{}: {sess_label} ✕", loc.pick("세션", "Session"));
+            pills.push(
+                button(
+                    format!("tc-{prefix}-pill-session"),
+                    label,
+                    true,
+                    c,
+                    |b, _, _| {
+                        b.tool_calls.global.session_filter = None;
+                    },
+                )
+                .h(px(22.))
+                .px(px(7.))
+                .text_size(px(11.)),
+            );
+        }
+        pills
+    }
+
+    fn tool_calls_stats_pane(
+        &self,
+        pad_x: f32,
+        compact: bool,
+        switch_to_log_on_click: bool,
+        loc: Locale,
+        c: &Context<Self>,
+    ) -> Div {
+        let stats = self.tool_calls.global.stats.as_ref();
+        let tool_count = stats.map(|s| s.by_tool.len()).unwrap_or(0);
+        let source_count = stats.map(|s| s.by_source.len()).unwrap_or(0);
+        let model_count = stats.map(|s| s.by_model.len()).unwrap_or(0);
+
+        // Stats tab bar (30px)
+        let mut tab_bar = row()
+            .h(px(30.))
+            .flex_none()
+            .px(px(pad_x))
+            .gap(px(5.))
+            .bg(rgb(SURFACE_DIM))
+            .border_b_1()
+            .border_color(rgb(BORDER_SUBTLE));
+        for tab in StatsTab::ALL {
+            let count = match tab {
+                StatsTab::Tool => tool_count,
+                StatsTab::Source => source_count,
+                StatsTab::Model => model_count,
+            };
+            let active = self.tool_calls.global.stats_tab == tab;
+            let label = format!("{} ({count})", tab.label_for(loc));
+            tab_bar = tab_bar.child(
+                button(tab.id(), label, active, c, move |b, _, _| {
+                    b.tool_calls.global.stats_tab = tab;
+                })
+                .aria_selected(active)
+                .h(px(22.))
+                .px(px(8.))
+                .text_size(px(11.5)),
+            );
+        }
+        tab_bar = tab_bar.child(div().flex_1());
+        if switch_to_log_on_click {
+            for pill in self.active_filter_pills("stats", loc, c) {
+                tab_bar = tab_bar.child(pill);
+            }
+        }
+
+        let Some(stats) = stats else {
+            let msg = if self.tool_calls.global.stats_task.is_some() {
+                loc.pick("툴콜 통계를 불러오는 중…", "Loading tool call statistics…")
+            } else {
+                loc.pick("관측된 툴콜이 없습니다", "No tool calls recorded yet")
+            };
+            return col().min_w_0().child(tab_bar).child(
+                div()
+                    .flex_1()
+                    .px(px(pad_x))
+                    .py(px(12.))
+                    .child(txt(msg, 12., MUTED)),
+            );
+        };
+
+        let (header, rows) = match self.tool_calls.global.stats_tab {
+            StatsTab::Tool => self.stats_by_tool_table(
+                &stats.by_tool,
+                pad_x,
+                compact,
+                switch_to_log_on_click,
+                loc,
+                c,
+            ),
+            StatsTab::Source => self.stats_by_source_table(
+                &stats.by_source,
+                pad_x,
+                compact,
+                switch_to_log_on_click,
+                loc,
+                c,
+            ),
+            StatsTab::Model => self.stats_by_model_table(
+                &stats.by_model,
+                pad_x,
+                compact,
+                switch_to_log_on_click,
+                loc,
+                c,
+            ),
+        };
+
+        col()
+            .min_w_0()
+            .child(tab_bar)
+            .child(header)
+            .child(scroll("tool-calls-stats-scroll", rows))
+    }
+
+    fn stats_by_tool_table(
+        &self,
+        rows: &[ToolBreakdownRow],
+        pad_x: f32,
+        compact: bool,
+        switch_to_log: bool,
+        loc: Locale,
+        c: &Context<Self>,
+    ) -> (Div, Div) {
+        let header = table_heading()
+            .px(px(pad_x))
+            .gap(px(8.))
+            .child(
+                txt(loc.pick("도구명", "Tool"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(if compact { 140. } else { 190. }))
+                    .flex_none(),
+            )
+            .child(
+                txt(loc.pick("호출수", "Calls"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(58.))
+                    .flex_none(),
+            )
+            .child(
+                txt(loc.pick("비중", "Share"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex_1()
+                    .min_w(px(100.)),
+            )
+            .when(!compact, |h| {
+                h.child(
+                    txt(loc.pick("세션", "Sessions"), 11., MUTED)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .w(px(52.))
+                        .flex_none(),
+                )
+            })
+            .child(
+                txt(loc.pick("평균", "Avg"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(62.))
+                    .flex_none(),
+            )
+            .child(
+                txt("P95", 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(62.))
+                    .flex_none(),
+            )
+            .when(!compact, |h| {
+                h.child(
+                    txt(loc.pick("총시간", "Total"), 11., MUTED)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .w(px(68.))
+                        .flex_none(),
+                )
+            })
+            .child(
+                txt(loc.pick("오류", "Errors"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(46.))
+                    .flex_none(),
+            )
+            .when(!compact, |h| {
+                h.child(
+                    txt(loc.pick("최근 사용", "Last used"), 11., MUTED)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .w(px(68.))
+                        .flex_none(),
+                )
+            });
+
+        if rows.is_empty() {
+            return (
+                header,
+                col().w_full().px(px(pad_x)).py(px(12.)).child(txt(
+                    loc.pick(
+                        "표시할 도구 통계가 없습니다",
+                        "No tool statistics to display",
+                    ),
+                    12.,
+                    MUTED,
+                )),
+            );
+        }
+
+        let canonical_mode = self.tool_calls.global.group_by_canonical;
+        let mut body = col().w_full();
+        for (idx, item) in rows.iter().enumerate() {
+            let selected = if canonical_mode {
+                self.tool_calls.global.selected_canonical.as_deref()
+                    == Some(item.canonical_name.as_str())
+            } else {
+                self.tool_calls.global.selected_tool.as_deref() == Some(item.name.as_str())
+            };
+            let cat_color = category_color(item.category);
+            let bar_ratio = (item.share_pct as f32 / 100.0).clamp(0.02, 1.0);
+            let name_for_click = item.name.clone();
+            let canonical_for_click = item.canonical_name.clone();
+            let aria = format!(
+                "{} · {} ({:.1}%)",
+                item.name,
+                exact_tokens(item.call_count),
+                item.share_pct
+            );
+            let name_cell = row()
+                .w(px(if compact { 140. } else { 190. }))
+                .flex_none()
+                .gap(px(5.))
+                .child(
+                    txt(if selected { "▸" } else { " " }, 11., ACCENT)
+                        .w(px(8.))
+                        .flex_none(),
+                )
+                .child(dot(cat_color))
+                .child(
+                    mono(item.name.clone(), 12., if selected { ACCENT } else { TEXT })
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                )
+                .when(canonical_mode && item.raw_aliases.len() > 1, |r| {
+                    r.child(
+                        mono(format!("+{}", item.raw_aliases.len()), 10., MUTED)
+                            .id(format!("tc-tool-aliases-{idx}"))
+                            .tooltip(tip(item.raw_aliases.join(", "))),
+                    )
+                });
+
+            let share_cell = row()
+                .flex_1()
+                .min_w(px(100.))
+                .gap(px(6.))
+                .child(
+                    mono(format!("{:>4.1}%", item.share_pct), 11., SUB)
+                        .w(px(40.))
+                        .flex_none(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h(px(6.))
+                        .rounded(px(3.))
+                        .bg(rgb(TRACK))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .rounded(px(3.))
+                                .w(relative(bar_ratio))
+                                .bg(rgb(cat_color)),
+                        ),
+                );
+
+            let last_used = item
+                .last_used_at
+                .filter(|&ts| ts > 0)
+                .map(clock)
+                .unwrap_or_else(|| "—".into());
+
+            let row_el = raw_control(
+                format!("tc-stat-tool-{idx}"),
+                aria,
+                selected,
+                c,
+                move |b, _, _| {
+                    b.tool_calls.global.click_tool_row(
+                        &name_for_click,
+                        &canonical_for_click,
+                        switch_to_log,
+                    );
+                },
+            )
+            .aria_selected(selected)
+            .w_full()
+            .h(px(30.))
+            .px(px(pad_x))
+            .gap(px(8.))
+            .rounded_none()
+            .border_0()
+            .border_b_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .bg(rgb(if selected {
+                SELECTED
+            } else if idx % 2 == 1 {
+                SURFACE_DIM
+            } else {
+                BG
+            }))
+            .hover(move |s| {
+                s.bg(if selected {
+                    tint(ACCENT, 0.22)
+                } else {
+                    rgb(HOVER)
+                })
+            })
+            .child(name_cell)
+            .child(
+                mono(exact_tokens(item.call_count), 11.5, TEXT)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(58.))
+                    .flex_none(),
+            )
+            .child(share_cell)
+            .when(!compact, |r| {
+                r.child(
+                    mono(item.session_count.to_string(), 11., SUB)
+                        .w(px(52.))
+                        .flex_none(),
+                )
+            })
+            .child(
+                mono(format_duration_ms(item.avg_duration_ms), 11., SUB)
+                    .w(px(62.))
+                    .flex_none(),
+            )
+            .child(
+                mono(format_duration_ms(item.p95_duration_ms), 11., SUB)
+                    .w(px(62.))
+                    .flex_none(),
+            )
+            .when(!compact, |r| {
+                r.child(
+                    mono(format_duration_ms(item.total_duration_ms), 11., MUTED)
+                        .w(px(68.))
+                        .flex_none(),
+                )
+            })
+            .child(
+                mono(
+                    item.error_count.to_string(),
+                    11.,
+                    if item.error_count > 0 { RED_SOFT } else { DIM },
+                )
+                .font_weight(if item.error_count > 0 {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .w(px(46.))
+                .flex_none(),
+            )
+            .when(!compact, |r| {
+                r.child(mono(last_used, 10.5, MUTED).w(px(68.)).flex_none())
+            });
+
+            body = body.child(row_el);
+        }
+        (header, body)
+    }
+
+    fn stats_by_source_table(
+        &self,
+        rows: &[SourceToolRow],
+        pad_x: f32,
+        compact: bool,
+        switch_to_log: bool,
+        loc: Locale,
+        c: &Context<Self>,
+    ) -> (Div, Div) {
+        let header = table_heading()
+            .px(px(pad_x))
+            .gap(px(8.))
+            .child(
+                txt(loc.pick("소스", "Source"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(if compact { 145. } else { 190. }))
+                    .flex_none(),
+            )
+            .child(
+                txt(loc.pick("호출수", "Calls"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(62.))
+                    .flex_none(),
+            )
+            .child(
+                txt(loc.pick("고유 도구", "Tools"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(66.))
+                    .flex_none(),
+            )
+            .child(
+                txt(loc.pick("세션", "Sessions"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(56.))
+                    .flex_none(),
+            )
+            .child(
+                txt(loc.pick("오류", "Errors"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(54.))
+                    .flex_none(),
+            )
+            .child(
+                txt(loc.pick("상위 도구", "Top tools"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex_1()
+                    .min_w(px(120.)),
+            );
+
+        if rows.is_empty() {
+            return (
+                header,
+                col().w_full().px(px(pad_x)).py(px(12.)).child(txt(
+                    loc.pick(
+                        "표시할 소스 통계가 없습니다",
+                        "No source statistics to display",
+                    ),
+                    12.,
+                    MUTED,
+                )),
+            );
+        }
+
+        let mut body = col().w_full();
+        for (idx, item) in rows.iter().enumerate() {
+            let selected = self.tool_calls.global.selected_source_cross.as_deref()
+                == Some(item.source.as_str());
+            let src_click = item.source.clone();
+            let label = display_service_name(&item.source).into_owned();
+            let top_text = item
+                .top_tools
+                .iter()
+                .take(4)
+                .map(|(tool, count)| format!("{tool} ({count})"))
+                .collect::<Vec<_>>()
+                .join(" · ");
+
+            let row_el = raw_control(
+                format!("tc-stat-source-{idx}"),
+                format!("{label} · {}", exact_tokens(item.call_count)),
+                selected,
+                c,
+                move |b, _, _| {
+                    b.tool_calls
+                        .global
+                        .click_source_row(&src_click, switch_to_log);
+                },
+            )
+            .aria_selected(selected)
+            .w_full()
+            .h(px(30.))
+            .px(px(pad_x))
+            .gap(px(8.))
+            .rounded_none()
+            .border_0()
+            .border_b_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .bg(rgb(if selected {
+                SELECTED
+            } else if idx % 2 == 1 {
+                SURFACE_DIM
+            } else {
+                BG
+            }))
+            .hover(move |s| {
+                s.bg(if selected {
+                    tint(ACCENT, 0.22)
+                } else {
+                    rgb(HOVER)
+                })
+            })
+            .child(
+                row()
+                    .w(px(if compact { 145. } else { 190. }))
+                    .flex_none()
+                    .gap(px(5.))
+                    .child(
+                        txt(if selected { "▸" } else { " " }, 11., ACCENT)
+                            .w(px(8.))
+                            .flex_none(),
+                    )
+                    .children(provider_icon::source_icon_opt(&item.source, 13.))
+                    .child(
+                        txt(label, 12., if selected { ACCENT } else { TEXT })
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    ),
+            )
+            .child(
+                mono(exact_tokens(item.call_count), 11.5, TEXT)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(62.))
+                    .flex_none(),
+            )
+            .child(
+                mono(item.unique_tools.to_string(), 11., SUB)
+                    .w(px(66.))
+                    .flex_none(),
+            )
+            .child(
+                mono(item.session_count.to_string(), 11., SUB)
+                    .w(px(56.))
+                    .flex_none(),
+            )
+            .child(
+                mono(
+                    item.error_count.to_string(),
+                    11.,
+                    if item.error_count > 0 { RED_SOFT } else { DIM },
+                )
+                .w(px(54.))
+                .flex_none(),
+            )
+            .child(mono(top_text, 11., SUB).flex_1().min_w(px(120.)).truncate());
+
+            body = body.child(row_el);
+        }
+        (header, body)
+    }
+
+    fn stats_by_model_table(
+        &self,
+        rows: &[ModelToolRow],
+        pad_x: f32,
+        compact: bool,
+        switch_to_log: bool,
+        loc: Locale,
+        c: &Context<Self>,
+    ) -> (Div, Div) {
+        let header = table_heading()
+            .px(px(pad_x))
+            .gap(px(8.))
+            .child(
+                txt(loc.pick("모델", "Model"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(if compact { 145. } else { 200. }))
+                    .flex_none(),
+            )
+            .when(!compact, |h| {
+                h.child(
+                    txt(loc.pick("소스", "Source"), 11., MUTED)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .w(px(130.))
+                        .flex_none(),
+                )
+            })
+            .child(
+                txt(loc.pick("호출수", "Calls"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(62.))
+                    .flex_none(),
+            )
+            .child(
+                txt(loc.pick("고유 도구", "Tools"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(66.))
+                    .flex_none(),
+            )
+            .child(
+                txt(loc.pick("오류", "Errors"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(54.))
+                    .flex_none(),
+            )
+            .child(
+                txt(loc.pick("상위 도구", "Top tools"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex_1()
+                    .min_w(px(120.)),
+            );
+
+        if rows.is_empty() {
+            return (
+                header,
+                col().w_full().px(px(pad_x)).py(px(12.)).child(txt(
+                    loc.pick(
+                        "표시할 모델 통계가 없습니다",
+                        "No model statistics to display",
+                    ),
+                    12.,
+                    MUTED,
+                )),
+            );
+        }
+
+        let mut body = col().w_full();
+        for (idx, item) in rows.iter().enumerate() {
+            let selected =
+                self.tool_calls.global.selected_model.as_deref() == Some(item.model.as_str());
+            let model_click = item.model.clone();
+            let top_text = item
+                .top_tools
+                .iter()
+                .take(4)
+                .map(|(tool, count)| format!("{tool} ({count})"))
+                .collect::<Vec<_>>()
+                .join(" · ");
+
+            let row_el = raw_control(
+                format!("tc-stat-model-{idx}"),
+                format!("{} · {}", item.model, exact_tokens(item.call_count)),
+                selected,
+                c,
+                move |b, _, _| {
+                    b.tool_calls
+                        .global
+                        .click_model_row(&model_click, switch_to_log);
+                },
+            )
+            .aria_selected(selected)
+            .w_full()
+            .h(px(30.))
+            .px(px(pad_x))
+            .gap(px(8.))
+            .rounded_none()
+            .border_0()
+            .border_b_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .bg(rgb(if selected {
+                SELECTED
+            } else if idx % 2 == 1 {
+                SURFACE_DIM
+            } else {
+                BG
+            }))
+            .hover(move |s| {
+                s.bg(if selected {
+                    tint(ACCENT, 0.22)
+                } else {
+                    rgb(HOVER)
+                })
+            })
+            .child(
+                row()
+                    .w(px(if compact { 145. } else { 200. }))
+                    .flex_none()
+                    .gap(px(5.))
+                    .child(
+                        txt(if selected { "▸" } else { " " }, 11., ACCENT)
+                            .w(px(8.))
+                            .flex_none(),
+                    )
+                    .child(
+                        mono(
+                            item.model.clone(),
+                            11.5,
+                            if selected { ACCENT } else { TEXT },
+                        )
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                    ),
+            )
+            .when(!compact, |r| {
+                r.child(
+                    txt(display_service_name(&item.source).into_owned(), 11.5, SUB)
+                        .w(px(130.))
+                        .flex_none()
+                        .truncate(),
+                )
+            })
+            .child(
+                mono(exact_tokens(item.call_count), 11.5, TEXT)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(62.))
+                    .flex_none(),
+            )
+            .child(
+                mono(item.unique_tools.to_string(), 11., SUB)
+                    .w(px(66.))
+                    .flex_none(),
+            )
+            .child(
+                mono(
+                    item.error_count.to_string(),
+                    11.,
+                    if item.error_count > 0 { RED_SOFT } else { DIM },
+                )
+                .w(px(54.))
+                .flex_none(),
+            )
+            .child(mono(top_text, 11., SUB).flex_1().min_w(px(120.)).truncate());
+
+            body = body.child(row_el);
+        }
+        (header, body)
+    }
+
+    fn tool_calls_log_pane(
+        &self,
+        pad_x: f32,
+        compact: bool,
+        search_val: &str,
+        loc: Locale,
+        c: &Context<Self>,
+    ) -> Div {
+        let list = &self.tool_calls.global.list;
+        let has_filters = self.tool_calls.global.has_active_filters(search_val);
+        let log_title = if loc.is_en() {
+            format!("Tool Call Log ({})", exact_tokens(list.total as u64))
+        } else {
+            format!("전체 툴콜 로그 ({}건)", exact_tokens(list.total as u64))
+        };
+
+        // Dense 32px log toolbar
+        let mut toolbar = row()
+            .min_h(px(32.))
+            .flex_none()
+            .flex_wrap()
+            .px(px(pad_x))
+            .py(px(4.))
+            .gap(px(5.))
+            .bg(rgb(SURFACE_DIM))
+            .border_b_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .child(txt(log_title, 12., TEXT).font_weight(FontWeight::SEMIBOLD));
+
+        for pill in self.active_filter_pills("log", loc, c) {
+            toolbar = toolbar.child(pill);
+        }
+
+        toolbar = toolbar.child(div().flex_1());
+
+        for status_f in StatusFilter::ALL_GLOBAL {
+            let active = self.tool_calls.global.status_filter == status_f;
+            toolbar = toolbar.child(
+                button(
+                    format!("tc-log-status-{}", status_f.id_suffix()),
+                    status_f.label_for(loc),
+                    active,
+                    c,
+                    move |b, _, _| {
+                        b.tool_calls.global.status_filter = status_f;
+                        b.tool_calls.global.expanded_call = None;
+                    },
+                )
+                .aria_selected(active)
+                .h(px(22.))
+                .px(px(7.))
+                .text_size(px(11.)),
+            );
+        }
+
+        let sort_label = match self.tool_calls.global.order {
+            SortOrder::NewestFirst => loc.pick("↓ 최신순", "↓ Newest"),
+            SortOrder::OldestFirst => loc.pick("↑ 오래된순", "↑ Oldest"),
+        };
+        toolbar = toolbar.child(
+            button(
+                "tc-log-sort",
+                sort_label,
+                self.tool_calls.global.order == SortOrder::OldestFirst,
+                c,
+                |b, _, _| {
+                    b.tool_calls.global.order = match b.tool_calls.global.order {
+                        SortOrder::NewestFirst => SortOrder::OldestFirst,
+                        SortOrder::OldestFirst => SortOrder::NewestFirst,
+                    };
+                },
+            )
+            .h(px(22.))
+            .px(px(7.))
+            .text_size(px(11.)),
+        );
+
+        if has_filters {
+            toolbar = toolbar.child(
+                button(
+                    "tc-log-reset",
+                    loc.pick("초기화", "Reset"),
+                    false,
+                    c,
+                    |b, w, c| {
+                        b.tool_calls.global.reset_filters();
+                        b.tool_calls_search
+                            .update(c, |input, c| input.set_value("", w, c));
+                    },
+                )
+                .h(px(22.))
+                .px(px(7.))
+                .text_size(px(11.)),
+            );
+        }
+
+        // Sticky table header (28px)
+        let header = table_heading()
+            .px(px(pad_x))
+            .gap(px(8.))
+            .child(
+                txt(loc.pick("시각", "Time"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(64.))
+                    .flex_none(),
+            )
+            .child(
+                txt(loc.pick("상태", "Status"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(if compact { 78. } else { 82. }))
+                    .flex_none(),
+            )
+            .child(
+                txt(loc.pick("도구", "Tool"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(if compact { 116. } else { 144. }))
+                    .flex_none(),
+            )
+            .when(self.show_tool_targets, |h| {
+                h.child(
+                    txt(loc.pick("대상 요약", "Target"), 11., MUTED)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .flex_1()
+                        .min_w(px(120.)),
+                )
+            })
+            .when(!self.show_tool_targets, |h| h.child(div().flex_1()))
+            .child(
+                txt(loc.pick("세션", "Session"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(if compact { 120. } else { 156. }))
+                    .flex_none(),
+            )
+            .when(!compact, |h| {
+                h.child(
+                    txt(loc.pick("소스", "Source"), 11., MUTED)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .w(px(144.))
+                        .flex_none(),
+                )
+            })
+            .child(
+                txt(loc.pick("소요", "Duration"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(60.))
+                    .flex_none(),
+            );
+
+        if list.items.is_empty() {
+            let empty_msg = if self.tool_calls.global.list_task.is_some() {
+                loc.pick("툴콜 로그를 불러오는 중…", "Loading tool call log…")
+            } else if has_filters {
+                loc.pick(
+                    "현재 필터와 일치하는 툴콜이 없습니다.",
+                    "No tool calls match the active filters.",
+                )
+            } else {
+                loc.pick("관측된 툴콜이 없습니다.", "No tool calls recorded yet.")
+            };
+            return col().min_w_0().child(toolbar).child(header).child(
+                row()
+                    .px(px(pad_x))
+                    .py(px(14.))
+                    .gap(px(8.))
+                    .child(txt(empty_msg, 12., MUTED))
+                    .when(has_filters, |r| {
+                        r.child(button(
+                            "tc-log-empty-reset",
+                            loc.pick("필터 초기화", "Reset filters"),
+                            false,
+                            c,
+                            |b, w, c| {
+                                b.tool_calls.global.reset_filters();
+                                b.tool_calls_search
+                                    .update(c, |input, c| input.set_value("", w, c));
+                            },
+                        ))
+                    }),
+            );
+        }
+
+        let mut rows_col = col().w_full();
+        for (idx, rec) in list.items.iter().enumerate() {
+            let expanded =
+                self.tool_calls.global.expanded_call.as_deref() == Some(rec.call_uid.as_str());
+            let uid = rec.call_uid.clone();
+            let cat_color = category_color(rec.category);
+            let st_color = status_color(rec.status);
+            let sess_label = record_session_label(&self.data, rec);
+            let sess_source = rec.source.clone();
+            let sess_id = rec.session_id.clone();
+            let sess_name_for_click = sess_label.clone();
+            let target = visible_target(rec, self.show_tool_targets);
+            let row_aria = match target {
+                Some(t_str) => format!(
+                    "{} · {} · {} · {}",
+                    rec.tool_name,
+                    t_str,
+                    sess_label,
+                    status_label_for(rec.status, loc)
+                ),
+                None => format!(
+                    "{} · {} · {}",
+                    rec.tool_name,
+                    sess_label,
+                    status_label_for(rec.status, loc)
+                ),
+            };
+
+            let row_el = raw_control(
+                format!("tc-log-row-{idx}"),
+                row_aria,
+                expanded,
+                c,
+                move |b, _, _| {
+                    if b.tool_calls.global.expanded_call.as_deref() == Some(uid.as_str()) {
+                        b.tool_calls.global.expanded_call = None;
+                    } else {
+                        b.tool_calls.global.expanded_call = Some(uid.clone());
+                    }
+                },
+            )
+            .aria_selected(expanded)
+            .w_full()
+            .h(px(32.))
+            .px(px(pad_x))
+            .gap(px(8.))
+            .rounded_none()
+            .border_0()
+            .border_b_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .bg(rgb(if expanded {
+                SELECTED
+            } else if idx % 2 == 1 {
+                SURFACE_DIM
+            } else {
+                BG
+            }))
+            .hover(move |s| {
+                s.bg(if expanded {
+                    tint(ACCENT, 0.22)
+                } else {
+                    rgb(HOVER)
+                })
+            })
+            .child(mono(record_clock(rec), 11., MUTED).w(px(64.)).flex_none())
+            .child(
+                row()
+                    .w(px(if compact { 78. } else { 82. }))
+                    .flex_none()
+                    .overflow_hidden()
+                    .gap(px(5.))
+                    .child(dot(st_color))
+                    .child(
+                        txt(status_label_for(rec.status, loc), 11., st_color)
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate(),
+                    ),
+            )
+            .child(
+                mono(rec.tool_name.clone(), 11.5, cat_color)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(if compact { 116. } else { 144. }))
+                    .flex_none()
+                    .truncate(),
+            )
+            .when(self.show_tool_targets, |r| {
+                r.child(
+                    mono(target.unwrap_or("—").to_owned(), 11., SUB)
+                        .flex_1()
+                        .min_w(px(120.))
+                        .truncate(),
+                )
+            })
+            .when(!self.show_tool_targets, |r| r.child(div().flex_1()))
+            .child(
+                raw_control(
+                    format!("tc-log-session-{idx}"),
+                    format!("{} · {sess_label}", loc.pick("세션 열기", "Open session")),
+                    false,
+                    c,
+                    move |b, _, c| {
+                        b.open_session_from_tool_call(
+                            sess_source.clone(),
+                            sess_id.clone(),
+                            sess_name_for_click.clone(),
+                            c,
+                        );
+                    },
+                )
+                .w(px(if compact { 120. } else { 156. }))
+                .flex_none()
+                .h(px(22.))
+                .px(px(4.))
+                .rounded(px(4.))
+                .border_0()
+                .bg(gpui::transparent_black())
+                .hover(|s| s.bg(rgb(RAISED)))
+                .child(txt(sess_label, 11.5, TEXT_SOFT).truncate()),
+            )
+            .when(!compact, |r| {
+                r.child(
+                    row()
+                        .w(px(144.))
+                        .flex_none()
+                        .overflow_hidden()
+                        .gap(px(5.))
+                        .children(provider_icon::source_icon_opt(&rec.source, 12.))
+                        .child(
+                            txt(display_service_name(&rec.source).into_owned(), 11., MUTED)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate(),
+                        ),
+                )
+            })
+            .child(
+                mono(format_duration_ms(rec.duration_ms), 11., TEXT_SOFT)
+                    .w(px(60.))
+                    .flex_none(),
+            );
+
+            rows_col = rows_col.child(row_el);
+            if expanded {
+                rows_col = rows_col.child(
+                    div()
+                        .w_full()
+                        .px(px(pad_x))
+                        .py(px(4.))
+                        .bg(rgb(SURFACE_DIM))
+                        .border_b_1()
+                        .border_color(rgb(BORDER_SUBTLE))
+                        .child(call_detail_drawer(rec, self.show_tool_targets, loc)),
+                );
+            }
+        }
+
+        if list.has_more {
+            let remaining = list.remaining();
+            let loading_more = list.loading_more;
+            rows_col = rows_col.child(row().py(px(8.)).justify_center().child(button(
+                "tc-log-load-more",
+                if loading_more {
+                    loc.pick("불러오는 중…", "Loading…").into()
+                } else {
+                    load_more_label_for(remaining, loc)
+                },
+                false,
+                c,
+                |b, _, c| b.load_more_global_tool_calls(c),
+            )));
+        }
+
+        col()
+            .min_w_0()
+            .child(toolbar)
+            .child(header)
+            .child(scroll("tool-calls-log-scroll", rows_col))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aitm::tool_calls::ToolCallOrigin;
+
+    fn has_hangul(text: &str) -> bool {
+        text.chars().any(|ch| {
+            ('\u{AC00}'..='\u{D7A3}').contains(&ch)
+                || ('\u{1100}'..='\u{11FF}').contains(&ch)
+                || ('\u{3130}'..='\u{318F}').contains(&ch)
+        })
+    }
+
+    fn make_record(uid: &str, tool: &str, target: Option<&str>) -> ToolCallRecord {
+        let mut rec = ToolCallRecord::new("Codex", "sess-1", uid, tool, ToolCallOrigin::Demo)
+            .expect("valid record");
+        rec.target_summary = target.map(str::to_owned);
+        rec.status = ToolCallStatus::Completed;
+        rec.started_at = Some(1_750_000_000_000);
+        rec.duration_ms = Some(125);
+        rec
+    }
+
+    #[core::prelude::v1::test]
+    fn english_labels_contain_zero_hangul_and_korean_labels_are_localized() {
+        let en_strings = vec![
+            LayoutMode::Split.label_for(Locale::En).to_owned(),
+            LayoutMode::Stats.label_for(Locale::En).to_owned(),
+            LayoutMode::Log.label_for(Locale::En).to_owned(),
+            StatsTab::Tool.label_for(Locale::En).to_owned(),
+            StatsTab::Source.label_for(Locale::En).to_owned(),
+            StatsTab::Model.label_for(Locale::En).to_owned(),
+            StatusFilter::All.label_for(Locale::En).to_owned(),
+            StatusFilter::Running.label_for(Locale::En).to_owned(),
+            StatusFilter::WaitingApproval
+                .label_for(Locale::En)
+                .to_owned(),
+            StatusFilter::Failed.label_for(Locale::En).to_owned(),
+            window_label_for(TimeWindow::Hour1, Locale::En).to_owned(),
+            window_label_for(TimeWindow::Hours24, Locale::En).to_owned(),
+            window_label_for(TimeWindow::Days7, Locale::En).to_owned(),
+            window_label_for(TimeWindow::All, Locale::En).to_owned(),
+            category_label_for(ToolCategory::Shell, Locale::En).to_owned(),
+            category_label_for(ToolCategory::Read, Locale::En).to_owned(),
+            category_label_for(ToolCategory::Edit, Locale::En).to_owned(),
+            category_label_for(ToolCategory::Search, Locale::En).to_owned(),
+            category_label_for(ToolCategory::Web, Locale::En).to_owned(),
+            category_label_for(ToolCategory::Agent, Locale::En).to_owned(),
+            category_label_for(ToolCategory::Mcp, Locale::En).to_owned(),
+            category_label_for(ToolCategory::Other, Locale::En).to_owned(),
+            status_label_for(ToolCallStatus::Running, Locale::En).to_owned(),
+            status_label_for(ToolCallStatus::WaitingApproval, Locale::En).to_owned(),
+            status_label_for(ToolCallStatus::Completed, Locale::En).to_owned(),
+            status_label_for(ToolCallStatus::Failed, Locale::En).to_owned(),
+            status_label_for(ToolCallStatus::Interrupted, Locale::En).to_owned(),
+            status_label_for(ToolCallStatus::Unknown, Locale::En).to_owned(),
+            load_more_label_for(25, Locale::En),
+            daemon_unsupported_notice(Locale::En).to_owned(),
+            timed_coverage_tooltip(40, 51, Locale::En),
+            outcome_coverage_tooltip(50, 51, Locale::En),
+            Page::ToolCalls.name_for(Locale::En).to_owned(),
+        ];
+        for s in &en_strings {
+            assert!(!has_hangul(s), "unexpected Hangul in EN label: {s}");
+            assert!(!s.trim().is_empty());
+        }
+        assert_eq!(Page::ToolCalls.name_for(Locale::Ko), "툴콜");
+        assert_eq!(Page::ToolCalls.name_for(Locale::En), "Tool Calls");
+        assert_eq!(
+            load_more_label_for(12, Locale::Ko),
+            "이전 툴콜 더 보기 (12개 남음)"
+        );
+        assert_eq!(
+            load_more_label_for(12, Locale::En),
+            "Load more (12 remaining)"
+        );
+    }
+
+    #[core::prelude::v1::test]
+    fn compact_vs_wide_layout_and_cross_filtering_behave_cleanly() {
+        assert_eq!(LayoutMode::Split.effective(false), LayoutMode::Split);
+        assert_eq!(LayoutMode::Split.effective(true), LayoutMode::Stats);
+        assert_eq!(LayoutMode::Log.effective(true), LayoutMode::Log);
+
+        let mut g = GlobalState::default();
+        // Wide Split: clicking tool toggles filter while staying in Split mode.
+        g.click_tool_row("Bash", "shell", false);
+        assert_eq!(g.selected_tool.as_deref(), Some("Bash"));
+        assert_eq!(g.layout, LayoutMode::Split);
+        // Switching to canonical converts raw selection to canonical group.
+        g.toggle_canonical();
+        assert!(g.group_by_canonical);
+        assert_eq!(g.selected_tool, None);
+        assert_eq!(g.selected_canonical.as_deref(), Some("shell"));
+        // Clicking again clears canonical selection.
+        g.click_tool_row("shell", "shell", false);
+        assert_eq!(g.selected_canonical, None);
+
+        // Compact mode: clicking a tool row filters AND switches layout to Log.
+        g.toggle_canonical(); // back to raw
+        g.click_tool_row("exec_command", "shell", true);
+        assert_eq!(g.selected_tool.as_deref(), Some("exec_command"));
+        assert_eq!(g.layout, LayoutMode::Log);
+
+        // Source & model cross-filters toggle cleanly and reset clears all.
+        g.click_source_row("Codex", false);
+        g.click_model_row("gpt-5.3-codex", false);
+        assert!(g.has_active_filters(""));
+        assert_eq!(g.effective_list_source().as_deref(), Some("Codex"));
+        g.reset_filters();
+        assert!(!g.has_active_filters(""));
+        assert_eq!(g.selected_tool, None);
+        assert_eq!(g.selected_source_cross, None);
+        assert_eq!(g.selected_model, None);
+    }
+
+    #[core::prelude::v1::test]
+    fn pagination_appends_and_deduplicates_without_truncating() {
+        let mut cache = PagedListCache::default();
+        let scope = ListScope {
+            source: Some("Codex".into()),
+            ..Default::default()
+        };
+        let page1 = ListPage {
+            items: vec![
+                make_record("c1", "exec_command", Some("cargo test")),
+                make_record("c2", "read_file", Some("src/lib.rs")),
+            ],
+            total: 4,
+            offset: 0,
+            limit: 2,
+            has_more: true,
+            revision: 1,
+        };
+        cache.apply_page(scope.clone(), page1, false);
+        assert_eq!(cache.items.len(), 2);
+        assert_eq!(cache.remaining(), 2);
+        assert!(cache.has_more);
+
+        // Append page 2 with one overlapping item (c2) and two new items (c3, c4).
+        let page2 = ListPage {
+            items: vec![
+                make_record("c2", "read_file", Some("src/lib.rs")),
+                make_record("c3", "apply_patch", Some("src/store.rs")),
+                make_record("c4", "grep_search", Some("tool_calls")),
+            ],
+            total: 4,
+            offset: 2,
+            limit: 2,
+            has_more: false,
+            revision: 1,
+        };
+        cache.apply_page(scope, page2, true);
+        assert_eq!(cache.items.len(), 4);
+        assert_eq!(cache.remaining(), 0);
+        assert!(!cache.has_more);
+    }
+
+    #[core::prelude::v1::test]
+    fn settings_names_only_mode_hides_targets_and_persists_toggle() {
+        let rec = make_record("c1", "Bash", Some("cargo test --workspace"));
+        assert_eq!(visible_target(&rec, true), Some("cargo test --workspace"));
+        assert_eq!(visible_target(&rec, false), None);
+
+        let dir =
+            std::env::temp_dir().join(format!("aitm-tool-target-setting-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Default is ON (true).
+        assert!(settings::tool_targets_enabled_in(&dir));
+        // Turning OFF persists hide-tool-targets marker file.
+        settings::save_tool_targets_in(&dir, false).unwrap();
+        assert!(!settings::tool_targets_enabled_in(&dir));
+        // Turning ON removes marker file cleanly.
+        settings::save_tool_targets_in(&dir, true).unwrap();
+        assert!(settings::tool_targets_enabled_in(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[core::prelude::v1::test]
+    fn stale_daemon_fallback_and_honest_dash_formatting() {
+        assert!(is_unsupported_daemon_error(
+            "unknown variant `tool_calls`, expected one of `snapshot`"
+        ));
+        assert!(is_unsupported_daemon_error(
+            "unknown variant `tool_call_stats`, expected one of `snapshot`"
+        ));
+        assert!(!is_unsupported_daemon_error("connection refused"));
+
+        assert_eq!(format_duration_ms(None), "—");
+        assert_eq!(format_duration_ms(Some(45)), "45ms");
+        assert_eq!(format_duration_ms(Some(2_410)), "2.4s");
+        assert_eq!(format_duration_ms(Some(125_000)), "2m 5s");
+        assert_eq!(format_error_rate(None, 0, 0), "—");
+        assert_eq!(format_error_rate(Some(4.0), 2, 50), "4.0% (2/50)");
+
+        // Web sources (live Chrome profile and demo web sessions) are unsupported; local sources are supported.
+        let web_live = Session {
+            source: "ChatGPT · a1b2c3d4".into(),
+            id: "web-1".into(),
+            ..Default::default()
+        };
+        assert!(is_unsupported_source(&web_live));
+        let web_demo = Session {
+            source: "ChatGPT · 예시".into(),
+            id: "web-demo".into(),
+            ..Default::default()
+        };
+        assert!(is_unsupported_source(&web_demo));
+
+        let claude_code = Session {
+            source: "Claude Code · 예시".into(),
+            id: "cc-1".into(),
+            ..Default::default()
+        };
+        assert!(!is_unsupported_source(&claude_code));
+        let local = Session {
+            source: "Codex".into(),
+            id: "codex-1".into(),
+            ..Default::default()
+        };
+        assert!(!is_unsupported_source(&local));
+
+        // Revision change detection skips identical steady-state polls.
+        let query = StatsQuery::default();
+        let last = (query.clone(), Some(7), Instant::now());
+        assert!(!should_refetch(Some(&last), &query, Some(7), false, false));
+        assert!(should_refetch(Some(&last), &query, Some(8), false, false));
+        assert!(should_refetch(Some(&last), &query, Some(7), true, false));
+    }
+}

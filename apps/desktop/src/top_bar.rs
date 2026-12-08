@@ -566,6 +566,7 @@ mod tests {
                 ..Snapshot::default()
             })),
             prompts: Rc::default(),
+            tool_calls_revision: None,
             status: None,
             received: Some(1),
         }
@@ -647,6 +648,7 @@ mod tests {
                 ..Snapshot::default()
             })),
             prompts: Rc::default(),
+            tool_calls_revision: None,
             status: Some("transport failure".into()),
             received: Some(1),
         };
@@ -723,6 +725,7 @@ mod tests {
                 ..Snapshot::default()
             })),
             prompts: Rc::default(),
+            tool_calls_revision: None,
             status: None,
             received: Some(1),
         };

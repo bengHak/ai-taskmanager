@@ -253,6 +253,7 @@ impl FeedSnapshot {
 pub(super) struct Feed {
     pub data: Rc<FeedSnapshot>,
     pub prompts: Rc<PromptMap>,
+    pub tool_calls_revision: Option<u64>,
     pub status: Option<String>,
     pub received: Option<i64>,
 }
@@ -269,6 +270,7 @@ impl Feed {
         Self {
             data: Rc::default(),
             prompts: Rc::default(),
+            tool_calls_revision: None,
             status: Some(t("수집기 연결 중", "Connecting to collector").into()),
             received: None,
         }
@@ -309,7 +311,13 @@ impl Feed {
                 prompts_changed = true;
             }
         }
-        let changed = status_changed || sessions_changed || prompts_changed || metrics_changed;
+        let tool_calls_changed = update.tool_calls_revision != self.tool_calls_revision;
+        self.tool_calls_revision = update.tool_calls_revision;
+        let changed = status_changed
+            || sessions_changed
+            || prompts_changed
+            || metrics_changed
+            || tool_calls_changed;
         if changed {
             self.data = Rc::new(merged);
         }
@@ -504,6 +512,7 @@ mod tests {
                 ..Default::default()
             },
             prompts: Some(PromptMap::new()),
+            tool_calls_revision: Some(1),
         }));
         assert!(first.changed);
         assert!(first.sessions_or_prompts_changed);
@@ -525,6 +534,7 @@ mod tests {
                 ..Default::default()
             },
             prompts: None,
+            tool_calls_revision: Some(1),
         }));
         assert!(!idle.changed);
         assert!(!idle.sessions_or_prompts_changed);
@@ -546,9 +556,33 @@ mod tests {
                 ..Default::default()
             },
             prompts: None,
+            tool_calls_revision: Some(1),
         }));
         assert!(metric_only.changed);
         assert!(!metric_only.sessions_or_prompts_changed);
+
+        // Tool-call revision bump wakes Board without touching sessions_or_prompts_changed.
+        let tool_call_only = feed.receive(Ok(collector::CollectorUpdate {
+            snapshot: Snapshot {
+                cpu: 25.0,
+                memory: 1024,
+                total: 4096,
+                sync: Some(SessionSync {
+                    cursor: Cursor {
+                        instance: "i1".into(),
+                        revision: 1,
+                    },
+                    full: false,
+                    removed: vec![],
+                }),
+                ..Default::default()
+            },
+            prompts: None,
+            tool_calls_revision: Some(2),
+        }));
+        assert!(tool_call_only.changed);
+        assert!(!tool_call_only.sessions_or_prompts_changed);
+        assert_eq!(feed.tool_calls_revision, Some(2));
     }
 
     #[test]
