@@ -252,11 +252,12 @@ async function test() {
         [],
         { env, stdio: "ignore" },
       );
-      desktopAction("wait", "--text", conversationTitle);
+      pressButton(conversationTitle);
+      desktopAction("wait", "--text", "실행 타임라인");
       assert.notEqual(await activeTab(), observedTab);
       pressButton("크롬 탭으로 이동");
       try {
-        await eventually("explorer focused the observed Chrome tab", async () =>
+        await eventually("docked detail focused the observed Chrome tab", async () =>
           (await activeTab(true)) === observedTab,
         );
       } catch (error) {
@@ -264,14 +265,14 @@ async function test() {
         throw error;
       }
       await other.bringToFront();
-      pressButton("상세 열기");
+      pressButton("상세 확장");
       pressButton("메시지");
       desktopAction("wait", "--text", "TEST-USER-PROMPT-1");
       const detail = desktopAction("get-app-state", "--no-screenshot").snapshot.treeText;
       assert.ok(!detail.includes("TEST-ASSISTANT-REPLY") && !detail.includes("TEST-EDIT-CONTROL"));
       assert.notEqual(await activeTab(), observedTab);
       pressButton("크롬 탭으로 이동");
-      await eventually("detail focused the observed Chrome tab", async () =>
+      await eventually("expanded detail focused the observed Chrome tab", async () =>
         (await activeTab(true)) === observedTab,
       );
     } else {
