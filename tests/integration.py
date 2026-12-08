@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -286,7 +287,11 @@ def exercise(home):
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         thread.start()
         try:
-            mock_env = {**env, "AITM_UPDATE_API_URL": f"http://127.0.0.1:{httpd.server_port}/releases/latest"}
+            mock_env = {
+                **env,
+                "AITM_UPDATE_API_URL": f"http://127.0.0.1:{httpd.server_port}/releases/latest",
+                "AITM_UPDATE_APPLICATIONS_DIR": "",
+            }
             upd_check = subprocess.run([CLI, "update", "--check", "--json"], env=mock_env,
                                        capture_output=True, timeout=10, check=True)
             check_data = json.loads(upd_check.stdout)
@@ -301,6 +306,15 @@ def exercise(home):
             assert apply_data["status"] == "manual_update_required"
             assert apply_data["applied"] is False
             assert apply_data["release_url"] == "https://github.com/bengHak/ai-taskmanager/releases/tag/v9.9.9"
+
+            if sys.platform == "darwin":
+                mock_apps = Path(home) / "MockApplications"
+                apps_env = {**mock_env, "AITM_UPDATE_APPLICATIONS_DIR": str(mock_apps)}
+                apps_check = subprocess.run([CLI, "update", "--check", "--json"], env=apps_env,
+                                            capture_output=True, timeout=10, check=True)
+                apps_data = json.loads(apps_check.stdout)
+                assert apps_data["install_target"]["kind"] == "macos_applications_install"
+                assert apps_data["install_target"]["path"] == str(mock_apps / "AITM.app")
         finally:
             httpd.shutdown()
             httpd.server_close()

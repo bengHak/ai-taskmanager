@@ -715,6 +715,12 @@ impl UpdateTargetJson {
                 reason: None,
                 reason_message: None,
             },
+            aitm::update::InstallTarget::MacosApplicationsInstall { app_path } => Self {
+                kind: "macos_applications_install",
+                path: Some(app_path.display().to_string()),
+                reason: None,
+                reason_message: None,
+            },
             aitm::update::InstallTarget::WindowsPortableDir { install_dir } => Self {
                 kind: "windows_portable_dir",
                 path: Some(install_dir.display().to_string()),
@@ -879,7 +885,11 @@ fn run_update(args: impl Iterator<Item = String>) -> Result<()> {
                         println!("패키지: {}{size_text}{digest_text}", asset.name);
                     }
                     if let Some(path) = update.install_target.install_path() {
-                        println!("설치 경로: {}", path.display());
+                        if update.install_target.is_applications_install() {
+                            println!("설치 대상 (응용 프로그램 폴더): {}", path.display());
+                        } else {
+                            println!("설치 경로: {}", path.display());
+                        }
                     } else if let Some(reason) = update.install_target.unsupported_reason() {
                         println!("안내: {}", reason.message());
                     }
@@ -969,6 +979,12 @@ fn run_update(args: impl Iterator<Item = String>) -> Result<()> {
                 return Err(err);
             }
 
+            let applying_message = if staged.target.is_applications_install() {
+                "응용 프로그램 폴더에 백그라운드 설치를 시작했습니다. 잠시 후 새 버전이 적용됩니다."
+            } else {
+                "백그라운드 교체를 시작했습니다. 잠시 후 새 버전이 적용됩니다."
+            };
+
             if json {
                 let report = UpdateReportJson {
                     status: "applying",
@@ -986,9 +1002,7 @@ fn run_update(args: impl Iterator<Item = String>) -> Result<()> {
                     asset: update.asset.clone(),
                     sha256: Some(staged.sha256),
                     digest_verified: Some(staged.digest_verified),
-                    message: Some(
-                        "백그라운드 교체를 시작했습니다. 잠시 후 새 버전이 적용됩니다.".into(),
-                    ),
+                    message: Some(applying_message.into()),
                 };
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -999,7 +1013,11 @@ fn run_update(args: impl Iterator<Item = String>) -> Result<()> {
                 );
                 println!("상태: 업데이트 적용 중 (applying)");
                 if let Some(path) = staged.target.install_path() {
-                    println!("설치 경로: {}", path.display());
+                    if staged.target.is_applications_install() {
+                        println!("설치 대상 (응용 프로그램 폴더): {}", path.display());
+                    } else {
+                        println!("설치 경로: {}", path.display());
+                    }
                 }
                 println!(
                     "SHA-256: {} ({})",
@@ -1011,7 +1029,7 @@ fn run_update(args: impl Iterator<Item = String>) -> Result<()> {
                     }
                 );
                 println!("릴리즈: {}", update.html_url);
-                println!("백그라운드 교체를 시작했습니다. 잠시 후 새 버전이 적용됩니다.");
+                println!("{applying_message}");
             }
             Ok(())
         }

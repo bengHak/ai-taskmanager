@@ -347,6 +347,7 @@ fn update_available_and_dev_path_guard_never_downloads_or_modifies_workspace() {
     let check = Command::new(aitm_bin())
         .args(["update", "--check"])
         .env("AITM_UPDATE_API_URL", server.url("/releases/latest"))
+        .env("AITM_UPDATE_APPLICATIONS_DIR", "")
         .output()
         .unwrap();
     assert!(check.status.success());
@@ -359,6 +360,7 @@ fn update_available_and_dev_path_guard_never_downloads_or_modifies_workspace() {
     let check_json = Command::new(aitm_bin())
         .args(["update", "--check", "--json"])
         .env("AITM_UPDATE_API_URL", server.url("/releases/latest"))
+        .env("AITM_UPDATE_APPLICATIONS_DIR", "")
         .output()
         .unwrap();
     assert!(check_json.status.success());
@@ -370,10 +372,11 @@ fn update_available_and_dev_path_guard_never_downloads_or_modifies_workspace() {
     assert_eq!(value["install_target"]["reason"], "development_build");
     assert_eq!(value["asset"]["name"], platform_asset_name());
 
-    // Running `aitm update` from cargo target/debug exits 0 cleanly with explanation + verified URL.
+    // Running `aitm update` from cargo target/debug with no writable Applications target exits 0 cleanly with explanation + verified URL.
     let dev_apply = Command::new(aitm_bin())
         .args(["update", "--yes"])
         .env("AITM_UPDATE_API_URL", server.url("/releases/latest"))
+        .env("AITM_UPDATE_APPLICATIONS_DIR", "")
         .output()
         .unwrap();
     assert!(
@@ -392,6 +395,7 @@ fn update_available_and_dev_path_guard_never_downloads_or_modifies_workspace() {
     let dev_json = Command::new(aitm_bin())
         .args(["update", "--json"])
         .env("AITM_UPDATE_API_URL", server.url("/releases/latest"))
+        .env("AITM_UPDATE_APPLICATIONS_DIR", "")
         .output()
         .unwrap();
     assert!(dev_json.status.success());
@@ -548,6 +552,7 @@ fn update_rejects_sha256_mismatch_and_applies_valid_package_in_installed_layout(
     let (bad_cli, bad_marker) = stage_fake_installed_cli(bad_dir.path());
     let mismatch = Command::new(&bad_cli)
         .args(["update", "--yes"])
+        .env("AITM_HOME", bad_dir.path().join("home"))
         .env(
             "AITM_UPDATE_API_URL",
             format!("{base_url}/releases/bad-digest"),
@@ -564,9 +569,11 @@ fn update_rejects_sha256_mismatch_and_applies_valid_package_in_installed_layout(
 
     // 2. Valid digest downloads, verifies, stages, and swaps atomically via detached helper.
     let good_dir = TempDir::new("apply-ok");
+    let good_home = good_dir.path().join("home");
     let (good_cli, good_marker) = stage_fake_installed_cli(good_dir.path());
     let applied = Command::new(&good_cli)
         .args(["update", "--json"])
+        .env("AITM_HOME", &good_home)
         .env("AITM_UPDATE_API_URL", format!("{base_url}/releases/good"))
         .output()
         .unwrap();
@@ -597,6 +604,22 @@ fn update_rejects_sha256_mismatch_and_applies_valid_package_in_installed_layout(
         thread::sleep(Duration::from_millis(100));
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        let log_path = good_home.join(aitm::update::UPDATE_LOG_FILENAME);
+        let log_deadline = Instant::now() + Duration::from_secs(5);
+        while !fs::read_to_string(&log_path)
+            .is_ok_and(|s| s.contains("Successfully installed update"))
+        {
+            assert!(
+                Instant::now() < log_deadline,
+                "expected update log at {}",
+                log_path.display()
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
     assert!(
@@ -606,6 +629,224 @@ fn update_rejects_sha256_mismatch_and_applies_valid_package_in_installed_layout(
             .iter()
             .any(|p| p == &format!("/download/{asset_name}"))
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn update_from_dev_build_installs_into_mock_applications_dir_and_logs() {
+    let pkg_v1 = build_platform_package(b"v9.9.9-fresh-install");
+    let digest_v1 = sha256_hex(&pkg_v1);
+    let pkg_v2 = build_platform_package(b"v9.9.10-replaced-install");
+    let digest_v2 = sha256_hex(&pkg_v2);
+    let asset_name = platform_asset_name();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = stop.clone();
+
+    let routes = HashMap::from([
+        (
+            "/releases/v1".to_owned(),
+            MockResponse::ok_json(serde_json::json!({
+                "tag_name": "v9.9.9",
+                "html_url": "https://github.com/bengHak/ai-taskmanager/releases/tag/v9.9.9",
+                "assets": [{
+                    "name": asset_name,
+                    "browser_download_url": format!("{base_url}/download/v1.zip"),
+                    "digest": format!("sha256:{digest_v1}"),
+                    "size": pkg_v1.len()
+                }]
+            })),
+        ),
+        (
+            "/releases/v2".to_owned(),
+            MockResponse::ok_json(serde_json::json!({
+                "tag_name": "v9.9.10",
+                "html_url": "https://github.com/bengHak/ai-taskmanager/releases/tag/v9.9.10",
+                "assets": [{
+                    "name": asset_name,
+                    "browser_download_url": format!("{base_url}/download/v2.zip"),
+                    "digest": format!("sha256:{digest_v2}"),
+                    "size": pkg_v2.len()
+                }]
+            })),
+        ),
+        (
+            "/download/v1.zip".to_owned(),
+            MockResponse::ok_bytes(pkg_v1),
+        ),
+        (
+            "/download/v2.zip".to_owned(),
+            MockResponse::ok_bytes(pkg_v2),
+        ),
+    ]);
+
+    let handle = thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let path = request_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_owned();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    let resp = routes
+                        .get(&path)
+                        .cloned()
+                        .unwrap_or_else(|| MockResponse::status(404));
+                    let mut head = format!(
+                        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        resp.status,
+                        if resp.status == 200 {
+                            "OK"
+                        } else {
+                            "Not Found"
+                        },
+                        resp.body.len()
+                    );
+                    for (k, v) in &resp.headers {
+                        head.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    head.push_str("\r\n");
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&resp.body);
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let temp = TempDir::new("apps-fallback-cli");
+    let mock_apps = temp.path().join("MockApplications");
+    let mock_home = temp.path().join("home");
+    let installed_app = mock_apps.join("AITM.app");
+    let installed_desktop = installed_app.join("Contents/MacOS/aitm-desktop");
+    let orig_cli_len = fs::metadata(aitm_bin()).unwrap().len();
+
+    // 1. Check reports macos_applications_install with destination path cleanly.
+    let check_json = Command::new(aitm_bin())
+        .args(["update", "--check", "--json"])
+        .env("AITM_HOME", &mock_home)
+        .env("AITM_UPDATE_APPLICATIONS_DIR", &mock_apps)
+        .env("AITM_UPDATE_API_URL", format!("{base_url}/releases/v1"))
+        .output()
+        .unwrap();
+    assert!(check_json.status.success());
+    let val: serde_json::Value = serde_json::from_slice(&check_json.stdout).unwrap();
+    assert_eq!(val["status"], "update_available");
+    assert_eq!(val["can_self_update"], true);
+    assert_eq!(val["install_target"]["kind"], "macos_applications_install");
+    assert_eq!(
+        val["install_target"]["path"],
+        installed_app.display().to_string()
+    );
+
+    let check_human = Command::new(aitm_bin())
+        .args(["update", "--check"])
+        .env("AITM_HOME", &mock_home)
+        .env("AITM_UPDATE_APPLICATIONS_DIR", &mock_apps)
+        .env("AITM_UPDATE_API_URL", format!("{base_url}/releases/v1"))
+        .output()
+        .unwrap();
+    assert!(check_human.status.success());
+    let human_stdout = String::from_utf8(check_human.stdout).unwrap();
+    assert!(
+        human_stdout.contains(&installed_app.display().to_string()),
+        "{human_stdout}"
+    );
+
+    // 2. Fresh install into non-existent MockApplications/AITM.app succeeds and writes last-update.log.
+    let apply_v1 = Command::new(aitm_bin())
+        .args(["update", "--json"])
+        .env("AITM_HOME", &mock_home)
+        .env("AITM_UPDATE_APPLICATIONS_DIR", &mock_apps)
+        .env("AITM_UPDATE_API_URL", format!("{base_url}/releases/v1"))
+        .output()
+        .unwrap();
+    assert!(
+        apply_v1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&apply_v1.stderr)
+    );
+    let v1_val: serde_json::Value = serde_json::from_slice(&apply_v1.stdout).unwrap();
+    assert_eq!(v1_val["status"], "applying");
+    assert_eq!(v1_val["applied"], true);
+    assert_eq!(
+        v1_val["install_target"]["kind"],
+        "macos_applications_install"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while fs::read(&installed_desktop).ok().as_deref() != Some(b"v9.9.9-fresh-install") {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for fresh Applications install"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    let log_path = mock_home.join(aitm::update::UPDATE_LOG_FILENAME);
+    let log_deadline = Instant::now() + Duration::from_secs(5);
+    while !fs::read_to_string(&log_path).is_ok_and(|s| s.contains("Successfully installed update"))
+    {
+        assert!(
+            Instant::now() < log_deadline,
+            "expected update log at {}",
+            log_path.display()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // 3. Subsequent update replaces existing MockApplications/AITM.app while leaving Cargo target/ untouched.
+    let apply_v2 = Command::new(aitm_bin())
+        .args(["update", "--yes"])
+        .env("AITM_HOME", &mock_home)
+        .env("AITM_UPDATE_APPLICATIONS_DIR", &mock_apps)
+        .env("AITM_UPDATE_API_URL", format!("{base_url}/releases/v2"))
+        .output()
+        .unwrap();
+    assert!(
+        apply_v2.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&apply_v2.stderr)
+    );
+    let v2_stdout = String::from_utf8(apply_v2.stdout).unwrap();
+    assert!(
+        v2_stdout.contains(&installed_app.display().to_string()),
+        "{v2_stdout}"
+    );
+
+    let deadline2 = Instant::now() + Duration::from_secs(30);
+    while fs::read(&installed_desktop).ok().as_deref() != Some(b"v9.9.10-replaced-install") {
+        assert!(
+            Instant::now() < deadline2,
+            "timed out waiting for Applications replacement"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(fs::metadata(aitm_bin()).unwrap().len(), orig_cli_len);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
 }
 
 #[test]

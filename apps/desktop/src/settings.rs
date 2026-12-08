@@ -499,7 +499,7 @@ impl Board {
         let status = &self.update_status;
         let busy = status.is_busy();
         let has_update = status.has_available_update();
-        let can_install = !busy && status.installable_update().is_some();
+        let installable = (!busy).then(|| status.installable_update()).flatten();
         let release_url = status.release_url().to_owned();
 
         let (icon, icon_color, badge): (&'static str, u32, Option<(String, u32)>) = match status {
@@ -597,12 +597,12 @@ impl Board {
             ),
         };
 
-        let mut actions = row().flex_wrap().gap(px(6.));
-        if can_install {
+        let mut actions = row().flex_wrap().max_w_full().gap(px(6.));
+        if let Some(installable) = installable {
             actions = actions.child(
                 button(
                     "update-install",
-                    t("지금 업데이트", "Update now"),
+                    update::settings_install_cta(&installable.install_target),
                     true,
                     c,
                     |b, _, c| b.start_self_update(c),
@@ -648,13 +648,14 @@ impl Board {
             .bg(rgb(BG))
             .child(
                 row()
+                    .w_full()
                     .flex_wrap()
+                    .justify_between()
                     .gap(px(10.))
                     .child(
                         row()
-                            .flex_1()
-                            .min_w_0()
                             .flex_wrap()
+                            .max_w_full()
                             .gap(px(8.))
                             .child(glyph(icon, icon_color, 16.))
                             .child(
@@ -814,22 +815,7 @@ impl Board {
                             ),
                     );
                 } else {
-                    let integrity_note = if u
-                        .asset
-                        .as_ref()
-                        .and_then(|a| a.sha256.as_ref())
-                        .is_some()
-                    {
-                        t(
-                            "지금 업데이트를 누르면 GitHub 패키지를 받아 SHA-256 무결성을 검증한 뒤 앱을 다시 시작합니다.",
-                            "Clicking Update now downloads the GitHub package, verifies SHA-256 integrity, and restarts the app.",
-                        )
-                    } else {
-                        t(
-                            "지금 업데이트를 누르면 GitHub 패키지를 받아 압축 구조를 검증한 뒤 앱을 다시 시작합니다.",
-                            "Clicking Update now downloads the GitHub package, verifies archive structure, and restarts the app.",
-                        )
-                    };
+                    let integrity_note = update::settings_install_caption(u);
                     card = card.child(
                         row()
                             .items_start()
@@ -894,13 +880,10 @@ impl Board {
                     .whitespace_normal(),
                 );
             }
-            Status::Installing { .. } => {
+            Status::Installing { update: u } => {
                 card = card.child(
                     txt(
-                        t(
-                            "업데이트를 적용하고 AITM을 다시 시작하는 중입니다…",
-                            "Applying update and restarting AITM…",
-                        ),
+                        update::settings_installing_label(&u.install_target),
                         13.,
                         GREEN,
                     )

@@ -14,7 +14,7 @@ By default, Explorer displays a status-grouped session list. Enable **Settings �
 
 ## Running
 
-On Apple Silicon Macs, unzip `target/AITM-macos-arm64.zip` and open **AITM.app**. The app starts the user collector automatically. Open **AITM Demo.command** to explore the session list and execution flow with 9 sample sessions. Standard runs and demos from a release bundle do not require Rust or Python. This macOS build uses local ad-hoc signing and is not notarized by Apple.
+On Apple Silicon Macs, unzip `AITM-macos-arm64.zip`, drag **AITM.app** into **Applications** (or `~/Applications`), and open it from there so macOS does not run it under App Translocation. The app starts the user collector automatically, and in-app updates can also install directly into **Applications** if launched from another folder. Open **AITM Demo.command** to explore the session list and execution flow with 9 sample sessions. Standard runs and demos from a release bundle do not require Rust or Python. This macOS build uses local ad-hoc signing and is not notarized by Apple.
 
 On macOS, enable **Settings → General → Top-bar Task Status** to display task status alongside the notch or in the menu bar. Select a status card to filter sessions, and keep tracking status even after closing the Monitor window. Demo mode starts with `Auto` enabled. To end a demo session, right-click the AITM icon in the menu bar and choose **Quit AITM**. [Top-bar Task Status Design](docs/macos-top-bar.md)
 
@@ -22,7 +22,7 @@ On macOS, press **Control+Option+Command+A** to view `Needs Response` and `Unrea
 
 When you launch a newer macOS app build, it checks for an older collector using the same data directory and replaces it with the collector bundled in the app. Existing sessions and acknowledged results remain in the local DB. If you already have the Chrome extension installed, replace the files in your existing extension folder with the new version and reload the extension at `chrome://extensions`.
 
-When a new GitHub release is available, you can review release notes and update safely from the single-line update banner at the top of Monitor or from **Settings → General → Updates**. From a terminal, run `aitm update --check` (or `--json`) to check for the latest release, and run `aitm update` in an installed release bundle to verify the SHA-256 digest and apply the update. From development build paths (`target/`) or read-only install locations, AITM leaves the workspace untouched and points you to the verified release URL instead.
+When a new GitHub release is available, you can review release notes and update safely from the single-line update banner at the top of Monitor or from **Settings → General → Updates**. On macOS, if AITM is running from App Translocation, a read-only volume, or a development build path (`target/`), in-app updates and `aitm update` leave the workspace untouched and can install the verified release directly into `/Applications/AITM.app` (or `~/Applications/AITM.app`). From a terminal, run `aitm update --check` (or `--json`) to check for the latest release, and run `aitm update` to verify the SHA-256 digest and apply the update. When no writable install target is available (such as Windows development builds or read-only directories), AITM points you to the verified release URL instead.
 
 To run from source on macOS or Windows with the repository's pinned Rust toolchain (via rustup) and Python 3 installed, run from the repository root:
 

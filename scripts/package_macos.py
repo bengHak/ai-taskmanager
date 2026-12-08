@@ -116,14 +116,16 @@ def main():
         demo.write_text(DEMO, encoding="utf-8")
         demo.chmod(0o755)
         (folder / "README.txt").write_text(
+            "Drag AITM.app into your Applications folder (or ~/Applications) before opening it so macOS does not isolate it with App Translocation.\n"
             "Open AITM.app to auto-detect local Codex, Antigravity, and Hermes sessions. Collection continues after the window closes.\n"
+            "When a new release is available, in-app updates can replace AITM.app in place or install directly into Applications.\n"
             "View local token usage and estimated costs per client in the Usage tab.\n"
             "Enable the notch panel and menu bar status under Settings -> General -> Top-bar Task Status.\n"
             "Press Control+Option+Command+A to check sessions waiting for a response or with unread results. Press Enter to open the original session and R to acknowledge the latest result.\n"
             "Open AITM Demo.command to preview the notch panel and UI with temporary sample data. Right-click the AITM menu bar icon and choose Quit AITM to clean up the demo.\n"
             "For detailed Hermes hooks, copy adapters/hermes/aitm-observer into your user plugins directory and run `hermes plugins enable aitm-observer`. Set AITM_BIN to the absolute path of AITM.app/Contents/MacOS/aitm.\n"
             "Chrome extension: load the extension/ folder unpacked at chrome://extensions, then register it (replace EXTENSION_ID):\n"
-            "python3 configure.py chrome --register --binary AITM.app/Contents/MacOS/aitm --extension-id EXTENSION_ID\n"
+            "python3 configure.py chrome --register --binary /Applications/AITM.app/Contents/MacOS/aitm --extension-id EXTENSION_ID\n"
             "Remove registration: python3 configure.py chrome --unregister\n", encoding="utf-8")
         artifact = f"AITM-macos-{architecture}.zip"
         archive = Path(tmp) / artifact

@@ -22,6 +22,8 @@ pub const DEFAULT_API_URL: &str =
 pub const RELEASES_FALLBACK_URL: &str = "https://github.com/bengHak/ai-taskmanager/releases";
 pub const UPDATE_API_URL_ENV: &str = "AITM_UPDATE_API_URL";
 pub const DISABLE_UPDATE_CHECK_ENV: &str = "AITM_DISABLE_UPDATE_CHECK";
+pub const UPDATE_APPLICATIONS_DIR_ENV: &str = "AITM_UPDATE_APPLICATIONS_DIR";
+pub const UPDATE_LOG_FILENAME: &str = "last-update.log";
 
 const USER_AGENT: &str = concat!(
     "AITM/",
@@ -298,13 +300,25 @@ impl UnsupportedReason {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallTarget {
     MacosAppBundle { app_path: PathBuf },
+    MacosApplicationsInstall { app_path: PathBuf },
     WindowsPortableDir { install_dir: PathBuf },
     Unsupported(UnsupportedReason),
 }
 
 impl InstallTarget {
     pub fn supports_in_place(&self) -> bool {
-        !matches!(self, Self::Unsupported(_))
+        matches!(
+            self,
+            Self::MacosAppBundle { .. } | Self::WindowsPortableDir { .. }
+        )
+    }
+
+    pub fn is_applications_install(&self) -> bool {
+        matches!(self, Self::MacosApplicationsInstall { .. })
+    }
+
+    pub fn supports_self_update(&self) -> bool {
+        self.supports_in_place() || self.is_applications_install()
     }
 
     pub fn unsupported_reason(&self) -> Option<&UnsupportedReason> {
@@ -316,7 +330,9 @@ impl InstallTarget {
 
     pub fn install_path(&self) -> Option<&Path> {
         match self {
-            Self::MacosAppBundle { app_path } => Some(app_path.as_path()),
+            Self::MacosAppBundle { app_path } | Self::MacosApplicationsInstall { app_path } => {
+                Some(app_path.as_path())
+            }
             Self::WindowsPortableDir { install_dir } => Some(install_dir.as_path()),
             Self::Unsupported(_) => None,
         }
@@ -339,7 +355,7 @@ pub struct AvailableUpdate {
 
 impl AvailableUpdate {
     pub fn can_self_update(&self) -> bool {
-        self.asset.is_some() && self.install_target.supports_in_place()
+        self.asset.is_some() && self.install_target.supports_self_update()
     }
 }
 
@@ -642,33 +658,90 @@ fn probe_dir_writable(dir: &Path) -> bool {
     }
 }
 
-pub fn detect_install_target_from<F, G>(
+fn probe_applications_dir_writable(dir: &Path) -> bool {
+    match fs::symlink_metadata(dir) {
+        Ok(_) => probe_dir_writable(dir),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            dir.parent().is_some_and(probe_dir_writable)
+        }
+        Err(_) => false,
+    }
+}
+
+pub fn macos_applications_candidates_from(
+    override_env: Option<&std::ffi::OsStr>,
+    home_env: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    if let Some(raw) = override_env {
+        let trimmed = raw.to_string_lossy().trim().to_owned();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let path = PathBuf::from(&trimmed);
+        let abs = if path.is_absolute() || path.has_root() {
+            path
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&path))
+                .unwrap_or(path)
+        };
+        return vec![abs];
+    }
+    let mut candidates = vec![PathBuf::from("/Applications")];
+    if let Some(home) = home_env.filter(|h| !h.is_empty()) {
+        candidates.push(PathBuf::from(home).join("Applications"));
+    }
+    candidates
+}
+
+pub fn default_macos_applications_candidates() -> Vec<PathBuf> {
+    macos_applications_candidates_from(
+        std::env::var_os(UPDATE_APPLICATIONS_DIR_ENV).as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+pub fn detect_install_target_with<F, G, H>(
     exe_path: &Path,
     platform: Platform,
+    applications_candidates: &[PathBuf],
     is_writable: F,
-    file_exists: G,
+    can_use_applications_dir: G,
+    file_exists: H,
 ) -> InstallTarget
 where
     F: Fn(&Path) -> bool,
     G: Fn(&Path) -> bool,
+    H: Fn(&Path) -> bool,
 {
     let raw = exe_path.to_string_lossy();
     match platform {
         Platform::MacosArm64 | Platform::MacosX64 => {
+            let fallback = |reason: UnsupportedReason| -> InstallTarget {
+                for dir in applications_candidates {
+                    if can_use_applications_dir(dir) {
+                        return InstallTarget::MacosApplicationsInstall {
+                            app_path: dir.join("AITM.app"),
+                        };
+                    }
+                }
+                InstallTarget::Unsupported(reason)
+            };
+
             if raw.contains("/AppTranslocation/") || raw.contains("\\AppTranslocation\\") {
-                return InstallTarget::Unsupported(UnsupportedReason::AppTranslocated);
+                return fallback(UnsupportedReason::AppTranslocated);
             }
             if is_cargo_target_path(exe_path) {
-                return InstallTarget::Unsupported(UnsupportedReason::DevelopmentBuild);
+                return fallback(UnsupportedReason::DevelopmentBuild);
             }
             let Some(macos_dir) = exe_path.parent() else {
-                return InstallTarget::Unsupported(UnsupportedReason::NotAppBundle);
+                return fallback(UnsupportedReason::NotAppBundle);
             };
             let Some(contents_dir) = macos_dir.parent() else {
-                return InstallTarget::Unsupported(UnsupportedReason::NotAppBundle);
+                return fallback(UnsupportedReason::NotAppBundle);
             };
             let Some(app_path) = contents_dir.parent() else {
-                return InstallTarget::Unsupported(UnsupportedReason::NotAppBundle);
+                return fallback(UnsupportedReason::NotAppBundle);
             };
             let is_bundle = macos_dir.file_name().and_then(|n| n.to_str()) == Some("MacOS")
                 && contents_dir.file_name().and_then(|n| n.to_str()) == Some("Contents")
@@ -678,13 +751,13 @@ where
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
                 && file_exists(&contents_dir.join("Info.plist"));
             if !is_bundle {
-                return InstallTarget::Unsupported(UnsupportedReason::NotAppBundle);
+                return fallback(UnsupportedReason::NotAppBundle);
             }
             let Some(parent) = app_path.parent() else {
-                return InstallTarget::Unsupported(UnsupportedReason::ReadOnlyLocation);
+                return fallback(UnsupportedReason::ReadOnlyLocation);
             };
             if !is_writable(parent) {
-                return InstallTarget::Unsupported(UnsupportedReason::ReadOnlyLocation);
+                return fallback(UnsupportedReason::ReadOnlyLocation);
             }
             InstallTarget::MacosAppBundle {
                 app_path: app_path.to_path_buf(),
@@ -720,15 +793,38 @@ where
     }
 }
 
+pub fn detect_install_target_from<F, G>(
+    exe_path: &Path,
+    platform: Platform,
+    is_writable: F,
+    file_exists: G,
+) -> InstallTarget
+where
+    F: Fn(&Path) -> bool,
+    G: Fn(&Path) -> bool,
+{
+    detect_install_target_with(exe_path, platform, &[], is_writable, |_| false, file_exists)
+}
+
 pub fn detect_install_target() -> InstallTarget {
     let Ok(exe) = std::env::current_exe() else {
         return InstallTarget::Unsupported(UnsupportedReason::UnsupportedPlatform);
     };
     #[cfg(unix)]
     let exe = fs::canonicalize(&exe).unwrap_or(exe);
-    detect_install_target_from(&exe, Platform::current(), probe_dir_writable, |p| {
-        p.is_file()
-    })
+    let platform = Platform::current();
+    let candidates = match platform {
+        Platform::MacosArm64 | Platform::MacosX64 => default_macos_applications_candidates(),
+        _ => Vec::new(),
+    };
+    detect_install_target_with(
+        &exe,
+        platform,
+        &candidates,
+        probe_dir_writable,
+        probe_applications_dir_writable,
+        |p| p.is_file(),
+    )
 }
 
 fn build_http_agent(policy: &UrlPolicy, timeout: Duration, recv_body: Option<Duration>) -> Agent {
@@ -1226,7 +1322,7 @@ pub fn download_and_stage_update(
         .as_ref()
         .context("현재 플랫폼에 맞는 업데이트 패키지가 없습니다.")?;
     ensure!(
-        update.install_target.supports_in_place(),
+        update.install_target.supports_self_update(),
         "{}",
         update.install_target.unsupported_reason().map_or(
             "자동 업데이트를 지원하지 않는 설치 경로입니다.",
@@ -1265,7 +1361,10 @@ pub fn download_and_stage_update(
 
         on_progress(StageProgress::Validating);
         let payload_path = match &update.install_target {
-            InstallTarget::MacosAppBundle { .. } => validate_macos_staged_bundle(&extracted_dir)?,
+            InstallTarget::MacosAppBundle { .. }
+            | InstallTarget::MacosApplicationsInstall { .. } => {
+                validate_macos_staged_bundle(&extracted_dir)?
+            }
             InstallTarget::WindowsPortableDir { .. } => {
                 validate_windows_staged_dir(&extracted_dir)?
             }
@@ -1296,6 +1395,12 @@ STAGED="$3"
 STAGING_ROOT="$4"
 RELAUNCH="${5:-1}"
 
+log() {
+  printf '[aitm-update %s] %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || echo 'now')" "$*"
+}
+
+log "Starting macOS update helper (pid=$PID target=$TARGET relaunch=$RELAUNCH)"
+
 i=0
 while [ "$i" -lt 150 ]; do
   if ! kill -0 "$PID" 2>/dev/null; then
@@ -1305,7 +1410,8 @@ while [ "$i" -lt 150 ]; do
   i=$((i + 1))
 done
 if kill -0 "$PID" 2>/dev/null; then
-  rm -rf "$STAGING_ROOT"
+  log "ERROR: calling process $PID did not exit within timeout"
+  rm -rf "$STAGING_ROOT" || true
   exit 1
 fi
 
@@ -1313,35 +1419,123 @@ PARENT="$(dirname "$TARGET")"
 BASE="$(basename "$TARGET")"
 NEXT="$PARENT/.${BASE}.update-new.$$"
 BACKUP="$PARENT/.${BASE}.update-bak.$$"
+HAD_EXISTING=0
 
 cleanup_fail() {
-  rm -rf "$NEXT" "$STAGING_ROOT"
+  reason="${1:-update failed}"
+  log "ERROR: $reason"
+  rm -rf "$NEXT" "$STAGING_ROOT" || true
+  if [ "$HAD_EXISTING" = "1" ] && [ -e "$TARGET" ] && [ "$RELAUNCH" = "1" ]; then
+    log "Relaunching restored $TARGET after failed update"
+    open -n "$TARGET" || log "WARNING: failed to relaunch restored $TARGET"
+  fi
   exit 1
 }
 
+stop_target_binary() {
+  bin_name="$1"
+  bin_raw="$TARGET/Contents/MacOS/$bin_name"
+  bin_real=""
+  if [ -n "$REAL_TARGET" ]; then
+    bin_real="$REAL_TARGET/Contents/MacOS/$bin_name"
+  fi
+  pids=""
+  ps_out="$(ps -ax -o pid=,comm= 2>/dev/null || true)"
+  while IFS= read -r line; do
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    [ -z "$trimmed" ] && continue
+    proc_pid="${trimmed%%[[:space:]]*}"
+    rest="${trimmed#"$proc_pid"}"
+    proc_comm="${rest#"${rest%%[![:space:]]*}"}"
+    [ "$proc_pid" = "$$" ] && continue
+    if [ "$proc_comm" = "$bin_raw" ] || { [ -n "$bin_real" ] && [ "$proc_comm" = "$bin_real" ]; }; then
+      pids="$pids $proc_pid"
+    fi
+  done <<EOF
+$ps_out
+EOF
+
+  for p in $pids; do
+    log "Stopping $bin_name (pid $p) inside $TARGET"
+    kill -TERM "$p" 2>/dev/null || true
+  done
+  for p in $pids; do
+    w=0
+    while [ "$w" -lt 25 ]; do
+      if ! kill -0 "$p" 2>/dev/null; then
+        break
+      fi
+      sleep 0.2
+      w=$((w + 1))
+    done
+    if kill -0 "$p" 2>/dev/null; then
+      log "Force-stopping $bin_name (pid $p)"
+      kill -KILL "$p" 2>/dev/null || true
+      w=0
+      while [ "$w" -lt 25 ]; do
+        if ! kill -0 "$p" 2>/dev/null; then
+          break
+        fi
+        sleep 0.2
+        w=$((w + 1))
+      done
+    fi
+  done
+}
+
+if ! mkdir -p "$PARENT"; then
+  cleanup_fail "failed to create destination directory $PARENT"
+fi
+
+if [ -e "$TARGET" ]; then
+  HAD_EXISTING=1
+fi
+
+if [ -d "$TARGET" ]; then
+  REAL_TARGET="$(cd "$TARGET" 2>/dev/null && pwd -P || true)"
+  stop_target_binary "aitm-daemon"
+  if [ "$RELAUNCH" = "0" ]; then
+    stop_target_binary "aitm-desktop"
+  fi
+fi
+
 rm -rf "$NEXT" "$BACKUP"
+log "Copying staged bundle $STAGED to $NEXT"
 if command -v ditto >/dev/null 2>&1; then
-  ditto "$STAGED" "$NEXT" || cleanup_fail
+  ditto "$STAGED" "$NEXT" || cleanup_fail "ditto copy to $NEXT failed"
 else
-  cp -pR "$STAGED" "$NEXT" || cleanup_fail
+  cp -pR "$STAGED" "$NEXT" || cleanup_fail "cp copy to $NEXT failed"
 fi
 if command -v xattr >/dev/null 2>&1; then
   xattr -dr com.apple.quarantine "$NEXT" 2>/dev/null || true
 fi
 
 if [ -e "$TARGET" ]; then
-  mv "$TARGET" "$BACKUP" || cleanup_fail
-fi
-if ! mv "$NEXT" "$TARGET"; then
-  if [ -e "$BACKUP" ]; then
-    mv "$BACKUP" "$TARGET" || true
-  fi
-  cleanup_fail
+  log "Backing up existing $TARGET to $BACKUP"
+  mv "$TARGET" "$BACKUP" || cleanup_fail "failed to move existing $TARGET to backup"
 fi
 
+log "Installing $NEXT to $TARGET"
+if ! mv "$NEXT" "$TARGET"; then
+  if [ -e "$BACKUP" ]; then
+    log "Swap failed; rolling back $BACKUP to $TARGET"
+    if ! mv "$BACKUP" "$TARGET"; then
+      log "ERROR: rollback move from $BACKUP to $TARGET failed"
+    fi
+  fi
+  cleanup_fail "failed to move $NEXT into $TARGET"
+fi
+
+if command -v xattr >/dev/null 2>&1; then
+  xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
+fi
+touch "$TARGET" 2>/dev/null || true
+
 rm -rf "$BACKUP" "$STAGING_ROOT"
+log "Successfully installed update to $TARGET"
 if [ "$RELAUNCH" = "1" ]; then
-  open -n "$TARGET" >/dev/null 2>&1 || true
+  log "Launching $TARGET"
+  open -n "$TARGET" || log "WARNING: open -n $TARGET returned non-zero"
 fi
 "#
 }
@@ -1437,17 +1631,48 @@ Remove-Item -LiteralPath $StagingRoot -Recurse -Force -ErrorAction SilentlyConti
 "#
 }
 
+pub fn update_log_path() -> Option<PathBuf> {
+    crate::ipc::dir()
+        .ok()
+        .map(|dir| dir.join(UPDATE_LOG_FILENAME))
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn open_update_log_stdio() -> (Stdio, Stdio) {
+    let Ok(dir) = crate::ipc::dir() else {
+        return (Stdio::null(), Stdio::null());
+    };
+    if fs::create_dir_all(&dir).is_err() {
+        return (Stdio::null(), Stdio::null());
+    }
+    let log_path = dir.join(UPDATE_LOG_FILENAME);
+    let Ok(stdout_file) = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&log_path)
+    else {
+        return (Stdio::null(), Stdio::null());
+    };
+    match stdout_file.try_clone() {
+        Ok(stderr_file) => (Stdio::from(stdout_file), Stdio::from(stderr_file)),
+        Err(_) => (Stdio::from(stdout_file), Stdio::null()),
+    }
+}
+
 pub fn spawn_detached_installer(staged: &StagedUpdate, relaunch: bool) -> Result<()> {
     let pid = std::process::id();
     let relaunch_arg = if relaunch { "1" } else { "0" };
     match &staged.target {
-        InstallTarget::MacosAppBundle { app_path } => {
+        InstallTarget::MacosAppBundle { app_path }
+        | InstallTarget::MacosApplicationsInstall { app_path } => {
             #[cfg(target_os = "macos")]
             {
                 use std::os::unix::{fs::PermissionsExt, process::CommandExt};
                 let script_path = staged.staging_root.join("apply-update.sh");
                 fs::write(&script_path, macos_swap_script())?;
                 fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700))?;
+                let (stdout_stdio, stderr_stdio) = open_update_log_stdio();
                 let mut command = Command::new("/bin/sh");
                 command
                     .arg(&script_path)
@@ -1458,8 +1683,8 @@ pub fn spawn_detached_installer(staged: &StagedUpdate, relaunch: bool) -> Result
                     .arg(relaunch_arg)
                     .current_dir(std::env::temp_dir())
                     .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
+                    .stdout(stdout_stdio)
+                    .stderr(stderr_stdio);
                 command.process_group(0);
                 command
                     .spawn()
@@ -1480,6 +1705,7 @@ pub fn spawn_detached_installer(staged: &StagedUpdate, relaunch: bool) -> Result
                 use std::os::windows::process::CommandExt;
                 let script_path = staged.staging_root.join("apply-update.ps1");
                 fs::write(&script_path, windows_swap_script())?;
+                let (stdout_stdio, stderr_stdio) = open_update_log_stdio();
                 let mut command = Command::new("powershell.exe");
                 command
                     .args([
@@ -1506,8 +1732,8 @@ pub fn spawn_detached_installer(staged: &StagedUpdate, relaunch: bool) -> Result
                     .arg(relaunch_arg)
                     .current_dir(std::env::temp_dir())
                     .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
+                    .stdout(stdout_stdio)
+                    .stderr(stderr_stdio)
                     .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
                 command
                     .spawn()
@@ -2251,6 +2477,212 @@ mod tests {
     }
 
     #[test]
+    fn macos_install_target_falls_back_to_writable_applications_dir_without_touching_host() {
+        let system_apps = PathBuf::from("/Applications");
+        let user_apps = PathBuf::from("/Users/alice/Applications");
+        let candidates = vec![system_apps.clone(), user_apps.clone()];
+
+        let ws = TempDir::new("cargo-ws-fallback");
+        fs::write(ws.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        let target_app_exe = ws
+            .path()
+            .join("target/AITM.app/Contents/MacOS/aitm-desktop");
+
+        // All macOS fallback triggers resolve to /Applications/AITM.app when /Applications is writable.
+        for (label, exe_path, is_writable_dir, file_exists) in [
+            (
+                "app_translocated",
+                Path::new(
+                    "/private/var/folders/aa/bb/T/AppTranslocation/1234/d/AITM.app/Contents/MacOS/aitm-desktop",
+                ),
+                true,
+                true,
+            ),
+            (
+                "read_only_volume",
+                Path::new("/Volumes/AITM/AITM.app/Contents/MacOS/aitm-desktop"),
+                false,
+                true,
+            ),
+            (
+                "cargo_target_debug",
+                Path::new("/repo/target/debug/aitm-desktop"),
+                true,
+                true,
+            ),
+            ("cargo_target_app", target_app_exe.as_path(), true, true),
+            (
+                "not_app_bundle",
+                Path::new("/usr/local/bin/aitm"),
+                true,
+                false,
+            ),
+        ] {
+            let target = detect_install_target_with(
+                exe_path,
+                Platform::MacosArm64,
+                &candidates,
+                |_| is_writable_dir,
+                |dir| dir == system_apps.as_path(),
+                |_| file_exists,
+            );
+            assert_eq!(
+                target,
+                InstallTarget::MacosApplicationsInstall {
+                    app_path: PathBuf::from("/Applications/AITM.app"),
+                },
+                "expected /Applications fallback for {label}"
+            );
+            assert!(target.is_applications_install());
+            assert!(!target.supports_in_place());
+            assert!(target.supports_self_update());
+            assert_eq!(
+                target.install_path(),
+                Some(Path::new("/Applications/AITM.app"))
+            );
+        }
+
+        // When /Applications is read-only, fall back to ~/Applications/AITM.app.
+        let user_target = detect_install_target_with(
+            Path::new("/Applications/AITM.app/Contents/MacOS/aitm-desktop"),
+            Platform::MacosArm64,
+            &candidates,
+            |_| false,
+            |dir| dir == user_apps.as_path(),
+            |_| true,
+        );
+        assert_eq!(
+            user_target,
+            InstallTarget::MacosApplicationsInstall {
+                app_path: PathBuf::from("/Users/alice/Applications/AITM.app"),
+            }
+        );
+
+        // When no Applications candidate is writable, preserve the original UnsupportedReason.
+        assert_eq!(
+            detect_install_target_with(
+                Path::new(
+                    "/private/var/folders/aa/bb/T/AppTranslocation/1234/d/AITM.app/Contents/MacOS/aitm-desktop"
+                ),
+                Platform::MacosArm64,
+                &candidates,
+                |_| true,
+                |_| false,
+                |_| true,
+            ),
+            InstallTarget::Unsupported(UnsupportedReason::AppTranslocated)
+        );
+        assert_eq!(
+            detect_install_target_with(
+                Path::new("/Volumes/AITM/AITM.app/Contents/MacOS/aitm-desktop"),
+                Platform::MacosArm64,
+                &candidates,
+                |_| false,
+                |_| false,
+                |_| true,
+            ),
+            InstallTarget::Unsupported(UnsupportedReason::ReadOnlyLocation)
+        );
+        assert_eq!(
+            detect_install_target_with(
+                &target_app_exe,
+                Platform::MacosArm64,
+                &candidates,
+                |_| true,
+                |_| false,
+                |_| true,
+            ),
+            InstallTarget::Unsupported(UnsupportedReason::DevelopmentBuild)
+        );
+
+        // Windows keeps its Cargo dev and portable guards even when candidates are passed.
+        assert_eq!(
+            detect_install_target_with(
+                Path::new(r"C:\repo\target\debug\aitm-desktop.exe"),
+                Platform::WindowsX64,
+                &candidates,
+                |_| true,
+                |_| true,
+                |_| true,
+            ),
+            InstallTarget::Unsupported(UnsupportedReason::DevelopmentBuild)
+        );
+        assert_eq!(
+            detect_install_target_with(
+                Path::new("/Program Files/AITM/aitm-desktop.exe"),
+                Platform::WindowsX64,
+                &candidates,
+                |_| false,
+                |_| true,
+                |_| true,
+            ),
+            InstallTarget::Unsupported(UnsupportedReason::ReadOnlyLocation)
+        );
+
+        // Candidate list resolution and filesystem probe work cleanly in temp dirs.
+        assert_eq!(
+            macos_applications_candidates_from(None, Some(OsStr::new("/Users/alice"))),
+            vec![
+                PathBuf::from("/Applications"),
+                PathBuf::from("/Users/alice").join("Applications"),
+            ]
+        );
+        assert!(
+            macos_applications_candidates_from(
+                Some(OsStr::new("")),
+                Some(OsStr::new("/Users/alice"))
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            macos_applications_candidates_from(
+                Some(OsStr::new("/tmp/custom-apps")),
+                Some(OsStr::new("/Users/alice"))
+            ),
+            vec![PathBuf::from("/tmp/custom-apps")]
+        );
+
+        let probe_tmp = TempDir::new("apps-probe");
+        let existing_apps = probe_tmp.path().join("Applications");
+        fs::create_dir_all(&existing_apps).unwrap();
+        assert!(probe_applications_dir_writable(&existing_apps));
+        let creatable_apps = probe_tmp.path().join("FreshApplications");
+        assert!(probe_applications_dir_writable(&creatable_apps));
+        let file_blocking = probe_tmp.path().join("NotADir");
+        fs::write(&file_blocking, b"file").unwrap();
+        assert!(!probe_applications_dir_writable(&file_blocking));
+        assert!(!probe_applications_dir_writable(
+            &probe_tmp.path().join("missing-parent/Applications")
+        ));
+
+        // AvailableUpdate::can_self_update honors MacosApplicationsInstall when an asset is present.
+        let sample_asset = ReleaseAsset {
+            name: "AITM-macos-arm64.zip".into(),
+            download_url: "https://github.com/bengHak/ai-taskmanager/releases/download/v0.2.0/AITM-macos-arm64.zip".into(),
+            sha256: Some("a".repeat(64)),
+            size: Some(1234),
+        };
+        let with_asset = AvailableUpdate {
+            current_version: "0.1.2".into(),
+            latest_version: "0.1.3".into(),
+            tag_name: "v0.1.3".into(),
+            release_name: None,
+            published_at: None,
+            notes: String::new(),
+            notes_truncated: false,
+            html_url: RELEASES_FALLBACK_URL.into(),
+            asset: Some(sample_asset),
+            install_target: InstallTarget::MacosApplicationsInstall {
+                app_path: PathBuf::from("/Applications/AITM.app"),
+            },
+        };
+        assert!(with_asset.can_self_update());
+        let mut without_asset = with_asset;
+        without_asset.asset = None;
+        assert!(!without_asset.can_self_update());
+    }
+
+    #[test]
     fn startup_auto_check_is_disabled_under_aitm_home_unless_api_override_or_disable_flag() {
         assert!(should_auto_check_on_startup_with(false, None, false, true));
         assert!(should_auto_check_on_startup_with(
@@ -2576,6 +3008,7 @@ mod tests {
         let target_app = apps_dir.join("AITM.app");
         let staging_root = temp.path().join("staging");
         let staged_app = staging_root.join("extracted/AITM/AITM.app");
+        let log_path = temp.path().join(UPDATE_LOG_FILENAME);
 
         // Create old installed bundle and new staged bundle.
         fs::create_dir_all(target_app.join("Contents/MacOS")).unwrap();
@@ -2605,6 +3038,8 @@ mod tests {
         let script_path = staging_root.join("apply-update.sh");
         fs::write(&script_path, macos_swap_script()).unwrap();
 
+        let log_file = File::create(&log_path).unwrap();
+        let log_err = log_file.try_clone().unwrap();
         let status = Command::new("/bin/sh")
             .arg(&script_path)
             .arg(dummy_pid.to_string())
@@ -2612,6 +3047,8 @@ mod tests {
             .arg(&staged_app)
             .arg(&staging_root)
             .arg("0") // RELAUNCH=0 in tests
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err))
             .status()
             .unwrap();
         let _ = reaper.join();
@@ -2622,6 +3059,294 @@ mod tests {
             b"new-v0.2.0"
         );
         assert!(!staging_root.exists());
+        let log_text = fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log_text.contains("Successfully installed update"),
+            "{log_text}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_swap_script_handles_fresh_install_scoped_process_stop_and_rollback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn copy_signed_sleep(dest: &Path) {
+            fs::copy("/bin/sleep", dest).unwrap();
+            fs::set_permissions(dest, fs::Permissions::from_mode(0o755)).unwrap();
+            let sign = Command::new("codesign")
+                .args(["--force", "-s", "-"])
+                .arg(dest)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(sign.success(), "codesign failed for {}", dest.display());
+        }
+
+        // 1. Fresh install when $TARGET and its parent Applications directory do not yet exist.
+        {
+            let temp = TempDir::new("macos-fresh-install");
+            let fresh_apps_dir = temp.path().join("FreshApplications");
+            let target_app = fresh_apps_dir.join("AITM.app");
+            let staging_root = temp.path().join("staging");
+            let staged_app = staging_root.join("extracted/AITM/AITM.app");
+            let open_record = temp.path().join("open-calls.txt");
+            let log_path = temp.path().join(UPDATE_LOG_FILENAME);
+
+            fs::create_dir_all(staged_app.join("Contents/MacOS")).unwrap();
+            fs::write(
+                staged_app.join("Contents/MacOS/aitm-desktop"),
+                b"fresh-v0.1.3",
+            )
+            .unwrap();
+            fs::write(staged_app.join("Contents/Info.plist"), MACOS_BUNDLE_ID).unwrap();
+
+            let fake_bin = temp.path().join("bin");
+            fs::create_dir_all(&fake_bin).unwrap();
+            let fake_open = fake_bin.join("open");
+            fs::write(
+                &fake_open,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+                    open_record.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&fake_open, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let script_path = staging_root.join("apply-update.sh");
+            fs::write(&script_path, macos_swap_script()).unwrap();
+
+            let mut dummy = Command::new("/bin/sh")
+                .args(["-c", "sleep 0.05"])
+                .spawn()
+                .unwrap();
+            let dummy_pid = dummy.id();
+            let reaper = thread::spawn(move || {
+                let _ = dummy.wait();
+            });
+
+            let orig_path = std::env::var("PATH").unwrap_or_default();
+            let log_file = File::create(&log_path).unwrap();
+            let log_err = log_file.try_clone().unwrap();
+            let status = Command::new("/bin/sh")
+                .arg(&script_path)
+                .arg(dummy_pid.to_string())
+                .arg(&target_app)
+                .arg(&staged_app)
+                .arg(&staging_root)
+                .arg("1") // RELAUNCH=1 verified via fake `open`
+                .env("PATH", format!("{}:{orig_path}", fake_bin.display()))
+                .stdout(Stdio::from(log_file))
+                .stderr(Stdio::from(log_err))
+                .status()
+                .unwrap();
+            let _ = reaper.join();
+
+            let log_text = fs::read_to_string(&log_path).unwrap();
+            assert!(status.success(), "fresh install failed; log:\n{log_text}");
+            assert_eq!(
+                fs::read(target_app.join("Contents/MacOS/aitm-desktop")).unwrap(),
+                b"fresh-v0.1.3"
+            );
+            assert!(!staging_root.exists());
+            let open_calls = fs::read_to_string(&open_record).unwrap();
+            assert!(
+                open_calls.contains(&format!("-n {}", target_app.display())),
+                "expected open -n call, got: {open_calls}"
+            );
+            assert!(
+                log_text.contains("Successfully installed update"),
+                "{log_text}"
+            );
+        }
+
+        // 2. Scoped process shutdown: stops aitm-daemon & aitm-desktop inside $TARGET on RELAUNCH=0,
+        //    without killing an unrelated aitm-daemon outside $TARGET.
+        {
+            let temp = TempDir::new("macos-stop-scoped");
+            let target_app = temp.path().join("Applications/AITM.app");
+            let other_app = temp.path().join("Other/AITM.app");
+            let staging_root = temp.path().join("staging");
+            let staged_app = staging_root.join("extracted/AITM/AITM.app");
+            let log_path = temp.path().join(UPDATE_LOG_FILENAME);
+
+            fs::create_dir_all(target_app.join("Contents/MacOS")).unwrap();
+            fs::create_dir_all(other_app.join("Contents/MacOS")).unwrap();
+            fs::create_dir_all(staged_app.join("Contents/MacOS")).unwrap();
+
+            let target_daemon_bin = target_app.join("Contents/MacOS/aitm-daemon");
+            let target_desktop_bin = target_app.join("Contents/MacOS/aitm-desktop");
+            let other_daemon_bin = other_app.join("Contents/MacOS/aitm-daemon");
+            copy_signed_sleep(&target_daemon_bin);
+            copy_signed_sleep(&target_desktop_bin);
+            copy_signed_sleep(&other_daemon_bin);
+
+            fs::write(
+                staged_app.join("Contents/MacOS/aitm-desktop"),
+                b"replaced-v0.1.3",
+            )
+            .unwrap();
+            fs::write(staged_app.join("Contents/Info.plist"), MACOS_BUNDLE_ID).unwrap();
+
+            let mut target_daemon = Command::new(&target_daemon_bin).arg("30").spawn().unwrap();
+            let mut target_desktop = Command::new(&target_desktop_bin).arg("30").spawn().unwrap();
+            let mut other_daemon = Command::new(&other_daemon_bin).arg("30").spawn().unwrap();
+            thread::sleep(Duration::from_millis(120));
+
+            let script_path = staging_root.join("apply-update.sh");
+            fs::write(&script_path, macos_swap_script()).unwrap();
+
+            let mut dummy = Command::new("/bin/sh")
+                .args(["-c", "sleep 0.05"])
+                .spawn()
+                .unwrap();
+            let dummy_pid = dummy.id();
+            let reaper = thread::spawn(move || {
+                let _ = dummy.wait();
+            });
+
+            let log_file = File::create(&log_path).unwrap();
+            let log_err = log_file.try_clone().unwrap();
+            let status = Command::new("/bin/sh")
+                .arg(&script_path)
+                .arg(dummy_pid.to_string())
+                .arg(&target_app)
+                .arg(&staged_app)
+                .arg(&staging_root)
+                .arg("0")
+                .stdout(Stdio::from(log_file))
+                .stderr(Stdio::from(log_err))
+                .status()
+                .unwrap();
+            let _ = reaper.join();
+
+            let td_status = target_daemon.try_wait().unwrap();
+            let tdesk_status = target_desktop.try_wait().unwrap();
+            let other_status = other_daemon.try_wait().unwrap();
+
+            // Always clean up all child processes before assertions.
+            let _ = target_daemon.kill();
+            let _ = target_daemon.wait();
+            let _ = target_desktop.kill();
+            let _ = target_desktop.wait();
+            let _ = other_daemon.kill();
+            let _ = other_daemon.wait();
+
+            let log_text = fs::read_to_string(&log_path).unwrap();
+            assert!(
+                status.success(),
+                "scoped stop swap failed; log:\n{log_text}"
+            );
+            assert!(
+                td_status.is_some(),
+                "expected target aitm-daemon to be stopped; log:\n{log_text}"
+            );
+            assert!(
+                tdesk_status.is_some(),
+                "expected target aitm-desktop to be stopped; log:\n{log_text}"
+            );
+            assert!(
+                other_status.is_none(),
+                "unrelated aitm-daemon must not be stopped; log:\n{log_text}"
+            );
+            assert_eq!(
+                fs::read(target_app.join("Contents/MacOS/aitm-desktop")).unwrap(),
+                b"replaced-v0.1.3"
+            );
+        }
+
+        // 3. Rollback and relaunch restored $TARGET when final swap mv fails.
+        {
+            let temp = TempDir::new("macos-rollback");
+            let target_app = temp.path().join("Applications/AITM.app");
+            let staging_root = temp.path().join("staging");
+            let staged_app = staging_root.join("extracted/AITM/AITM.app");
+            let open_record = temp.path().join("open-calls.txt");
+            let log_path = temp.path().join(UPDATE_LOG_FILENAME);
+
+            fs::create_dir_all(target_app.join("Contents/MacOS")).unwrap();
+            fs::write(
+                target_app.join("Contents/MacOS/aitm-desktop"),
+                b"existing-v0.1.2",
+            )
+            .unwrap();
+            fs::create_dir_all(staged_app.join("Contents/MacOS")).unwrap();
+            fs::write(
+                staged_app.join("Contents/MacOS/aitm-desktop"),
+                b"broken-v0.1.3",
+            )
+            .unwrap();
+
+            let fake_bin = temp.path().join("bin");
+            fs::create_dir_all(&fake_bin).unwrap();
+            let fake_mv = fake_bin.join("mv");
+            fs::write(
+                &fake_mv,
+                "#!/bin/sh\ncase \"$1\" in\n  *.update-new.*) echo \"simulated mv failure\" >&2; exit 1 ;;\nesac\nexec /bin/mv \"$@\"\n",
+            )
+            .unwrap();
+            fs::set_permissions(&fake_mv, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let fake_open = fake_bin.join("open");
+            fs::write(
+                &fake_open,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+                    open_record.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&fake_open, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let script_path = staging_root.join("apply-update.sh");
+            fs::write(&script_path, macos_swap_script()).unwrap();
+
+            let mut dummy = Command::new("/bin/sh")
+                .args(["-c", "sleep 0.05"])
+                .spawn()
+                .unwrap();
+            let dummy_pid = dummy.id();
+            let reaper = thread::spawn(move || {
+                let _ = dummy.wait();
+            });
+
+            let orig_path = std::env::var("PATH").unwrap_or_default();
+            let log_file = File::create(&log_path).unwrap();
+            let log_err = log_file.try_clone().unwrap();
+            let status = Command::new("/bin/sh")
+                .arg(&script_path)
+                .arg(dummy_pid.to_string())
+                .arg(&target_app)
+                .arg(&staged_app)
+                .arg(&staging_root)
+                .arg("1")
+                .env("PATH", format!("{}:{orig_path}", fake_bin.display()))
+                .stdout(Stdio::from(log_file))
+                .stderr(Stdio::from(log_err))
+                .status()
+                .unwrap();
+            let _ = reaper.join();
+
+            let log_text = fs::read_to_string(&log_path).unwrap();
+            assert!(
+                !status.success(),
+                "expected simulated mv failure to exit non-zero"
+            );
+            assert_eq!(
+                fs::read(target_app.join("Contents/MacOS/aitm-desktop")).unwrap(),
+                b"existing-v0.1.2"
+            );
+            assert!(!staging_root.exists());
+            let open_calls = fs::read_to_string(&open_record).unwrap();
+            assert!(
+                open_calls.contains(&format!("-n {}", target_app.display())),
+                "expected restored app relaunch after rollback, got: {open_calls}"
+            );
+            assert!(log_text.contains("rolling back"), "{log_text}");
+            assert!(log_text.contains("Relaunching restored"), "{log_text}");
+        }
     }
 
     #[cfg(windows)]

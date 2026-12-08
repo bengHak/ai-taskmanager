@@ -3,10 +3,11 @@ use crate::{
     style::{Locale, locale, now, t},
 };
 pub(super) use aitm::update::{
-    AvailableUpdate, CheckOutcome, DISABLE_UPDATE_CHECK_ENV, Platform, RELEASES_FALLBACK_URL,
-    StageProgress, StagedUpdate, UnsupportedReason, check_latest_release_for_version,
-    configured_api_endpoint, download_and_stage_update, format_bytes, has_api_url_override,
-    parse_version, should_auto_check_on_startup_with, spawn_detached_installer,
+    AvailableUpdate, CheckOutcome, DISABLE_UPDATE_CHECK_ENV, InstallTarget, Platform,
+    RELEASES_FALLBACK_URL, StageProgress, StagedUpdate, UnsupportedReason,
+    check_latest_release_for_version, configured_api_endpoint, download_and_stage_update,
+    format_bytes, has_api_url_override, parse_version, should_auto_check_on_startup_with,
+    spawn_detached_installer,
 };
 use anyhow::Result;
 use gpui::{App, Entity};
@@ -152,7 +153,131 @@ impl Status {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum BannerPrimaryAction {
     Install,
+    InstallToApplications,
     OpenRelease(String),
+}
+
+pub(super) fn display_install_path_with(
+    path: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> String {
+    if let Some(home) = home
+        && !home.as_os_str().is_empty()
+        && let Ok(rel) = path.strip_prefix(home)
+    {
+        return if rel.as_os_str().is_empty() {
+            "~".to_owned()
+        } else {
+            format!("~/{}", rel.display())
+        };
+    }
+    path.display().to_string()
+}
+
+pub(super) fn settings_install_cta_for(target: &InstallTarget, loc: Locale) -> &'static str {
+    if target.is_applications_install() {
+        loc.pick(
+            "응용 프로그램에 설치 및 업데이트",
+            "Install to Applications & update",
+        )
+    } else {
+        loc.pick("지금 업데이트", "Update now")
+    }
+}
+
+pub(super) fn settings_install_cta(target: &InstallTarget) -> &'static str {
+    settings_install_cta_for(target, locale())
+}
+
+pub(super) fn banner_primary_cta_for(action: &BannerPrimaryAction, loc: Locale) -> &'static str {
+    match action {
+        BannerPrimaryAction::Install => loc.pick("지금 업데이트", "Update now"),
+        BannerPrimaryAction::InstallToApplications => {
+            loc.pick("설치 및 업데이트", "Install & update")
+        }
+        BannerPrimaryAction::OpenRelease(_) => loc.pick("릴리즈 페이지 열기", "Open release"),
+    }
+}
+
+pub(super) fn banner_primary_cta(action: &BannerPrimaryAction) -> &'static str {
+    banner_primary_cta_for(action, locale())
+}
+
+pub(super) fn settings_install_caption_for(
+    update: &AvailableUpdate,
+    loc: Locale,
+    home: Option<&std::path::Path>,
+) -> String {
+    let has_sha = update
+        .asset
+        .as_ref()
+        .and_then(|a| a.sha256.as_ref())
+        .is_some();
+    if let InstallTarget::MacosApplicationsInstall { app_path } = &update.install_target {
+        let dest = display_install_path_with(app_path, home);
+        return match (loc.is_en(), has_sha) {
+            (true, true) => format!(
+                "Downloads the GitHub package, verifies SHA-256 integrity, installs to {dest}, and launches the updated app."
+            ),
+            (true, false) => format!(
+                "Downloads the GitHub package, verifies archive structure, installs to {dest}, and launches the updated app."
+            ),
+            (false, true) => format!(
+                "GitHub 패키지를 받아 SHA-256 무결성을 검증한 뒤 {dest}에 설치하고 새 버전으로 실행합니다."
+            ),
+            (false, false) => format!(
+                "GitHub 패키지를 받아 압축 구조를 검증한 뒤 {dest}에 설치하고 새 버전으로 실행합니다."
+            ),
+        };
+    }
+    match (loc.is_en(), has_sha) {
+        (true, true) => {
+            "Clicking Update now downloads the GitHub package, verifies SHA-256 integrity, and restarts the app."
+                .into()
+        }
+        (true, false) => {
+            "Clicking Update now downloads the GitHub package, verifies archive structure, and restarts the app."
+                .into()
+        }
+        (false, true) => {
+            "지금 업데이트를 누르면 GitHub 패키지를 받아 SHA-256 무결성을 검증한 뒤 앱을 다시 시작합니다."
+                .into()
+        }
+        (false, false) => {
+            "지금 업데이트를 누르면 GitHub 패키지를 받아 압축 구조를 검증한 뒤 앱을 다시 시작합니다."
+                .into()
+        }
+    }
+}
+
+pub(super) fn settings_install_caption(update: &AvailableUpdate) -> String {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    settings_install_caption_for(update, locale(), home.as_deref())
+}
+
+pub(super) fn settings_installing_label_for(
+    target: &InstallTarget,
+    loc: Locale,
+    home: Option<&std::path::Path>,
+) -> String {
+    if let InstallTarget::MacosApplicationsInstall { app_path } = target {
+        let dest = display_install_path_with(app_path, home);
+        return if loc.is_en() {
+            format!("Installing update to {dest} and launching AITM…")
+        } else {
+            format!("{dest}에 업데이트를 설치하고 AITM을 실행하는 중입니다…")
+        };
+    }
+    loc.pick(
+        "업데이트를 적용하고 AITM을 다시 시작하는 중입니다…",
+        "Applying update and restarting AITM…",
+    )
+    .into()
+}
+
+pub(super) fn settings_installing_label(target: &InstallTarget) -> String {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    settings_installing_label_for(target, locale(), home.as_deref())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,6 +326,16 @@ pub(super) fn home_banner_model_for(
     dismissed_version: Option<&str>,
     loc: Locale,
 ) -> Option<HomeBannerModel> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    home_banner_model_for_with_home(status, dismissed_version, loc, home.as_deref())
+}
+
+pub(super) fn home_banner_model_for_with_home(
+    status: &Status,
+    dismissed_version: Option<&str>,
+    loc: Locale,
+    home: Option<&std::path::Path>,
+) -> Option<HomeBannerModel> {
     let en = loc.is_en();
     match status {
         Status::Available(u) => {
@@ -208,13 +343,31 @@ pub(super) fn home_banner_model_for(
                 return None;
             }
             let (detail, primary_action) = if u.can_self_update() {
-                let detail = match &u.published_at {
-                    Some(date) if en => format!("Current v{} · {date}", u.current_version),
-                    Some(date) => format!("현재 v{} · {date}", u.current_version),
-                    None if en => format!("Current v{}", u.current_version),
-                    None => format!("현재 v{}", u.current_version),
-                };
-                (Some(detail), Some(BannerPrimaryAction::Install))
+                match &u.install_target {
+                    InstallTarget::MacosApplicationsInstall { app_path } => {
+                        let dest = display_install_path_with(app_path, home);
+                        let detail = if en {
+                            format!("Current v{} · Install to {dest}", u.current_version)
+                        } else {
+                            format!("현재 v{} · {dest}에 설치", u.current_version)
+                        };
+                        (
+                            Some(detail),
+                            Some(BannerPrimaryAction::InstallToApplications),
+                        )
+                    }
+                    _ => {
+                        let detail = match &u.published_at {
+                            Some(date) if en => {
+                                format!("Current v{} · {date}", u.current_version)
+                            }
+                            Some(date) => format!("현재 v{} · {date}", u.current_version),
+                            None if en => format!("Current v{}", u.current_version),
+                            None => format!("현재 v{}", u.current_version),
+                        };
+                        (Some(detail), Some(BannerPrimaryAction::Install))
+                    }
+                }
             } else {
                 let detail = match u.install_target.unsupported_reason() {
                     Some(UnsupportedReason::DevelopmentBuild) => loc.pick(
@@ -333,7 +486,13 @@ pub(super) fn home_banner_model_for(
                 tag_name: u.tag_name.clone(),
                 icon: "download",
                 tone: BannerTone::Success,
-                headline: if en {
+                headline: if u.install_target.is_applications_install() {
+                    if en {
+                        format!("Installing v{} to Applications…", u.latest_version)
+                    } else {
+                        format!("v{} 응용 프로그램에 설치 중…", u.latest_version)
+                    }
+                } else if en {
                     format!("Applying v{} and restarting…", u.latest_version)
                 } else {
                     format!("v{} 업데이트 적용 및 재시작 중…", u.latest_version)
@@ -353,7 +512,11 @@ pub(super) fn home_banner_model_for(
                 return None;
             }
             let primary_action = if u.can_self_update() {
-                Some(BannerPrimaryAction::Install)
+                if u.install_target.is_applications_install() {
+                    Some(BannerPrimaryAction::InstallToApplications)
+                } else {
+                    Some(BannerPrimaryAction::Install)
+                }
             } else {
                 Some(BannerPrimaryAction::OpenRelease(release_url.clone()))
             };
@@ -833,5 +996,158 @@ mod tests {
             download_progress_label_for(5 * 1024 * 1024, Some(10 * 1024 * 1024), Locale::En);
         assert!(progress.starts_with("Downloading… "));
         assert!(progress.contains("50%"));
+    }
+
+    #[test]
+    fn bilingual_cta_and_captions_distinguish_in_place_and_applications_install() {
+        let has_hangul = |text: &str| text.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+        let home = PathBuf::from("/Users/alice");
+
+        let in_place = sample_update(
+            "0.1.3",
+            InstallTarget::MacosAppBundle {
+                app_path: PathBuf::from("/Applications/AITM.app"),
+            },
+        );
+        let sys_apps = sample_update(
+            "0.1.3",
+            InstallTarget::MacosApplicationsInstall {
+                app_path: PathBuf::from("/Applications/AITM.app"),
+            },
+        );
+        let user_apps = sample_update(
+            "0.1.3",
+            InstallTarget::MacosApplicationsInstall {
+                app_path: PathBuf::from("/Users/alice/Applications/AITM.app"),
+            },
+        );
+
+        // Settings CTAs
+        assert_eq!(
+            settings_install_cta_for(&in_place.install_target, Locale::Ko),
+            "지금 업데이트"
+        );
+        assert_eq!(
+            settings_install_cta_for(&in_place.install_target, Locale::En),
+            "Update now"
+        );
+        assert_eq!(
+            settings_install_cta_for(&sys_apps.install_target, Locale::Ko),
+            "응용 프로그램에 설치 및 업데이트"
+        );
+        assert_eq!(
+            settings_install_cta_for(&sys_apps.install_target, Locale::En),
+            "Install to Applications & update"
+        );
+
+        // Home Banner CTAs
+        assert_eq!(
+            banner_primary_cta_for(&BannerPrimaryAction::Install, Locale::Ko),
+            "지금 업데이트"
+        );
+        assert_eq!(
+            banner_primary_cta_for(&BannerPrimaryAction::Install, Locale::En),
+            "Update now"
+        );
+        assert_eq!(
+            banner_primary_cta_for(&BannerPrimaryAction::InstallToApplications, Locale::Ko),
+            "설치 및 업데이트"
+        );
+        assert_eq!(
+            banner_primary_cta_for(&BannerPrimaryAction::InstallToApplications, Locale::En),
+            "Install & update"
+        );
+
+        // Settings captions include destination path (/Applications/AITM.app and ~/Applications/AITM.app).
+        let sys_ko = settings_install_caption_for(&sys_apps, Locale::Ko, Some(&home));
+        let sys_en = settings_install_caption_for(&sys_apps, Locale::En, Some(&home));
+        assert!(sys_ko.contains("/Applications/AITM.app"), "{sys_ko}");
+        assert!(sys_en.contains("/Applications/AITM.app"), "{sys_en}");
+        assert!(!has_hangul(&sys_en), "{sys_en}");
+
+        let user_ko = settings_install_caption_for(&user_apps, Locale::Ko, Some(&home));
+        let user_en = settings_install_caption_for(&user_apps, Locale::En, Some(&home));
+        assert!(user_ko.contains("~/Applications/AITM.app"), "{user_ko}");
+        assert!(user_en.contains("~/Applications/AITM.app"), "{user_en}");
+        assert!(!has_hangul(&user_en), "{user_en}");
+
+        // Home banner uses InstallToApplications action and shows destination path cleanly.
+        let banner_ko = home_banner_model_for_with_home(
+            &Status::Available(user_apps.clone()),
+            None,
+            Locale::Ko,
+            Some(&home),
+        )
+        .unwrap();
+        assert_eq!(
+            banner_ko.primary_action,
+            Some(BannerPrimaryAction::InstallToApplications)
+        );
+        assert!(
+            banner_ko
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("~/Applications/AITM.app")),
+            "{:?}",
+            banner_ko.detail
+        );
+
+        let banner_en = home_banner_model_for_with_home(
+            &Status::Available(sys_apps.clone()),
+            None,
+            Locale::En,
+            Some(&home),
+        )
+        .unwrap();
+        assert_eq!(
+            banner_en.primary_action,
+            Some(BannerPrimaryAction::InstallToApplications)
+        );
+        assert!(
+            banner_en
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("/Applications/AITM.app") && !has_hangul(d)),
+            "{:?}",
+            banner_en.detail
+        );
+
+        // Installing & Error retry preserve install-to-Applications messaging cleanly.
+        let installing_en =
+            settings_installing_label_for(&user_apps.install_target, Locale::En, Some(&home));
+        assert!(
+            installing_en.contains("~/Applications/AITM.app") && !has_hangul(&installing_en),
+            "{installing_en}"
+        );
+        let installing_banner_en = home_banner_model_for_with_home(
+            &Status::Installing {
+                update: sys_apps.clone(),
+            },
+            None,
+            Locale::En,
+            Some(&home),
+        )
+        .unwrap();
+        assert!(
+            installing_banner_en.headline.contains("Applications")
+                && !has_hangul(&installing_banner_en.headline),
+            "{}",
+            installing_banner_en.headline
+        );
+        let retry_banner = home_banner_model_for_with_home(
+            &Status::Error {
+                message: "network error".into(),
+                release_url: sys_apps.html_url.clone(),
+                available: Some(sys_apps),
+            },
+            None,
+            Locale::En,
+            Some(&home),
+        )
+        .unwrap();
+        assert_eq!(
+            retry_banner.primary_action,
+            Some(BannerPrimaryAction::InstallToApplications)
+        );
     }
 }

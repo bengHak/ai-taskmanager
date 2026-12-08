@@ -386,29 +386,27 @@ impl Board {
 
         let mut actions = row().flex_none().gap(px(6.));
         if let Some(action) = model.primary_action {
+            let cta = update::banner_primary_cta(&action);
             actions = actions.child(match action {
-                update::BannerPrimaryAction::Install => button(
-                    "update-banner-install",
-                    t("지금 업데이트", "Update now"),
-                    true,
-                    c,
-                    |b, _, c| b.start_self_update(c),
-                )
-                .h(px(28.))
-                .border_color(rgb(ACCENT))
-                .bg(wash(ACCENT))
-                .text_color(rgb(TEXT)),
-                update::BannerPrimaryAction::OpenRelease(url) => button(
-                    "update-banner-release",
-                    t("릴리즈 페이지 열기", "Open release"),
-                    true,
-                    c,
-                    move |b, _, _| b.open_release_page(url.clone()),
-                )
-                .h(px(28.))
-                .border_color(rgb(ACCENT))
-                .bg(wash(ACCENT))
-                .text_color(rgb(TEXT)),
+                update::BannerPrimaryAction::Install
+                | update::BannerPrimaryAction::InstallToApplications => {
+                    button("update-banner-install", cta, true, c, |b, _, c| {
+                        b.start_self_update(c)
+                    })
+                    .h(px(28.))
+                    .border_color(rgb(ACCENT))
+                    .bg(wash(ACCENT))
+                    .text_color(rgb(TEXT))
+                }
+                update::BannerPrimaryAction::OpenRelease(url) => {
+                    button("update-banner-release", cta, true, c, move |b, _, _| {
+                        b.open_release_page(url.clone())
+                    })
+                    .h(px(28.))
+                    .border_color(rgb(ACCENT))
+                    .bg(wash(ACCENT))
+                    .text_color(rgb(TEXT))
+                }
             });
         }
         actions = actions.child(
