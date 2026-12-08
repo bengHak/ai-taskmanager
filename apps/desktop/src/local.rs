@@ -61,7 +61,7 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
         }
     }
     if let Some(model) = &d.model {
-        p = p.child(pair(t("모델", "Model"), model.clone()));
+        p = p.child(provider_icon::model_pair(s, model));
     }
     if let Some(branch) = &d.branch {
         p = p.child(pair(t("Git 브랜치", "Git branch"), branch.clone()));

@@ -366,6 +366,10 @@ fn report_body(report: &ReportPage, query: &Query, compact: bool, c: &Context<Bo
             .border_b_1()
             .gap(px(12.))
             .px(px(18.))
+            .child(provider_icon::icon_svg(
+                provider_icon::resolve(&client.id, None),
+                13.5,
+            ))
             .child(
                 txt(client.label.clone(), 13., TEXT)
                     .min_w_0()
@@ -409,6 +413,11 @@ fn report_body(report: &ReportPage, query: &Query, compact: bool, c: &Context<Bo
         } else {
             format!("{} · {id}", entry.provider)
         };
+        let entry_icon = provider_icon::resolve_with_provider(
+            &entry.client,
+            (!entry.provider.is_empty()).then_some(entry.provider.as_str()),
+            (!aggregate).then_some(entry.model.as_str()),
+        );
         list = list.child(
             row()
                 .id(format!("usage-entry-{i}"))
@@ -446,7 +455,13 @@ fn report_body(report: &ReportPage, query: &Query, compact: bool, c: &Context<Bo
                         .min_w_0()
                         .flex_1()
                         .gap(px(2.))
-                        .child(txt(model, 13., TEXT).truncate())
+                        .child(
+                            row()
+                                .min_w_0()
+                                .gap(px(6.))
+                                .child(provider_icon::icon_svg(entry_icon, 13.))
+                                .child(txt(model, 13., TEXT).min_w_0().flex_1().truncate()),
+                        )
                         .child(txt(detail, 11., SUB).truncate()),
                 )
                 .child(metric(values(entry.amounts), SUB, compact))

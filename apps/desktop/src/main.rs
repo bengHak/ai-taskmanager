@@ -15,6 +15,7 @@ mod monitor;
 mod motion;
 mod onboarding;
 mod performance;
+mod provider_icon;
 mod settings;
 mod style;
 #[cfg(target_os = "macos")]
@@ -1583,7 +1584,7 @@ fn open_new_board(c: &mut App, route: Option<Route>) {
 }
 
 fn main() {
-    let application = gpui::application().with_assets(gpui::assets::AllAssets);
+    let application = gpui::application().with_assets(provider_icon::AppAssets);
     application.on_reopen(|c| {
         if c.has_global::<Desktop>() {
             open_board(c, None);
