@@ -180,6 +180,19 @@ impl<'a> Chart<'a> {
     }
 
     pub(super) fn render(&self, board: &Board, w: &mut Window, c: &mut Context<Board>) -> Div {
+        let mut key = row().flex_wrap().gap(px(10.));
+        if self.viewport >= 680. {
+            let mut colors = Vec::new();
+            for step in &self.steps {
+                let (label, color) = track(step.phase);
+                if !colors.contains(&color) {
+                    colors.push(color);
+                    key = key.child(legend(label, color, true));
+                }
+            }
+        } else {
+            key = key.child(legend(t("관측 구간", "Span"), 0x82adf5, true));
+        }
         let mut card = card().gap(px(12.)).child(
             row()
                 .flex_wrap()
@@ -196,12 +209,7 @@ impl<'a> Chart<'a> {
                             ))
                         }),
                 )
-                .child(
-                    row()
-                        .gap(px(10.))
-                        .child(legend(t("관측 구간", "Span"), 0x82adf5, true))
-                        .child(legend(t("이벤트", "Event"), 0xb0b8c5, false)),
-                ),
+                .child(key.child(legend(t("이벤트", "Event"), 0xb0b8c5, false))),
         );
         if self.steps.is_empty() {
             return card.child(txt(
@@ -215,7 +223,10 @@ impl<'a> Chart<'a> {
             let name = match &step.id {
                 StepId::Mark(_, _) if step.run.is_empty() => t("관측", "Observation"),
                 StepId::Mark(_, _) => t("실행", "Run"),
-                _ => track(step.phase).0,
+                StepId::Span(_, _) if matches!(step.phase, Phase::Tool | Phase::Generating) => {
+                    track(step.phase).0
+                }
+                StepId::Span(_, _) => t("호출", "Calls"),
             };
             let x = self.x(step.start);
             let width = step.end.map_or(0., |end| self.x(end) - x);
