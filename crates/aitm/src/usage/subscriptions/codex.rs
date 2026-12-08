@@ -99,6 +99,7 @@ pub(super) fn parse(
             rows.iter()
                 .filter(|r| r["status"] == "available" || r["status"] == "expired")
                 .map(|r| Credit {
+                    expired: r["status"] == "expired",
                     kind: label(r.get("resetType")),
                     expires_at: instant(&r["expiresAt"]),
                 })

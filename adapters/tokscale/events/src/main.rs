@@ -1,4 +1,5 @@
 //! Offline, allowlisted projection of Tokscale 4.23.1's per-message parser.
+mod warp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{self, Write};
@@ -56,6 +57,7 @@ struct Record<'a> {
     cost: Option<f64>,
     price: &'static str,
     aggregate: bool,
+    unknown_requests: bool,
 }
 
 fn record(m: &UnifiedMessage) -> Record<'_> {
@@ -64,7 +66,8 @@ fn record(m: &UnifiedMessage) -> Record<'_> {
         EstimateStatus::Authoritative => "reported",
         EstimateStatus::CurrentEstimate => "estimated",
         EstimateStatus::PartialEstimate => "partial",
-        EstimateStatus::StaleEstimate => "stale",
+        EstimateStatus::StaleEstimate if m.cost > 0.0 => "stale",
+        EstimateStatus::StaleEstimate => "unpriced",
         EstimateStatus::Unpriced => "unpriced",
     };
     let undated = tokscale_core::claude_desktop::is_undated_balance(m);
@@ -131,6 +134,7 @@ fn record(m: &UnifiedMessage) -> Record<'_> {
         cost: (price != "unpriced" && m.cost.is_finite() && m.cost >= 0.0).then_some(m.cost),
         price,
         aggregate,
+        unknown_requests: false,
     }
 }
 
@@ -154,11 +158,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     writeln!(output, "AITM usage events 1 / Tokscale 4.23.1")?;
     for row in rows
         .iter()
-        .filter(|row| !tokscale_core::recovery::is_daily(row))
+        .filter(|row| row.client.as_str() != "warp" && !tokscale_core::recovery::is_daily(row))
     {
         serde_json::to_writer(&mut output, &record(row))?;
         writeln!(output)?;
     }
+    warp::write(
+        &tokscale_core::paths::get_config_dir().join("warp-cache/usage.json"),
+        &mut output,
+    )?;
     output.flush()?;
     Ok(())
 }

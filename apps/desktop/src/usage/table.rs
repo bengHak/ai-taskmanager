@@ -11,7 +11,9 @@ pub(super) fn icon(key: &Bucket) -> Svg {
         Bucket::Model(p, m) => ("", Some(p.as_str()), Some(m.as_str())),
         Bucket::ClientModel(c, p, m) => (c.as_str(), Some(p.as_str()), Some(m.as_str())),
         Bucket::Provider(p) => ("", Some(p.as_str()), None),
-        Bucket::Agent(c) | Bucket::Session(c, _) | Bucket::Account(c) => (c.as_str(), None, None),
+        Bucket::Agent(c) | Bucket::Session(c, _) | Bucket::Account(c, _) => {
+            (c.as_str(), None, None)
+        }
         Bucket::Project(_) => return glyph("folder", VIOLET, 13.),
         _ => return glyph("clock", SUB, 13.),
     };
@@ -37,7 +39,7 @@ fn breakdown(v: &Metrics) -> String {
 }
 
 impl Board {
-    pub(super) fn usage_table(&self, r: &Results, width: f32, c: &Context<Self>) -> Div {
+    pub(super) fn usage_table(&self, r: &Results, width: f32, c: &Context<Self>) -> Vec<Div> {
         let loc = &self.usage.location;
         let q = &r.key.query;
         let count = r.main.rows.len();
@@ -162,21 +164,32 @@ impl Board {
                     t("전체 기간 보기", "View all time"),
                 )
             };
-            return out.child(strip().py(px(13.)).child(txt(message, 12., SUB)).child(
-                compact_button("usage-empty-action", action, false, c, move |b, w, c| {
-                    if !b.usage_search.read(c).value().is_empty() {
-                        b.usage_search.update(c, |s, c| s.set_value("", w, c));
-                    } else if filters {
-                        let q = &mut b.usage.location.query;
-                        q.scope.clear();
-                        q.models.clear();
-                        q.clients.clear();
-                        q.providers.clear();
-                    } else {
-                        b.usage_period(Period::All);
-                    }
-                }),
-            ));
+            return vec![
+                out.child(
+                    strip()
+                        .py(px(13.))
+                        .child(txt(message, 12., SUB))
+                        .child(compact_button(
+                            "usage-empty-action",
+                            action,
+                            false,
+                            c,
+                            move |b, w, c| {
+                                if !b.usage_search.read(c).value().is_empty() {
+                                    b.usage_search.update(c, |s, c| s.set_value("", w, c));
+                                } else if filters {
+                                    let q = &mut b.usage.location.query;
+                                    q.scope.clear();
+                                    q.models.clear();
+                                    q.clients.clear();
+                                    q.providers.clear();
+                                } else {
+                                    b.usage_period(Period::All);
+                                }
+                            },
+                        )),
+                ),
+            ];
         }
         if q.group == Group::Agent {
             out = out.child(
@@ -192,6 +205,7 @@ impl Board {
                 .py(px(4.)),
             );
         }
+        let mut rows = vec![out];
         for (idx, item) in r.main.rows.iter().enumerate().skip(page * PAGE).take(PAGE) {
             let key = item.key.clone();
             let name = label(&key);
@@ -275,7 +289,7 @@ impl Board {
                 }
             }
             let copy = serde_json::to_string(item).unwrap_or_default();
-            out = out.child(
+            let mut table_row = col().child(
                 row()
                     .w_full()
                     .bg(rgb(SURFACE))
@@ -297,11 +311,11 @@ impl Board {
                     ),
             );
             if loc.breakdown {
-                out = out.child(txt(breakdown(v), 11., SUB).px(px(35.)).py(px(3.)));
+                table_row = table_row.child(txt(breakdown(v), 11., SUB).px(px(35.)).py(px(3.)));
             }
-            out = out.child(line());
+            rows.push(table_row.child(line()));
         }
-        out
+        rows
     }
 
     pub(super) fn usage_detail_view(
@@ -369,7 +383,7 @@ impl Board {
                 ));
             }
         } else {
-            body=body.child(txt(if matches!(key,Bucket::Account(_)){t("계정 집계입니다. 소스에서 시간·세션별 내역을 제공하지 않습니다.","This source reports account totals. Hour and session detail are unavailable.")}else{t("소스에서 세션 ID를 제공하지 않습니다.","The source did not provide a session ID.")},12.,SUB));
+            body=body.child(txt(if matches!(key,Bucket::Account(..)){t("계정 집계입니다. 소스에서 시간·세션별 내역을 제공하지 않습니다.","This source reports account totals. Hour and session detail are unavailable.")}else{t("소스에서 세션 ID를 제공하지 않습니다.","The source did not provide a session ID.")},12.,SUB));
         }
         if let Some(r) = r
             && let Some(d) = &r.detail

@@ -33,7 +33,13 @@ pub(super) fn label(key: &Bucket) -> String {
             client(c)
         ),
         Bucket::Agent(c) => client(c).into(),
-        Bucket::Account(c) => format!("{} · {}", client(c), t("계정 집계", "Account aggregate")),
+        Bucket::Account(c, p) => format!(
+            "{} · {}",
+            client(c),
+            p.as_ref()
+                .map_or(t("계정 집계", "Account aggregate"), |(_, name)| name
+                    .as_str())
+        ),
         _ => key.label(),
     }
 }

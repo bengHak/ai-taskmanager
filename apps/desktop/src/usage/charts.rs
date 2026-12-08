@@ -44,11 +44,31 @@ pub(super) fn measures(v: &Metrics) -> Div {
                 .child(mono(value, 17., TEXT).font_weight(FontWeight::SEMIBOLD)),
         );
     }
+    if v.unpriced > 0 || v.partial > 0 {
+        bar = bar.child(txt(
+            format!(
+                "{} {} · {} {}",
+                v.estimated + v.reported + v.stale,
+                t("가격 확인", "priced"),
+                v.unpriced + v.partial,
+                t("산정 불가 또는 일부", "unpriced or partial")
+            ),
+            11.,
+            AMBER,
+        ));
+    }
+    if v.unidentified_session {
+        bar = bar.child(txt(
+            t("일부 기록에 세션 ID 없음", "Some records lack a session ID"),
+            11.,
+            SUB,
+        ));
+    }
     bar
 }
 
 impl Board {
-    pub(super) fn usage_body(&self, r: &Results, width: f32, c: &Context<Self>) -> Div {
+    pub(super) fn usage_body(&self, r: &Results, width: f32, c: &Context<Self>) -> Vec<Div> {
         let screen = r.key.screen;
         let mut body = col()
             .w_full()
@@ -123,9 +143,11 @@ impl Board {
                 .px(px(14.)),
             );
         }
-        body.child(self.usage_table(r, width, c)).child(txt(t(
-            "Tokscale 4.23.1 · 로컬 기록 및 캐시 가격 · — 미제공 · 재구성된 일별 추정 제외",
-            "Tokscale 4.23.1 · local records and cached prices · — unavailable · reconstructed daily estimates excluded"),11.,MUTED).px(px(14.)).py(px(8.)))
+        let mut items = vec![body];
+        items.extend(self.usage_table(r, width, c));
+        items.push(txt(t("Tokscale 4.23.1 · 로컬 기록 및 캐시 가격 · — 미제공 · 재구성된 일별 추정 제외",
+            "Tokscale 4.23.1 · local records and cached prices · — unavailable · reconstructed daily estimates excluded"),11.,MUTED).px(px(14.)).py(px(8.)));
+        items
     }
     fn usage_ranking(
         &self,

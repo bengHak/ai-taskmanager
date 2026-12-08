@@ -25,6 +25,8 @@ pub struct Record {
     pub cost: Option<f64>,
     pub price: String,
     pub aggregate: bool,
+    #[serde(default)]
+    pub unknown_requests: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

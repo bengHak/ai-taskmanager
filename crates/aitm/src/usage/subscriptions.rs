@@ -41,6 +41,7 @@ pub struct Window {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Credit {
+    pub expired: bool,
     pub kind: Option<String>,
     pub expires_at: Option<i64>,
 }

@@ -161,6 +161,11 @@ impl Board {
             .with_timezone(&index.timezone)
             .date_naive();
         let mut query = self.usage.location.query.clone();
+        if self.usage.location.screen == Screen::Activity {
+            let (year_start, end) = Period::Year.dates(today)?;
+            let (start, last) = query.period.dates(today).unwrap_or((year_start, end));
+            query.period = Period::Custom(start.max(year_start), last.min(end));
+        }
         query.search = self.usage_search.read(c).value().trim().to_owned();
         Some(QueryKey {
             query,
@@ -177,6 +182,17 @@ impl Board {
         {
             return Some(r.clone());
         }
+        let prior = self
+            .usage
+            .results
+            .as_ref()
+            .filter(|r| {
+                r.key.revision == key.revision
+                    && r.key.screen == key.screen
+                    && r.key.today == key.today
+                    && r.key.query == key.query
+            })
+            .cloned();
         if self.usage.calculation.is_none() {
             let index = self.usage.index.as_ref()?.1.clone();
             self.usage.calculation = Some(c.spawn(async move |this, c| {
@@ -263,7 +279,7 @@ impl Board {
                 });
             }));
         }
-        None
+        prior
     }
 
     fn save_usage_location(&mut self, w: &Window, c: &Context<Self>) {
@@ -304,7 +320,7 @@ impl Board {
     }
     fn open_usage_bucket(&mut self, key: Bucket, w: &mut Window, c: &mut Context<Self>) {
         self.usage.menu = None;
-        if matches!(key, Bucket::Session(..) | Bucket::Account(_)) {
+        if matches!(key, Bucket::Session(..) | Bucket::Account(..)) {
             self.usage.return_focus = w.focused(c);
             self.usage.detail = Some(key);
             self.root.focus(w, c);
@@ -320,6 +336,17 @@ impl Board {
         if let Bucket::Day(d) = key {
             self.usage.location.query.period = Period::Custom(d, d);
         }
+        if let Bucket::Week(d) = key {
+            let last = d + Days::new(6);
+            let (start, end) = self
+                .usage
+                .location
+                .query
+                .period
+                .dates(chrono::Local::now().date_naive())
+                .unwrap_or((d, last));
+            self.usage.location.query.period = Period::Custom(d.max(start), last.min(end));
+        }
         self.usage.location.query.scope.push(key);
         self.usage.location.screen = screen;
         self.set_usage_group(group);
@@ -327,6 +354,9 @@ impl Board {
         self.root.focus(w, c);
     }
     fn back_usage(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if self.usage.location.screen == Screen::Subscriptions {
+            self.stop_usage_subscriptions();
+        }
         if self.usage.menu.take().is_some() {
             self.root.focus(w, c);
             return;
@@ -435,7 +465,7 @@ impl Board {
             loc.selected = Some(idx);
             loc.page = idx / table::PAGE;
             self.root.focus(w, c);
-            self.usage.scroll.scroll_to_item(idx % table::PAGE);
+            self.usage.scroll.scroll_to_item(2 + idx % table::PAGE);
         }
         true
     }
@@ -505,13 +535,19 @@ impl Board {
                         .min_h_0()
                         .overflow_y_scroll()
                         .track_scroll(&self.usage.scroll)
-                        .child(body),
+                        .children(body),
                 );
             }
             layout = layout.child(panel);
         }
         if let Some(key) = self.usage.detail.as_ref() {
-            let detail = self.usage_detail_view(key, results.as_deref(), c);
+            let detail = self.usage_detail_view(
+                key,
+                results
+                    .as_deref()
+                    .filter(|r| r.key.detail.as_ref() == Some(key)),
+                c,
+            );
             layout = layout.child(if compact {
                 detail.flex_1()
             } else {

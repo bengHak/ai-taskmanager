@@ -214,7 +214,7 @@ fn account_only_rows_unknown_sessions_cost_sort_and_activity() {
     let account = r
         .rows
         .iter()
-        .find(|r| matches!(r.key, Key::Account(_)))
+        .find(|r| matches!(r.key, Key::Account(..)))
         .unwrap();
     assert_eq!(account.values.tokens, None);
     assert_eq!(account.values.sessions, 0);

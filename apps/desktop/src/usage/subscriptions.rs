@@ -100,7 +100,7 @@ fn window_name(minutes: Option<i64>) -> String {
     }
 }
 impl Board {
-    pub(super) fn stop_usage_subscriptions(&mut self) {
+    pub(crate) fn stop_usage_subscriptions(&mut self) {
         self.usage.quota = State::default();
     }
     fn check_subscription(&mut self, p: Provider, c: &mut Context<Self>) {
@@ -296,14 +296,21 @@ impl Board {
                         format!(
                             "{} · {}",
                             local_time(ts),
-                            if ts <= now {
+                            if credit.expired || ts <= now {
                                 t("만료", "Expired")
                             } else {
                                 t("만료 예정", "Expires")
                             }
                         )
                     })
-                    .unwrap_or_else(|| t("만료일 미확인", "Expiry unavailable").into());
+                    .unwrap_or_else(|| {
+                        if credit.expired {
+                            t("만료", "Expired")
+                        } else {
+                            t("만료일 미확인", "Expiry unavailable")
+                        }
+                        .into()
+                    });
                 out = out.child(
                     strip()
                         .child(txt(

@@ -50,7 +50,7 @@ pub enum Key {
     Agent(String),
     Project(Option<(String, String)>),
     Session(String, Option<String>),
-    Account(String),
+    Account(String, Option<(String, String)>),
 }
 impl Key {
     pub fn time_order(&self, other: &Self) -> Ordering {
@@ -81,7 +81,10 @@ impl Key {
             Self::Session(c, id) => {
                 format!("{} · {c}", id.as_deref().unwrap_or("Unidentified session"))
             }
-            Self::Account(c) => format!("{c} · account aggregate"),
+            Self::Account(c, p) => format!(
+                "{c} · {}",
+                p.as_ref().map_or("Account aggregate", |(_, name)| name)
+            ),
         }
     }
 }
@@ -175,7 +178,9 @@ impl Metrics {
             *dst = Some(dst.unwrap_or(0).saturating_add(n));
         }
         if v.aggregate {
-            add(&mut self.requests, v.messages);
+            if !v.unknown_requests {
+                add(&mut self.requests, v.messages);
+            }
         } else {
             add(&mut self.messages, v.messages);
             for (dst, n) in [
@@ -462,13 +467,13 @@ fn matches_scope(k: &Key, v: &Record, b: Option<Bucket>) -> bool {
         Key::Agent(c) => v.client == *c,
         Key::Project(p) => &v.project == p,
         Key::Session(c, s) => v.client == *c && &v.session == s && !v.aggregate,
-        Key::Account(c) => v.aggregate && v.client == *c,
+        Key::Account(c, p) => v.aggregate && v.client == *c && v.project == *p,
     }
 }
 
 fn group_key(group: Group, v: &Record, b: Option<Bucket>) -> Key {
     if v.aggregate && (group.time() || matches!(group, Group::Session | Group::Project)) {
-        return Key::Account(v.client.clone());
+        return Key::Account(v.client.clone(), v.project.clone());
     }
     match group {
         Group::Agent => Key::Agent(v.client.clone()),
@@ -531,9 +536,6 @@ pub fn sort_rows(rows: &mut [Row], sort: Sort, asc: bool) {
 mod export;
 pub use export::export;
 
-#[cfg(test)]
-mod tests;
-
 /// Scriptable consumer of the same immutable observations as the desktop.
 pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
@@ -568,3 +570,6 @@ pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
