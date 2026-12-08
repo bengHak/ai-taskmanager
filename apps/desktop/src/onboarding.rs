@@ -1668,9 +1668,9 @@ impl Board {
                         .gap(px(5.))
                         .rounded(px(6.))
                         .bg(rgb(0x16161c))
-                        .child(dot(AMBER))
+                        .child(dot(GREEN))
                         .child(
-                            txt(t("확인 필요", "Needs Attention"), 11., AMBER)
+                            txt(t("실행 중", "Running"), 11., GREEN)
                                 .font_weight(FontWeight::MEDIUM),
                         ),
                 )
@@ -1690,9 +1690,9 @@ impl Board {
                         .gap(px(6.))
                         .rounded(px(6.))
                         .bg(rgb(0x16161c))
-                        .child(txt("1", 11., AMBER).font_weight(FontWeight::BOLD))
-                        .child(dot(GREEN))
-                        .child(txt("2", 11., GREEN).font_weight(FontWeight::BOLD)),
+                        .child(txt("2", 11., GREEN).font_weight(FontWeight::BOLD))
+                        .child(dot(RED))
+                        .child(txt("1", 11., RED).font_weight(FontWeight::BOLD)),
                 ),
             Mode::Capsule => row()
                 .h(px(34.))
@@ -1711,13 +1711,13 @@ impl Board {
                         .bg(rgb(0x17171f))
                         .border_1()
                         .border_color(rgb(LINE))
-                        .child(dot(AMBER))
+                        .child(dot(GREEN))
                         .child(
-                            txt(t("확인 필요 1", "Attention 1"), 11., AMBER)
+                            txt(t("실행 중 2", "Running 2"), 11., GREEN)
                                 .font_weight(FontWeight::MEDIUM),
                         )
-                        .child(dot(GREEN))
-                        .child(txt(t("실행 중 2", "Running 2"), 11., GREEN)),
+                        .child(dot(RED))
+                        .child(txt("1", 11., RED).font_weight(FontWeight::BOLD)),
                 ),
             Mode::Menu => row()
                 .h(px(34.))
@@ -1735,7 +1735,9 @@ impl Board {
                         .rounded(px(6.))
                         .bg(rgb(0x17171f))
                         .child(glyph("activity", GREEN, 13.))
-                        .child(txt("1", 11., AMBER).font_weight(FontWeight::BOLD)),
+                        .child(txt("2", 11., TEXT).font_weight(FontWeight::BOLD))
+                        .child(dot(RED))
+                        .child(txt("1", 11., RED).font_weight(FontWeight::BOLD)),
                 ),
             Mode::Off => row()
                 .h(px(34.))
@@ -1817,15 +1819,15 @@ impl Board {
                     .child(settings::preference_title(
                         t("화면 상단 작업 상태", "Top-bar Task Status"),
                         t(
-                            "창을 닫았을 때 작업 상태를 표시할 위치입니다.",
-                            "Where task status stays visible after closing the window.",
+                            "창을 닫아도 실행 중인 세션을 표시할 위치입니다. 세부 옵션은 설정 → 상단 바에서 바꿀 수 있습니다.",
+                            "Where running sessions stay visible after closing the window. Customize more under Settings → Top Bar.",
                         ),
                     )),
             )
             .child(preview)
             .child(choices)
             .child(txt(description, 12., SUB))
-            .when(selected == Mode::Auto, |card| {
+            .when(matches!(selected, Mode::Auto | Mode::Capsule), |card| {
                 card.child(
                     row()
                         .pt(px(10.))
@@ -1833,15 +1835,15 @@ impl Board {
                         .border_color(rgb(LINE))
                         .gap(px(16.))
                         .child(settings::preference_title(
-                            t("마우스를 올려 펼치기", "Hover to expand"),
+                            t("마우스 호버로 펼치기", "Expand notch on hover"),
                             t(
-                                "노치 양옆에 마우스를 올리면 상세 작업 목록을 자동으로 펼칩니다.",
-                                "Automatically expand the task list when hovering beside the notch.",
+                                "노치 양옆이나 플로팅 캡슐에 마우스를 올리면 실행 중 세션 목록을 자동으로 펼칩니다.",
+                                "Automatically expand running sessions when hovering beside the notch or over the capsule.",
                             ),
                         ))
                         .child(settings::setting_switch(
                             "onboarding-top-bar-hover",
-                            t("마우스를 올려 펼치기", "Hover to expand"),
+                            t("마우스 호버로 펼치기", "Expand notch on hover"),
                             hover,
                             c,
                             |b, _, c| {

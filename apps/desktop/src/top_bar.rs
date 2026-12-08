@@ -1,26 +1,44 @@
 use super::*;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{cell::RefCell, ffi::CStr, os::raw::c_char, path::PathBuf};
+use std::{
+    cell::RefCell,
+    ffi::CStr,
+    os::raw::c_char,
+    path::{Path, PathBuf},
+};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) const DEFAULT_ROW_LIMIT: usize = 4;
+pub(super) const ROW_LIMIT_OPTIONS: [usize; 4] = [3, 4, 6, 8];
+
+const PREFS_FILE: &str = "top-bar-prefs.json";
+const LEGACY_MODE_FILE: &str = "top-bar";
+const LEGACY_HOVER_FILE: &str = "top-bar-hover";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 #[repr(u8)]
 pub(super) enum Mode {
     #[default]
-    Off,
-    Auto,
-    Capsule,
-    Menu,
+    Off = 0,
+    Auto = 1,
+    Capsule = 2,
+    Menu = 3,
 }
 
 impl Mode {
-    pub const ALL: [Self; 4] = [Self::Off, Self::Auto, Self::Capsule, Self::Menu];
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Capsule, Self::Menu, Self::Off];
 
     pub fn label(self) -> &'static str {
+        self.label_for(locale())
+    }
+
+    pub fn label_for(self, loc: Locale) -> &'static str {
         match self {
-            Self::Off => t("끔", "Off"),
-            Self::Auto => t("자동", "Auto"),
-            Self::Capsule => t("플로팅 캡슐", "Capsule"),
-            Self::Menu => t("메뉴 막대", "Menu bar"),
+            Self::Off => loc.pick("끔", "Off"),
+            Self::Auto => loc.pick("자동", "Auto"),
+            Self::Capsule => loc.pick("플로팅 캡슐", "Floating Capsule"),
+            Self::Menu => loc.pick("메뉴 막대", "Menu bar"),
         }
     }
 
@@ -33,13 +51,113 @@ impl Mode {
         }
     }
 
+    fn from_value(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "off" => Some(Self::Off),
+            "auto" => Some(Self::Auto),
+            "capsule" => Some(Self::Capsule),
+            "menu" => Some(Self::Menu),
+            _ => None,
+        }
+    }
+
     pub fn enabled(self) -> bool {
         self != Self::Off
     }
 }
 
-fn preference_path(name: &str) -> std::io::Result<PathBuf> {
-    Ok(aitm::ipc::dir().map_err(std::io::Error::other)?.join(name))
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Preferences {
+    pub mode: Mode,
+    pub show_issue_indicator: bool,
+    pub row_limit: usize,
+    pub show_metrics: bool,
+    pub hover_expand: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Off,
+            show_issue_indicator: true,
+            row_limit: DEFAULT_ROW_LIMIT,
+            show_metrics: true,
+            hover_expand: true,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct StoredPreferences {
+    mode: Option<Mode>,
+    show_issue_indicator: Option<bool>,
+    row_limit: Option<usize>,
+    show_metrics: Option<bool>,
+    hover_expand: Option<bool>,
+}
+
+fn normalize_row_limit(limit: usize) -> usize {
+    if limit == 0 {
+        DEFAULT_ROW_LIMIT
+    } else {
+        limit.clamp(1, 8)
+    }
+}
+
+fn preferences_dir() -> std::io::Result<PathBuf> {
+    aitm::ipc::dir().map_err(std::io::Error::other)
+}
+
+fn load_preferences_in(dir: &Path) -> Preferences {
+    let mut prefs = Preferences::default();
+    if let Ok(raw) = std::fs::read_to_string(dir.join(LEGACY_MODE_FILE))
+        && let Some(mode) = Mode::from_value(&raw)
+    {
+        prefs.mode = mode;
+    }
+    if let Ok(raw) = std::fs::read_to_string(dir.join(LEGACY_HOVER_FILE)) {
+        match raw.trim() {
+            "on" => prefs.hover_expand = true,
+            "off" => prefs.hover_expand = false,
+            _ => {}
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string(dir.join(PREFS_FILE))
+        && let Ok(stored) = serde_json::from_str::<StoredPreferences>(&raw)
+    {
+        if let Some(mode) = stored.mode {
+            prefs.mode = mode;
+        }
+        if let Some(show_issue_indicator) = stored.show_issue_indicator {
+            prefs.show_issue_indicator = show_issue_indicator;
+        }
+        if let Some(row_limit) = stored.row_limit {
+            prefs.row_limit = normalize_row_limit(row_limit);
+        }
+        if let Some(show_metrics) = stored.show_metrics {
+            prefs.show_metrics = show_metrics;
+        }
+        if let Some(hover_expand) = stored.hover_expand {
+            prefs.hover_expand = hover_expand;
+        }
+    }
+    prefs.row_limit = normalize_row_limit(prefs.row_limit);
+    prefs
+}
+
+fn save_preferences_in(dir: &Path, mut prefs: Preferences) -> std::io::Result<()> {
+    prefs.row_limit = normalize_row_limit(prefs.row_limit);
+    std::fs::create_dir_all(dir)?;
+    let encoded = serde_json::to_string_pretty(&prefs).map_err(std::io::Error::other)?;
+    std::fs::write(dir.join(PREFS_FILE), encoded)?;
+    // Keep legacy preference files synchronized for backward compatibility.
+    std::fs::write(dir.join(LEGACY_MODE_FILE), prefs.mode.value())?;
+    std::fs::write(
+        dir.join(LEGACY_HOVER_FILE),
+        if prefs.hover_expand { "on" } else { "off" },
+    )?;
+    Ok(())
 }
 
 thread_local! {
@@ -48,8 +166,7 @@ thread_local! {
 }
 
 struct Bar {
-    mode: Mode,
-    hover: bool,
+    prefs: Preferences,
     reduced: bool,
     closed: bool,
     last: Option<Value>,
@@ -60,12 +177,6 @@ enum Action {
     Quit,
 }
 
-fn read_hover_preference() -> bool {
-    preference_path("top-bar-hover")
-        .and_then(std::fs::read_to_string)
-        .is_ok_and(|value| value.trim() == "on")
-}
-
 fn read_reduced_preference() -> bool {
     std::env::var_os("AITM_REDUCED_MOTION").is_some()
         || aitm::ipc::dir().is_ok_and(|path| path.join("reduce-motion").is_file())
@@ -73,15 +184,11 @@ fn read_reduced_preference() -> bool {
 
 impl Bar {
     fn new() -> Self {
-        let value = preference_path("top-bar")
-            .and_then(std::fs::read_to_string)
+        let prefs = preferences_dir()
+            .map(|dir| load_preferences_in(&dir))
             .unwrap_or_default();
         Self {
-            mode: Mode::ALL
-                .into_iter()
-                .find(|mode| mode.value() == value.trim())
-                .unwrap_or_default(),
-            hover: read_hover_preference(),
+            prefs,
             reduced: read_reduced_preference(),
             closed: false,
             last: None,
@@ -102,7 +209,7 @@ unsafe extern "C" {
 extern "C" fn action(kind: u8, source: *const c_char, session: *const c_char) {
     let action = match kind {
         0 => Action::Open(Route::Monitor),
-        1 => Action::Open(Route::Settings),
+        1 => Action::Open(Route::TopBarSettings),
         2 => Action::Quit,
         3 if !source.is_null() && !session.is_null() => {
             // AppKit owns the two NUL-terminated strings through this callback.
@@ -110,6 +217,7 @@ extern "C" fn action(kind: u8, source: *const c_char, session: *const c_char) {
             let session = unsafe { CStr::from_ptr(session) }.to_string_lossy();
             Action::Open(Route::Session((source.into_owned(), session.into_owned())))
         }
+        4 => Action::Open(Route::ObservationIssues),
         _ => return,
     };
     ACTIONS.with_borrow_mut(|queue| queue.push(action));
@@ -120,7 +228,7 @@ pub(super) fn has_pending_actions() -> bool {
 }
 
 pub(super) fn needs_periodic_refresh() -> bool {
-    BAR.with_borrow(|bar| bar.mode.enabled())
+    BAR.with_borrow(|bar| bar.prefs.mode.enabled())
 }
 
 pub(super) fn dispatch(c: &mut App) {
@@ -136,39 +244,57 @@ pub(super) fn dispatch(c: &mut App) {
     }
 }
 
+pub(super) fn preferences() -> Preferences {
+    BAR.with_borrow(|bar| bar.prefs)
+}
+
 pub(super) fn mode() -> Mode {
-    BAR.with_borrow(|bar| bar.mode)
-}
-
-pub(super) fn set_mode(mode: Mode, c: &App) -> std::io::Result<()> {
-    write_preference("top-bar", mode.value())?;
-    BAR.with_borrow_mut(|bar| {
-        bar.mode = mode;
-        bar.last = None;
-    });
-    refresh(c.global::<Desktop>().feed.read(c));
-    Ok(())
-}
-
-fn write_preference(name: &str, value: &str) -> std::io::Result<()> {
-    let path = preference_path(name)?;
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder)?;
-    }
-    std::fs::write(path, value)
+    BAR.with_borrow(|bar| bar.prefs.mode)
 }
 
 pub(super) fn hover_enabled() -> bool {
-    BAR.with_borrow(|bar| bar.hover)
+    BAR.with_borrow(|bar| bar.prefs.hover_expand)
 }
 
-pub(super) fn set_hover(enabled: bool, c: &App) -> std::io::Result<()> {
-    write_preference("top-bar-hover", if enabled { "on" } else { "off" })?;
+fn update_preferences(
+    c: &App,
+    edit: impl FnOnce(&mut Preferences),
+) -> std::io::Result<Preferences> {
+    let mut next = BAR.with_borrow(|bar| bar.prefs);
+    edit(&mut next);
+    next.row_limit = normalize_row_limit(next.row_limit);
+    let dir = preferences_dir()?;
+    save_preferences_in(&dir, next)?;
     BAR.with_borrow_mut(|bar| {
-        bar.hover = enabled;
+        bar.prefs = next;
         bar.last = None;
     });
     refresh(c.global::<Desktop>().feed.read(c));
+    Ok(next)
+}
+
+pub(super) fn set_mode(mode: Mode, c: &App) -> std::io::Result<()> {
+    update_preferences(c, |prefs| prefs.mode = mode)?;
+    Ok(())
+}
+
+pub(super) fn set_show_issue_indicator(enabled: bool, c: &App) -> std::io::Result<()> {
+    update_preferences(c, |prefs| prefs.show_issue_indicator = enabled)?;
+    Ok(())
+}
+
+pub(super) fn set_row_limit(limit: usize, c: &App) -> std::io::Result<()> {
+    update_preferences(c, |prefs| prefs.row_limit = normalize_row_limit(limit))?;
+    Ok(())
+}
+
+pub(super) fn set_show_metrics(enabled: bool, c: &App) -> std::io::Result<()> {
+    update_preferences(c, |prefs| prefs.show_metrics = enabled)?;
+    Ok(())
+}
+
+pub(super) fn set_hover(enabled: bool, c: &App) -> std::io::Result<()> {
+    update_preferences(c, |prefs| prefs.hover_expand = enabled)?;
     Ok(())
 }
 
@@ -183,7 +309,7 @@ pub(super) fn set_reduced(enabled: bool, c: &App) {
 
 pub(super) fn refresh(feed: &Feed) {
     BAR.with_borrow_mut(|bar| {
-        if !bar.mode.enabled() {
+        if !bar.prefs.mode.enabled() {
             if !bar.closed {
                 unsafe { aitm_top_bar_close() };
                 bar.closed = true;
@@ -191,43 +317,35 @@ pub(super) fn refresh(feed: &Feed) {
             return;
         }
         bar.closed = false;
-        let next = summarize_with(feed, bar.hover, bar.reduced);
+        let next = summarize_with_prefs(feed, bar.prefs, bar.reduced, locale());
         if bar.last.as_ref() == Some(&next) {
             return;
         }
         let Ok(bytes) = serde_json::to_vec(&next) else {
             return;
         };
-        unsafe { aitm_top_bar_update(bar.mode as u8, bytes.as_ptr(), bytes.len(), action) };
+        unsafe { aitm_top_bar_update(bar.prefs.mode as u8, bytes.as_ptr(), bytes.len(), action) };
         bar.last = Some(next);
     });
 }
 
-// Keep the monitor's classification and sort order. Compact display uses a different
-// presentation order so an action or a broken connection surfaces before routine work.
-const ROW_LIMIT: usize = 4;
-fn top_bar_groups(loc: Locale) -> [(usize, &'static str, &'static str, &'static str); 4] {
-    [
-        (
-            0,
-            "waiting",
-            loc.pick("응답 필요", "Needs Response"),
-            "exclamationmark.bubble",
-        ),
-        (
-            3,
-            "lost",
-            loc.pick("관측 문제", "Observation Issues"),
-            "bolt.slash",
-        ),
-        (
-            2,
-            "result",
-            loc.pick("미확인 결과", "Unread Results"),
-            "tray.full",
-        ),
-        (1, "running", loc.pick("실행 중", "Running"), "waveform"),
-    ]
+pub(super) fn live_counts(data: &feed::FeedSnapshot, offline: bool) -> (usize, usize) {
+    if offline {
+        return (0, 0);
+    }
+    let mut running = 0usize;
+    let mut issues = 0usize;
+    for s in data.sessions.iter() {
+        if data.is_paused(&s.source) {
+            continue;
+        }
+        match monitor::category(s) {
+            1 => running += 1,
+            3 => issues += 1,
+            _ => {}
+        }
+    }
+    (running, issues)
 }
 
 fn row_metric(s: &Session, at: i64, loc: Locale) -> (Option<String>, bool) {
@@ -271,91 +389,96 @@ fn row_metric(s: &Session, at: i64, loc: Locale) -> (Option<String>, bool) {
 
 #[cfg(test)]
 pub(super) fn summarize(feed: &Feed) -> Value {
-    let (hover, reduced) = BAR.with_borrow(|bar| (bar.hover, bar.reduced));
-    summarize_with_locale(feed, hover, reduced, locale())
+    let (prefs, reduced) = BAR.with_borrow(|bar| (bar.prefs, bar.reduced));
+    summarize_with_prefs(feed, prefs, reduced, locale())
 }
 
-fn summarize_with(feed: &Feed, hover: bool, reduced: bool) -> Value {
-    summarize_with_locale(feed, hover, reduced, locale())
-}
-
-fn summarize_with_locale(feed: &Feed, hover: bool, reduced: bool, loc: Locale) -> Value {
+fn summarize_with_prefs(feed: &Feed, prefs: Preferences, reduced: bool, loc: Locale) -> Value {
     let at = now();
-    let mut groups: [Vec<&Session>; 5] = Default::default();
+    let row_limit = normalize_row_limit(prefs.row_limit);
+    let mut running: Vec<&Session> = Vec::new();
+    let mut lost_count: usize = 0;
+
     if feed.status.is_none() {
         for s in feed.data.sessions.iter() {
-            if !feed.data.is_paused(&s.source) {
-                groups[monitor::category(s)].push(s.as_ref());
+            if feed.data.is_paused(&s.source) {
+                continue;
+            }
+            match monitor::category(s) {
+                1 => running.push(s.as_ref()),
+                3 => lost_count += 1,
+                _ => {}
             }
         }
     }
-    let group_defs = top_bar_groups(loc);
-    let groups_info: Vec<_> = group_defs
-        .iter()
-        .map(|(index, kind, label, icon)| {
-            json!({"kind": kind, "label": label, "icon": icon, "count": groups[*index].len()})
-        })
-        .collect();
-    let mut rows = Vec::with_capacity(group_defs.len() * ROW_LIMIT);
-    for (index, kind, _, icon) in group_defs {
-        let group = &mut groups[index];
-        monitor::sort_sessions(group);
-        for s in group.iter().take(ROW_LIMIT) {
-            let source = s.source.split(" · ").next().unwrap_or(&s.source);
-            let mut meta = source.to_owned();
-            if let Some(local) = &s.local {
-                for detail in [local.branch.as_deref(), local.model.as_deref()]
-                    .into_iter()
-                    .flatten()
-                    .filter(|detail| !detail.trim().is_empty())
-                {
-                    meta.push_str(" · ");
-                    meta.push_str(detail);
-                }
-            }
-            if let Some(parent) = parent_caption_for(&feed.data, s, loc) {
+
+    monitor::sort_sessions(&mut running);
+    let running_count = running.len();
+    let visible_issue_count = if prefs.show_issue_indicator {
+        lost_count
+    } else {
+        0
+    };
+
+    let mut rows = Vec::with_capacity(running_count.min(row_limit));
+    for s in running.iter().take(row_limit) {
+        let source = s.source.split(" · ").next().unwrap_or(&s.source);
+        let mut meta = source.to_owned();
+        if let Some(local) = &s.local {
+            for detail in [local.branch.as_deref(), local.model.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter(|detail| !detail.trim().is_empty())
+            {
                 meta.push_str(" · ");
-                meta.push_str(&parent);
+                meta.push_str(detail);
             }
-            let (metric, warn) = row_metric(s, at, loc);
-            let status_text = if index == 2 {
-                let count = unread_count(s);
-                if loc.is_en() {
-                    format!("{count} unread")
-                } else {
-                    format!("미확인 {count}건")
-                }
-            } else if s.observation_lost() {
-                loc.pick("관측 끊김", "Disconnected").into()
-            } else {
-                monitor::waiting_reason_for(s, loc)
-                    .unwrap_or(s.phase().label_for(loc))
-                    .into()
-            };
-            rows.push(json!({
-                "kind": kind,
-                "icon": icon,
-                "title": session_label(s),
-                "meta": meta,
-                "source": s.source,
-                "session": s.id,
-                "status": status_text,
-                "metric": metric,
-                "warn": warn,
-            }));
         }
+        if let Some(parent) = parent_caption_for(&feed.data, s, loc) {
+            meta.push_str(" · ");
+            meta.push_str(&parent);
+        }
+        let (metric, warn) = if prefs.show_metrics {
+            row_metric(s, at, loc)
+        } else {
+            (None, false)
+        };
+        rows.push(json!({
+            "kind": "running",
+            "icon": "waveform",
+            "title": session_label(s),
+            "meta": meta,
+            "source": s.source,
+            "session": s.id,
+            "status": s.phase().label_for(loc),
+            "metric": metric,
+            "warn": warn,
+        }));
     }
+
     let lead = if feed.status.is_some() {
         if feed.received.is_none() {
-            json!({"kind": "idle", "label": loc.pick("수집기 연결 중", "Connecting to collector"), "icon": "waveform", "count": 0})
+            json!({
+                "kind": "idle",
+                "label": loc.pick("수집기 연결 중", "Connecting to collector"),
+                "icon": "waveform",
+                "count": 0,
+            })
         } else {
-            json!({"kind": "lost", "label": loc.pick("수집기 연결 끊김", "Collector offline"), "icon": "bolt.slash", "count": 0})
+            json!({
+                "kind": "lost",
+                "label": loc.pick("수집기 연결 끊김", "Collector offline"),
+                "icon": "bolt.slash",
+                "count": 0,
+            })
         }
-    } else if let Some(group) = groups_info
-        .iter()
-        .find(|g| g["count"].as_u64().unwrap_or(0) > 0)
-    {
-        group.clone()
+    } else if running_count > 0 {
+        json!({
+            "kind": "running",
+            "label": loc.pick("실행 중", "Running"),
+            "icon": "waveform",
+            "count": running_count,
+        })
     } else if !feed.data.paused.is_empty()
         && feed
             .data
@@ -363,11 +486,48 @@ fn summarize_with_locale(feed: &Feed, hover: bool, reduced: bool, loc: Locale) -
             .iter()
             .all(|service| feed.data.is_paused(service.source_name()))
     {
-        json!({"kind": "idle", "label": loc.pick("관측 일시 정지", "Observation paused"), "icon": "pause.circle", "count": 0})
+        json!({
+            "kind": "idle",
+            "label": loc.pick("관측 일시 정지", "Observation paused"),
+            "icon": "pause.circle",
+            "count": 0,
+        })
     } else {
-        json!({"kind": "idle", "label": loc.pick("진행 중인 작업 없음", "No active tasks"), "icon": "waveform", "count": 0, "empty": true})
+        let mut idle = json!({
+            "kind": "idle",
+            "label": loc.pick("실행 중인 작업 없음", "No running tasks"),
+            "icon": "waveform",
+            "count": 0,
+        });
+        if visible_issue_count == 0 {
+            idle["empty"] = json!(true);
+        }
+        idle
     };
-    json!({"locale": loc.code(), "lead": lead, "groups": groups_info, "rows": rows, "rowLimit": ROW_LIMIT, "hover": hover, "reduced": reduced})
+
+    let issue_label = if loc.is_en() {
+        if visible_issue_count == 1 {
+            "1 issue".to_owned()
+        } else {
+            format!("{visible_issue_count} issues")
+        }
+    } else {
+        format!("관측 문제 {visible_issue_count}")
+    };
+
+    json!({
+        "locale": loc.code(),
+        "lead": lead,
+        "runningCount": running_count,
+        "issueCount": visible_issue_count,
+        "showIssueIndicator": prefs.show_issue_indicator,
+        "issueLabel": issue_label,
+        "rows": rows,
+        "rowLimit": row_limit,
+        "showMetrics": prefs.show_metrics,
+        "hover": prefs.hover_expand,
+        "reduced": reduced,
+    })
 }
 
 pub(super) fn stop() {
@@ -380,7 +540,10 @@ pub(super) fn stop() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Feed, Session, Snapshot, feed::FeedSnapshot, summarize};
+    use super::{
+        Feed, Locale, Mode, Preferences, Session, Snapshot, feed::FeedSnapshot,
+        load_preferences_in, save_preferences_in, summarize_with_prefs,
+    };
     use aitm::AgentState;
     use serde_json::json;
     use std::{collections::BTreeMap, rc::Rc};
@@ -395,57 +558,109 @@ mod tests {
         }
     }
 
-    #[test]
-    fn chooses_attention_and_keeps_each_group_available() {
-        let mut result = session("result", AgentState::Done, true);
-        result.results.insert("reply".into(), false);
-        let feed = Feed {
+    fn feed_with(sessions: Vec<Session>, paused: Vec<String>) -> Feed {
+        Feed {
             data: Rc::new(FeedSnapshot::from_snapshot(Snapshot {
-                sessions: vec![
-                    session("paused", AgentState::Working, true),
-                    session("active", AgentState::Working, true),
-                    result,
-                    session("lost", AgentState::Working, false),
-                    session("blocked", AgentState::Blocked, true),
-                ],
-                paused: vec!["paused".into()],
+                sessions,
+                paused,
                 ..Snapshot::default()
             })),
             prompts: Rc::default(),
             status: None,
             received: Some(1),
-        };
-        let data = summarize(&feed);
-        assert_eq!(data["lead"]["kind"], "waiting");
-        assert_eq!(data["groups"][3]["count"], 1);
+        }
+    }
+
+    #[test]
+    fn always_shows_running_only_and_surfaces_observation_issues_as_indicator() {
+        let mut result = session("result", AgentState::Done, true);
+        result.results.insert("reply".into(), false);
+        let feed = feed_with(
+            vec![
+                session("paused", AgentState::Working, true),
+                session("active", AgentState::Working, true),
+                result,
+                session("lost", AgentState::Working, false),
+                session("blocked", AgentState::Blocked, true),
+            ],
+            vec!["paused".into()],
+        );
+        let data = summarize_with_prefs(&feed, Preferences::default(), false, Locale::Ko);
+        assert_eq!(data["lead"]["kind"], "running");
+        assert_eq!(data["lead"]["label"], "실행 중");
+        assert_eq!(data["lead"]["count"], 1);
+        assert_eq!(data["runningCount"], 1);
+        assert_eq!(data["issueCount"], 1);
+        assert_eq!(data["issueLabel"], "관측 문제 1");
         let rows = data["rows"].as_array().unwrap();
-        assert_eq!(rows.len(), 4);
-        assert_eq!(rows[0]["session"], "blocked");
-        assert_eq!(rows[1]["session"], "lost");
-        assert_eq!(rows[2]["session"], "result");
-        assert_eq!(rows[3]["session"], "active");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["session"], "active");
+        assert_eq!(rows[0]["kind"], "running");
+    }
+
+    #[test]
+    fn non_running_sessions_never_override_lead_or_fill_rows() {
+        let mut result = session("result", AgentState::Done, true);
+        result.results.insert("reply".into(), false);
+        let feed = feed_with(
+            vec![
+                session("blocked", AgentState::Blocked, true),
+                result,
+                session("lost", AgentState::Working, false),
+            ],
+            vec![],
+        );
+        let data = summarize_with_prefs(&feed, Preferences::default(), false, Locale::Ko);
+        assert_eq!(data["lead"]["kind"], "idle");
+        assert_eq!(data["lead"]["label"], "실행 중인 작업 없음");
+        assert_eq!(data["lead"]["count"], 0);
+        // Remains visible (not empty) so Auto mode surfaces the red issue indicator.
+        assert!(data["lead"]["empty"].is_null());
+        assert_eq!(data["runningCount"], 0);
+        assert_eq!(data["issueCount"], 1);
+        assert_eq!(data["rows"], json!([]));
+
+        // When the indicator toggle is off, issueCount drops to 0 and idle marks empty.
+        let hidden = summarize_with_prefs(
+            &feed,
+            Preferences {
+                show_issue_indicator: false,
+                ..Preferences::default()
+            },
+            false,
+            Locale::Ko,
+        );
+        assert_eq!(hidden["issueCount"], 0);
+        assert_eq!(hidden["showIssueIndicator"], false);
+        assert_eq!(hidden["lead"]["empty"], true);
+        assert_eq!(hidden["rows"], json!([]));
     }
 
     #[test]
     fn disconnected_collector_does_not_report_cached_work_as_live() {
         let feed = Feed {
             data: Rc::new(FeedSnapshot::from_snapshot(Snapshot {
-                sessions: vec![session("cached", AgentState::Working, true)],
+                sessions: vec![
+                    session("cached", AgentState::Working, true),
+                    session("lost", AgentState::Working, false),
+                ],
                 ..Snapshot::default()
             })),
             prompts: Rc::default(),
             status: Some("transport failure".into()),
             received: Some(1),
         };
-        let data = summarize(&feed);
+        let data = summarize_with_prefs(&feed, Preferences::default(), false, Locale::Ko);
         assert_eq!(data["lead"]["kind"], "lost");
         assert_eq!(data["lead"]["label"], "수집기 연결 끊김");
+        assert_eq!(data["runningCount"], 0);
+        assert_eq!(data["issueCount"], 0);
         assert_eq!(data["rows"], json!([]));
     }
 
     #[test]
-    fn summarizes_context_and_keeps_overflow_in_group_totals() {
-        let sessions = (0..6)
+    fn honors_row_limit_and_show_metrics_preferences() {
+        let sessions: Vec<_> = (0..6)
             .map(|index| {
                 let mut s = session(&format!("Codex · {index}"), AgentState::Working, true);
                 s.title = Some(format!("세션 {index}"));
@@ -459,23 +674,37 @@ mod tests {
                 s
             })
             .collect();
-        let feed = Feed {
-            data: Rc::new(FeedSnapshot::from_snapshot(Snapshot {
-                sessions,
-                ..Snapshot::default()
-            })),
-            prompts: Rc::default(),
-            status: None,
-            received: Some(1),
-        };
-        let data = summarize(&feed);
-        assert_eq!(data["groups"][3]["count"], 6);
-        let rows = data["rows"].as_array().unwrap();
+        let feed = feed_with(sessions, vec![]);
+
+        let default_data = summarize_with_prefs(&feed, Preferences::default(), false, Locale::Ko);
+        assert_eq!(default_data["runningCount"], 6);
+        assert_eq!(default_data["rowLimit"], 4);
+        let rows = default_data["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 4);
         assert_eq!(rows[0]["title"], "project / 세션 0");
         assert_eq!(rows[0]["meta"], "Codex · main");
         assert_eq!(rows[0]["metric"], "! 84%");
         assert_eq!(rows[0]["warn"], true);
+
+        let expanded_no_metrics = summarize_with_prefs(
+            &feed,
+            Preferences {
+                row_limit: 6,
+                show_metrics: false,
+                hover_expand: false,
+                ..Preferences::default()
+            },
+            false,
+            Locale::Ko,
+        );
+        assert_eq!(expanded_no_metrics["runningCount"], 6);
+        assert_eq!(expanded_no_metrics["rowLimit"], 6);
+        assert_eq!(expanded_no_metrics["showMetrics"], false);
+        assert_eq!(expanded_no_metrics["hover"], false);
+        let rows = expanded_no_metrics["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 6);
+        assert!(rows[0]["metric"].is_null());
+        assert_eq!(rows[0]["warn"], false);
     }
 
     #[test]
@@ -496,7 +725,9 @@ mod tests {
             status: None,
             received: Some(1),
         };
-        assert_eq!(summarize(&feed)["lead"]["label"], "관측 일시 정지");
+        let data = summarize_with_prefs(&feed, Preferences::default(), false, Locale::Ko);
+        assert_eq!(data["lead"]["label"], "관측 일시 정지");
+        assert_eq!(data["issueCount"], 0);
     }
 
     #[test]
@@ -510,16 +741,8 @@ mod tests {
             model: Some("gpt-6.2".into()),
             ..Default::default()
         });
-        let feed = Feed {
-            data: Rc::new(FeedSnapshot::from_snapshot(Snapshot {
-                sessions: vec![s],
-                ..Snapshot::default()
-            })),
-            prompts: Rc::default(),
-            status: None,
-            received: Some(1),
-        };
-        let data = summarize(&feed);
+        let feed = feed_with(vec![s], vec![]);
+        let data = summarize_with_prefs(&feed, Preferences::default(), false, Locale::Ko);
         assert_eq!(data["rows"][0]["title"], title);
         assert_eq!(
             data["rows"][0]["meta"],
@@ -528,7 +751,7 @@ mod tests {
     }
 
     #[test]
-    fn acknowledged_issues_leave_top_bar_lost_group_and_preserve_unread_results() {
+    fn acknowledged_and_paused_issues_leave_indicator_without_creating_rows() {
         let mut acked_lost = session("acked-lost", AgentState::Working, false);
         acked_lost.acknowledged_issue = acked_lost.current_issue();
 
@@ -536,46 +759,167 @@ mod tests {
         acked_with_result.acknowledged_issue = acked_with_result.current_issue();
         acked_with_result.results.insert("ans".into(), false);
 
-        let feed = Feed {
-            data: Rc::new(FeedSnapshot::from_snapshot(Snapshot {
-                sessions: vec![acked_lost, acked_with_result],
-                ..Snapshot::default()
-            })),
-            prompts: Rc::default(),
-            status: None,
-            received: Some(1),
-        };
-        let data = summarize(&feed);
-        // GROUPS order in top_bar is: 0=waiting, 1=lost, 2=result, 3=running.
-        assert_eq!(data["groups"][1]["kind"], "lost");
-        assert_eq!(data["groups"][1]["count"], 0);
-        assert_eq!(data["groups"][2]["kind"], "result");
-        assert_eq!(data["groups"][2]["count"], 1);
-        assert_eq!(data["lead"]["kind"], "result");
-        let rows = data["rows"].as_array().unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["session"], "acked-result");
-        assert_eq!(rows[0]["status"], "미확인 1건");
+        let paused_lost = session("paused-lost", AgentState::Working, false);
+        let live_lost = session("live-lost", AgentState::Working, false);
+
+        let feed = feed_with(
+            vec![acked_lost, acked_with_result, paused_lost, live_lost],
+            vec!["paused-lost".into()],
+        );
+        let data = summarize_with_prefs(&feed, Preferences::default(), false, Locale::Ko);
+        assert_eq!(data["runningCount"], 0);
+        assert_eq!(data["issueCount"], 1);
+        assert_eq!(data["lead"]["kind"], "idle");
+        assert_eq!(data["rows"], json!([]));
     }
 
     #[test]
-    fn english_locale_summary_emits_locale_and_english_labels() {
-        use super::{Locale, summarize_with_locale};
-        let mut waiting = session("s-wait", AgentState::Blocked, true);
-        waiting.title = Some("Fix login error".into());
-        let feed = Feed {
-            data: Rc::new(FeedSnapshot::from_snapshot(Snapshot {
-                sessions: vec![waiting],
-                ..Snapshot::default()
-            })),
-            prompts: Rc::default(),
-            status: None,
-            received: Some(1),
-        };
-        let data = summarize_with_locale(&feed, false, false, Locale::En);
+    fn english_locale_summary_emits_running_and_issue_indicator_labels() {
+        let mut running = session("s-run", AgentState::Working, true);
+        running.title = Some("Build release".into());
+        let lost_a = session("s-lost-a", AgentState::Working, false);
+        let lost_b = session("s-lost-b", AgentState::Working, false);
+        let feed = feed_with(vec![running, lost_a, lost_b], vec![]);
+
+        let data = summarize_with_prefs(&feed, Preferences::default(), false, Locale::En);
         assert_eq!(data["locale"], "en");
-        assert_eq!(data["lead"]["label"], "Needs Response");
-        assert_eq!(data["groups"][0]["label"], "Needs Response");
-        assert_eq!(data["rows"][0]["status"], "Blocked");
+        assert_eq!(data["lead"]["kind"], "running");
+        assert_eq!(data["lead"]["label"], "Running");
+        assert_eq!(data["lead"]["count"], 1);
+        assert_eq!(data["issueCount"], 2);
+        assert_eq!(data["issueLabel"], "2 issues");
+        assert_eq!(data["rows"][0]["status"], "Running");
+
+        let single_issue = feed_with(vec![session("s-lost", AgentState::Working, false)], vec![]);
+        let single_data =
+            summarize_with_prefs(&single_issue, Preferences::default(), false, Locale::En);
+        assert_eq!(single_data["lead"]["label"], "No running tasks");
+        assert_eq!(single_data["issueCount"], 1);
+        assert_eq!(single_data["issueLabel"], "1 issue");
+    }
+
+    #[test]
+    fn preferences_round_trip_and_read_legacy_top_bar_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "aitm-top-bar-prefs-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Empty directory yields defaults.
+        assert_eq!(load_preferences_in(&dir), Preferences::default());
+
+        // Legacy `top-bar` and `top-bar-hover` files remain backward-compatible.
+        std::fs::write(dir.join("top-bar"), "capsule\n").unwrap();
+        std::fs::write(dir.join("top-bar-hover"), "off\n").unwrap();
+        let legacy = load_preferences_in(&dir);
+        assert_eq!(legacy.mode, Mode::Capsule);
+        assert!(!legacy.hover_expand);
+        assert!(legacy.show_issue_indicator);
+        assert_eq!(legacy.row_limit, 4);
+        assert!(legacy.show_metrics);
+
+        // Structured preferences round-trip cleanly and sync legacy files.
+        let custom = Preferences {
+            mode: Mode::Auto,
+            show_issue_indicator: false,
+            row_limit: 8,
+            show_metrics: false,
+            hover_expand: true,
+        };
+        save_preferences_in(&dir, custom).unwrap();
+        assert_eq!(load_preferences_in(&dir), custom);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("top-bar")).unwrap(),
+            "auto"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("top-bar-hover")).unwrap(),
+            "on"
+        );
+
+        // Out-of-bounds row_limit in JSON is normalized safely.
+        std::fs::write(dir.join("top-bar-prefs.json"), r#"{"row_limit": 0}"#).unwrap();
+        assert_eq!(load_preferences_in(&dir).row_limit, 4);
+
+        // Partial JSON inherits legacy files for omitted keys, and invalid JSON falls back safely.
+        std::fs::write(dir.join("top-bar"), "menu\n").unwrap();
+        std::fs::write(dir.join("top-bar-hover"), "off\n").unwrap();
+        std::fs::write(
+            dir.join("top-bar-prefs.json"),
+            r#"{"show_issue_indicator": false, "row_limit": 6}"#,
+        )
+        .unwrap();
+        let partial = load_preferences_in(&dir);
+        assert_eq!(partial.mode, Mode::Menu);
+        assert!(!partial.hover_expand);
+        assert!(!partial.show_issue_indicator);
+        assert_eq!(partial.row_limit, 6);
+        assert!(partial.show_metrics);
+
+        std::fs::write(dir.join("top-bar-prefs.json"), "not valid json").unwrap();
+        let fallback = load_preferences_in(&dir);
+        assert_eq!(fallback.mode, Mode::Menu);
+        assert!(!fallback.hover_expand);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_counts_and_running_order_match_summary_contract() {
+        use super::live_counts;
+        use aitm::{Phase, Run};
+
+        let mut older = session("run-old", AgentState::Working, true);
+        older.progress = 100;
+        let mut newer = session("run-new", AgentState::Working, true);
+        newer.progress = 300;
+        let mut middle = session("run-mid", AgentState::Working, true);
+        middle.progress = 200;
+
+        let mut failed = Session {
+            source: "failed-run".into(),
+            id: "failed-run".into(),
+            observers: BTreeMap::from([("fixture".into(), true)]),
+            ..Session::default()
+        };
+        failed.runs.insert(
+            "r1".into(),
+            Run {
+                request: "q1".into(),
+                phase: Phase::Failed,
+                at: 2000,
+                ..Run::default()
+            },
+        );
+
+        let paused_running = session("paused-run", AgentState::Working, true);
+        let feed = feed_with(
+            vec![older, newer, middle, failed, paused_running],
+            vec!["paused-run".into()],
+        );
+
+        assert_eq!(live_counts(&feed.data, false), (3, 1));
+        assert_eq!(live_counts(&feed.data, true), (0, 0));
+
+        let data = summarize_with_prefs(
+            &feed,
+            Preferences {
+                row_limit: 3,
+                ..Preferences::default()
+            },
+            false,
+            Locale::En,
+        );
+        assert_eq!(data["runningCount"], 3);
+        assert_eq!(data["issueCount"], 1);
+        let rows = data["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["session"], "run-new");
+        assert_eq!(rows[1]["session"], "run-mid");
+        assert_eq!(rows[2]["session"], "run-old");
     }
 }

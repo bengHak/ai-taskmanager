@@ -3,16 +3,28 @@ use super::*;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsSection {
     General,
+    #[cfg(target_os = "macos")]
+    TopBar,
     Connections,
     Observation,
 }
 
 impl SettingsSection {
+    #[cfg(target_os = "macos")]
+    const ALL: [Self; 4] = [
+        Self::General,
+        Self::TopBar,
+        Self::Connections,
+        Self::Observation,
+    ];
+    #[cfg(not(target_os = "macos"))]
     const ALL: [Self; 3] = [Self::General, Self::Connections, Self::Observation];
 
     fn name(self) -> &'static str {
         match self {
             Self::General => t("일반", "General"),
+            #[cfg(target_os = "macos")]
+            Self::TopBar => t("상단 바", "Top Bar"),
             Self::Connections => t("연결", "Connections"),
             Self::Observation => t("관측", "Observation"),
         }
@@ -21,6 +33,8 @@ impl SettingsSection {
     fn icon(self) -> &'static str {
         match self {
             Self::General => "sliders-horizontal",
+            #[cfg(target_os = "macos")]
+            Self::TopBar => "panel-top",
             Self::Connections => "cable",
             Self::Observation => "radio-tower",
         }
@@ -29,6 +43,8 @@ impl SettingsSection {
     fn scroll_id(self) -> &'static str {
         match self {
             Self::General => "settings-general",
+            #[cfg(target_os = "macos")]
+            Self::TopBar => "settings-top-bar",
             Self::Connections => "settings-connections",
             Self::Observation => "settings-observation",
         }
@@ -233,6 +249,10 @@ impl Board {
         if self.settings_section == SettingsSection::General {
             return None;
         }
+        #[cfg(target_os = "macos")]
+        if self.settings_section == SettingsSection::TopBar {
+            return None;
+        }
         let mut route = row().flex_wrap().child(button(
             "back-monitor",
             format!("‹  {}", Page::Monitor.name()),
@@ -302,6 +322,8 @@ impl Board {
             .gap(px(12.));
         let body = match section {
             SettingsSection::General => self.general_settings(body, c),
+            #[cfg(target_os = "macos")]
+            SettingsSection::TopBar => self.top_bar_settings(body, compact, c),
             SettingsSection::Connections => self.connection_settings(body, c),
             SettingsSection::Observation => self.observation_settings(body, c),
         };
@@ -427,46 +449,43 @@ impl Board {
                     )),
             );
         #[cfg(target_os = "macos")]
-        let body = self
-            .top_bar_settings(body.child(line()), c)
-            .child(line())
-            .child(
-                row()
-                    .py(px(9.))
-                    .gap(px(20.))
-                    .child(
-                        preference_title(
-                            t("확인 필요 전역 단축키", "Global Attention Shortcut"),
-                            t(
-                                "⌃⌥⌘A로 확인이 필요한 세션을 엽니다. 창을 닫아도 사용할 수 있습니다.",
-                                "Press ⌃⌥⌘A to open sessions needing attention, even when the window is closed.",
-                            ),
-                        )
-                        .children(
-                            attention::registration_error().map(|error| txt(error, 12., AMBER)),
+        let body = body.child(line()).child(
+            row()
+                .py(px(9.))
+                .gap(px(20.))
+                .child(
+                    preference_title(
+                        t("확인 필요 전역 단축키", "Global Attention Shortcut"),
+                        t(
+                            "⌃⌥⌘A로 확인이 필요한 세션을 엽니다. 창을 닫아도 사용할 수 있습니다.",
+                            "Press ⌃⌥⌘A to open sessions needing attention, even when the window is closed.",
                         ),
                     )
-                    .child(setting_switch(
-                        "attention-hotkey",
-                        t("확인 필요 전역 단축키", "Global Attention Shortcut"),
-                        attention::registered(),
-                        c,
-                        |b, _, _| {
-                            b.notice = attention::set_enabled(!attention::registered())
-                                .err()
-                                .unwrap_or_default();
-                        },
-                    ))
-                    .child(button(
-                        "open-attention",
-                        t("목록 열기", "Open list"),
-                        false,
-                        c,
-                        |_, _, c| {
-                            c.defer(attention::show);
-                        },
-                    )),
-            );
+                    .children(
+                        attention::registration_error().map(|error| txt(error, 12., AMBER)),
+                    ),
+                )
+                .child(setting_switch(
+                    "attention-hotkey",
+                    t("확인 필요 전역 단축키", "Global Attention Shortcut"),
+                    attention::registered(),
+                    c,
+                    |b, _, _| {
+                        b.notice = attention::set_enabled(!attention::registered())
+                            .err()
+                            .unwrap_or_default();
+                    },
+                ))
+                .child(button(
+                    "open-attention",
+                    t("목록 열기", "Open list"),
+                    false,
+                    c,
+                    |_, _, c| {
+                        c.defer(attention::show);
+                    },
+                )),
+        );
         body.child(line())
             .child(
                 row()
@@ -952,14 +971,408 @@ impl Board {
     }
 
     #[cfg(target_os = "macos")]
-    fn top_bar_settings(&self, body: Div, c: &Context<Self>) -> Div {
-        use top_bar::Mode;
+    fn top_bar_settings(&self, body: Div, compact: bool, c: &Context<Self>) -> Div {
+        use top_bar::{Mode, ROW_LIMIT_OPTIONS};
 
-        let selected = top_bar::mode();
-        let hover = top_bar::hover_enabled();
-        let mut choices = row().flex_wrap().gap(px(6.));
+        let en = locale().is_en();
+        let prefs = top_bar::preferences();
+        let selected = prefs.mode;
+        let (live_running, live_issues) = top_bar::live_counts(&self.data, self.status.is_some());
+        let is_sample_preview = live_running == 0 && live_issues == 0;
+        let preview_running = if live_running > 0 { live_running } else { 3 };
+        let preview_issues = if live_issues > 0 { live_issues } else { 1 };
+
+        let running_chip_text = if en {
+            format!("{live_running} running")
+        } else {
+            format!("실행 중 {live_running}")
+        };
+        let issue_chip_text = if en {
+            if live_issues == 1 {
+                "1 issue".to_owned()
+            } else {
+                format!("{live_issues} issues")
+            }
+        } else {
+            format!("관측 문제 {live_issues}")
+        };
+        let preview_issue_pill_label = if en {
+            if preview_issues == 1 {
+                "1 issue".to_owned()
+            } else {
+                format!("{preview_issues} issues")
+            }
+        } else {
+            format!("관측 문제 {preview_issues}")
+        };
+
+        let compact_issue_badge = |count: usize| {
+            row()
+                .flex_none()
+                .h(px(18.))
+                .px(px(6.))
+                .gap(px(4.))
+                .rounded_full()
+                .bg(tint(RED, 0.20))
+                .border_1()
+                .border_color(tint(RED, 0.48))
+                .child(div().flex_none().size(px(6.)).rounded_full().bg(rgb(RED)))
+                .child(mono(count.to_string(), 10.5, RED).font_weight(FontWeight::BOLD))
+        };
+
+        let collapsed_stage = match selected {
+            Mode::Auto => row()
+                .w_full()
+                .min_h(px(42.))
+                .px(px(14.))
+                .py(px(6.))
+                .rounded(px(9.))
+                .bg(rgb(0x05070a))
+                .border_1()
+                .border_color(rgb(BORDER_SUBTLE))
+                .justify_center()
+                .child(
+                    row()
+                        .h(px(28.))
+                        .px(px(10.))
+                        .gap(px(10.))
+                        .rounded(px(10.))
+                        .bg(rgb(0x000000))
+                        .border_1()
+                        .border_color(rgb(0x232a35))
+                        .child(
+                            row()
+                                .gap(px(6.))
+                                .child(glyph("activity", GREEN, 12.5))
+                                .child(
+                                    txt(t("실행 중", "Running"), 11.5, TEXT)
+                                        .font_weight(FontWeight::MEDIUM),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(64.))
+                                .h(px(17.))
+                                .rounded_b(px(7.))
+                                .bg(rgb(0x0c0f14))
+                                .border_1()
+                                .border_color(rgb(0x1d242e)),
+                        )
+                        .child(
+                            row()
+                                .gap(px(6.))
+                                .child(
+                                    mono(preview_running.to_string(), 11.5, GREEN)
+                                        .font_weight(FontWeight::BOLD),
+                                )
+                                .when(prefs.show_issue_indicator, |r| {
+                                    r.child(compact_issue_badge(preview_issues))
+                                })
+                                .child(glyph("chevron-down", SUB, 10.5)),
+                        ),
+                ),
+            Mode::Capsule => row()
+                .w_full()
+                .min_h(px(42.))
+                .px(px(14.))
+                .py(px(6.))
+                .rounded(px(9.))
+                .bg(rgb(0x05070a))
+                .border_1()
+                .border_color(rgb(BORDER_SUBTLE))
+                .justify_center()
+                .child(
+                    row()
+                        .h(px(30.))
+                        .px(px(12.))
+                        .gap(px(7.))
+                        .rounded_full()
+                        .bg(rgb(SURFACE))
+                        .border_1()
+                        .border_color(rgb(CONTROL_BORDER))
+                        .child(glyph("activity", GREEN, 13.))
+                        .child(
+                            txt(t("실행 중", "Running"), 12., TEXT)
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(
+                            div()
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(7.))
+                                .bg(tint(GREEN, 0.16))
+                                .child(
+                                    mono(preview_running.to_string(), 11., GREEN)
+                                        .font_weight(FontWeight::BOLD),
+                                ),
+                        )
+                        .when(prefs.show_issue_indicator, |r| {
+                            r.child(compact_issue_badge(preview_issues))
+                        })
+                        .child(glyph("chevron-down", SUB, 10.5)),
+                ),
+            Mode::Menu => row()
+                .w_full()
+                .min_h(px(42.))
+                .px(px(14.))
+                .py(px(6.))
+                .rounded(px(9.))
+                .bg(rgb(0x05070a))
+                .border_1()
+                .border_color(rgb(BORDER_SUBTLE))
+                .justify_between()
+                .child(txt(
+                    t("macOS 메뉴 막대 우측 상단", "Top-right macOS menu bar"),
+                    11.5,
+                    DIM,
+                ))
+                .child(
+                    row()
+                        .h(px(26.))
+                        .px(px(9.))
+                        .gap(px(6.))
+                        .rounded(px(6.))
+                        .bg(rgb(RAISED))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .child(glyph("activity", GREEN, 13.))
+                        .child(
+                            mono(preview_running.to_string(), 11.5, TEXT)
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .when(prefs.show_issue_indicator, |r| {
+                            r.child(
+                                row()
+                                    .gap(px(3.))
+                                    .child(div().size(px(6.)).rounded_full().bg(rgb(RED)))
+                                    .child(
+                                        mono(preview_issues.to_string(), 11., RED)
+                                            .font_weight(FontWeight::BOLD),
+                                    ),
+                            )
+                        }),
+                ),
+            Mode::Off => row()
+                .w_full()
+                .min_h(px(42.))
+                .px(px(14.))
+                .py(px(6.))
+                .rounded(px(9.))
+                .bg(rgb(0x05070a))
+                .border_1()
+                .border_color(rgb(BORDER_SUBTLE))
+                .justify_center()
+                .child(
+                    txt(
+                        t(
+                            "상단 바 표시가 꺼져 있습니다. 아래에서 표시 위치를 선택하면 즉시 활성화됩니다.",
+                            "Top Bar is off. Choose a display mode below to enable it immediately.",
+                        ),
+                        12.,
+                        MUTED,
+                    )
+                    .whitespace_normal(),
+                ),
+        };
+
+        let mut preview_rows: Vec<(String, String, String, Option<String>)> = Vec::new();
+        if self.status.is_none() {
+            let mut running: Vec<&Session> = self
+                .data
+                .sessions
+                .iter()
+                .filter(|s| !self.data.is_paused(&s.source) && monitor::category(s) == 1)
+                .map(Rc::as_ref)
+                .collect();
+            monitor::sort_sessions(&mut running);
+            let at = now();
+            for s in running.into_iter().take(2) {
+                let source = s.source.split(" · ").next().unwrap_or(&s.source);
+                let mut meta = source.to_owned();
+                if let Some(branch) = branch_label(s) {
+                    meta.push_str(" · ");
+                    meta.push_str(branch);
+                }
+                let metric = monitor::live_speed(s, at)
+                    .map(|rate| format!("{} tok/s", monitor::format_speed(rate)))
+                    .or_else(|| monitor::percent(s).map(|pct| format!("{pct:.0}%")));
+                preview_rows.push((session_label(s), meta, s.phase().label().to_owned(), metric));
+            }
+        }
+        if preview_rows.is_empty() {
+            preview_rows.push((
+                t(
+                    "payments-api / 빌드 파이프라인",
+                    "payments-api / Build pipeline",
+                )
+                .into(),
+                "Codex · main".into(),
+                t("응답 생성", "Generating").into(),
+                Some("42.0 tok/s".into()),
+            ));
+            preview_rows.push((
+                t("desktop-ui / 테스트 검증", "desktop-ui / Test suite").into(),
+                "Claude Code · feat/top-bar".into(),
+                t("도구 실행", "Running tool").into(),
+                Some("64%".into()),
+            ));
+        }
+
+        let expanded_header_label = if en {
+            format!("Running ({preview_running}) · Max {} rows", prefs.row_limit)
+        } else {
+            format!(
+                "실행 중 ({preview_running}) · 최대 {}개 표시",
+                prefs.row_limit
+            )
+        };
+
+        let mut expanded_preview = col()
+            .w_full()
+            .p(px(9.))
+            .gap(px(5.))
+            .rounded(px(8.))
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(LINE))
+            .child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(row().gap(px(6.)).child(dot(GREEN)).child(
+                        txt(expanded_header_label, 11.5, SUB).font_weight(FontWeight::SEMIBOLD),
+                    ))
+                    .when(prefs.show_issue_indicator, |r| {
+                        r.child(
+                            row()
+                                .flex_none()
+                                .px(px(8.))
+                                .py(px(2.))
+                                .gap(px(5.))
+                                .rounded_full()
+                                .bg(tint(RED, 0.16))
+                                .border_1()
+                                .border_color(tint(RED, 0.45))
+                                .child(glyph("unplug", RED, 11.))
+                                .child(
+                                    txt(preview_issue_pill_label.clone(), 11., RED)
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                ),
+                        )
+                    }),
+            );
+        for (title, meta, phase, metric) in preview_rows {
+            expanded_preview = expanded_preview.child(
+                row()
+                    .w_full()
+                    .px(px(9.))
+                    .py(px(5.))
+                    .gap(px(8.))
+                    .rounded(px(7.))
+                    .bg(rgb(SURFACE))
+                    .border_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .child(glyph("activity", GREEN, 12.))
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(7.))
+                            .child(
+                                txt(title, 12., TEXT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate(),
+                            )
+                            .child(txt(meta, 11., MUTED).truncate()),
+                    )
+                    .child(
+                        row()
+                            .flex_none()
+                            .gap(px(8.))
+                            .child(txt(phase, 11., GREEN).font_weight(FontWeight::SEMIBOLD))
+                            .when_some(metric.filter(|_| prefs.show_metrics), |r, value| {
+                                r.child(mono(value, 10.5, SUB))
+                            }),
+                    ),
+            );
+        }
+
+        let preview_card = col()
+            .p(px(12.))
+            .gap(px(8.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(SURFACE_DIM))
+            .child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(glyph("panel-top", ACCENT, 15.))
+                            .child(
+                                txt(t("상단 바 미리보기", "Top Bar Preview"), 13.5, TEXT)
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(status_pill(
+                                selected.label(),
+                                if selected.enabled() { ACCENT } else { MUTED },
+                                selected.enabled(),
+                            )),
+                    )
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .child(tag(
+                                running_chip_text,
+                                if live_running > 0 { GREEN } else { SUB },
+                            ))
+                            .when(live_issues > 0, |r| r.child(tag(issue_chip_text, RED)))
+                            .when(is_sample_preview, |r| {
+                                r.child(tag(t("예시 미리보기", "Sample preview"), MUTED))
+                            }),
+                    ),
+            )
+            .child(collapsed_stage)
+            .when(selected.enabled(), |card| card.child(expanded_preview))
+            .child(
+                row()
+                    .items_start()
+                    .gap(px(7.))
+                    .child(dot(if selected.enabled() { GREEN } else { MUTED }).mt(px(4.)))
+                    .child(
+                        txt(
+                            if selected.enabled() {
+                                t(
+                                    "창을 닫아도 상단 바에서 실행 중인 세션을 계속 표시합니다. 항상 실행 중 세션만 표시하며 관측 문제는 인디케이터로만 알립니다.",
+                                    "Stays active when the main window is closed. Always displays running sessions only, surfacing observation issues strictly as an indicator.",
+                                )
+                            } else {
+                                t(
+                                    "상단 바가 꺼져 있습니다. 표시 위치를 선택하면 창을 닫아도 상단에서 실행 중 세션을 바로 확인할 수 있습니다.",
+                                    "Top Bar is currently off. Enable a display mode to keep tracking running sessions even after closing the main window.",
+                                )
+                            },
+                            12.,
+                            SUB,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal(),
+                    ),
+            );
+
+        let mut mode_choices = row().flex_wrap().gap(px(6.));
         for mode in Mode::ALL {
-            choices = choices.child(
+            mode_choices = mode_choices.child(
                 button(
                     format!("top-bar-{mode:?}"),
                     mode.label(),
@@ -981,70 +1394,196 @@ impl Board {
                 .aria_selected(selected == mode),
             );
         }
-        let description = match selected {
-            Mode::Off => t(
-                "모니터 창에서 작업 상태를 확인합니다.",
-                "Track task status inside the main Explorer window.",
-            ),
+
+        let mode_description = match selected {
             Mode::Auto => t(
-                "노치가 있는 화면에서는 노치 양옆에, 그 외에는 메뉴 막대에 표시합니다.",
-                "Show beside the notch on built-in displays, or in the menu bar on external screens.",
+                "노치가 있는 MacBook에서는 노치 양옆에, 외장 화면에서는 메뉴 막대에 표시합니다.",
+                "Shows beside the notch on notched MacBooks and falls back to the menu bar on external displays.",
             ),
             Mode::Capsule => t(
-                "주 화면 상단에 플로팅 캡슐을 표시합니다.",
-                "Show a floating capsule at the top of the primary display.",
+                "주 화면 상단 안전 영역 아래에 독립된 플로팅 캡슐(Dynamic Island 스타일)을 표시합니다.",
+                "Shows a standalone Dynamic Island-style floating capsule beneath the primary display's safe area.",
             ),
             Mode::Menu => t(
-                "메뉴 막대 아이콘을 눌러 작업 상태를 엽니다.",
-                "Click the AITM icon in the menu bar to open task status.",
+                "메뉴 막대 아이콘으로 실행 중 개수와 관측 문제 인디케이터를 표시하고 클릭 시 패널을 엽니다.",
+                "Shows running count and issue indicator in the menu bar icon; click to open the running panel.",
+            ),
+            Mode::Off => t(
+                "상단 바 패널을 숨기고 메인 창에서 작업 상태를 확인합니다.",
+                "Hides the top bar panel and tracks sessions inside the main window.",
             ),
         };
-        body.child(
-            col()
-                .py(px(7.))
-                .gap(px(9.))
-                .child(preference_title(
-                    t("화면 상단 작업 상태", "Top-bar Task Status"),
-                    t(
-                        "모니터 창을 닫아도 확인할 수 있는 표시 방식을 선택합니다.",
-                        "Choose how task status remains visible even after closing the window.",
-                    ),
-                ))
-                .child(choices)
-                .child(txt(description, 13., SUB))
-                .when(selected == Mode::Auto, |body| {
-                    body.child(
-                        row()
-                            .mt(px(3.))
-                            .py(px(10.))
-                            .border_t_1()
-                            .border_color(rgb(LINE))
-                            .child(preference_title(
-                                t("마우스를 올려 펼치기", "Hover to expand"),
+
+        let mut row_limit_choices = row().flex_none().gap(px(6.));
+        for limit in ROW_LIMIT_OPTIONS {
+            let active = prefs.row_limit == limit;
+            row_limit_choices = row_limit_choices.child(
+                button(
+                    format!("top-bar-rows-{limit}"),
+                    limit.to_string(),
+                    active,
+                    c,
+                    move |b, _, c| {
+                        b.notice =
+                            top_bar::set_row_limit(limit, c)
+                                .err()
+                                .map_or_else(String::new, |e| {
+                                    if locale().is_en() {
+                                        format!("Could not save row limit. {e}")
+                                    } else {
+                                        format!("표시 개수 설정을 저장하지 못했습니다. {e}")
+                                    }
+                                });
+                    },
+                )
+                .w(px(38.))
+                .h(px(32.))
+                .px_0()
+                .justify_center()
+                .aria_selected(active),
+            );
+        }
+
+        let hover_applies = matches!(selected, Mode::Auto | Mode::Capsule);
+
+        body.child(preview_card)
+            .child(line())
+            .child(
+                col()
+                    .py(px(5.))
+                    .gap(px(8.))
+                    .child(preference_title(
+                        t("표시 위치", "Display Mode"),
+                        t(
+                            "실행 중인 세션을 화면 상단 어디에 표시할지 선택합니다.",
+                            "Choose where running sessions appear at the top of your screen.",
+                        ),
+                    ))
+                    .child(mode_choices)
+                    .child(txt(mode_description, 12.5, SUB).whitespace_normal()),
+            )
+            .child(line())
+            .child(
+                row()
+                    .py(px(5.))
+                    .gap(px(20.))
+                    .child(preference_title(
+                        t("관측 문제 인디케이터 표시", "Show observation issue indicator"),
+                        t(
+                            "관측 문제는 세션 행 대신 빨간 인디케이터로만 표시하며, 클릭 시 관측 문제 모니터로 이동합니다.",
+                            "Show observation issues only as a compact red indicator—never as list rows. Click to open Observation Issues in Explorer.",
+                        ),
+                    ))
+                    .child(setting_switch(
+                        "top-bar-issue-indicator",
+                        t("관측 문제 인디케이터 표시", "Show observation issue indicator"),
+                        prefs.show_issue_indicator,
+                        c,
+                        |b, _, c| {
+                            let next = !top_bar::preferences().show_issue_indicator;
+                            b.notice = top_bar::set_show_issue_indicator(next, c)
+                                .err()
+                                .map_or_else(String::new, |e| {
+                                    if locale().is_en() {
+                                        format!("Could not save issue indicator setting. {e}")
+                                    } else {
+                                        format!("관측 문제 인디케이터 설정을 저장하지 못했습니다. {e}")
+                                    }
+                                });
+                        },
+                    )),
+            )
+            .child(line())
+            .child(
+                txt(t("펼침 패널 옵션", "Expanded Panel Options"), 12., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
+            .child(
+                row()
+                    .when(compact, |r| r.flex_wrap())
+                    .py(px(4.))
+                    .gap(px(if compact { 12. } else { 20. }))
+                    .child(preference_title(
+                        t("최대 실행 중 세션 표시 수", "Maximum running sessions"),
+                        t(
+                            "패널을 펼쳤을 때 한 번에 표시할 실행 중 세션 수입니다. 초과분은 모니터로 이동해 전체를 볼 수 있습니다.",
+                            "Maximum running sessions listed in the expanded panel before showing a link to view the rest in Explorer.",
+                        ),
+                    ))
+                    .child(row_limit_choices),
+            )
+            .child(line())
+            .child(
+                row()
+                    .py(px(4.))
+                    .gap(px(20.))
+                    .child(preference_title(
+                        t("실시간 속도·컨텍스트 표시", "Show live TPS & context"),
+                        t(
+                            "각 실행 중 세션 오른쪽에 실시간 토큰 속도(tok/s)와 컨텍스트 사용률(%)을 표시합니다.",
+                            "Display live token speed (tok/s) and context usage (%) on the right side of each running session row.",
+                        ),
+                    ))
+                    .child(setting_switch(
+                        "top-bar-metrics",
+                        t("실시간 속도·컨텍스트 표시", "Show live TPS & context"),
+                        prefs.show_metrics,
+                        c,
+                        |b, _, c| {
+                            let next = !top_bar::preferences().show_metrics;
+                            b.notice = top_bar::set_show_metrics(next, c)
+                                .err()
+                                .map_or_else(String::new, |e| {
+                                    if locale().is_en() {
+                                        format!("Could not save live metric setting. {e}")
+                                    } else {
+                                        format!("실시간 지표 표시 설정을 저장하지 못했습니다. {e}")
+                                    }
+                                });
+                        },
+                    )),
+            )
+            .child(line())
+            .child(
+                row()
+                    .py(px(4.))
+                    .gap(px(20.))
+                    .child(
+                        preference_title(
+                            t("마우스 호버로 펼치기", "Expand notch on hover"),
+                            t(
+                                "노치 양옆이나 플로팅 캡슐 위에 마우스를 올리면 0.24초 뒤 실행 중 세션 패널을 자동으로 펼칩니다.",
+                                "Automatically expand the running session panel after hovering beside the notch or over the floating capsule for 240ms.",
+                            ),
+                        )
+                        .when(!hover_applies, |col| {
+                            col.child(txt(
                                 t(
-                                    "노치 양옆의 작업 상태가 표시될 때 적용합니다.",
-                                    "Applies when task status is shown beside the notch.",
+                                    "자동(노치) 또는 플로팅 캡슐 모드에서 동작합니다.",
+                                    "Applies when Auto (notch) or Floating Capsule mode is active.",
                                 ),
+                                12.,
+                                MUTED,
                             ))
-                            .child(setting_switch(
-                                "top-bar-hover",
-                                t("마우스를 올려 펼치기", "Hover to expand"),
-                                hover,
-                                c,
-                                |b, _, c| {
-                                    b.notice = top_bar::set_hover(!top_bar::hover_enabled(), c)
-                                        .err()
-                                        .map_or_else(String::new, |e| {
-                                            if locale().is_en() {
-                                                format!("Could not save hover setting. {e}")
-                                            } else {
-                                                format!("펼치기 설정을 저장하지 못했습니다. {e}")
-                                            }
-                                        });
-                                },
-                            )),
+                        }),
                     )
-                }),
-        )
+                    .child(setting_switch(
+                        "top-bar-hover",
+                        t("마우스 호버로 펼치기", "Expand notch on hover"),
+                        prefs.hover_expand,
+                        c,
+                        |b, _, c| {
+                            b.notice = top_bar::set_hover(!top_bar::hover_enabled(), c)
+                                .err()
+                                .map_or_else(String::new, |e| {
+                                    if locale().is_en() {
+                                        format!("Could not save hover setting. {e}")
+                                    } else {
+                                        format!("펼치기 설정을 저장하지 못했습니다. {e}")
+                                    }
+                                });
+                        },
+                    )),
+            )
     }
 }
