@@ -265,6 +265,7 @@ async function test() {
       }
       await other.bringToFront();
       pressButton("상세 열기");
+      pressButton("메시지");
       desktopAction("wait", "--text", "TEST-USER-PROMPT-1");
       const detail = desktopAction("get-app-state", "--no-screenshot").snapshot.treeText;
       assert.ok(!detail.includes("TEST-ASSISTANT-REPLY") && !detail.includes("TEST-EDIT-CONTROL"));

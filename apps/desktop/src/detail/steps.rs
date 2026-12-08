@@ -67,7 +67,9 @@ impl Board {
             let selected = self.inspected_step.as_ref() == Some(&step.id);
             let id = step.id.clone();
             let label = format!("{} · {} · {}", step.name, step.phase.label(), step.timing());
-            let timing = if let StepId::Mark(index, _) = &step.id {
+            let timing = if step.start <= 0 {
+                step.timing()
+            } else if let StepId::Mark(index, _) = &step.id {
                 let recovered = index
                     .checked_sub(1)
                     .and_then(|i| s.marks.get(i))
