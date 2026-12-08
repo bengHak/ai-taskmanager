@@ -86,6 +86,11 @@ struct Board {
     page: Page,
     selected: Option<Key>,
     detail: bool,
+    detail_expanded: bool,
+    detail_messages: bool,
+    inspected_step: Option<detail::StepId>,
+    reveal_step: bool,
+    detail_chart_scroll: ScrollHandle,
     search: Entity<InputState>,
     usage_search: Entity<InputState>,
     usage: usage::View,
@@ -213,6 +218,11 @@ impl Board {
             page: initial_page,
             selected: None,
             detail: false,
+            detail_expanded: false,
+            detail_messages: false,
+            inspected_step: None,
+            reveal_step: false,
+            detail_chart_scroll: ScrollHandle::new(),
             search,
             usage_search,
             usage: usage::View::default(),
@@ -859,6 +869,13 @@ impl Board {
         if self.selected.as_ref() != Some(&key) {
             self.chrome_prompt = None;
         }
+        if !self.detail {
+            self.detail_expanded = false;
+        }
+        self.detail_messages = false;
+        self.inspected_step = None;
+        self.reveal_step = false;
+        self.detail_chart_scroll.set_offset(Point::default());
         self.selected = Some(key);
         if self.chosen().is_some_and(|s| s.browser_site().is_some()) {
             self.refresh_chrome_host();
@@ -1022,7 +1039,7 @@ impl Board {
         ) {
             self.go(Page::Monitor);
         }
-        if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
+        if self.detail_expanded || f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
             self.detail = false;
         }
         self.active_search().update(c, |s, c| s.focus(w, c));
@@ -1044,7 +1061,7 @@ impl Board {
         let search = self.active_search().focus_handle(c).is_focused(w);
         let extension_focused = self.extension.focus_handle(c).is_focused(w);
         let compact = f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT;
-        let list_visible = !compact || !self.detail;
+        let list_visible = !self.detail || (!compact && !self.detail_expanded);
         if (k.modifiers.platform || k.modifiers.control)
             && key == "k"
             && self.page != Page::Onboarding
@@ -1106,6 +1123,7 @@ impl Board {
         } else if !search
             && self.page == Page::Monitor
             && self.timeline
+            && list_visible
             && matches!(key, "n" | "+" | "=" | "-")
         {
             if key == "n" {
@@ -1281,11 +1299,12 @@ impl Render for Board {
         }
         let viewport_width = f32::from(w.viewport_size().width);
         let compact = viewport_width < COMPACT_BREAKPOINT;
-        if compact && self.detail && self.row_focus.values().any(|f| f.is_focused(w)) {
+        let full_detail = self.detail && (compact || self.detail_expanded);
+        if full_detail && self.row_focus.values().any(|f| f.is_focused(w)) {
             self.root.focus(w, c);
         }
         let mut center = row().items_stretch().gap_0().flex_1().min_h_0().min_w_0();
-        if !compact || !self.detail {
+        if !full_detail {
             let content = match self.page {
                 Page::Onboarding => self.onboarding_page(compact, c),
                 Page::Monitor => self.monitor(compact, w, c),
@@ -1300,10 +1319,10 @@ impl Render for Board {
             && self.page != Page::Onboarding
             && let Some(s) = self.chosen_rc()
         {
-            center = center.child(if compact {
-                self.inspector(&s, true, c).flex_1()
+            center = center.child(if full_detail {
+                self.inspector(&s, viewport_width, compact, w, c).flex_1()
             } else {
-                self.inspector(&s, false, c)
+                self.inspector(&s, detail_sidebar_width(viewport_width), compact, w, c)
                     .w(px(detail_sidebar_width(viewport_width)))
                     .flex_none()
                     .border_l_1()
@@ -1350,13 +1369,12 @@ impl Render for Board {
             );
         }
         if self.page == Page::Monitor
-            && (!compact || !self.detail)
+            && !full_detail
             && let Some(banner) = self.home_update_banner(compact, c)
         {
             root = root.child(banner.mt(px(4.)));
         }
-        let show_timeline_legend =
-            self.page == Page::Monitor && self.timeline && (!self.detail || !compact);
+        let show_timeline_legend = self.page == Page::Monitor && self.timeline && !full_detail;
         let session_count = {
             let n = self.data.sessions.len();
             if locale().is_en() {

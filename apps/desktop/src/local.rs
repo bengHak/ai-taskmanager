@@ -225,16 +225,15 @@ pub fn token_counters(s: &Session) -> Vec<(&'static str, u64)> {
 }
 
 pub fn context_tokens(s: &Session) -> (Option<u64>, Option<u64>) {
-    let d = s.local.as_ref();
-    let used = s
-        .current()
-        .and_then(|r| r.context)
-        .or_else(|| d.and_then(|d| d.context));
-    let limit = s
-        .current()
-        .and_then(|r| r.limit)
-        .or_else(|| d.and_then(|d| d.limit));
-    (used, limit)
+    // Never combine a run's numerator with a limit from a different observation.
+    s.current()
+        .filter(|r| r.context.is_some() || r.limit.is_some())
+        .map(|r| (r.context, r.limit))
+        .unwrap_or_else(|| {
+            s.local
+                .as_ref()
+                .map_or((None, None), |d| (d.context, d.limit))
+        })
 }
 
 pub fn quota_rows(s: &Session) -> Vec<Div> {
