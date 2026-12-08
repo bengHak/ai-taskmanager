@@ -3190,9 +3190,12 @@ mod tests {
             .unwrap();
             fs::write(staged_app.join("Contents/Info.plist"), MACOS_BUNDLE_ID).unwrap();
 
-            let mut target_daemon = Command::new(&target_daemon_bin).arg("30").spawn().unwrap();
-            let mut target_desktop = Command::new(&target_desktop_bin).arg("30").spawn().unwrap();
-            let mut other_daemon = Command::new(&other_daemon_bin).arg("30").spawn().unwrap();
+            let mut target_daemon = Command::new(&target_daemon_bin).arg("120").spawn().unwrap();
+            let mut target_desktop = Command::new(&target_desktop_bin)
+                .arg("120")
+                .spawn()
+                .unwrap();
+            let mut other_daemon = Command::new(&other_daemon_bin).arg("120").spawn().unwrap();
             thread::sleep(Duration::from_millis(120));
 
             let script_path = staging_root.join("apply-update.sh");
