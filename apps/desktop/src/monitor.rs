@@ -209,6 +209,94 @@ pub(super) fn group_meta(index: usize, loc: Locale) -> (&'static str, &'static s
     }
 }
 pub(super) const GROUP_ORDER: [usize; 5] = [0, 2, 3, 1, 4];
+pub(super) const GROUP_HEADER_HEIGHT: f32 = 34.;
+
+pub(super) fn timeline_group_header_shell(has_bulk_action: bool) -> Div {
+    let container = row().h(px(GROUP_HEADER_HEIGHT)).w_full().flex_none();
+    if has_bulk_action {
+        container.pr(px(12.))
+    } else {
+        container.gap_0()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SegmentGeometry {
+    pub left: f32,
+    pub width: f32,
+    pub ended: bool,
+}
+
+pub(super) fn segment_geometry(
+    mark_at: i64,
+    until: i64,
+    ended: bool,
+    start: i64,
+    end: i64,
+) -> Option<SegmentGeometry> {
+    if end <= start || mark_at >= end {
+        return None;
+    }
+    let span = (end - start) as f64;
+    if ended {
+        if mark_at < start {
+            return None;
+        }
+        let left = ((mark_at - start) as f64 / span).clamp(0., 1.) as f32;
+        return left.is_finite().then_some(SegmentGeometry {
+            left,
+            width: 0.,
+            ended: true,
+        });
+    }
+    if until <= start || until <= mark_at {
+        return None;
+    }
+    let left = ((mark_at - start) as f64 / span).clamp(0., 1.) as f32;
+    let right = ((until - start) as f64 / span).clamp(0., 1.) as f32;
+    let width = (right - left).max(0.);
+    (left.is_finite() && width.is_finite() && width > 0.).then_some(SegmentGeometry {
+        left,
+        width,
+        ended: false,
+    })
+}
+
+pub(super) fn estimated_segment_label_width(text: &str) -> f32 {
+    let text_w: f32 = text
+        .chars()
+        .map(|ch| {
+            if ch == ' ' || ch == '·' {
+                3.8
+            } else if ch.is_ascii() {
+                6.6
+            } else {
+                10.5
+            }
+        })
+        .sum();
+    // 16px horizontal padding (`px(8.) * 2`) + 4px breathing room.
+    text_w + 20.
+}
+
+pub(super) fn segment_label_text(
+    label: &str,
+    duration_ms: i64,
+    pixel_width: f32,
+    loc: Locale,
+) -> Option<String> {
+    if !pixel_width.is_finite() || pixel_width <= 0. || label.is_empty() {
+        return None;
+    }
+    let full = format!("{label} · {}", elapsed_for(duration_ms, loc));
+    if pixel_width >= estimated_segment_label_width(&full) {
+        Some(full)
+    } else if pixel_width >= estimated_segment_label_width(label) {
+        Some(label.to_owned())
+    } else {
+        None
+    }
+}
 fn action_width(compact: bool) -> f32 {
     if compact {
         if locale().is_en() { 96. } else { 84. }
@@ -848,7 +936,7 @@ impl Board {
             (width * 0.41).clamp(368., 512.)
         };
         let status_w = if compact { 114. } else { 154. };
-        let right = (width - list_pad * 2. - 24. - left_w - action_w).max(0.);
+        let right = (width - list_pad * 2. - 26. - left_w - action_w).max(0.);
         let now = now();
         let (end, span) = if self.timeline {
             let dt = self.frame.elapsed().as_secs_f32();
@@ -1084,7 +1172,7 @@ impl Board {
             .border_0()
             .bg(gpui::transparent_black())
             .hover(|s| s.bg(rgb(SURFACE)))
-            .h(px(34.))
+            .h(px(GROUP_HEADER_HEIGHT))
             .flex_1()
             .min_w_0()
             .px(px(12.))
@@ -1102,35 +1190,28 @@ impl Board {
                 12.5,
             ));
             let header = if issue_keys.is_empty() {
-                heading.w_full().into_any_element()
+                timeline_group_header_shell(false).child(heading)
             } else {
                 let count = issue_keys.len();
-                row()
-                    .h(px(36.))
-                    .w_full()
-                    .flex_none()
-                    .pr(px(12.))
-                    .child(heading)
-                    .child(
-                        button(
-                            "timeline-ack-all-issues",
-                            t("모두 확인함", "Acknowledge all"),
-                            false,
-                            c,
-                            move |b, _, c| b.ack_all_issues(issue_keys.clone(), c),
-                        )
-                        .h(px(26.))
-                        .tooltip(tip(if locale().is_en() {
-                            format!(
-                                "Acknowledge all {count} observation issues.\nGap and failure history is preserved; new issues will resurface."
-                            )
-                        } else {
-                            format!(
-                                "관측 문제 {count}건을 모두 확인 처리합니다.\n공백·실패 이력은 보존되며 새 문제가 생기면 다시 표시됩니다."
-                            )
-                        })),
+                timeline_group_header_shell(true).child(heading).child(
+                    button(
+                        "timeline-ack-all-issues",
+                        t("모두 확인함", "Acknowledge all"),
+                        false,
+                        c,
+                        move |b, _, c| b.ack_all_issues(issue_keys.clone(), c),
                     )
-                    .into_any_element()
+                    .h(px(26.))
+                    .tooltip(tip(if locale().is_en() {
+                        format!(
+                            "Acknowledge all {count} observation issues.\nGap and failure history is preserved; new issues will resurface."
+                        )
+                    } else {
+                        format!(
+                            "관측 문제 {count}건을 모두 확인 처리합니다.\n공백·실패 이력은 보존되며 새 문제가 생기면 다시 표시됩니다."
+                        )
+                    })),
+                )
             };
             list = list.child(header);
             if closed {
@@ -1669,8 +1750,6 @@ impl Board {
                 .min_w_0()
                 .flex_1()
                 .overflow_hidden();
-            let span = (end - start).max(1);
-            let x = |t: i64| ((t - start) as f64 / span as f64).clamp(0., 1.) as f32;
             let mut marks = s.activity_marks().peekable();
             let horizon = if self.status.is_some() {
                 self.received.unwrap_or(s.last).min(at)
@@ -1695,11 +1774,11 @@ impl Board {
                 } else {
                     marks.peek().map_or(horizon, |(_, v)| v.at).min(horizon)
                 };
-                if m.at >= end || until < start || (!ended && until <= m.at) {
+                let Some(geom) = segment_geometry(m.at, until, ended, start, end) else {
                     continue;
-                }
-                let left = x(m.at);
-                let frac = x(until) - left;
+                };
+                let left = geom.left;
+                let frac = geom.width;
                 let color = tone(m.phase);
                 let k = key.clone();
                 let label = m.phase.label();
@@ -1713,7 +1792,7 @@ impl Board {
                     .aria_label(format!("{label} · {}", elapsed(until - m.at)))
                     .cursor_pointer()
                     .hover(move |s| s.border_1().border_color(rgb(color)))
-                    .tooltip(tip(if ended {
+                    .tooltip(tip(if geom.ended {
                         format!(
                             "{} · {label}\n{}",
                             clock(m.at),
@@ -1736,7 +1815,7 @@ impl Board {
                         b.flow();
                         c.notify();
                     }));
-                if ended {
+                if geom.ended {
                     pill = pill
                         .w(px(8.))
                         .h(px(layout.dot_height))
@@ -1791,31 +1870,18 @@ impl Board {
                             .bg(rgb(color)),
                     );
                 }
-                let min_label_w = if locale().is_en() {
-                    (label.len() as f32 * 6.4 + 18.).max(54.)
-                } else {
-                    52.
-                };
-                let min_full_w = if locale().is_en() {
-                    (min_label_w + 56.).max(132.)
-                } else {
-                    118.
-                };
-                if !ended && frac * right >= min_label_w {
+                if !geom.ended
+                    && let Some(caption) =
+                        segment_label_text(label, until - m.at, frac * right, locale())
+                {
                     pill = pill.child(
-                        txt(
-                            if frac * right >= min_full_w {
-                                format!("{label} · {}", elapsed(until - m.at))
-                            } else {
-                                label.to_owned()
-                            },
-                            11.5,
-                            soft_tone(m.phase),
-                        )
-                        .font_weight(FontWeight::MEDIUM)
-                        .px(px(8.))
-                        .pb(px(2.))
-                        .truncate(),
+                        txt(caption, 11.5, soft_tone(m.phase))
+                            .font_weight(FontWeight::MEDIUM)
+                            .min_w_0()
+                            .flex_shrink_1()
+                            .px(px(8.))
+                            .pb(px(2.))
+                            .truncate(),
                     );
                 }
                 track = track.child(pill);
@@ -2404,5 +2470,173 @@ mod tests {
                 "unexpected hangul in English copy: {text}"
             );
         }
+    }
+
+    #[test]
+    fn timeline_group_headers_never_flex_grow_or_collapse_in_vertical_list() {
+        use super::{GROUP_HEADER_HEIGHT, timeline_group_header_shell};
+        use gpui::{DefiniteLength, Length, Styled, px, relative};
+
+        for has_bulk_action in [false, true] {
+            let mut shell = timeline_group_header_shell(has_bulk_action);
+            let style = shell.style();
+            assert_eq!(
+                style.flex_grow,
+                Some(0.0),
+                "group header (bulk={has_bulk_action}) must not grow proportionally in vertical list"
+            );
+            assert_eq!(
+                style.flex_shrink,
+                Some(0.0),
+                "group header (bulk={has_bulk_action}) must not shrink when timeline list scrolls"
+            );
+            assert_eq!(
+                style.size.height,
+                Some(Length::Definite(DefiniteLength::Absolute(
+                    px(GROUP_HEADER_HEIGHT).into()
+                ))),
+                "group header height must be uniform across all groups"
+            );
+            assert_eq!(
+                style.size.width,
+                Some(Length::Definite(relative(1.0))),
+                "group header must span full list width"
+            );
+        }
+    }
+
+    #[test]
+    fn segment_geometry_handles_bounds_tiny_slices_and_single_state_invariants() {
+        use super::{SegmentGeometry, segment_geometry};
+
+        let start = 1_000_000;
+        let span = 900_000; // 15 minutes
+        let end = start + span;
+
+        // Invalid / degenerate window spans or out-of-window marks produce None.
+        assert_eq!(segment_geometry(start, end, false, start, start), None);
+        assert_eq!(segment_geometry(start, end, false, end, start), None);
+        assert_eq!(segment_geometry(end, end + 1000, false, start, end), None);
+        // Timed segment ending right at the left edge must NOT emit a 0-width phantom sliver.
+        assert_eq!(
+            segment_geometry(start - 60_000, start, false, start, end),
+            None
+        );
+        assert_eq!(
+            segment_geometry(start - 60_000, start - 1, false, start, end),
+            None
+        );
+        // Zero-duration or out-of-order timed intervals produce None.
+        assert_eq!(
+            segment_geometry(start + 10_000, start + 10_000, false, start, end),
+            None
+        );
+        assert_eq!(
+            segment_geometry(start + 20_000, start + 10_000, false, start, end),
+            None
+        );
+
+        // 0.1% tiny Running slice + 99.9% Waiting/Idle/Gap slice tile [0, 1] without overflow.
+        let split = start + 900; // 0.9s = 0.1% of 900s
+        let tiny = segment_geometry(start, split, false, start, end).expect("tiny slice visible");
+        let rest = segment_geometry(split, end, false, start, end).expect("rest slice visible");
+        assert_eq!(tiny.left, 0.0);
+        assert!((tiny.width - 0.001).abs() < 1e-6);
+        assert!((rest.left - 0.001).abs() < 1e-6);
+        assert!((rest.width - 0.999).abs() < 1e-6);
+        assert!((tiny.width + rest.width - 1.0).abs() < 1e-6);
+        assert!(tiny.left + tiny.width <= 1.0 + 1e-6);
+        assert!(rest.left + rest.width <= 1.0 + 1e-6);
+
+        // 100% single-state spanning before start and after end clamps cleanly to [0, 1].
+        let full = segment_geometry(start - 300_000, end + 300_000, false, start, end)
+            .expect("full-window segment");
+        assert_eq!(
+            full,
+            SegmentGeometry {
+                left: 0.0,
+                width: 1.0,
+                ended: false,
+            }
+        );
+
+        // Mixed chronological sequence with Observation Gap stays within [0, 1].
+        let points = [start, start + 30_000, start + 180_000, start + 450_000, end];
+        let mut total_w = 0.0_f32;
+        for pair in points.windows(2) {
+            let g = segment_geometry(pair[0], pair[1], false, start, end).expect("segment");
+            assert!(g.left >= 0.0 && g.width > 0.0 && g.left + g.width <= 1.0 + 1e-6);
+            total_w += g.width;
+        }
+        assert!((total_w - 1.0).abs() < 1e-5);
+
+        // Settled (ended) dot markers respect window bounds.
+        assert_eq!(
+            segment_geometry(start - 1, start - 1, true, start, end),
+            None
+        );
+        assert_eq!(segment_geometry(end, end, true, start, end), None);
+        assert_eq!(
+            segment_geometry(start, start, true, start, end),
+            Some(SegmentGeometry {
+                left: 0.0,
+                width: 0.0,
+                ended: true,
+            })
+        );
+        let mid = segment_geometry(start + span / 2, start + span / 2, true, start, end)
+            .expect("mid dot");
+        assert!(mid.ended);
+        assert!((mid.left - 0.5).abs() < 1e-6);
+        assert_eq!(mid.width, 0.0);
+    }
+
+    #[test]
+    fn segment_label_text_fits_korean_and_english_without_clipping_narrow_slices() {
+        use super::{Locale, segment_label_text};
+
+        // Zero, negative, NaN, infinite, and tiny sliver widths never emit a label.
+        for bad_w in [0.0, -10.0, f32::NAN, f32::INFINITY, 3.0, 24.0] {
+            assert_eq!(
+                segment_label_text("실행 중", 5_000, bad_w, Locale::Ko),
+                None
+            );
+            assert_eq!(
+                segment_label_text("Running", 5_000, bad_w, Locale::En),
+                None
+            );
+        }
+
+        // Empty label never renders.
+        assert_eq!(segment_label_text("", 5_000, 300.0, Locale::Ko), None);
+
+        // Longer Korean labels like "에이전트 대기" must stay hidden at 55px (avoids hard clip),
+        // appear as short label around 90px, and include duration when wide enough.
+        assert_eq!(
+            segment_label_text("에이전트 대기", 620_000, 55.0, Locale::Ko),
+            None
+        );
+        assert_eq!(
+            segment_label_text("에이전트 대기", 620_000, 95.0, Locale::Ko).as_deref(),
+            Some("에이전트 대기")
+        );
+        assert_eq!(
+            segment_label_text("에이전트 대기", 620_000, 170.0, Locale::Ko).as_deref(),
+            Some("에이전트 대기 · 10분 20초")
+        );
+
+        // English Observation Gap hides when narrow, shows short label mid-width, full when wide.
+        assert_eq!(
+            segment_label_text("Observation gap", 182_000, 70.0, Locale::En),
+            None
+        );
+        assert_eq!(
+            segment_label_text("Observation gap", 182_000, 125.0, Locale::En).as_deref(),
+            Some("Observation gap")
+        );
+        assert_eq!(
+            segment_label_text("Observation gap", 182_000, 190.0, Locale::En).as_deref(),
+            Some("Observation gap · 3m 2s")
+        );
     }
 }
