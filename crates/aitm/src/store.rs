@@ -48,7 +48,7 @@ fn pending_antigravity_recovery(s: &Session) -> bool {
     s.source == "Antigravity" && pending_local_recovery(s)
 }
 
-pub struct Store(Connection);
+pub struct Store(Connection, u64);
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
@@ -75,8 +75,21 @@ impl Store {
  CREATE INDEX IF NOT EXISTS idx_sessions_antigravity_recovery ON sessions(source,id) WHERE source='Antigravity' AND json_extract(body,'$.observers.local-discovery')=0 AND json_extract(body,'$.agent_state') IN ('working','blocked');
  CREATE INDEX IF NOT EXISTS idx_sessions_other_local_recovery ON sessions(source,id) WHERE source NOT IN ('Codex','Antigravity') AND json_extract(body,'$.observers.local-discovery')=0 AND json_extract(body,'$.agent_state') IN ('working','blocked');
  CREATE INDEX IF NOT EXISTS idx_discovery_aliases_native ON discovery_aliases(source,native_id);
+ CREATE TABLE IF NOT EXISTS tool_calls(source TEXT NOT NULL,session_id TEXT NOT NULL,call_uid TEXT NOT NULL,provider_call_id TEXT,seq INTEGER NOT NULL DEFAULT 0,run_id TEXT,tool_name TEXT NOT NULL,canonical_name TEXT NOT NULL,category TEXT NOT NULL,target_summary TEXT,status TEXT NOT NULL,started_at INTEGER,ended_at INTEGER,duration_ms INTEGER,model TEXT,subagent INTEGER NOT NULL DEFAULT 0,origin TEXT NOT NULL,error_summary TEXT,updated_at INTEGER NOT NULL,PRIMARY KEY(source,session_id,call_uid));
+ CREATE INDEX IF NOT EXISTS idx_tool_calls_session_time ON tool_calls(source,session_id,started_at DESC,seq DESC);
+ CREATE INDEX IF NOT EXISTS idx_tool_calls_time ON tool_calls(started_at DESC,seq DESC);
+ CREATE INDEX IF NOT EXISTS idx_tool_calls_name_time ON tool_calls(tool_name,started_at DESC);
+ CREATE INDEX IF NOT EXISTS idx_tool_calls_canonical_time ON tool_calls(canonical_name,started_at DESC);
+ CREATE INDEX IF NOT EXISTS idx_tool_calls_source_time ON tool_calls(source,started_at DESC);
+ CREATE INDEX IF NOT EXISTS idx_tool_calls_status_time ON tool_calls(status,started_at DESC);
+ CREATE TABLE IF NOT EXISTS tool_call_index_state(source TEXT NOT NULL,session_id TEXT NOT NULL,artifact_path TEXT NOT NULL,inode INTEGER,byte_offset INTEGER NOT NULL DEFAULT 0,file_len INTEGER NOT NULL DEFAULT 0,mtime_ns INTEGER NOT NULL DEFAULT 0,watermark_int INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL,PRIMARY KEY(source,session_id,artifact_path));
  INSERT INTO session_revisions(source,id) SELECT source,id FROM sessions s WHERE NOT EXISTS(SELECT 1 FROM session_revisions r WHERE r.source=s.source AND r.id=s.id);")?;
-        Ok(Self(db))
+        let has_tools: bool = db
+            .query_row("SELECT EXISTS(SELECT 1 FROM tool_calls LIMIT 1)", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(false);
+        Ok(Self(db, u64::from(has_tools)))
     }
     pub fn sessions(&self) -> Result<Vec<Session>> {
         let mut q = self.0.prepare_cached(
@@ -447,8 +460,11 @@ impl Store {
             return Ok(false);
         }
         let tx = self.0.transaction()?;
-        let changed = merge_discovery_alias(&tx, source, host_id, native_id)?;
+        let (changed, tools_migrated) = merge_discovery_alias(&tx, source, host_id, native_id)?;
         tx.commit()?;
+        if tools_migrated {
+            self.1 = self.1.wrapping_add(1);
+        }
         Ok(changed)
     }
 
@@ -831,14 +847,49 @@ impl Store {
 // A host chat can acquire its provider thread ID after its first observation.
 // Only migrate rows wholly owned by automatic discovery. User names and prior
 // marks survive, and a stream/hook on the native ID keeps its runs and results.
-fn merge_discovery_alias(tx: &Connection, source: &str, host: &str, native: &str) -> Result<bool> {
+fn migrate_tool_calls_alias(
+    tx: &Connection,
+    source: &str,
+    host: &str,
+    native: &str,
+) -> Result<bool> {
+    let moved = tx.execute(
+        "INSERT OR IGNORE INTO tool_calls(source,session_id,call_uid,provider_call_id,seq,run_id,tool_name,canonical_name,category,target_summary,status,started_at,ended_at,duration_ms,model,subagent,origin,error_summary,updated_at)
+         SELECT source,?3,call_uid,provider_call_id,seq,run_id,tool_name,canonical_name,category,target_summary,status,started_at,ended_at,duration_ms,model,subagent,origin,error_summary,updated_at
+         FROM tool_calls WHERE source=?1 AND session_id=?2",
+        params![source, host, native],
+    )?;
+    let deleted = tx.execute(
+        "DELETE FROM tool_calls WHERE source=?1 AND session_id=?2",
+        params![source, host],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO tool_call_index_state(source,session_id,artifact_path,inode,byte_offset,file_len,mtime_ns,watermark_int,updated_at)
+         SELECT source,?3,artifact_path,inode,byte_offset,file_len,mtime_ns,watermark_int,updated_at
+         FROM tool_call_index_state WHERE source=?1 AND session_id=?2",
+        params![source, host, native],
+    )?;
+    tx.execute(
+        "DELETE FROM tool_call_index_state WHERE source=?1 AND session_id=?2",
+        params![source, host],
+    )?;
+    Ok(moved > 0 || deleted > 0)
+}
+
+fn merge_discovery_alias(
+    tx: &Connection,
+    source: &str,
+    host: &str,
+    native: &str,
+) -> Result<(bool, bool)> {
     if host == native {
-        return Ok(false);
+        return Ok((false, false));
     }
     tx.execute(
         "INSERT INTO discovery_aliases VALUES(?,?,?) ON CONFLICT(source,host_id) DO UPDATE SET native_id=excluded.native_id WHERE native_id!=excluded.native_id",
         params![source, host, native],
     )?;
+    let tools_migrated = migrate_tool_calls_alias(tx, source, host, native)?;
     let fallback = load(tx, source, host)?;
     if !fallback.id.is_empty()
         && fallback.observers.keys().all(|o| o == "local-discovery")
@@ -890,31 +941,32 @@ fn merge_discovery_alias(tx: &Connection, source: &str, host: &str, native: &str
             "DELETE FROM sessions WHERE source=? AND id=?",
             params![source, host],
         )?;
-        return Ok(true);
+        return Ok((true, tools_migrated));
     }
-    Ok(false)
+    Ok((false, tools_migrated))
 }
 
 fn discovery_id(
     tx: &Connection,
     source: &str,
     row: &crate::inventory::InventoryRow,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     let Some(host) = &row.orca_id else {
-        return Ok(row.id.clone());
+        return Ok((row.id.clone(), false));
     };
     if &row.id == host {
-        return Ok(tx
+        let resolved = tx
             .query_row(
                 "SELECT native_id FROM discovery_aliases WHERE source=? AND host_id=?",
                 params![source, host],
                 |r| r.get(0),
             )
             .optional()?
-            .unwrap_or_else(|| row.id.clone()));
+            .unwrap_or_else(|| row.id.clone());
+        return Ok((resolved, false));
     }
-    merge_discovery_alias(tx, source, host, &row.id)?;
-    Ok(row.id.clone())
+    let (_, tools_migrated) = merge_discovery_alias(tx, source, host, &row.id)?;
+    Ok((row.id.clone(), tools_migrated))
 }
 impl Store {
     pub fn inventory(&mut self, report: &crate::inventory::Inventory) -> Result<()> {
@@ -973,6 +1025,7 @@ impl Store {
             };
         let mut seen = BTreeSet::new();
         let mut resolved = Vec::new();
+        let mut tools_migrated_any = false;
         if let Some(rows) = &report.rows {
             let mut raw_ids = BTreeSet::new();
             let mut keys = std::collections::BTreeMap::new();
@@ -996,7 +1049,9 @@ impl Store {
                 }
                 let mut item = row.clone();
                 if report.observer == "local-discovery" {
-                    item.id = discovery_id(&tx, &report.source, row)?;
+                    let (id, migrated) = discovery_id(&tx, &report.source, row)?;
+                    item.id = id;
+                    tools_migrated_any |= migrated;
                 }
                 if item.id == row.id || !keys.contains_key(&item.id) {
                     keys.insert(item.id.clone(), item);
@@ -1183,6 +1238,9 @@ impl Store {
             params![report.service, report.source, report.observer, report.epoch],
         )?;
         tx.commit()?;
+        if tools_migrated_any {
+            self.1 = self.1.wrapping_add(1);
+        }
         Ok(())
     }
     pub fn expire_inventories(&mut self, now: i64) -> Result<()> {
@@ -1329,6 +1387,726 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+impl Store {
+    pub fn tool_calls_revision(&self) -> u64 {
+        self.1
+    }
+
+    pub fn upsert_tool_calls(&mut self, records: &[tool_calls::ToolCallRecord]) -> Result<usize> {
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let mut paused_cache = std::collections::HashMap::<&str, bool>::new();
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut changed = 0usize;
+        for chunk in records.chunks(250) {
+            let tx = self.0.transaction()?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO tool_calls(
+                        source,session_id,call_uid,provider_call_id,seq,run_id,
+                        tool_name,canonical_name,category,target_summary,status,
+                        started_at,ended_at,duration_ms,model,subagent,origin,error_summary,updated_at
+                    ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+                    ON CONFLICT(source,session_id,call_uid) DO UPDATE SET
+                        provider_call_id = coalesce(excluded.provider_call_id, tool_calls.provider_call_id),
+                        seq = CASE WHEN tool_calls.seq > 0 THEN tool_calls.seq ELSE excluded.seq END,
+                        run_id = coalesce(excluded.run_id, tool_calls.run_id),
+                        tool_name = CASE WHEN excluded.tool_name != '' AND excluded.tool_name != 'tool' THEN excluded.tool_name ELSE tool_calls.tool_name END,
+                        canonical_name = CASE WHEN excluded.tool_name != '' AND excluded.tool_name != 'tool' THEN excluded.canonical_name ELSE tool_calls.canonical_name END,
+                        category = CASE WHEN excluded.tool_name != '' AND excluded.tool_name != 'tool' THEN excluded.category ELSE tool_calls.category END,
+                        target_summary = coalesce(excluded.target_summary, tool_calls.target_summary),
+                        status = CASE
+                            WHEN (CASE excluded.status WHEN 'failed' THEN 5 WHEN 'interrupted' THEN 4 WHEN 'completed' THEN 3 WHEN 'waiting_approval' THEN 2 WHEN 'running' THEN 1 ELSE 0 END)
+                              >= (CASE tool_calls.status WHEN 'failed' THEN 5 WHEN 'interrupted' THEN 4 WHEN 'completed' THEN 3 WHEN 'waiting_approval' THEN 2 WHEN 'running' THEN 1 ELSE 0 END)
+                            THEN excluded.status
+                            ELSE tool_calls.status
+                        END,
+                        started_at = CASE
+                            WHEN tool_calls.started_at IS NULL THEN excluded.started_at
+                            WHEN excluded.started_at IS NULL THEN tool_calls.started_at
+                            ELSE min(tool_calls.started_at, excluded.started_at)
+                        END,
+                        ended_at = CASE
+                            WHEN tool_calls.ended_at IS NULL THEN excluded.ended_at
+                            WHEN excluded.ended_at IS NULL THEN tool_calls.ended_at
+                            ELSE max(tool_calls.ended_at, excluded.ended_at)
+                        END,
+                        duration_ms = CASE
+                            WHEN (CASE WHEN tool_calls.started_at IS NULL THEN excluded.started_at WHEN excluded.started_at IS NULL THEN tool_calls.started_at ELSE min(tool_calls.started_at, excluded.started_at) END) IS NOT NULL
+                             AND (CASE WHEN tool_calls.ended_at IS NULL THEN excluded.ended_at WHEN excluded.ended_at IS NULL THEN tool_calls.ended_at ELSE max(tool_calls.ended_at, excluded.ended_at) END) IS NOT NULL
+                            THEN max(0,
+                                (CASE WHEN tool_calls.ended_at IS NULL THEN excluded.ended_at WHEN excluded.ended_at IS NULL THEN tool_calls.ended_at ELSE max(tool_calls.ended_at, excluded.ended_at) END)
+                              - (CASE WHEN tool_calls.started_at IS NULL THEN excluded.started_at WHEN excluded.started_at IS NULL THEN tool_calls.started_at ELSE min(tool_calls.started_at, excluded.started_at) END)
+                            )
+                            ELSE coalesce(excluded.duration_ms, tool_calls.duration_ms)
+                        END,
+                        model = coalesce(excluded.model, tool_calls.model),
+                        subagent = max(tool_calls.subagent, excluded.subagent),
+                        error_summary = coalesce(excluded.error_summary, tool_calls.error_summary),
+                        updated_at = excluded.updated_at
+                    WHERE
+                        coalesce(excluded.provider_call_id, tool_calls.provider_call_id) IS NOT tool_calls.provider_call_id
+                        OR coalesce(excluded.run_id, tool_calls.run_id) IS NOT tool_calls.run_id
+                        OR (excluded.tool_name != '' AND excluded.tool_name != 'tool' AND excluded.tool_name != tool_calls.tool_name)
+                        OR coalesce(excluded.target_summary, tool_calls.target_summary) IS NOT tool_calls.target_summary
+                        OR (CASE excluded.status WHEN 'failed' THEN 5 WHEN 'interrupted' THEN 4 WHEN 'completed' THEN 3 WHEN 'waiting_approval' THEN 2 WHEN 'running' THEN 1 ELSE 0 END)
+                           > (CASE tool_calls.status WHEN 'failed' THEN 5 WHEN 'interrupted' THEN 4 WHEN 'completed' THEN 3 WHEN 'waiting_approval' THEN 2 WHEN 'running' THEN 1 ELSE 0 END)
+                        OR (excluded.started_at IS NOT NULL AND (tool_calls.started_at IS NULL OR excluded.started_at < tool_calls.started_at))
+                        OR (excluded.ended_at IS NOT NULL AND (tool_calls.ended_at IS NULL OR excluded.ended_at > tool_calls.ended_at))
+                        OR (excluded.duration_ms IS NOT NULL AND tool_calls.duration_ms IS NULL)
+                        OR coalesce(excluded.model, tool_calls.model) IS NOT tool_calls.model
+                        OR excluded.subagent > tool_calls.subagent
+                        OR coalesce(excluded.error_summary, tool_calls.error_summary) IS NOT tool_calls.error_summary",
+                )?;
+                for rec in chunk {
+                    if rec.source.is_empty()
+                        || rec.session_id.is_empty()
+                        || rec.call_uid.is_empty()
+                        || rec.tool_name.is_empty()
+                    {
+                        continue;
+                    }
+                    let paused = *paused_cache.entry(rec.source.as_str()).or_insert_with(|| {
+                        tx.prepare_cached("SELECT enabled FROM observation_settings WHERE source=?")
+                            .and_then(|mut q| {
+                                q.query_row([&rec.source], |r| r.get::<_, bool>(0))
+                                    .optional()
+                            })
+                            .ok()
+                            .flatten()
+                            == Some(false)
+                    });
+                    if paused {
+                        continue;
+                    }
+                    let duration_ms = match (rec.started_at, rec.ended_at) {
+                        (Some(s), Some(e)) if e >= s => Some(e - s),
+                        _ => rec.duration_ms.filter(|&d| d >= 0),
+                    };
+                    let n = stmt.execute(params![
+                        rec.source,
+                        rec.session_id,
+                        rec.call_uid,
+                        rec.provider_call_id,
+                        rec.seq,
+                        rec.run_id,
+                        rec.tool_name,
+                        rec.canonical_name,
+                        rec.category.as_str(),
+                        rec.target_summary,
+                        rec.status.as_str(),
+                        rec.started_at,
+                        rec.ended_at,
+                        duration_ms,
+                        rec.model,
+                        i64::from(rec.subagent),
+                        rec.origin.as_str(),
+                        rec.error_summary,
+                        now,
+                    ])?;
+                    changed += n;
+                }
+            }
+            tx.commit()?;
+        }
+        if changed > 0 {
+            self.1 = self.1.wrapping_add(1);
+        }
+        Ok(changed)
+    }
+
+    pub fn get_tool_call_index_state(
+        &self,
+        source: &str,
+        session_id: &str,
+        artifact_path: &str,
+    ) -> Result<Option<tool_calls::IndexState>> {
+        let mut q = self.0.prepare_cached(
+            "SELECT inode,byte_offset,file_len,mtime_ns,watermark_int
+             FROM tool_call_index_state
+             WHERE source=?1 AND session_id=?2 AND artifact_path=?3",
+        )?;
+        Ok(
+            q.query_row(params![source, session_id, artifact_path], |r| {
+                Ok(tool_calls::IndexState {
+                    source: source.to_owned(),
+                    session_id: session_id.to_owned(),
+                    artifact_path: artifact_path.to_owned(),
+                    inode: r.get(0)?,
+                    byte_offset: r.get(1)?,
+                    file_len: r.get(2)?,
+                    mtime_ns: r.get(3)?,
+                    watermark_int: r.get(4)?,
+                })
+            })
+            .optional()?,
+        )
+    }
+
+    pub fn set_tool_call_index_state(&mut self, state: &tool_calls::IndexState) -> Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        self.0
+            .prepare_cached(
+                "INSERT INTO tool_call_index_state(source,session_id,artifact_path,inode,byte_offset,file_len,mtime_ns,watermark_int,updated_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                 ON CONFLICT(source,session_id,artifact_path) DO UPDATE SET
+                   inode=excluded.inode,
+                   byte_offset=excluded.byte_offset,
+                   file_len=excluded.file_len,
+                   mtime_ns=excluded.mtime_ns,
+                   watermark_int=excluded.watermark_int,
+                   updated_at=excluded.updated_at",
+            )?
+            .execute(params![
+                state.source,
+                state.session_id,
+                state.artifact_path,
+                state.inode,
+                state.byte_offset,
+                state.file_len,
+                state.mtime_ns,
+                state.watermark_int,
+                now,
+            ])?;
+        Ok(())
+    }
+
+    pub fn list_tool_calls(
+        &self,
+        query: &tool_calls::ListQuery,
+        now_ms: i64,
+    ) -> Result<tool_calls::ListPage> {
+        use rusqlite::types::Value as SqlVal;
+
+        let limit = query.effective_limit();
+        let search = query.search.trim().to_lowercase();
+        let mut where_parts: Vec<String> = Vec::new();
+        let mut binds: Vec<SqlVal> = Vec::new();
+
+        if let Some(src) = query.source.as_deref().filter(|s| !s.is_empty()) {
+            where_parts.push("t.source=?".into());
+            binds.push(SqlVal::Text(src.to_owned()));
+        }
+        if let Some(sid) = query.session_id.as_deref().filter(|s| !s.is_empty()) {
+            where_parts.push("t.session_id=?".into());
+            binds.push(SqlVal::Text(sid.to_owned()));
+        }
+        if let Some(tool) = query.tool_name.as_deref().filter(|s| !s.is_empty()) {
+            where_parts.push("t.tool_name=?".into());
+            binds.push(SqlVal::Text(tool.to_owned()));
+        }
+        if let Some(canon) = query.canonical_name.as_deref().filter(|s| !s.is_empty()) {
+            where_parts.push("t.canonical_name=?".into());
+            binds.push(SqlVal::Text(canon.to_owned()));
+        }
+        if let Some(cat) = query.category {
+            where_parts.push("t.category=?".into());
+            binds.push(SqlVal::Text(cat.as_str().to_owned()));
+        }
+        if let Some(st) = query.status {
+            where_parts.push("t.status=?".into());
+            binds.push(SqlVal::Text(st.as_str().to_owned()));
+        }
+        if let Some(model) = query.model.as_deref().filter(|s| !s.is_empty()) {
+            where_parts.push("t.model=?".into());
+            binds.push(SqlVal::Text(model.to_owned()));
+        }
+        if let Some(cutoff) = query.window.cutoff_ms(now_ms) {
+            where_parts.push("t.started_at>=?".into());
+            binds.push(SqlVal::Integer(cutoff));
+        }
+        let join_for_where = !search.is_empty();
+        if join_for_where {
+            let escaped = escape_like(&search);
+            let like = format!("%{escaped}%");
+            where_parts.push(
+                "(lower(t.tool_name) LIKE ? ESCAPE '\\' \
+                  OR lower(t.canonical_name) LIKE ? ESCAPE '\\' \
+                  OR lower(coalesce(t.target_summary,'')) LIKE ? ESCAPE '\\' \
+                  OR lower(coalesce(t.error_summary,'')) LIKE ? ESCAPE '\\' \
+                  OR lower(t.session_id) LIKE ? ESCAPE '\\' \
+                  OR lower(coalesce(json_extract(s.body,'$.title'),json_extract(s.body,'$.discovered_name'),'')) LIKE ? ESCAPE '\\')"
+                    .into(),
+            );
+            for _ in 0..6 {
+                binds.push(SqlVal::Text(like.clone()));
+            }
+        }
+
+        let where_sql = if where_parts.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", where_parts.join(" AND "))
+        };
+
+        let count_sql = if join_for_where {
+            format!(
+                "SELECT COUNT(*) FROM tool_calls t LEFT JOIN sessions s ON s.source=t.source AND s.id=t.session_id{where_sql}"
+            )
+        } else {
+            format!("SELECT COUNT(*) FROM tool_calls t{where_sql}")
+        };
+        let total: usize = self
+            .0
+            .prepare(&count_sql)?
+            .query_row(rusqlite::params_from_iter(binds.iter()), |r| {
+                Ok(r.get::<_, i64>(0)?.max(0) as usize)
+            })?;
+
+        let order_sql = match query.order {
+            tool_calls::SortOrder::NewestFirst => "ORDER BY t.started_at DESC, t.seq DESC",
+            tool_calls::SortOrder::OldestFirst => "ORDER BY t.started_at ASC, t.seq ASC",
+        };
+        let list_sql = format!(
+            "SELECT t.source,t.session_id,t.call_uid,t.provider_call_id,t.seq,t.run_id,
+                    t.tool_name,t.canonical_name,t.category,t.target_summary,t.status,
+                    t.started_at,t.ended_at,t.duration_ms,t.model,t.subagent,t.origin,t.error_summary,
+                    coalesce(json_extract(s.body,'$.title'),json_extract(s.body,'$.discovered_name'))
+             FROM tool_calls t
+             LEFT JOIN sessions s ON s.source=t.source AND s.id=t.session_id
+             {where_sql}
+             {order_sql}
+             LIMIT ? OFFSET ?"
+        );
+        let mut list_binds = binds;
+        list_binds.push(SqlVal::Integer(limit as i64));
+        list_binds.push(SqlVal::Integer(query.offset as i64));
+
+        let mut stmt = self.0.prepare(&list_sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(list_binds.iter()), |r| {
+            let category = tool_calls::ToolCategory::parse(&r.get::<_, String>(8)?)
+                .unwrap_or(tool_calls::ToolCategory::Other);
+            let status = tool_calls::ToolCallStatus::parse(&r.get::<_, String>(10)?)
+                .unwrap_or(tool_calls::ToolCallStatus::Unknown);
+            let origin = tool_calls::ToolCallOrigin::parse(&r.get::<_, String>(16)?)
+                .unwrap_or(tool_calls::ToolCallOrigin::Transcript);
+            Ok(tool_calls::ToolCallRecord {
+                source: r.get(0)?,
+                session_id: r.get(1)?,
+                call_uid: r.get(2)?,
+                provider_call_id: r.get(3)?,
+                seq: r.get(4)?,
+                run_id: r.get(5)?,
+                tool_name: r.get(6)?,
+                canonical_name: r.get(7)?,
+                category,
+                target_summary: r.get(9)?,
+                status,
+                started_at: r.get(11)?,
+                ended_at: r.get(12)?,
+                duration_ms: r.get(13)?,
+                model: r.get(14)?,
+                subagent: r.get::<_, i64>(15)? != 0,
+                origin,
+                error_summary: r.get(17)?,
+                session_name: r.get(18)?,
+            })
+        })?;
+        let items: Vec<tool_calls::ToolCallRecord> = rows.collect::<rusqlite::Result<_>>()?;
+        let has_more = query.offset.saturating_add(items.len()) < total;
+        Ok(tool_calls::ListPage {
+            items,
+            total,
+            offset: query.offset,
+            limit,
+            has_more,
+            revision: self.1,
+        })
+    }
+
+    pub fn tool_call_stats(
+        &self,
+        query: &tool_calls::StatsQuery,
+        now_ms: i64,
+    ) -> Result<tool_calls::StatsResponse> {
+        use rusqlite::types::Value as SqlVal;
+        use std::collections::{HashMap, HashSet};
+
+        let search = query.search.trim().to_lowercase();
+        let mut where_parts: Vec<String> = Vec::new();
+        let mut binds: Vec<SqlVal> = Vec::new();
+
+        if let Some(src) = query.source.as_deref().filter(|s| !s.is_empty()) {
+            where_parts.push("t.source=?".into());
+            binds.push(SqlVal::Text(src.to_owned()));
+        }
+        if let Some(sid) = query.session_id.as_deref().filter(|s| !s.is_empty()) {
+            where_parts.push("t.session_id=?".into());
+            binds.push(SqlVal::Text(sid.to_owned()));
+        }
+        if let Some(cutoff) = query.window.cutoff_ms(now_ms) {
+            where_parts.push("t.started_at>=?".into());
+            binds.push(SqlVal::Integer(cutoff));
+        }
+        if !search.is_empty() {
+            let escaped = escape_like(&search);
+            let like = format!("%{escaped}%");
+            where_parts.push(
+                "(lower(t.tool_name) LIKE ? ESCAPE '\\' \
+                  OR lower(t.canonical_name) LIKE ? ESCAPE '\\' \
+                  OR lower(coalesce(t.target_summary,'')) LIKE ? ESCAPE '\\' \
+                  OR lower(coalesce(t.model,'')) LIKE ? ESCAPE '\\' \
+                  OR lower(t.source) LIKE ? ESCAPE '\\')"
+                    .into(),
+            );
+            for _ in 0..5 {
+                binds.push(SqlVal::Text(like.clone()));
+            }
+        }
+        let where_sql = if where_parts.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", where_parts.join(" AND "))
+        };
+
+        struct ToolAcc {
+            name: String,
+            canonical_name: String,
+            category: tool_calls::ToolCategory,
+            raw_aliases: HashSet<String>,
+            call_count: u64,
+            sessions: HashSet<u32>,
+            error_count: u64,
+            waiting_count: u64,
+            outcome_known_count: u64,
+            durations: Vec<i64>,
+            duration_sum: i128,
+            last_used_at: Option<i64>,
+        }
+        struct SourceAcc {
+            source: String,
+            call_count: u64,
+            sessions: HashSet<u32>,
+            error_count: u64,
+            outcome_known_count: u64,
+            tool_counts: HashMap<u32, u64>,
+        }
+        struct ModelAcc {
+            model: String,
+            source: String,
+            call_count: u64,
+            error_count: u64,
+            tool_counts: HashMap<u32, u64>,
+        }
+
+        let mut total_calls = 0u64;
+        let mut running_count = 0u64;
+        let mut waiting_count = 0u64;
+        let mut failed_count = 0u64;
+        let mut outcome_known_count = 0u64;
+        let mut all_durations = Vec::<i64>::new();
+        let mut all_duration_sum = 0i128;
+        let mut min_ts: Option<i64> = None;
+        let mut max_ts: Option<i64> = None;
+        let mut ts_count = 0u64;
+
+        let mut source_ids: HashMap<String, u32> = HashMap::new();
+        let mut sources: Vec<SourceAcc> = Vec::new();
+        let mut session_ids: HashMap<(u32, String), u32> = HashMap::new();
+        let mut tool_ids: HashMap<String, u32> = HashMap::new();
+        let mut tools: Vec<ToolAcc> = Vec::new();
+        let mut model_ids: HashMap<(u32, String), u32> = HashMap::new();
+        let mut models: Vec<ModelAcc> = Vec::new();
+
+        let sql = format!(
+            "SELECT t.source,t.session_id,t.tool_name,t.canonical_name,t.category,t.status,t.started_at,t.duration_ms,t.model
+             FROM tool_calls t{where_sql}"
+        );
+        let mut stmt = self.0.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(binds.iter()))?;
+        while let Some(r) = rows.next()? {
+            let src = r.get_ref(0)?.as_str()?;
+            let sid = r.get_ref(1)?.as_str()?;
+            let raw_name = r.get_ref(2)?.as_str()?;
+            let canon = r.get_ref(3)?.as_str()?;
+            let cat_str = r.get_ref(4)?.as_str()?;
+            let status_str = r.get_ref(5)?.as_str()?;
+            let started_at: Option<i64> = r.get(6)?;
+            let duration_ms: Option<i64> = r.get(7)?;
+            let model_opt = r.get_ref(8)?.as_str_or_null()?.filter(|s| !s.is_empty());
+
+            total_calls += 1;
+            let is_running = status_str == "running";
+            let is_waiting = status_str == "waiting_approval";
+            let is_failed = status_str == "failed";
+            let is_outcome_known = matches!(status_str, "completed" | "failed" | "interrupted");
+            if is_running {
+                running_count += 1;
+            }
+            if is_waiting {
+                waiting_count += 1;
+            }
+            if is_failed {
+                failed_count += 1;
+            }
+            if is_outcome_known {
+                outcome_known_count += 1;
+            }
+            if let Some(d) = duration_ms {
+                all_durations.push(d);
+                all_duration_sum += i128::from(d);
+            }
+            if let Some(ts) = started_at {
+                ts_count += 1;
+                min_ts = Some(min_ts.map_or(ts, |lo| lo.min(ts)));
+                max_ts = Some(max_ts.map_or(ts, |hi| hi.max(ts)));
+            }
+
+            let src_id = if let Some(&id) = source_ids.get(src) {
+                id
+            } else {
+                let id = sources.len() as u32;
+                source_ids.insert(src.to_owned(), id);
+                sources.push(SourceAcc {
+                    source: src.to_owned(),
+                    call_count: 0,
+                    sessions: HashSet::new(),
+                    error_count: 0,
+                    outcome_known_count: 0,
+                    tool_counts: HashMap::new(),
+                });
+                id
+            };
+
+            let sess_id = if let Some(&id) = session_ids.get(&(src_id, sid.to_owned())) {
+                id
+            } else {
+                let id = session_ids.len() as u32;
+                session_ids.insert((src_id, sid.to_owned()), id);
+                id
+            };
+
+            let key_str = if query.group_by_canonical {
+                canon
+            } else {
+                raw_name
+            };
+            let tool_id = if let Some(&id) = tool_ids.get(key_str) {
+                id
+            } else {
+                let id = tools.len() as u32;
+                tool_ids.insert(key_str.to_owned(), id);
+                tools.push(ToolAcc {
+                    name: key_str.to_owned(),
+                    canonical_name: canon.to_owned(),
+                    category: tool_calls::ToolCategory::parse(cat_str)
+                        .unwrap_or(tool_calls::ToolCategory::Other),
+                    raw_aliases: HashSet::new(),
+                    call_count: 0,
+                    sessions: HashSet::new(),
+                    error_count: 0,
+                    waiting_count: 0,
+                    outcome_known_count: 0,
+                    durations: Vec::new(),
+                    duration_sum: 0,
+                    last_used_at: None,
+                });
+                id
+            };
+
+            let t_acc = &mut tools[tool_id as usize];
+            t_acc.call_count += 1;
+            t_acc.sessions.insert(sess_id);
+            if query.group_by_canonical && !t_acc.raw_aliases.contains(raw_name) {
+                t_acc.raw_aliases.insert(raw_name.to_owned());
+            }
+            if is_failed {
+                t_acc.error_count += 1;
+            }
+            if is_waiting {
+                t_acc.waiting_count += 1;
+            }
+            if is_outcome_known {
+                t_acc.outcome_known_count += 1;
+            }
+            if let Some(d) = duration_ms {
+                t_acc.durations.push(d);
+                t_acc.duration_sum += i128::from(d);
+            }
+            if let Some(ts) = started_at {
+                t_acc.last_used_at = Some(t_acc.last_used_at.map_or(ts, |prev| prev.max(ts)));
+            }
+
+            let s_acc = &mut sources[src_id as usize];
+            s_acc.call_count += 1;
+            s_acc.sessions.insert(sess_id);
+            if is_failed {
+                s_acc.error_count += 1;
+            }
+            if is_outcome_known {
+                s_acc.outcome_known_count += 1;
+            }
+            *s_acc.tool_counts.entry(tool_id).or_default() += 1;
+
+            if let Some(mdl) = model_opt {
+                let m_id = if let Some(&id) = model_ids.get(&(src_id, mdl.to_owned())) {
+                    id
+                } else {
+                    let id = models.len() as u32;
+                    model_ids.insert((src_id, mdl.to_owned()), id);
+                    models.push(ModelAcc {
+                        model: mdl.to_owned(),
+                        source: src.to_owned(),
+                        call_count: 0,
+                        error_count: 0,
+                        tool_counts: HashMap::new(),
+                    });
+                    id
+                };
+                let m_acc = &mut models[m_id as usize];
+                m_acc.call_count += 1;
+                if is_failed {
+                    m_acc.error_count += 1;
+                }
+                *m_acc.tool_counts.entry(tool_id).or_default() += 1;
+            }
+        }
+
+        if total_calls == 0 {
+            return Ok(tool_calls::StatsResponse {
+                summary: tool_calls::StatsSummary::default(),
+                by_tool: Vec::new(),
+                by_source: Vec::new(),
+                by_model: Vec::new(),
+                revision: self.1,
+            });
+        }
+
+        let timed_count = all_durations.len() as u64;
+        let error_rate_pct = (outcome_known_count > 0)
+            .then(|| (failed_count as f64) * 100.0 / (outcome_known_count as f64));
+        let avg_duration_ms = (timed_count > 0)
+            .then(|| ((all_duration_sum as f64) / (timed_count as f64)).round() as i64);
+        let total_duration_ms =
+            (timed_count > 0).then(|| i64::try_from(all_duration_sum).unwrap_or(i64::MAX));
+        let p95_duration_ms = tool_calls::percentile_95_mut(&mut all_durations);
+        let calls_per_minute = match (min_ts, max_ts) {
+            (Some(lo), Some(hi)) if ts_count >= 2 && hi.saturating_sub(lo) >= 60_000 => {
+                Some((ts_count as f64) * 60_000.0 / ((hi - lo) as f64))
+            }
+            _ => None,
+        };
+
+        let summary = tool_calls::StatsSummary {
+            total_calls,
+            unique_tools: tools.len() as u64,
+            session_count: session_ids.len() as u64,
+            running_count,
+            waiting_count,
+            failed_count,
+            outcome_known_count,
+            error_rate_pct,
+            timed_count,
+            avg_duration_ms,
+            p95_duration_ms,
+            total_duration_ms,
+            calls_per_minute,
+        };
+
+        let tool_names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
+        let top4 = |counts: &HashMap<u32, u64>| -> Vec<(String, u64)> {
+            let mut pairs: Vec<(String, u64)> = counts
+                .iter()
+                .map(|(&tid, &cnt)| (tool_names[tid as usize].clone(), cnt))
+                .collect();
+            pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            pairs.truncate(4);
+            pairs
+        };
+
+        let mut by_tool: Vec<tool_calls::ToolBreakdownRow> = tools
+            .into_iter()
+            .map(|mut t| {
+                let mut raw_aliases: Vec<String> = t.raw_aliases.into_iter().collect();
+                raw_aliases.sort();
+                let timed = t.durations.len() as u64;
+                let avg =
+                    (timed > 0).then(|| ((t.duration_sum as f64) / (timed as f64)).round() as i64);
+                let tot = (timed > 0).then(|| i64::try_from(t.duration_sum).unwrap_or(i64::MAX));
+                let p95 = tool_calls::percentile_95_mut(&mut t.durations);
+                let share_pct = (t.call_count as f64) * 100.0 / (total_calls as f64);
+                tool_calls::ToolBreakdownRow {
+                    name: t.name,
+                    canonical_name: t.canonical_name,
+                    category: t.category,
+                    raw_aliases,
+                    call_count: t.call_count,
+                    share_pct,
+                    session_count: t.sessions.len() as u64,
+                    error_count: t.error_count,
+                    waiting_count: t.waiting_count,
+                    outcome_known_count: t.outcome_known_count,
+                    timed_count: timed,
+                    avg_duration_ms: avg,
+                    p95_duration_ms: p95,
+                    total_duration_ms: tot,
+                    last_used_at: t.last_used_at,
+                }
+            })
+            .collect();
+        by_tool.sort_by(|a, b| {
+            b.call_count
+                .cmp(&a.call_count)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        let mut by_source: Vec<tool_calls::SourceToolRow> = sources
+            .into_iter()
+            .map(|s| tool_calls::SourceToolRow {
+                source: s.source,
+                call_count: s.call_count,
+                unique_tools: s.tool_counts.len() as u64,
+                session_count: s.sessions.len() as u64,
+                error_count: s.error_count,
+                outcome_known_count: s.outcome_known_count,
+                top_tools: top4(&s.tool_counts),
+            })
+            .collect();
+        by_source.sort_by(|a, b| {
+            b.call_count
+                .cmp(&a.call_count)
+                .then_with(|| a.source.cmp(&b.source))
+        });
+
+        let mut by_model: Vec<tool_calls::ModelToolRow> = models
+            .into_iter()
+            .map(|m| tool_calls::ModelToolRow {
+                model: m.model,
+                source: m.source,
+                call_count: m.call_count,
+                unique_tools: m.tool_counts.len() as u64,
+                error_count: m.error_count,
+                top_tools: top4(&m.tool_counts),
+            })
+            .collect();
+        by_model.sort_by(|a, b| {
+            b.call_count
+                .cmp(&a.call_count)
+                .then_with(|| a.model.cmp(&b.model))
+        });
+
+        Ok(tool_calls::StatsResponse {
+            summary,
+            by_tool,
+            by_source,
+            by_model,
+            revision: self.1,
+        })
+    }
+}
+
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1572,5 +2350,210 @@ mod tests {
             Some(&false),
             "Real browser session must expire after timeout"
         );
+    }
+
+    #[test]
+    fn tool_calls_queries_use_covering_indexes() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let plan = |sql: &str| -> String {
+            let mut stmt = store
+                .0
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(std::result::Result::unwrap)
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+
+        let sess = plan(
+            "SELECT * FROM tool_calls WHERE source='Codex' AND session_id='s1' ORDER BY started_at DESC, seq DESC LIMIT 100",
+        );
+        assert!(
+            sess.contains("idx_tool_calls_session_time"),
+            "session list did not use idx_tool_calls_session_time: {sess}"
+        );
+
+        let global = plan("SELECT * FROM tool_calls ORDER BY started_at DESC, seq DESC LIMIT 100");
+        assert!(
+            global.contains("idx_tool_calls_time"),
+            "global list did not use idx_tool_calls_time: {global}"
+        );
+
+        let by_name = plan("SELECT * FROM tool_calls WHERE tool_name='Bash' AND started_at>=1000");
+        assert!(
+            by_name.contains("idx_tool_calls_name_time"),
+            "tool_name query did not use idx_tool_calls_name_time: {by_name}"
+        );
+
+        let by_canon =
+            plan("SELECT * FROM tool_calls WHERE canonical_name='shell' AND started_at>=1000");
+        assert!(
+            by_canon.contains("idx_tool_calls_canonical_time"),
+            "canonical_name query did not use idx_tool_calls_canonical_time: {by_canon}"
+        );
+
+        let by_source = plan("SELECT * FROM tool_calls WHERE source='Codex' AND started_at>=1000");
+        assert!(
+            by_source.contains("idx_tool_calls_source_time"),
+            "source query did not use idx_tool_calls_source_time: {by_source}"
+        );
+
+        let by_status = plan("SELECT * FROM tool_calls WHERE status='failed' AND started_at>=1000");
+        assert!(
+            by_status.contains("idx_tool_calls_status_time"),
+            "status query did not use idx_tool_calls_status_time: {by_status}"
+        );
+    }
+
+    #[test]
+    fn tool_calls_upsert_dedup_alias_migration_pause_and_stats_accuracy() {
+        use crate::tool_calls::*;
+
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let rev0 = store.tool_calls_revision();
+
+        // 1. PreToolUse (hook) + PermissionRequest + PostToolUseFailure merge idempotently into 1 row.
+        let mut r_start =
+            ToolCallRecord::new("Claude Code", "s1", "toolu_1", "Bash", ToolCallOrigin::Hook)
+                .unwrap();
+        r_start.started_at = Some(10_000);
+        r_start.status = ToolCallStatus::Running;
+        r_start.target_summary = Some("cargo test".into());
+        r_start.model = Some("claude-sonnet-4".into());
+        r_start.seq = 1;
+
+        let mut r_wait =
+            ToolCallRecord::new("Claude Code", "s1", "toolu_1", "tool", ToolCallOrigin::Hook)
+                .unwrap();
+        r_wait.status = ToolCallStatus::WaitingApproval;
+
+        let mut r_fail = ToolCallRecord::new(
+            "Claude Code",
+            "s1",
+            "toolu_1",
+            "tool",
+            ToolCallOrigin::Transcript,
+        )
+        .unwrap();
+        r_fail.ended_at = Some(12_500);
+        r_fail.status = ToolCallStatus::Failed;
+        r_fail.error_summary = Some("exit code 101".into());
+
+        // Out-of-order Running update after Failed must NOT downgrade terminal status.
+        let mut r_stale = ToolCallRecord::new(
+            "Claude Code",
+            "s1",
+            "toolu_1",
+            "Bash",
+            ToolCallOrigin::Transcript,
+        )
+        .unwrap();
+        r_stale.started_at = Some(10_100);
+        r_stale.status = ToolCallStatus::Running;
+
+        assert!(store.upsert_tool_calls(&[r_start, r_wait, r_fail]).unwrap() > 0);
+        let rev1 = store.tool_calls_revision();
+        assert!(rev1 > rev0);
+        assert_eq!(store.upsert_tool_calls(&[r_stale]).unwrap(), 0);
+        assert_eq!(store.tool_calls_revision(), rev1);
+
+        // 2. Add a Codex shell call (canonical alias of Bash) + an untimed/unknown-outcome call.
+        let mut r_codex = ToolCallRecord::new(
+            "Codex",
+            "host-orca-id",
+            "c-1",
+            "exec_command",
+            ToolCallOrigin::Transcript,
+        )
+        .unwrap();
+        r_codex.started_at = Some(100_000);
+        r_codex.ended_at = Some(100_500);
+        r_codex.status = ToolCallStatus::Completed;
+        r_codex.model = Some("gpt-5.3-codex".into());
+        r_codex.seq = 1;
+        store.upsert_tool_calls(&[r_codex]).unwrap();
+
+        // Migrate Orca host ID -> native ID and verify tool_calls followed!
+        store
+            .reconcile_discovery_alias("Codex", "host-orca-id", "native-codex-id")
+            .unwrap();
+        let migrated = store
+            .list_tool_calls(
+                &ListQuery {
+                    source: Some("Codex".into()),
+                    session_id: Some("native-codex-id".into()),
+                    ..Default::default()
+                },
+                200_000,
+            )
+            .unwrap();
+        assert_eq!(migrated.total, 1);
+        assert_eq!(migrated.items[0].duration_ms, Some(500));
+
+        // 3. Pause suppression: paused source must not ingest new tool calls.
+        store.observe("Hermes", false).unwrap();
+        let mut r_paused =
+            ToolCallRecord::new("Hermes", "h1", "hc-1", "web_search", ToolCallOrigin::Sqlite)
+                .unwrap();
+        r_paused.status = ToolCallStatus::Unknown;
+        assert_eq!(store.upsert_tool_calls(&[r_paused]).unwrap(), 0);
+
+        // 4. Raw vs Canonical stats + honest None when untimed/unknown.
+        let raw_stats = store
+            .tool_call_stats(&StatsQuery::default(), 200_000)
+            .unwrap();
+        assert_eq!(raw_stats.summary.total_calls, 2);
+        assert_eq!(raw_stats.summary.unique_tools, 2);
+        assert_eq!(raw_stats.summary.failed_count, 1);
+        assert_eq!(raw_stats.summary.outcome_known_count, 2);
+        assert_eq!(raw_stats.summary.error_rate_pct, Some(50.0));
+        assert_eq!(raw_stats.summary.timed_count, 2);
+        assert_eq!(raw_stats.summary.avg_duration_ms, Some(1500));
+        assert_eq!(raw_stats.summary.total_duration_ms, Some(3000));
+        assert_eq!(raw_stats.summary.p95_duration_ms, Some(2500));
+        assert!(raw_stats.summary.calls_per_minute.is_some());
+
+        let canon_stats = store
+            .tool_call_stats(
+                &StatsQuery {
+                    group_by_canonical: true,
+                    ..Default::default()
+                },
+                200_000,
+            )
+            .unwrap();
+        assert_eq!(canon_stats.summary.unique_tools, 1);
+        assert_eq!(canon_stats.by_tool.len(), 1);
+        assert_eq!(canon_stats.by_tool[0].name, "shell");
+        assert_eq!(
+            canon_stats.by_tool[0].raw_aliases,
+            vec!["Bash".to_owned(), "exec_command".to_owned()]
+        );
+
+        // 5. Untimed / unknown-outcome source reports None (never fabricated 0ms / 0%).
+        store.observe("Hermes", true).unwrap();
+        let mut r_unknown =
+            ToolCallRecord::new("Hermes", "h2", "hc-2", "custom_tool", ToolCallOrigin::Abtop)
+                .unwrap();
+        r_unknown.status = ToolCallStatus::Unknown;
+        store.upsert_tool_calls(&[r_unknown]).unwrap();
+        let hermes_stats = store
+            .tool_call_stats(
+                &StatsQuery {
+                    source: Some("Hermes".into()),
+                    ..Default::default()
+                },
+                200_000,
+            )
+            .unwrap();
+        assert_eq!(hermes_stats.summary.total_calls, 1);
+        assert_eq!(hermes_stats.summary.timed_count, 0);
+        assert_eq!(hermes_stats.summary.avg_duration_ms, None);
+        assert_eq!(hermes_stats.summary.p95_duration_ms, None);
+        assert_eq!(hermes_stats.summary.total_duration_ms, None);
+        assert_eq!(hermes_stats.summary.error_rate_pct, None);
+        assert_eq!(hermes_stats.summary.calls_per_minute, None);
     }
 }

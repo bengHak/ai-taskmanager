@@ -153,11 +153,44 @@ pub fn ingest_stream(source: &str, session: String, reader: impl BufRead) -> Res
                 break;
             }
             match row["type"].as_str() {
-                Some("item.started") if row["item"]["type"] == "command_execution" => {
-                    producer.emit(Change::Tool, row["item"]["id"].as_str().unwrap_or(""))?
+                Some("item.started") => {
+                    let item = &row["item"];
+                    let item_type = item["type"].as_str().unwrap_or("");
+                    if matches!(
+                        item_type,
+                        "command_execution" | "mcp_tool_call" | "file_change" | "web_search"
+                    ) {
+                        let call_id = item["id"].as_str().unwrap_or("");
+                        producer.emit(Change::Tool, call_id)?;
+                        if let Some(rec) = stream_tool_call(
+                            source,
+                            &producer.session,
+                            &producer.run,
+                            producer.seq,
+                            item,
+                            true,
+                        ) {
+                            let _ = send(Request::RecordToolCalls { records: vec![rec] });
+                        }
+                    }
                 }
                 Some("item.completed") => {
-                    producer.emit(Change::Generating, row["item"]["id"].as_str().unwrap_or(""))?
+                    let item = &row["item"];
+                    let item_type = item["type"].as_str().unwrap_or("");
+                    producer.emit(Change::Generating, item["id"].as_str().unwrap_or(""))?;
+                    if matches!(
+                        item_type,
+                        "command_execution" | "mcp_tool_call" | "file_change" | "web_search"
+                    ) && let Some(rec) = stream_tool_call(
+                        source,
+                        &producer.session,
+                        &producer.run,
+                        producer.seq,
+                        item,
+                        false,
+                    ) {
+                        let _ = send(Request::RecordToolCalls { records: vec![rec] });
+                    }
                 }
                 Some("turn.completed") => {
                     let u = &row["usage"];
@@ -195,4 +228,86 @@ pub fn ingest_stream(source: &str, session: String, reader: impl BufRead) -> Res
         producer.emit(Change::Lost, "")?;
     }
     result
+}
+
+fn stream_tool_call(
+    source: &str,
+    session_id: &str,
+    run_id: &str,
+    seq: i64,
+    item: &Value,
+    started: bool,
+) -> Option<tool_calls::ToolCallRecord> {
+    let item_type = item["type"].as_str()?;
+    let call_id = item["id"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let call_uid = call_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("stream:{run_id}:{seq}"));
+    let raw_name = match item_type {
+        "mcp_tool_call" => {
+            let server = item["server"].as_str().unwrap_or("");
+            let tool = item["tool"].as_str().unwrap_or("");
+            match (server.is_empty(), tool.is_empty()) {
+                (false, false) => format!("mcp__{server}__{tool}"),
+                (true, false) => tool.to_owned(),
+                _ => "mcp_tool_call".to_owned(),
+            }
+        }
+        other => other.to_owned(),
+    };
+    let mut rec = tool_calls::ToolCallRecord::new(
+        source,
+        session_id,
+        call_uid,
+        &raw_name,
+        tool_calls::ToolCallOrigin::Stream,
+    )?;
+    rec.provider_call_id = call_id.map(str::to_owned);
+    rec.seq = seq;
+    rec.run_id = Some(run_id.to_owned());
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if started {
+        rec.status = tool_calls::ToolCallStatus::Running;
+        rec.started_at = Some(now_ms);
+    } else {
+        rec.ended_at = Some(now_ms);
+        let exit_failed = item["exit_code"].as_i64().is_some_and(|code| code != 0);
+        let status_failed = matches!(item["status"].as_str(), Some("failed" | "error"));
+        let has_error = item.get("error").is_some_and(|v| !v.is_null());
+        if exit_failed || status_failed || has_error {
+            rec.status = tool_calls::ToolCallStatus::Failed;
+            rec.error_summary = item["error"]
+                .as_str()
+                .and_then(tool_calls::redact_error_summary)
+                .or_else(|| item["exit_code"].as_i64().map(|c| format!("exit code {c}")));
+        } else {
+            rec.status = tool_calls::ToolCallStatus::Completed;
+        }
+    }
+
+    rec.target_summary = match item_type {
+        "command_execution" => item["command"]
+            .as_str()
+            .and_then(|c| c.lines().map(str::trim).find(|l| !l.is_empty()))
+            .and_then(|l| tool_calls::redact_summary(l, tool_calls::MAX_TARGET_SUMMARY_CHARS)),
+        "file_change" => item["changes"].as_array().and_then(|arr| {
+            let paths: Vec<&str> = arr
+                .iter()
+                .filter_map(|c| c["path"].as_str())
+                .take(3)
+                .collect();
+            (!paths.is_empty())
+                .then(|| paths.join(", "))
+                .and_then(|s| tool_calls::redact_summary(&s, tool_calls::MAX_TARGET_SUMMARY_CHARS))
+        }),
+        "web_search" => item["query"]
+            .as_str()
+            .and_then(|q| tool_calls::redact_summary(q, tool_calls::MAX_TARGET_SUMMARY_CHARS)),
+        "mcp_tool_call" => item.get("arguments").and_then(|args| {
+            tool_calls::extract_target_summary(&rec.tool_name, rec.category, args, None)
+        }),
+        _ => None,
+    };
+    Some(rec)
 }

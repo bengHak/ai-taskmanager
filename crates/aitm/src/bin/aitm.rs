@@ -74,6 +74,7 @@ fn main() -> Result<()> {
                 .context("missing usage report")?;
             println!("{}", serde_json::to_string_pretty(&page)?);
         }
+        Some("tool-calls") => run_tool_calls(args)?,
         Some("replay") => {
             let source = match args.next().as_deref() {
                 None => None,
@@ -126,6 +127,7 @@ fn main() -> Result<()> {
             } else {
                 None
             };
+            hook.sanitize_for_ipc();
             hook.process = aitm::process::claude_ancestor();
             send(Request::Hook { hook })?;
         }
@@ -168,7 +170,7 @@ fn main() -> Result<()> {
         None => native()?,
         Some(origin) if origin.starts_with("chrome-extension://") => native()?,
         _ => anyhow::bail!(
-            "usage: aitm snapshot | rescan | monitor-clients | usage [--client ID] [--search TEXT] [--page N] [--refresh] | replay [--client ID] < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT | ack-issue/undo-issue SOURCE SESSION | ack-all-issues | focus/refresh-browser/reopen-browser SOURCE SESSION | update [--check] [--json] [--yes]"
+            "usage: aitm snapshot | rescan | monitor-clients | usage [--client ID] [--search TEXT] [--page N] [--refresh] | tool-calls [--source S] [--session ID] [--tool NAME] [--canonical] [--status ST] [--since 1h|24h|7d|30d|all] [--search TEXT] [--limit N] [--offset N] [--stats] [--json] | replay [--client ID] < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT | ack-issue/undo-issue SOURCE SESSION | ack-all-issues | focus/refresh-browser/reopen-browser SOURCE SESSION | update [--check] [--json] [--yes]"
         ),
     }
     Ok(())
@@ -652,6 +654,12 @@ fn demo(live: bool) -> Result<()> {
             }
         }
     }
+    let demo_tools = build_demo_tool_calls(&fixture, epoch);
+    if !demo_tools.is_empty() {
+        send(Request::RecordToolCalls {
+            records: demo_tools,
+        })?;
+    }
     if live {
         let mut tick = 60;
         loop {
@@ -1036,6 +1044,783 @@ fn run_update(args: impl Iterator<Item = String>) -> Result<()> {
     }
 }
 
+fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let mut source = None;
+    let mut session_id = None;
+    let mut tool = None;
+    let mut canonical = false;
+    let mut status = None;
+    let mut window = tool_calls::TimeWindow::All;
+    let mut search = String::new();
+    let mut limit = tool_calls::DEFAULT_LIST_LIMIT;
+    let mut offset = 0usize;
+    let mut oldest = false;
+    let mut stats = false;
+    let mut json_out = false;
+    let mut ingest = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--source" => source = Some(args.next().context("missing --source value")?),
+            "--session" => session_id = Some(args.next().context("missing --session value")?),
+            "--tool" => tool = Some(args.next().context("missing --tool value")?),
+            "--canonical" => canonical = true,
+            "--status" => {
+                let raw = args.next().context("missing --status value")?;
+                status = Some(
+                    tool_calls::ToolCallStatus::parse(&raw)
+                        .with_context(|| format!("unknown tool-call status: {raw}"))?,
+                );
+            }
+            "--since" => {
+                let raw = args.next().context("missing --since value")?;
+                window = tool_calls::TimeWindow::parse(&raw).with_context(|| {
+                    format!("invalid --since window (use 1h|24h|7d|30d|all): {raw}")
+                })?;
+            }
+            "--search" => search = args.next().context("missing --search value")?,
+            "--limit" => {
+                limit = args
+                    .next()
+                    .context("missing --limit value")?
+                    .parse()
+                    .context("invalid --limit number")?;
+            }
+            "--offset" => {
+                offset = args
+                    .next()
+                    .context("missing --offset value")?
+                    .parse()
+                    .context("invalid --offset number")?;
+            }
+            "--oldest" => oldest = true,
+            "--stats" => stats = true,
+            "--json" => json_out = true,
+            "--ingest" => ingest = true,
+            "--help" | "-h" => {
+                println!(
+                    "usage: aitm tool-calls [--source S] [--session ID] [--tool NAME] [--canonical] [--status ST] [--since 1h|24h|7d|30d|all] [--search TEXT] [--limit N] [--offset N] [--oldest] [--stats] [--json]"
+                );
+                return Ok(());
+            }
+            other => anyhow::bail!("unknown tool-calls option {other}"),
+        }
+    }
+
+    if ingest {
+        #[derive(serde::Deserialize)]
+        struct RawIngest {
+            source: String,
+            session_id: String,
+            call_uid: String,
+            #[serde(default)]
+            provider_call_id: Option<String>,
+            #[serde(default)]
+            seq: i64,
+            #[serde(default)]
+            run_id: Option<String>,
+            tool_name: String,
+            #[serde(default)]
+            target_summary: Option<String>,
+            #[serde(default)]
+            status: tool_calls::ToolCallStatus,
+            #[serde(default)]
+            started_at: Option<i64>,
+            #[serde(default)]
+            ended_at: Option<i64>,
+            #[serde(default)]
+            duration_ms: Option<i64>,
+            #[serde(default)]
+            model: Option<String>,
+            #[serde(default)]
+            subagent: bool,
+            #[serde(default)]
+            origin: tool_calls::ToolCallOrigin,
+            #[serde(default)]
+            error_summary: Option<String>,
+        }
+        let mut records = Vec::new();
+        for line in io::stdin().lock().lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let raw: RawIngest = serde_json::from_str(&line)?;
+            if let Some(mut rec) = tool_calls::ToolCallRecord::new(
+                raw.source,
+                raw.session_id,
+                raw.call_uid,
+                &raw.tool_name,
+                raw.origin,
+            ) {
+                rec.provider_call_id = raw.provider_call_id;
+                rec.seq = raw.seq;
+                rec.run_id = raw.run_id;
+                rec.target_summary = raw.target_summary.as_deref().and_then(|s| {
+                    tool_calls::redact_summary(s, tool_calls::MAX_TARGET_SUMMARY_CHARS)
+                });
+                rec.status = raw.status;
+                rec.started_at = raw.started_at;
+                rec.ended_at = raw.ended_at;
+                rec.duration_ms = raw.duration_ms;
+                rec.compute_duration();
+                rec.model = raw.model;
+                rec.subagent = raw.subagent;
+                rec.error_summary = raw
+                    .error_summary
+                    .as_deref()
+                    .and_then(tool_calls::redact_error_summary);
+                records.push(rec);
+            }
+        }
+        if !records.is_empty() {
+            send(Request::RecordToolCalls { records })?;
+        }
+        return Ok(());
+    }
+
+    if stats {
+        let query = tool_calls::StatsQuery {
+            source,
+            session_id,
+            window,
+            group_by_canonical: canonical,
+            search,
+        };
+        let report = send(Request::ToolCallStats { query })?
+            .tool_call_stats
+            .context("missing tool-call stats report")?;
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            let s = &report.summary;
+            let err_str = s
+                .error_rate_pct
+                .map_or_else(|| "—".into(), |r| format!("{r:.1}%"));
+            let avg_str = s
+                .avg_duration_ms
+                .map_or_else(|| "—".into(), |ms| format!("{ms}ms"));
+            let p95_str = s
+                .p95_duration_ms
+                .map_or_else(|| "—".into(), |ms| format!("{ms}ms"));
+            println!(
+                "Total: {} | Unique: {} | Sessions: {} | Error rate: {} | Avg: {} | P95: {}",
+                s.total_calls, s.unique_tools, s.session_count, err_str, avg_str, p95_str
+            );
+            for row in &report.by_tool {
+                let avg = row
+                    .avg_duration_ms
+                    .map_or_else(|| "—".into(), |ms| format!("{ms}ms"));
+                println!(
+                    "  {:<24} {:>6} ({:>5.1}%)  sessions={:<3}  err={:<3}  avg={}",
+                    row.name,
+                    row.call_count,
+                    row.share_pct,
+                    row.session_count,
+                    row.error_count,
+                    avg
+                );
+            }
+        }
+    } else {
+        let (tool_name, canonical_name) = if canonical {
+            (None, tool)
+        } else {
+            (tool, None)
+        };
+        let query = tool_calls::ListQuery {
+            source,
+            session_id,
+            tool_name,
+            canonical_name,
+            category: None,
+            status,
+            model: None,
+            search,
+            window,
+            order: if oldest {
+                tool_calls::SortOrder::OldestFirst
+            } else {
+                tool_calls::SortOrder::NewestFirst
+            },
+            offset,
+            limit,
+        };
+        let page = send(Request::ToolCalls { query })?
+            .tool_calls
+            .context("missing tool-calls list")?;
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&page)?);
+        } else {
+            println!(
+                "Showing {} of {} tool calls (offset {}, has_more={})",
+                page.items.len(),
+                page.total,
+                page.offset,
+                page.has_more
+            );
+            for item in &page.items {
+                let dur = item
+                    .duration_ms
+                    .map_or_else(|| "—".into(), |ms| format!("{ms}ms"));
+                let target = item.target_summary.as_deref().unwrap_or("");
+                println!(
+                    "  [{}] {:<16} {:<18} {:>7}  {}",
+                    item.status.as_str(),
+                    item.source,
+                    item.tool_name,
+                    dur,
+                    target
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_demo_tool_calls(fixture: &DemoFixture, epoch_ms: i64) -> Vec<tool_calls::ToolCallRecord> {
+    struct Spec {
+        tool: &'static str,
+        target: &'static str,
+        ago_sec: i64,
+        dur_ms: Option<i64>,
+        status: tool_calls::ToolCallStatus,
+        subagent: bool,
+        error: Option<&'static str>,
+    }
+    use tool_calls::ToolCallStatus as St;
+
+    let mut out = Vec::new();
+    let mut push_session = |session_idx: usize, model: &str, specs: &[Spec]| {
+        let item = &fixture.sessions[session_idx];
+        let source = format!("{} · {}", item.source_prefix, fixture.source_suffix);
+        let session_id = item.title;
+        let run_id = format!("demo-{epoch_ms}");
+        for (i, sp) in specs.iter().enumerate() {
+            let uid = format!("demo-{session_idx}-{epoch_ms}-{i}");
+            let Some(mut rec) = tool_calls::ToolCallRecord::new(
+                source.clone(),
+                session_id,
+                uid.clone(),
+                sp.tool,
+                tool_calls::ToolCallOrigin::Demo,
+            ) else {
+                continue;
+            };
+            let started = epoch_ms - sp.ago_sec * 1000;
+            rec.provider_call_id = Some(uid);
+            rec.seq = (i + 1) as i64;
+            rec.run_id = Some(run_id.clone());
+            rec.target_summary =
+                tool_calls::redact_summary(sp.target, tool_calls::MAX_TARGET_SUMMARY_CHARS);
+            rec.status = sp.status;
+            rec.started_at = Some(started);
+            if let Some(dur) = sp.dur_ms {
+                rec.ended_at = Some(started + dur);
+                rec.duration_ms = Some(dur);
+            }
+            rec.model = Some(model.to_owned());
+            rec.subagent = sp.subagent;
+            rec.error_summary = sp.error.and_then(tool_calls::redact_error_summary);
+            out.push(rec);
+        }
+    };
+
+    // Session 0: Claude Code (14 calls: Read, Grep, Glob, Edit, Bash including 1 failed + 1 waiting approval)
+    push_session(
+        0,
+        "claude-sonnet-4-20250514",
+        &[
+            Spec {
+                tool: "Glob",
+                target: "src/auth/**/*.rs",
+                ago_sec: 640,
+                dur_ms: Some(42),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "Read",
+                target: "src/auth/oauth_callback.rs",
+                ago_sec: 625,
+                dur_ms: Some(18),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "Grep",
+                target: "refresh_token in src/auth",
+                ago_sec: 610,
+                dur_ms: Some(65),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "Read",
+                target: "src/auth/session_store.rs",
+                ago_sec: 590,
+                dur_ms: Some(21),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "Read",
+                target: "tests/oauth_flow.rs",
+                ago_sec: 565,
+                dur_ms: Some(19),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "Bash",
+                target: "cargo test oauth_callback",
+                ago_sec: 540,
+                dur_ms: Some(2840),
+                status: St::Failed,
+                subagent: false,
+                error: Some("exit code 101"),
+            },
+            Spec {
+                tool: "Edit",
+                target: "src/auth/oauth_callback.rs",
+                ago_sec: 480,
+                dur_ms: Some(36),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "Edit",
+                target: "src/auth/session_store.rs",
+                ago_sec: 430,
+                dur_ms: Some(28),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "Edit",
+                target: "tests/oauth_flow.rs",
+                ago_sec: 380,
+                dur_ms: Some(31),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "Bash",
+                target: "cargo test oauth_callback",
+                ago_sec: 330,
+                dur_ms: Some(2410),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "Grep",
+                target: "redirect_uri in src/",
+                ago_sec: 270,
+                dur_ms: Some(54),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "Read",
+                target: "src/auth/middleware.rs",
+                ago_sec: 220,
+                dur_ms: Some(16),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "Bash",
+                target: "cargo clippy --all-targets",
+                ago_sec: 165,
+                dur_ms: Some(3920),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "Bash",
+                target: "git diff --stat && cargo test --workspace",
+                ago_sec: 105,
+                dur_ms: None,
+                status: St::WaitingApproval,
+                subagent: false,
+                error: None,
+            },
+        ],
+    );
+
+    // Session 2: Codex "Test hardening" (18 calls: exec_command, read_file, apply_patch, grep_search, spawn_agent)
+    push_session(
+        2,
+        "gpt-5.3-codex",
+        &[
+            Spec {
+                tool: "exec_command",
+                target: "git status --short",
+                ago_sec: 635,
+                dur_ms: Some(120),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "grep_search",
+                target: "session_changes in crates/aitm/src",
+                ago_sec: 615,
+                dur_ms: Some(74),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "read_file",
+                target: "crates/aitm/src/store.rs",
+                ago_sec: 595,
+                dur_ms: Some(25),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "read_file",
+                target: "crates/aitm/src/model.rs",
+                ago_sec: 575,
+                dur_ms: Some(22),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "read_file",
+                target: "crates/aitm/tests/lifecycle.rs",
+                ago_sec: 550,
+                dur_ms: Some(29),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "spawn_agent",
+                target: "Codebase Researcher: verify reconnect gap invariants",
+                ago_sec: 520,
+                dur_ms: Some(6400),
+                status: St::Completed,
+                subagent: true,
+                error: None,
+            },
+            Spec {
+                tool: "read_file",
+                target: "crates/aitm/src/discovery.rs",
+                ago_sec: 485,
+                dur_ms: Some(31),
+                status: St::Completed,
+                subagent: true,
+                error: None,
+            },
+            Spec {
+                tool: "grep_search",
+                target: "Phase::Gap in crates/",
+                ago_sec: 460,
+                dur_ms: Some(58),
+                status: St::Completed,
+                subagent: true,
+                error: None,
+            },
+            Spec {
+                tool: "apply_patch",
+                target: "crates/aitm/tests/lifecycle.rs",
+                ago_sec: 425,
+                dur_ms: Some(44),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "exec_command",
+                target: "cargo test -p aitm --test lifecycle",
+                ago_sec: 395,
+                dur_ms: Some(4120),
+                status: St::Failed,
+                subagent: false,
+                error: Some("exit code 101"),
+            },
+            Spec {
+                tool: "read_file",
+                target: "crates/aitm/src/store.rs",
+                ago_sec: 355,
+                dur_ms: Some(19),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "apply_patch",
+                target: "crates/aitm/src/store.rs",
+                ago_sec: 330,
+                dur_ms: Some(39),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "apply_patch",
+                target: "crates/aitm/tests/lifecycle.rs",
+                ago_sec: 305,
+                dur_ms: Some(37),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "exec_command",
+                target: "cargo test -p aitm --test lifecycle",
+                ago_sec: 280,
+                dur_ms: Some(3890),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "exec_command",
+                target: "cargo clippy --workspace --all-targets",
+                ago_sec: 255,
+                dur_ms: Some(5210),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "exec_command",
+                target: "cargo fmt --all -- --check",
+                ago_sec: 245,
+                dur_ms: Some(410),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "read_file",
+                target: "docs/verification.md",
+                ago_sec: 240,
+                dur_ms: Some(15),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "exec_command",
+                target: "git diff --stat",
+                ago_sec: 236,
+                dur_ms: Some(95),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+        ],
+    );
+
+    // Session 3: Codex "Migration review" (9 calls)
+    push_session(
+        3,
+        "gpt-5.3-codex",
+        &[
+            Spec {
+                tool: "exec_command",
+                target: "git log -n 5 --oneline",
+                ago_sec: 610,
+                dur_ms: Some(110),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "read_file",
+                target: "crates/aitm/src/store.rs",
+                ago_sec: 560,
+                dur_ms: Some(24),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "grep_search",
+                target: "CREATE TABLE in crates/aitm",
+                ago_sec: 510,
+                dur_ms: Some(49),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "read_file",
+                target: "crates/aitm/src/ipc.rs",
+                ago_sec: 455,
+                dur_ms: Some(18),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "grep_search",
+                target: "EXPLAIN QUERY PLAN in crates/",
+                ago_sec: 410,
+                dur_ms: Some(46),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "exec_command",
+                target: "cargo test hot_queries_use_partial_expression_indexes",
+                ago_sec: 360,
+                dur_ms: Some(1850),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "read_file",
+                target: "tests/integration.py",
+                ago_sec: 300,
+                dur_ms: Some(22),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "exec_command",
+                target: "python3 tests/integration.py",
+                ago_sec: 265,
+                dur_ms: Some(4730),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "grep_search",
+                target: "PRAGMA journal_mode in crates/",
+                ago_sec: 242,
+                dur_ms: Some(38),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+        ],
+    );
+
+    // Session 4: Hermes "Research gathering" (10 calls, ending with 1 active Running call)
+    push_session(
+        4,
+        "hermes-3-llama-70b",
+        &[
+            Spec {
+                tool: "web_search",
+                target: "sqlite wal partial index performance",
+                ago_sec: 620,
+                dur_ms: Some(1420),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "read_url_content",
+                target: "sqlite.org/partialindex.html",
+                ago_sec: 580,
+                dur_ms: Some(890),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "web_search",
+                target: "gpui uniform_list virtual scrolling",
+                ago_sec: 530,
+                dur_ms: Some(1310),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "read_url_content",
+                target: "github.com/zed-industries/zed",
+                ago_sec: 475,
+                dur_ms: Some(1150),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "write_file",
+                target: "notes/sqlite-indexing.md",
+                ago_sec: 420,
+                dur_ms: Some(28),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "web_search",
+                target: "anthropic tool_use jsonl schema",
+                ago_sec: 370,
+                dur_ms: Some(1260),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "read_url_content",
+                target: "docs.anthropic.com/en/docs/build-with-claude",
+                ago_sec: 315,
+                dur_ms: Some(980),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "write_file",
+                target: "notes/provider-schemas.md",
+                ago_sec: 260,
+                dur_ms: Some(32),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "web_search",
+                target: "codex rollout response_item function_call",
+                ago_sec: 205,
+                dur_ms: Some(1190),
+                status: St::Completed,
+                subagent: false,
+                error: None,
+            },
+            Spec {
+                tool: "read_url_content",
+                target: "platform.openai.com/docs/guides/function-calling",
+                ago_sec: 160,
+                dur_ms: None,
+                status: St::Running,
+                subagent: false,
+                error: None,
+            },
+        ],
+    );
+
+    // Web demo sessions (ChatGPT, Gemini, Claude, Grok) intentionally emit 0 tool calls.
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1078,6 +1863,52 @@ mod tests {
         }
         for span in &en.spans {
             assert!(!has_hangul(span.label), "hangul in span: {}", span.label);
+        }
+    }
+
+    #[test]
+    fn demo_tool_calls_cover_realistic_statuses_and_exclude_web_sessions() {
+        for loc in [aitm::locale::Locale::Ko, aitm::locale::Locale::En] {
+            let fixture = demo_fixture(loc);
+            let calls = build_demo_tool_calls(&fixture, 1_750_000_000_000);
+            assert_eq!(calls.len(), 51);
+            assert!(
+                calls
+                    .iter()
+                    .any(|c| c.status == tool_calls::ToolCallStatus::Completed)
+            );
+            assert!(
+                calls
+                    .iter()
+                    .any(|c| c.status == tool_calls::ToolCallStatus::Failed)
+            );
+            assert!(
+                calls
+                    .iter()
+                    .any(|c| c.status == tool_calls::ToolCallStatus::WaitingApproval)
+            );
+            assert!(
+                calls
+                    .iter()
+                    .any(|c| c.status == tool_calls::ToolCallStatus::Running)
+            );
+            assert!(calls.iter().any(|c| c.subagent));
+            for web in ["ChatGPT", "Gemini", "Claude ·", "Grok"] {
+                assert!(
+                    !calls.iter().any(|c| c.source.starts_with(web)),
+                    "web demo session {web} must have 0 tool calls"
+                );
+            }
+            if loc == aitm::locale::Locale::En {
+                for c in &calls {
+                    assert!(!has_hangul(&c.source));
+                    assert!(!has_hangul(&c.session_id));
+                    assert!(!has_hangul(&c.tool_name));
+                    if let Some(t) = &c.target_summary {
+                        assert!(!has_hangul(t));
+                    }
+                }
+            }
         }
     }
 }

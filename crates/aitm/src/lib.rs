@@ -15,5 +15,7 @@ pub mod prompt;
 pub mod setup;
 pub mod streams;
 pub mod telemetry;
+pub mod tool_calls;
+pub mod tool_indexer;
 pub mod update;
 pub mod usage;

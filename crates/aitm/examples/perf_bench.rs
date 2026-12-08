@@ -762,10 +762,163 @@ fn bench_model_and_merge() {
     );
 }
 
+fn bench_tool_calls() {
+    use aitm::tool_calls::*;
+    println!(
+        "\n=== 6. Tool Calls Storage, Aggregation & Pagination (25 sessions x 1,000 calls) ==="
+    );
+    let dir = std::env::temp_dir().join(format!("aitm-bench-tc-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut store = Store::open(&dir.join("events.sqlite3")).unwrap();
+
+    let tools = [
+        ("Bash", "cargo test --workspace"),
+        ("Read", "crates/aitm/src/store.rs"),
+        ("Edit", "crates/aitm/src/model.rs"),
+        ("Grep", "tool_calls in crates/"),
+        ("exec_command", "git diff --stat"),
+        ("read_file", "apps/desktop/src/detail.rs"),
+        ("apply_patch", "crates/aitm/src/ipc.rs"),
+        ("web_search", "sqlite wal indexing"),
+    ];
+    let sources = ["Claude Code", "Codex", "OpenCode", "Hermes"];
+    let models = [
+        "claude-sonnet-4",
+        "gpt-5.3-codex",
+        "claude-opus-4",
+        "hermes-3-llama-70b",
+    ];
+    let base = 1_750_000_000_000i64;
+    let mut all_records = Vec::with_capacity(25_000);
+    for s in 0..25usize {
+        let src = sources[s % sources.len()];
+        let mdl = models[s % models.len()];
+        let sid = format!("bench-sess-{s}");
+        for i in 0..1_000usize {
+            let (raw_name, target) = tools[(s + i) % tools.len()];
+            let mut rec = ToolCallRecord::new(
+                src,
+                &sid,
+                format!("call-{s}-{i}"),
+                raw_name,
+                ToolCallOrigin::Transcript,
+            )
+            .unwrap();
+            rec.seq = (i + 1) as i64;
+            let st = base + ((s * 1_000 + i) as i64) * 500;
+            let dur = ((i % 40) as i64 + 1) * 45;
+            rec.started_at = Some(st);
+            rec.ended_at = Some(st + dur);
+            rec.duration_ms = Some(dur);
+            rec.status = if i % 25 == 0 {
+                ToolCallStatus::Failed
+            } else {
+                ToolCallStatus::Completed
+            };
+            rec.target_summary = Some(target.into());
+            rec.model = Some(mdl.into());
+            all_records.push(rec);
+        }
+    }
+
+    let t0 = Instant::now();
+    let inserted = store.upsert_tool_calls(&all_records).unwrap();
+    let bulk_ms = t0.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(inserted, 25_000);
+    println!(
+        "{:<50} | {:>5} rows  | total {:>8.2} ms",
+        "tool_calls: bulk upsert 25k rows", inserted, bulk_ms
+    );
+
+    let mut tick_seq = 25_000usize;
+    bench("tool_calls: incremental upsert (10 calls)", 50, || {
+        let batch: Vec<ToolCallRecord> = (0..10)
+            .map(|j| {
+                tick_seq += 1;
+                let mut rec = ToolCallRecord::new(
+                    "Codex",
+                    "bench-sess-1",
+                    format!("live-{tick_seq}"),
+                    "exec_command",
+                    ToolCallOrigin::Transcript,
+                )
+                .unwrap();
+                rec.seq = tick_seq as i64;
+                rec.started_at = Some(base + 50_000_000 + (j as i64) * 200);
+                rec.ended_at = Some(base + 50_000_000 + (j as i64) * 200 + 180);
+                rec.duration_ms = Some(180);
+                rec.status = ToolCallStatus::Completed;
+                rec.target_summary = Some("cargo test".into());
+                rec
+            })
+            .collect();
+        assert_eq!(store.upsert_tool_calls(&batch).unwrap(), 10);
+    });
+
+    let now_ms = base + 60_000_000;
+    bench(
+        "tool_calls: list_tool_calls global (limit 100)",
+        100,
+        || {
+            let page = store
+                .list_tool_calls(&ListQuery::default(), now_ms)
+                .unwrap();
+            assert_eq!(page.items.len(), 100);
+        },
+    );
+
+    bench(
+        "tool_calls: list_tool_calls session (limit 100)",
+        200,
+        || {
+            let page = store
+                .list_tool_calls(
+                    &ListQuery {
+                        source: Some("Claude Code".into()),
+                        session_id: Some("bench-sess-0".into()),
+                        ..Default::default()
+                    },
+                    now_ms,
+                )
+                .unwrap();
+            assert_eq!(page.items.len(), 100);
+        },
+    );
+
+    bench("tool_calls: tool_call_stats raw (25k rows)", 30, || {
+        let stats = store
+            .tool_call_stats(&StatsQuery::default(), now_ms)
+            .unwrap();
+        assert!(stats.summary.total_calls >= 25_000);
+        assert!(stats.summary.p95_duration_ms.is_some());
+    });
+
+    bench(
+        "tool_calls: tool_call_stats canonical (25k rows)",
+        30,
+        || {
+            let stats = store
+                .tool_call_stats(
+                    &StatsQuery {
+                        group_by_canonical: true,
+                        ..Default::default()
+                    },
+                    now_ms,
+                )
+                .unwrap();
+            assert!(stats.by_tool.len() <= 8);
+        },
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn main() {
     bench_sysinfo();
     bench_telemetry_and_prompts();
     bench_store();
     bench_ipc();
     bench_model_and_merge();
+    bench_tool_calls();
 }
