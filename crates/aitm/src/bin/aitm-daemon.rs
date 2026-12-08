@@ -145,6 +145,9 @@ fn main() -> Result<()> {
             let mut session_prompts = None;
             let mut prompt_revision = None;
             let mut usage_page = None;
+            let mut tool_calls_page = None;
+            let mut tool_call_stats = None;
+            let mut tool_calls_revision = None;
             let reply = (|| -> Result<Option<Snapshot>> {
                 #[cfg(unix)]
                 stream.set_recv_timeout(Some(Duration::from_secs(3)))?;
@@ -153,6 +156,28 @@ fn main() -> Result<()> {
                 match env.request {
                     Request::Usage { query } => {
                         usage_page = Some(usage.page(query));
+                        return Ok(None);
+                    }
+                    Request::ToolCalls { query } => {
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        let store = db.lock().unwrap();
+                        let page = store.list_tool_calls(&query, now_ms)?;
+                        tool_calls_revision = Some(page.revision);
+                        tool_calls_page = Some(page);
+                        return Ok(None);
+                    }
+                    Request::ToolCallStats { query } => {
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        let store = db.lock().unwrap();
+                        let stats = store.tool_call_stats(&query, now_ms)?;
+                        tool_calls_revision = Some(stats.revision);
+                        tool_call_stats = Some(stats);
+                        return Ok(None);
+                    }
+                    Request::RecordToolCalls { records } => {
+                        let mut store = db.lock().unwrap();
+                        store.upsert_tool_calls(&records)?;
+                        tool_calls_revision = Some(store.tool_calls_revision());
                         return Ok(None);
                     }
                     Request::ListenBrowser { profile } => {
@@ -278,11 +303,15 @@ fn main() -> Result<()> {
                         | Request::Prompt { .. }
                         | Request::Prompts { .. }
                         | Request::UpdatePrompt { .. }
-                        | Request::Usage { .. } => unreachable!(),
+                        | Request::Usage { .. }
+                        | Request::ToolCalls { .. }
+                        | Request::ToolCallStats { .. }
+                        | Request::RecordToolCalls { .. } => unreachable!(),
                         request @ (Request::Snapshot | Request::Changes { .. }) => {
                             let mut s = metrics.lock().unwrap().clone();
                             if let Request::Changes { after } = request {
                                 db.session_changes(&instance, after.as_ref(), &mut s)?;
+                                tool_calls_revision = Some(db.tool_calls_revision());
                             } else {
                                 s.sessions = db.sessions()?;
                             }
@@ -349,9 +378,16 @@ fn main() -> Result<()> {
                             let session_id = hook.session_id.clone();
                             let paused = db.is_paused("Claude Code");
                             let s = db.session("Claude Code", &hook.session_id)?;
+                            let now_ms = chrono::Utc::now().timestamp_millis();
+                            let tool_call = (!paused)
+                                .then(|| hooks::extract_tool_call(&hook, &s, now_ms))
+                                .flatten();
                             for mut e in hooks::normalize(hook, &s)? {
                                 e.seq = db.next_seq(&e.source_id, &e.observer_id, e.epoch)?;
                                 db.ingest(&e)?;
+                            }
+                            if let Some(rec) = tool_call {
+                                db.upsert_tool_calls(&[rec])?;
                             }
                             if !paused && let Some(text) = submitted_prompt {
                                 prompts.lock().unwrap().set(
@@ -359,7 +395,7 @@ fn main() -> Result<()> {
                                     session_id,
                                     turn_id,
                                     &text,
-                                    chrono::Utc::now().timestamp_millis(),
+                                    now_ms,
                                 );
                             }
                             Ok(None)
@@ -463,6 +499,9 @@ fn main() -> Result<()> {
                     collector_build: s.as_ref().map(|_| aitm::COLLECTOR_BUILD_ID.into()),
                     snapshot: s,
                     usage: usage_page,
+                    tool_calls: tool_calls_page,
+                    tool_call_stats,
+                    tool_calls_revision,
                     error: None,
                     prompt,
                     prompts: session_prompts,
@@ -473,6 +512,9 @@ fn main() -> Result<()> {
                     collector_build: None,
                     snapshot: None,
                     usage: None,
+                    tool_calls: None,
+                    tool_call_stats: None,
+                    tool_calls_revision: None,
                     error: Some(e.to_string()),
                     prompt: None,
                     prompts: None,

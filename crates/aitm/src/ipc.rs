@@ -15,6 +15,15 @@ pub enum Request {
     Usage {
         query: crate::usage::Query,
     },
+    ToolCalls {
+        query: crate::tool_calls::ListQuery,
+    },
+    ToolCallStats {
+        query: crate::tool_calls::StatsQuery,
+    },
+    RecordToolCalls {
+        records: Vec<crate::tool_calls::ToolCallRecord>,
+    },
     ListenBrowser {
         profile: String,
     },
@@ -91,12 +100,18 @@ pub struct Envelope {
     pub key: String,
     pub request: Request,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Reply {
     pub error: Option<String>,
     pub snapshot: Option<Snapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::usage::Page>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<crate::tool_calls::ListPage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_stats: Option<crate::tool_calls::StatsResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<crate::navigation::BrowserPrompt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

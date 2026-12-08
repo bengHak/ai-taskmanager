@@ -1025,7 +1025,10 @@ pub fn recover_offline_now(db: &Mutex<Store>) -> Result<()> {
         &codex_homes,
         &agy_homes,
         domain_db.as_deref(),
-    )
+    )?;
+    let mut indexer = crate::tool_indexer::ToolIndexer::default();
+    indexer.index_sessions(db, &mut cache, &codex_homes, &agy_homes, true);
+    Ok(())
 }
 
 pub fn recover_codex_now(db: &Mutex<Store>) -> Result<()> {
@@ -1164,6 +1167,7 @@ struct RecoveryJob {
     codex_homes: Vec<PathBuf>,
     agy_homes: Vec<PathBuf>,
     domain_db: Option<PathBuf>,
+    run_recovery: bool,
     forced: bool,
     done: Option<mpsc::SyncSender<()>>,
 }
@@ -1182,25 +1186,35 @@ pub fn start(
     thread::spawn(move || {
         let mut cache = Cache::default();
         let mut hydration = HydrationState::default();
+        let mut tool_indexer = crate::tool_indexer::ToolIndexer::default();
         for job in recover_rx {
             if job.forced {
                 cache.clear();
             }
-            if let Err(e) = recover_offline(
+            if job.run_recovery {
+                if let Err(e) = recover_offline(
+                    &recovery_db,
+                    &mut cache,
+                    &job.codex_homes,
+                    &job.agy_homes,
+                    job.domain_db.as_deref(),
+                ) {
+                    eprintln!("Offline recovery: {e}");
+                }
+                hydrate_stored_prompts(
+                    &recovery_db,
+                    &hydration_prompts,
+                    &mut cache,
+                    &job.codex_homes,
+                    &mut hydration,
+                    job.forced,
+                );
+            }
+            tool_indexer.index_sessions(
                 &recovery_db,
                 &mut cache,
                 &job.codex_homes,
                 &job.agy_homes,
-                job.domain_db.as_deref(),
-            ) {
-                eprintln!("Offline recovery: {e}");
-            }
-            hydrate_stored_prompts(
-                &recovery_db,
-                &hydration_prompts,
-                &mut cache,
-                &job.codex_homes,
-                &mut hydration,
                 job.forced,
             );
             if let Some(done) = job.done {
@@ -1221,6 +1235,7 @@ pub fn start(
             codex_homes: codex_homes.clone(),
             agy_homes: agy_homes.clone(),
             domain_db: domain_db.clone(),
+            run_recovery: true,
             forced: false,
             done: None,
         });
@@ -1354,65 +1369,77 @@ pub fn start(
             {
                 eprintln!("Orca recovery: {e}");
             }
-            if force_recovery || Instant::now() >= next_recovery {
-                let mut homes = codex_homes.clone();
-                for home in candidates
-                    .iter()
-                    .filter(|p| p.source == "Codex")
-                    .filter_map(|p| p.home.as_ref())
-                {
-                    if !homes.contains(home) {
-                        homes.push(home.clone());
-                    }
+            let run_recovery = force_recovery || Instant::now() >= next_recovery;
+            let mut homes = codex_homes.clone();
+            for home in candidates
+                .iter()
+                .filter(|p| p.source == "Codex")
+                .filter_map(|p| p.home.as_ref())
+            {
+                if !homes.contains(home) {
+                    homes.push(home.clone());
                 }
-                let mut agy = agy_homes.clone();
-                for home in candidates
-                    .iter()
-                    .filter(|p| p.source == "Antigravity")
-                    .filter_map(|p| p.home.as_ref())
-                {
-                    if !agy.contains(home) {
-                        agy.push(home.clone());
-                    }
+            }
+            let mut agy = agy_homes.clone();
+            for home in candidates
+                .iter()
+                .filter(|p| p.source == "Antigravity")
+                .filter_map(|p| p.home.as_ref())
+            {
+                if !agy.contains(home) {
+                    agy.push(home.clone());
                 }
-                if force_recovery {
-                    let (done_tx, done_rx) = mpsc::sync_channel(1);
-                    let job = RecoveryJob {
-                        codex_homes: homes,
-                        agy_homes: agy,
-                        domain_db: domain_db.clone(),
-                        forced: true,
-                        done: Some(done_tx),
-                    };
-                    match recover_tx.try_send(job) {
-                        Ok(()) => {
-                            let _ = done_rx.recv_timeout(Duration::from_secs(2));
-                        }
-                        Err(mpsc::TrySendError::Full(job)) => {
-                            let mut direct_cache = Cache::default();
-                            if let Err(e) = recover_offline(
-                                &db,
-                                &mut direct_cache,
-                                &job.codex_homes,
-                                &job.agy_homes,
-                                job.domain_db.as_deref(),
-                            ) {
-                                eprintln!("Offline recovery: {e}");
-                            }
-                        }
-                        Err(mpsc::TrySendError::Disconnected(_)) => {}
+            }
+            if force_recovery {
+                let (done_tx, done_rx) = mpsc::sync_channel(1);
+                let job = RecoveryJob {
+                    codex_homes: homes,
+                    agy_homes: agy,
+                    domain_db: domain_db.clone(),
+                    run_recovery: true,
+                    forced: true,
+                    done: Some(done_tx),
+                };
+                match recover_tx.try_send(job) {
+                    Ok(()) => {
+                        let _ = done_rx.recv_timeout(Duration::from_secs(2));
                     }
-                } else {
-                    // A slow provider log should not delay live discovery or its lease renewals.
-                    let _ = recover_tx.try_send(RecoveryJob {
-                        codex_homes: homes,
-                        agy_homes: agy,
-                        domain_db: domain_db.clone(),
-                        forced: false,
-                        done: None,
-                    });
+                    Err(mpsc::TrySendError::Full(job)) => {
+                        let mut direct_cache = Cache::default();
+                        if let Err(e) = recover_offline(
+                            &db,
+                            &mut direct_cache,
+                            &job.codex_homes,
+                            &job.agy_homes,
+                            job.domain_db.as_deref(),
+                        ) {
+                            eprintln!("Offline recovery: {e}");
+                        }
+                        let mut direct_indexer = crate::tool_indexer::ToolIndexer::default();
+                        direct_indexer.index_sessions(
+                            &db,
+                            &mut direct_cache,
+                            &job.codex_homes,
+                            &job.agy_homes,
+                            true,
+                        );
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => {}
                 }
                 next_recovery = Instant::now() + Duration::from_secs(30);
+            } else {
+                // A slow provider log should not delay live discovery or its lease renewals.
+                let _ = recover_tx.try_send(RecoveryJob {
+                    codex_homes: homes,
+                    agy_homes: agy,
+                    domain_db: domain_db.clone(),
+                    run_recovery,
+                    forced: false,
+                    done: None,
+                });
+                if run_recovery {
+                    next_recovery = Instant::now() + Duration::from_secs(30);
+                }
             }
             for waiter in waiters {
                 let _ = waiter.try_send(());

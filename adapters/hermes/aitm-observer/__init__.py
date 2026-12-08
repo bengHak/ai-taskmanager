@@ -1,4 +1,4 @@
-"""Fail-open Hermes observer. Only IDs, timestamps and enumerated states leave this process."""
+"""Fail-open Hermes observer. Only IDs, tool names, timestamps and enumerated states leave this process."""
 import datetime as dt
 import json
 import logging
@@ -48,18 +48,45 @@ def register(ctx):
                 else:
                     kind = "run.inactive"
             sequence += 1
+            now_dt = dt.datetime.now(dt.timezone.utc)
+            now_ms = int(now_dt.timestamp() * 1000)
+            call_id = str(kwargs.get("tool_call_id") or kwargs.get("api_request_id") or "")
             event = dict(schema_version=1, event_id=uuid.uuid4().hex, source_id="Hermes",
                          session_id=str(session), observer_id=instance, epoch=epoch, seq=sequence,
-                         observed_at=dt.datetime.now(dt.timezone.utc).isoformat(),
-                         request_id=turn, run_id=turn, call_id=str(kwargs.get("tool_call_id") or kwargs.get("api_request_id") or ""),
+                         observed_at=now_dt.isoformat(),
+                         request_id=turn, run_id=turn, call_id=call_id,
                          evidence="Hermes observer", kind=kind)
             if payload is not None:
                 event["payload"] = payload
+            aitm_bin = os.getenv("AITM_BIN", "aitm")
             try:
-                subprocess.run([os.getenv("AITM_BIN","aitm"),"replay"], input=json.dumps(event)+"\n",
+                subprocess.run([aitm_bin,"replay"], input=json.dumps(event)+"\n",
                                text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=2)
             except (OSError, subprocess.SubprocessError):
                 log.debug("AITM collector unavailable")
+            if hook in ("pre_tool_call", "post_tool_call"):
+                tool_name = str(kwargs.get("tool_name") or kwargs.get("name") or "").strip()
+                tool_call_id = str(kwargs.get("tool_call_id") or "").strip()
+                if tool_name or tool_call_id:
+                    is_error = bool(kwargs.get("error") or kwargs.get("is_error") or kwargs.get("failed"))
+                    record = dict(
+                        source="Hermes",
+                        session_id=str(session),
+                        call_uid=tool_call_id or f"hermes-obs:{turn}:{sequence}",
+                        provider_call_id=tool_call_id or None,
+                        seq=sequence,
+                        run_id=turn,
+                        tool_name=tool_name or "tool",
+                        status=("running" if hook == "pre_tool_call" else ("failed" if is_error else "completed")),
+                        started_at=(now_ms if hook == "pre_tool_call" else None),
+                        ended_at=(now_ms if hook == "post_tool_call" else None),
+                        origin="observer",
+                    )
+                    try:
+                        subprocess.run([aitm_bin, "tool-calls", "--ingest"], input=json.dumps(record)+"\n",
+                                       text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=2)
+                    except (OSError, subprocess.SubprocessError):
+                        log.debug("AITM tool-call ingest unavailable")
             if hook == "on_session_finalize":
                 turns.pop(session,None)
 

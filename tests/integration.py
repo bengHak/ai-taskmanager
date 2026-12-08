@@ -261,6 +261,125 @@ def exercise(home):
         cli("undo", e["source_id"], "test-web", "answer")
         assert find("test-web")["results"] == {"answer": False}
 
+        # Verify tool-call hooks (redaction + failure + duration), Codex stream/rollout, and CLI stats.
+        fake_secret = "sk-" + "ant-" + "testfixture123456"
+        for payload in [
+            {
+                "session_id": "test-tc-claude",
+                "hook_event_name": "SessionStart",
+            },
+            {
+                "session_id": "test-tc-claude",
+                "hook_event_name": "UserPromptSubmit",
+                "turn_id": "turn-tc-1",
+            },
+            {
+                "session_id": "test-tc-claude",
+                "hook_event_name": "PreToolUse",
+                "turn_id": "turn-tc-1",
+                "tool_use_id": "toolu_int_1",
+                "tool_name": "Bash",
+                "tool_input": {
+                    "command": f'curl -H "Authorization: Bearer {fake_secret}" https://api.example.com'
+                },
+            },
+            {
+                "session_id": "test-tc-claude",
+                "hook_event_name": "PermissionRequest",
+                "turn_id": "turn-tc-1",
+                "tool_use_id": "toolu_int_1",
+                "tool_name": "Bash",
+            },
+            {
+                "session_id": "test-tc-claude",
+                "hook_event_name": "PostToolUseFailure",
+                "turn_id": "turn-tc-1",
+                "tool_use_id": "toolu_int_1",
+                "tool_name": "Bash",
+                "error": "Command failed with exit code 101",
+            },
+            {
+                "session_id": "test-tc-claude",
+                "hook_event_name": "Stop",
+                "turn_id": "turn-tc-1",
+            },
+        ]:
+            cli("hook", stdin=json.dumps(payload).encode())
+
+        # Codex structured stream with command_execution + mcp_tool_call
+        codex_stream = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "test-tc-codex-stream"}),
+            json.dumps({"type": "item.started", "item": {"id": "cmd-1", "type": "command_execution", "command": "cargo test --workspace"}}),
+            json.dumps({"type": "item.completed", "item": {"id": "cmd-1", "type": "command_execution", "exit_code": 0}}),
+            json.dumps({"type": "item.started", "item": {"id": "mcp-1", "type": "mcp_tool_call", "server": "github", "tool": "list_issues"}}),
+            json.dumps({"type": "item.completed", "item": {"id": "mcp-1", "type": "mcp_tool_call", "status": "completed"}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 20}}),
+        ]) + "\n"
+        cli("codex", stdin=codex_stream.encode())
+
+        # Append a function_call + output into the Codex rollout and verify `aitm rescan` indexes it.
+        with rollout.open("a", encoding="utf-8") as rf:
+            rf.write(
+                json.dumps({
+                    "timestamp": (started + dt.timedelta(seconds=2)).isoformat(),
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "call_id": "rollout-call-1",
+                        "name": "read_file",
+                        "arguments": json.dumps({"path": "/project/src/main.rs"}),
+                    },
+                })
+                + "\n"
+                + json.dumps({
+                    "timestamp": (started + dt.timedelta(seconds=3)).isoformat(),
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call_output",
+                        "call_id": "rollout-call-1",
+                        "output": "ok",
+                    },
+                })
+                + "\n"
+            )
+        cli("rescan")
+
+        tc_list = json.loads(
+            cli("tool-calls", "--source", "Claude Code", "--session", "test-tc-claude", "--json").stdout
+        )
+        assert tc_list["total"] == 1
+        rec = tc_list["items"][0]
+        assert rec["tool_name"] == "Bash"
+        assert rec["status"] == "failed"
+        assert rec["error_summary"] == "Command failed with exit code 101"
+        assert "[REDACTED]" in rec["target_summary"]
+        assert fake_secret not in rec["target_summary"]
+        assert rec["duration_ms"] is not None and rec["duration_ms"] >= 0
+
+        # Ensure secret never hit SQLite anywhere
+        raw_sqlite = (Path(home) / "events.sqlite3").read_bytes()
+        assert fake_secret.encode() not in raw_sqlite
+
+        # Verify stats & canonical grouping across Claude Code + Codex stream + Codex rollout
+        tc_stats_raw = json.loads(cli("tool-calls", "--stats", "--json").stdout)
+        assert tc_stats_raw["summary"]["total_calls"] >= 4
+        assert tc_stats_raw["summary"]["failed_count"] >= 1
+        assert tc_stats_raw["summary"]["avg_duration_ms"] is not None
+        assert tc_stats_raw["summary"]["p95_duration_ms"] is not None
+
+        tc_stats_canon = json.loads(cli("tool-calls", "--stats", "--canonical", "--json").stdout)
+        shell_row = next(r for r in tc_stats_canon["by_tool"] if r["name"] == "shell")
+        assert "Bash" in shell_row["raw_aliases"]
+        assert "command_execution" in shell_row["raw_aliases"]
+
+        rollout_calls = json.loads(
+            cli("tool-calls", "--source", "Codex", "--session", codex_id, "--json").stdout
+        )
+        assert rollout_calls["total"] == 1
+        assert rollout_calls["items"][0]["tool_name"] == "read_file"
+        assert rollout_calls["items"][0]["target_summary"] == "src/main.rs"
+        assert rollout_calls["items"][0]["duration_ms"] == 1000
+
         # Verify `aitm update --check --json` and dev-path guard offline against a local mock HTTP server.
         payload = json.dumps({
             "tag_name": "v9.9.9",
@@ -323,6 +442,64 @@ def exercise(home):
         daemon.wait(timeout=8)
 
 
+def exercise_legacy_v017_migration(home):
+    """Verify opening a v0.1.7 events.sqlite3 preserves sessions and adds tool_calls tables."""
+    db_path = Path(home) / "events.sqlite3"
+    legacy_session = json.dumps({
+        "source": "Codex",
+        "id": "legacy-v017-sess",
+        "discovered_name": "legacy-project · legacy-v",
+        "runs": {},
+        "results": {},
+        "observers": {"local-discovery": False},
+        "observed": {"local-discovery": 1700000000000},
+        "speeds": [],
+        "last": 1700000000000,
+        "progress": 1700000000000,
+        "marks": [],
+        "since": 1700000000000,
+    })
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.executescript(
+            """
+            CREATE TABLE events(cursor INTEGER PRIMARY KEY,id TEXT NOT NULL UNIQUE,source TEXT NOT NULL,observer TEXT NOT NULL,epoch INTEGER NOT NULL,seq INTEGER NOT NULL,body TEXT NOT NULL,UNIQUE(source,observer,epoch,seq));
+            CREATE TABLE observation_settings(source TEXT PRIMARY KEY,enabled INTEGER NOT NULL,since INTEGER NOT NULL);
+            CREATE TABLE inventory_watches(service TEXT PRIMARY KEY,source TEXT NOT NULL,observer TEXT NOT NULL,epoch INTEGER NOT NULL);
+            CREATE TABLE discovery_aliases(source TEXT NOT NULL,host_id TEXT NOT NULL,native_id TEXT NOT NULL,PRIMARY KEY(source,host_id));
+            CREATE TABLE services(name TEXT PRIMARY KEY, body TEXT NOT NULL);
+            CREATE TABLE sessions(source TEXT,id TEXT,body TEXT NOT NULL,PRIMARY KEY(source,id));
+            CREATE TABLE issue_acknowledgements(source TEXT NOT NULL,id TEXT NOT NULL,kind TEXT NOT NULL,mark_count INTEGER NOT NULL,at INTEGER NOT NULL,run_id TEXT NOT NULL,last_observed INTEGER NOT NULL,acknowledged_at INTEGER NOT NULL,PRIMARY KEY(source,id));
+            CREATE TABLE session_revisions(revision INTEGER PRIMARY KEY AUTOINCREMENT,source TEXT NOT NULL,id TEXT NOT NULL,UNIQUE(source,id));
+            """
+        )
+        db.execute("INSERT INTO sessions VALUES('Codex', 'legacy-v017-sess', ?)", (legacy_session,))
+
+    env = {**os.environ, "AITM_HOME": str(home), "AITM_AUTO_DISCOVERY": "0"}
+    daemon = subprocess.Popen([DAEMON], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        for _ in range(100):
+            if daemon.poll() is not None:
+                raise RuntimeError(daemon.stderr.read().decode())
+            if subprocess.run([CLI, "snapshot"], env=env, capture_output=True).returncode == 0:
+                break
+            time.sleep(.05)
+        snap = json.loads(subprocess.check_output([CLI, "snapshot"], env=env, text=True))
+        assert any(s["id"] == "legacy-v017-sess" for s in snap["sessions"])
+        stats = json.loads(subprocess.check_output([CLI, "tool-calls", "--stats", "--json"], env=env, text=True))
+        assert stats["summary"]["total_calls"] == 0
+        # Demo fixture populates realistic tool calls and leaves web sessions at 0.
+        subprocess.run([CLI, "demo"], env=env, check=True, timeout=15)
+        demo_stats = json.loads(subprocess.check_output([CLI, "tool-calls", "--stats", "--json"], env=env, text=True))
+        assert demo_stats["summary"]["total_calls"] == 51
+        assert demo_stats["summary"]["failed_count"] >= 2
+        assert demo_stats["summary"]["waiting_count"] >= 1
+        assert demo_stats["summary"]["running_count"] >= 1
+        assert not any(row["source"].startswith("ChatGPT") for row in demo_stats["by_source"])
+    finally:
+        daemon.terminate()
+        daemon.wait(timeout=8)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="aitm-test-") as home:
         data_dir=Path(home)
@@ -330,4 +507,6 @@ if __name__ == "__main__":
             data_dir=data_dir/("long-workspace-path-"*6)
             data_dir.mkdir()
         exercise(str(data_dir))
-    print("Passed: native bridge, CLI hooks, stream metrics, duplicate delivery, rollback, retry, restart and undo")
+    with tempfile.TemporaryDirectory(prefix="aitm-v017-migrate-") as home:
+        exercise_legacy_v017_migration(home)
+    print("Passed: native bridge, CLI hooks, stream metrics, tool-calls, v0.1.7 migration, duplicate delivery, rollback, retry, restart and undo")

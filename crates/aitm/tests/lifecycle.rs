@@ -884,6 +884,7 @@ fn claude_code_stop_hook_settles_tool_phase_before_session_end() {
             turn_id: None,
             notification_type: None,
             prompt: None,
+            ..Default::default()
         };
         for mut e in aitm::hooks::normalize(hook, &s).unwrap() {
             e.seq = db.next_seq(&e.source_id, &e.observer_id, e.epoch).unwrap();

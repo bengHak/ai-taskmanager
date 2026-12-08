@@ -425,12 +425,18 @@ struct FileStamp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DbStamp {
+pub(crate) struct DbStamp {
     db: Option<FileStamp>,
     wal: Option<FileStamp>,
     journal: Option<FileStamp>,
     db_change_counter: Option<[u8; 4]>,
     wal_salt: Option<[u8; 8]>,
+}
+
+impl DbStamp {
+    pub(crate) fn exists(&self) -> bool {
+        self.db.is_some()
+    }
 }
 
 fn file_stamp(p: &Path) -> Option<FileStamp> {
@@ -469,7 +475,7 @@ fn is_recent(stamp: Option<FileStamp>, now: SystemTime) -> bool {
     })
 }
 
-fn db_stamp(path: &Path) -> DbStamp {
+pub(crate) fn db_stamp(path: &Path) -> DbStamp {
     let wal_path = sidecar_path(path, "-wal");
     let journal_path = sidecar_path(path, "-journal");
     let db = file_stamp(path);
@@ -687,6 +693,22 @@ impl Cache {
             .ok()
             .flatten()
             .and_then(|meta| meta.parent_session_id)
+    }
+
+    pub(crate) fn codex_rollout_info(
+        &mut self,
+        home: &Path,
+        id: &str,
+    ) -> Option<(PathBuf, Option<String>, Option<String>)> {
+        let meta = self.codex_meta(home, id).ok().flatten()?;
+        let path = meta.rollout_path;
+        if !(path.starts_with(home.join("sessions"))
+            || path.starts_with(home.join("archived_sessions")))
+            || path.extension().and_then(|s| s.to_str()) != Some("jsonl")
+        {
+            return None;
+        }
+        Some((path, Some(meta.project), meta.model))
     }
 
     pub fn codex(&mut self, home: &Path, id: &str) -> Result<LocalDetails> {
@@ -1599,7 +1621,11 @@ fn claude_prompt_from_line(line: &[u8]) -> Option<crate::prompt::PromptPreview> 
     }
 }
 
-fn resolve_claude_transcript(home: &Path, project: Option<&str>, id: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_claude_transcript(
+    home: &Path,
+    project: Option<&str>,
+    id: &str,
+) -> Option<PathBuf> {
     let projects = home.join("projects");
     let filename = format!("{id}.jsonl");
     if let Some(path) = project

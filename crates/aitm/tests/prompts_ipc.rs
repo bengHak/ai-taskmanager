@@ -72,6 +72,7 @@ fn in_memory_prompts_survive_completion_clear_on_pause_and_never_hit_sqlite_or_s
                 turn_id: Some("t1".into()),
                 notification_type: None,
                 prompt: Some("SECRET_CLAUDE_PROMPT_1\n둘째 줄".into()),
+                ..Default::default()
             },
         })
         .unwrap();
@@ -84,6 +85,7 @@ fn in_memory_prompts_survive_completion_clear_on_pause_and_never_hit_sqlite_or_s
                 turn_id: Some("t1".into()),
                 notification_type: None,
                 prompt: Some("SHOULD_BE_IGNORED_ON_STOP".into()),
+                ..Default::default()
             },
         })
         .unwrap();
@@ -119,6 +121,7 @@ fn in_memory_prompts_survive_completion_clear_on_pause_and_never_hit_sqlite_or_s
                 turn_id: Some("t2".into()),
                 notification_type: None,
                 prompt: Some("SECRET_CLAUDE_PROMPT_2".into()),
+                ..Default::default()
             },
         })
         .unwrap();

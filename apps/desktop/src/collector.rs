@@ -503,6 +503,7 @@ mod tests {
                     prompt_revision: None,
                     collector_version: Some("0.1.1".into()),
                     collector_build: Some(aitm::COLLECTOR_BUILD_ID.into()),
+                    ..Default::default()
                 }))
             }
         };
@@ -657,6 +658,7 @@ mod tests {
             prompt_revision: None,
             collector_version: Some(env!("CARGO_PKG_VERSION").into()),
             collector_build: build.map(str::to_owned),
+            ..Default::default()
         };
 
         // 1. Happy path: mismatched running daemon is replaced, bundled matches, no loop.
