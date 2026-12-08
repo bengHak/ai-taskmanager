@@ -217,8 +217,22 @@ fn entries(feed: &Feed) -> Vec<(Group, &Session)> {
         .collect()
 }
 
-fn selected_entry<'a>(feed: &'a Feed, id: &Key) -> Option<(Group, &'a Session)> {
-    entries(feed).into_iter().find(|(_, s)| matches_key(s, id))
+fn selected_entry<'a>(feed: &'a Feed, id: &Key) -> Option<(usize, (Group, &'a Session))> {
+    entries(feed)
+        .into_iter()
+        .enumerate()
+        .find(|(_, (_, s))| matches_key(s, id))
+}
+
+fn selection_after_refresh(
+    sessions: &[(Group, &Session)],
+    selected: Option<&Key>,
+    previous_index: Option<usize>,
+) -> Option<usize> {
+    let last = sessions.len().checked_sub(1)?;
+    selected
+        .and_then(|id| sessions.iter().position(|(_, s)| matches_key(s, id)))
+        .or(Some(previous_index.unwrap_or(0).min(last)))
 }
 
 enum Destination {
@@ -280,19 +294,20 @@ impl Attention {
         focus.focus(w, c);
         let watch = c.observe(&feed, |this, feed, c| {
             let sessions = entries(feed.read(c));
-            let row = this
-                .selected
-                .as_ref()
-                .and_then(|key| sessions.iter().position(|(_, s)| matches_key(s, key)));
-            if row.is_none() {
-                this.selected = sessions.first().map(|(_, s)| key(s));
+            let index =
+                selection_after_refresh(&sessions, this.selected.as_ref(), this.selected_item);
+            let selected = index.map(|i| key(sessions[i].1));
+            let selection_changed = selected != this.selected;
+            if selection_changed {
+                this.selected = selected;
                 this.error = None;
             }
-            let item = this.selected.as_ref().map(|_| row.unwrap_or(0));
-            if let Some(index) = item.filter(|_| item != this.selected_item) {
-                this.scroll.scroll_to_item(index);
+            if let Some(i) = index
+                && (selection_changed || index != this.selected_item)
+            {
+                this.scroll.scroll_to_item(i);
             }
-            this.selected_item = item;
+            this.selected_item = index;
             c.notify();
         });
         let activation = c.observe_window_activation(w, |this, w, c| {
@@ -386,11 +401,12 @@ impl Attention {
         if self.pending {
             return;
         }
-        let Some((_, s)) = selected_entry(self.feed.read(c), &id) else {
+        let Some((index, (_, s))) = selected_entry(self.feed.read(c), &id) else {
             return;
         };
         let destination = Destination::for_session(s);
         self.selected = Some(id.clone());
+        self.selected_item = Some(index);
         if matches!(destination, Destination::Details) {
             Self::open_details(id, w, c);
             return;
@@ -434,7 +450,7 @@ impl Attention {
     }
 
     fn confirm_result_for(&mut self, id: Key, c: &mut Context<Self>) {
-        let Some((Group::Result, s)) = selected_entry(self.feed.read(c), &id) else {
+        let Some((index, (Group::Result, s))) = selected_entry(self.feed.read(c), &id) else {
             return;
         };
         let Some((result, _)) = latest_unread(s) else {
@@ -446,6 +462,7 @@ impl Attention {
             return;
         }
         self.selected = Some(id.clone());
+        self.selected_item = Some(index);
         self.pending = true;
         self.error = None;
         self.feedback = None;
@@ -486,9 +503,6 @@ impl Attention {
                             true,
                             remaining,
                         ));
-                        if let Some(item) = view.selected_item {
-                            view.scroll.scroll_to_item(item);
-                        }
                     }
                     Err(err) => {
                         view.error = Some(if locale().is_en() {
@@ -508,7 +522,7 @@ impl Attention {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        match selected_entry(self.feed.read(c), &id).map(|(group, _)| group) {
+        match selected_entry(self.feed.read(c), &id).map(|(_, (group, _))| group) {
             Some(Group::Result) => self.confirm_result(c),
             Some(Group::Recovery) => self.confirm_issue(c),
             _ => {}
@@ -522,7 +536,7 @@ impl Attention {
     }
 
     fn confirm_issue_for(&mut self, id: Key, c: &mut Context<Self>) {
-        let Some((Group::Recovery, s)) = selected_entry(self.feed.read(c), &id) else {
+        let Some((index, (Group::Recovery, s))) = selected_entry(self.feed.read(c), &id) else {
             return;
         };
         let session_name = s.name().to_owned();
@@ -530,6 +544,7 @@ impl Attention {
             return;
         }
         self.selected = Some(id.clone());
+        self.selected_item = Some(index);
         self.pending = true;
         self.error = None;
         self.feedback = None;
@@ -560,9 +575,6 @@ impl Attention {
                         c.global::<Desktop>().collector.poll_now();
                         top_bar::refresh(view.feed.read(c));
                         view.feedback = Some(monitor::issue_ack_notice(Some(&session_name), true));
-                        if let Some(item) = view.selected_item {
-                            view.scroll.scroll_to_item(item);
-                        }
                     }
                     Err(err) => {
                         view.error = Some(if locale().is_en() {
@@ -612,9 +624,6 @@ impl Attention {
                         c.global::<Desktop>().collector.poll_now();
                         top_bar::refresh(view.feed.read(c));
                         view.feedback = Some(monitor::bulk_issue_ack_notice(count));
-                        if let Some(item) = view.selected_item {
-                            view.scroll.scroll_to_item(item);
-                        }
                     }
                     Err(err) => {
                         view.error = Some(if locale().is_en() {
@@ -1308,6 +1317,28 @@ mod tests {
     use super::{Feed, entries, feed::FeedSnapshot, latest_unread};
     use aitm::{AgentState, Session, Snapshot};
     use std::{collections::BTreeMap, rc::Rc};
+
+    #[test]
+    fn refreshing_the_queue_keeps_identity_then_uses_the_nearest_row() {
+        use super::{Group, key, selection_after_refresh};
+        let session = |source: &str| Session {
+            source: source.into(),
+            id: "same-id-across-sources".into(),
+            ..Default::default()
+        };
+        let a = session("a");
+        let b = session("b");
+        let c = session("c");
+        let rows = [(Group::Response, &a), (Group::Result, &c)];
+        let a_key = key(&a);
+        let b_key = key(&b);
+        let select = |id, index| selection_after_refresh(&rows, id, index);
+        assert_eq!(select(Some(&a_key), Some(1)), Some(0)); // Reordered.
+        assert_eq!(select(Some(&b_key), Some(1)), Some(1)); // Removed middle row.
+        assert_eq!(select(Some(&b_key), Some(2)), Some(1)); // Removed tail.
+        assert_eq!(select(None, None), Some(0));
+        assert_eq!(selection_after_refresh(&[], Some(&a_key), Some(0)), None);
+    }
 
     #[test]
     fn lists_only_live_observed_sessions_that_require_attention() {
