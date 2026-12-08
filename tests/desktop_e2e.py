@@ -40,9 +40,15 @@ def main():
         def ui(action, *options):
             command = [os.environ.get("ORCA_CLI_COMMAND") or "orca", "computer", action,
                        "--app", f"pid:{desktop.pid}", *options, "--json"]
-            deadline = time.monotonic()+30
+            deadline = time.monotonic()+60
             while True:
-                result = subprocess.run(command, stdout=subprocess.PIPE, check=False, timeout=25)
+                try:
+                    result = subprocess.run(command, stdout=subprocess.PIPE, check=False, timeout=35)
+                except subprocess.TimeoutExpired:
+                    if desktop.poll() is not None or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(.2)
+                    continue
                 data = json.loads(result.stdout)
                 if data.get("ok"):
                     return data["result"]
@@ -67,17 +73,26 @@ def main():
                 time.sleep(.1)
 
         def click(pattern):
-            current = tree()
-            match = re.search(r"^\s*(\d+) " + pattern, current, re.M)
-            if not match:
-                # An occluded GPUI window publishes the next AX tree with its next sample.
-                deadline = time.monotonic() + 3
-                while not match and time.monotonic() < deadline:
-                    time.sleep(.1)
-                    current = tree()
-                    match = re.search(r"^\s*(\d+) " + pattern, current, re.M)
-            assert match, f"Control {pattern!r} missing\n{current}"
-            ui("click", "--element-index", match[1], "--no-screenshot")
+            deadline = time.monotonic() + 20
+            while True:
+                current = tree()
+                match = re.search(r"^\s*(\d+) " + pattern, current, re.M)
+                if match:
+                    try:
+                        ui("click", "--element-index", match[1], "--no-screenshot")
+                        return
+                    except RuntimeError as err:
+                        if (
+                            isinstance(err.args[0], dict)
+                            and err.args[0].get("code") == "element_not_found"
+                            and time.monotonic() < deadline
+                        ):
+                            time.sleep(.15)
+                            continue
+                        raise
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f"Control {pattern!r} missing\n{current}")
+                time.sleep(.1)
 
         def button(label):
             click("button " + re.escape(label))
@@ -182,15 +197,28 @@ def main():
             assert f"button {codex_label}" not in tree()
             button("대기·유휴·기타   2")
             button(codex_label)
-            for label in ["세션 상세", "세션 성능", "로컬 세션 추적", "fixture-model", "84%", "계정 한도", "마지막 활동"]:
-                wait(label)
-            wait(f"text {codex_label}")
+            wait("세션 상세")
             # Right-side sidebar coexists with Tree List and hides the redundant bottom preview bar.
             inspector = tree()
+            for label in [
+                "세션 상세",
+                "세션 성능",
+                "로컬 세션 추적",
+                "fixture-model",
+                "84%",
+                "계정 한도",
+                "마지막 활동",
+                f"text {codex_label}",
+            ]:
+                if label not in inspector:
+                    wait(label)
+                    inspector = tree()
+                assert label in inspector, f"Missing {label!r} in inspector:\n{inspector}"
             assert "도구 / 브랜치" in inspector
             assert "button 상세 열기" not in inspector
             assert "button 실행 흐름 열기" not in inspector
             assert inspector.index("세션 성능") < inspector.index("로컬 세션 추적")
+            assert "툴콜 0" in inspector and "관측된 툴콜이 없습니다" in inspector
             capture("local-inspector")
             button("이름 편집")
             wait("세션 이름")
@@ -198,6 +226,8 @@ def main():
             assert "Example Codex" in edit and project.name not in edit, edit
             button("취소")
             assert "자식 프로세스 보기" not in tree()
+            # Keep synthetic Codex lease alive under heavy host load before closing sidebar.
+            inventory("Codex", [dict(id="fixture-Codex", state="working", label="Example Codex")])
             button("닫기")
             wait("button 상세 열기")
             inventory("Antigravity", [])
@@ -231,6 +261,8 @@ def main():
             set_field("소스 검색", "codex")
             wait("Codex 진단")
             absent("Hermes 진단")
+            # Keep synthetic Codex running lease fresh under slow/loaded CI before Performance checks.
+            inventory("Codex", [dict(id="fixture-Codex", state="working", label="Example Codex")])
             # Performance tab defaults to Running-only, toggles to All, and handles 0-running empty state & reset.
             button("성능")
             wait("소스와 세션 성능")
@@ -268,7 +300,38 @@ def main():
             absent("실행 중인 세션이 없습니다")
             wait("Example Codex")
             wait(antigravity_label)
-            print("Passed native local discovery filters, metrics, unknown state, paused service diagnostics, and timeline/performance running-only empty states.")
+            # Live tool-call ingest updates revision and surfaces cleanly in the Tool Calls tab.
+            ingest_payload = (
+                json.dumps(
+                    {
+                        "source": "Codex",
+                        "session_id": "fixture-Codex",
+                        "call_uid": "local-e2e-1",
+                        "tool_name": "exec_command",
+                        "target_summary": "cargo test --workspace",
+                        "status": "completed",
+                        "started_at": epoch - 2000,
+                        "ended_at": epoch - 1400,
+                        "duration_ms": 600,
+                        "model": "fixture-model",
+                        "origin": "observer",
+                    }
+                )
+                + "\n"
+            )
+            subprocess.run(
+                [binaries / "aitm", "tool-calls", "--ingest"],
+                input=ingest_payload,
+                env=env,
+                text=True,
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+            button("툴콜")
+            wait("전체 툴콜 로그 (1건)")
+            wait("exec_command")
+            wait("cargo test --workspace")
+            print("Passed native local discovery filters, metrics, unknown state, paused service diagnostics, tool calls ingest, and timeline/performance running-only empty states.")
 
         try:
             if args.local_only or args.doctor_only:
@@ -511,6 +574,8 @@ def main():
             wait("최근 단계")
             assert "도구 / 브랜치" in tree()
             assert "세션 성능" not in tree()
+            # Web sessions (Gemini/ChatGPT) honestly report unavailable tool calls without fake zeros.
+            wait("이 소스는 개별 툴콜 기록을 제공하지 않습니다")
             button("전체 이벤트 보기")
             wait("text 전체 이벤트")
             wait("button 최근만 보기")
@@ -586,6 +651,78 @@ def main():
             wait("세션 상세")
             wait("button 이름 편집")
             button("닫기")
+
+            # Tool Calls: per-session reusable component in Detail sidebar + global Tool Calls tab (51 demo calls).
+            button("모니터")
+            wait("도구 / 브랜치")
+            button("테스트 보강")
+            wait("툴콜 18")
+            wait("실패 1")
+            wait("전체 보기 ↗")
+            # Filter inside per-session Tool Calls section via top-tool chip.
+            click(r"button exec_command \d+")
+            wait("cargo test -p aitm --test lifecycle")
+            # Expand the failed tool-call row inline to inspect call ID, model, and error summary.
+            click(r"button exec_command · cargo test -p aitm --test lifecycle · 실패")
+            wait("exit code 101")
+            wait("호출 ID")
+            click(r"button exec_command \d+")
+            # Jump 1-click from session sidebar to global Tool Calls tab pre-filtered to this session.
+            button("전체 보기 ↗")
+            wait("전체 툴콜 로그 (18건)")
+            click(r"button 세션: [^\n]+ ✕")
+            wait("전체 툴콜 로그 (51건)")
+            wait("총 호출")
+            # Time window pills (1h / 24h / 7d / 전체) all work cleanly.
+            button("1h")
+            wait("전체 툴콜 로그 (51건)")
+            button("24h")
+            button("7d")
+            button("전체")
+            # Raw vs Canonical grouping toggle merges exec_command + Bash into shell (13).
+            wait("button exec_command · 9")
+            button("표준 그룹")
+            wait("button shell · 13")
+            button("표준 그룹")
+            wait("button Bash · 4")
+            # Click a tool row in By Tool stats to cross-filter the log below immediately.
+            click(r"button Bash · 4")
+            wait("도구: Bash ✕")
+            wait("전체 툴콜 로그 (4건)")
+            wait("cargo test oauth_callback")
+            # Check By Source and By Model stats tabs.
+            click(r"button 소스별 \(\d+\)")
+            wait("Claude Code · 예시")
+            wait("Codex · 예시")
+            wait("Hermes · 예시")
+            click(r"button 모델별 \(\d+\)")
+            wait("gpt-5.3-codex")
+            click(r"button 도구별 \(\d+\)")
+            button("초기화")
+            wait("전체 툴콜 로그 (51건)")
+            # Cmd+K / search on Tool Calls tab filters matching calls (4 oauth_callback calls: Read, Edit, 2x Bash).
+            hotkey("cmd+k")
+            set_field("툴콜 검색", "oauth_callback")
+            wait("전체 툴콜 로그 (4건)")
+            wait("cargo test oauth_callback")
+            set_field("툴콜 검색", "")
+            wait("전체 툴콜 로그 (51건)")
+            capture("14-tool-calls")
+            # Settings privacy toggle hides tool argument summaries across Tool Calls tab & Detail sidebar.
+            button("설정")
+            button("일반")
+            click(r"checkbox .*도구 인자 요약 표시")
+            assert (Path(env["AITM_HOME"]) / "hide-tool-targets").is_file()
+            button("툴콜")
+            wait("전체 툴콜 로그 (51건)")
+            wait("exec_command")
+            absent("cargo test oauth_callback")
+            button("설정")
+            button("일반")
+            click(r"checkbox .*도구 인자 요약 표시")
+            assert not (Path(env["AITM_HOME"]) / "hide-tool-targets").exists()
+            button("툴콜")
+            wait("cargo test oauth_callback")
 
             button("모니터")
             button("경쟁 제품 조사")

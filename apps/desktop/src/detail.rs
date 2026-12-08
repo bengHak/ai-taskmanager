@@ -1166,8 +1166,8 @@ impl Board {
         let mut left = col()
             .min_w_0()
             .gap(px(10.))
-            .child(self.steps_card(s, &steps, prompt, c));
-        // Per-session Tool Calls widget belongs here, directly after the steps card.
+            .child(self.steps_card(s, &steps, prompt, c))
+            .child(self.session_tool_calls_section(s, c));
         if needs_status_card {
             left = left.child(self.session_status(s, c));
         }

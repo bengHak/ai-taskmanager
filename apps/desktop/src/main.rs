@@ -18,6 +18,7 @@ mod performance;
 mod provider_icon;
 mod settings;
 mod style;
+mod tool_calls;
 #[cfg(target_os = "macos")]
 mod top_bar;
 mod update;
@@ -49,6 +50,7 @@ enum Page {
     Monitor,
     Performance,
     Usage,
+    ToolCalls,
     Settings,
     History,
 }
@@ -64,6 +66,7 @@ impl Page {
                 Self::Monitor => "모니터",
                 Self::Performance => "성능",
                 Self::Usage => "사용량",
+                Self::ToolCalls => "툴콜",
                 Self::Settings => "설정",
                 Self::History => "기록",
             },
@@ -72,6 +75,7 @@ impl Page {
                 Self::Monitor => "Explorer",
                 Self::Performance => "Performance",
                 Self::Usage => "Usage",
+                Self::ToolCalls => "Tool Calls",
                 Self::Settings => "Settings",
                 Self::History => "History",
             },
@@ -81,6 +85,7 @@ impl Page {
 struct Board {
     data: Rc<feed::FeedSnapshot>,
     prompts: Rc<feed::PromptMap>,
+    tool_calls_revision: Option<u64>,
     reconciled_sessions_rev: u64,
     status: Option<String>,
     received: Option<i64>,
@@ -94,7 +99,10 @@ struct Board {
     detail_chart_scroll: ScrollHandle,
     search: Entity<InputState>,
     usage_search: Entity<InputState>,
+    tool_calls_search: Entity<InputState>,
+    session_tool_calls_search: Entity<InputState>,
     usage: usage::View,
+    tool_calls: tool_calls::View,
     rename: Entity<InputState>,
     extension: Entity<InputState>,
     editing: bool,
@@ -108,6 +116,7 @@ struct Board {
     source: Option<String>,
     display: bool,
     show_prompts: bool,
+    show_tool_targets: bool,
     timeline: bool,
     span: i64,
     end: Option<i64>,
@@ -152,6 +161,11 @@ impl Board {
         let rename = c.new(|c| InputState::new(w, c).placeholder(t("세션 이름", "Session name")));
         let usage_search =
             c.new(|c| InputState::new(w, c).placeholder(t("현재 보기 검색", "Search this view")));
+        let tool_calls_search =
+            c.new(|c| InputState::new(w, c).placeholder(t("툴콜 검색", "Search tool calls")));
+        let session_tool_calls_search = c.new(|c| {
+            InputState::new(w, c).placeholder(t("도구·대상 필터...", "Filter tool or target..."))
+        });
         let extension = c.new(|c| {
             InputState::new(w, c)
                 .placeholder(t("Chrome 확장 ID (32자)", "Chrome extension ID (32 chars)"))
@@ -164,8 +178,12 @@ impl Board {
                 let reconnected = b.status.is_some() && feed.status.is_none();
                 b.data = feed.data.clone();
                 b.prompts = feed.prompts.clone();
+                b.tool_calls_revision = feed.tool_calls_revision;
                 b.status = feed.status.clone();
                 b.received = feed.received;
+                if reconnected {
+                    b.tool_calls.on_collector_reconnected();
+                }
                 if reconnected
                     && (b.notice.contains("수집기")
                         || b.notice.to_ascii_lowercase().contains("collector"))
@@ -194,6 +212,18 @@ impl Board {
                     c.notify();
                 }
             }),
+            c.subscribe(&tool_calls_search, |b, _, e: &InputEvent, c| {
+                if matches!(e, InputEvent::Change) {
+                    b.tool_calls.global.expanded_call = None;
+                    c.notify();
+                }
+            }),
+            c.subscribe(&session_tool_calls_search, |b, _, e: &InputEvent, c| {
+                if matches!(e, InputEvent::Change) {
+                    b.tool_calls.session.expanded_call = None;
+                    c.notify();
+                }
+            }),
             c.subscribe_in(&rename, w, |b, _, e: &InputEvent, w, c| {
                 if matches!(e, InputEvent::PressEnter { .. }) {
                     b.save_title(w, c);
@@ -214,6 +244,7 @@ impl Board {
         Self {
             data: feed.data.clone(),
             prompts: feed.prompts.clone(),
+            tool_calls_revision: feed.tool_calls_revision,
             reconciled_sessions_rev: 0,
             status: feed.status.clone(),
             received: feed.received,
@@ -227,7 +258,10 @@ impl Board {
             detail_chart_scroll: ScrollHandle::new(),
             search,
             usage_search,
+            tool_calls_search,
+            session_tool_calls_search,
             usage: usage::View::default(),
+            tool_calls: tool_calls::View::default(),
             rename,
             extension,
             editing: false,
@@ -241,6 +275,7 @@ impl Board {
             source: None,
             display: false,
             show_prompts: settings::prompts_enabled(),
+            show_tool_targets: settings::tool_targets_enabled(),
             timeline: settings::timeline_enabled(),
             span: 900000,
             end: None,
@@ -521,6 +556,12 @@ impl Board {
                 });
                 self.usage_search.update(c, |input, c| {
                     input.set_placeholder(t("현재 보기 검색", "Search this view"), w, c);
+                });
+                self.tool_calls_search.update(c, |input, c| {
+                    input.set_placeholder(t("툴콜 검색", "Search tool calls"), w, c);
+                });
+                self.session_tool_calls_search.update(c, |input, c| {
+                    input.set_placeholder(t("도구·대상 필터...", "Filter tool or target..."), w, c);
                 });
                 self.extension.update(c, |input, c| {
                     input.set_placeholder(
@@ -866,6 +907,7 @@ impl Board {
     fn select(&mut self, key: Key) {
         if self.selected.as_ref() != Some(&key) {
             self.chrome_prompt = None;
+            self.tool_calls.on_session_selected(Some(key.clone()));
         }
         if !self.detail {
             self.detail_expanded = false;
@@ -1037,7 +1079,7 @@ impl Board {
     fn focus_search(&mut self, w: &mut Window, c: &mut Context<Self>) {
         if !matches!(
             self.page,
-            Page::Monitor | Page::History | Page::Usage | Page::Performance
+            Page::Monitor | Page::History | Page::Usage | Page::ToolCalls | Page::Performance
         ) {
             self.go(Page::Monitor);
         }
@@ -1047,10 +1089,10 @@ impl Board {
         self.active_search().update(c, |s, c| s.focus(w, c));
     }
     fn active_search(&self) -> &Entity<InputState> {
-        if self.page == Page::Usage {
-            &self.usage_search
-        } else {
-            &self.search
+        match self.page {
+            Page::Usage => &self.usage_search,
+            Page::ToolCalls => &self.tool_calls_search,
+            _ => &self.search,
         }
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, c: &mut Context<Self>) {
@@ -1060,6 +1102,8 @@ impl Board {
             && self.settings_section == SettingsSection::Observation
             && self.connection_source.is_none()
             && self.observation_search.focus_handle(c).is_focused(w);
+        let session_tool_search =
+            self.detail && self.session_tool_calls_search.focus_handle(c).is_focused(w);
         let search = self.active_search().focus_handle(c).is_focused(w);
         let extension_focused = self.extension.focus_handle(c).is_focused(w);
         let compact = f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT;
@@ -1072,12 +1116,16 @@ impl Board {
         } else if self.page == Page::Usage && self.usage_key(e, search, w, c) {
             // Handled by the dashboard.
         } else if key == "escape" {
-            if search || source_search || extension_focused {
+            if search || source_search || session_tool_search || extension_focused {
                 self.root.focus(w, c);
             } else {
                 self.leave(w, c);
             }
-        } else if self.editing || extension_focused || self.page == Page::Onboarding {
+        } else if self.editing
+            || extension_focused
+            || session_tool_search
+            || self.page == Page::Onboarding
+        {
             return;
         } else if self.page == Page::Monitor
             && list_visible
@@ -1167,6 +1215,7 @@ impl Board {
             (Page::Monitor, "activity"),
             (Page::Performance, "gauge"),
             (Page::Usage, "database"),
+            (Page::ToolCalls, "wrench"),
             (Page::History, "clock-3"),
             (Page::Settings, "sliders-vertical"),
         ] {
@@ -1180,8 +1229,8 @@ impl Board {
                 .aria_selected(active)
                 .h(px(28.))
                 .rounded(px(7.))
-                .px(px(if compact { 7. } else { 10. }))
-                .gap(px(6.))
+                .px(px(if compact { 6. } else { 10. }))
+                .gap(px(if compact { 4. } else { 6. }))
                 .bg(if active {
                     rgb(SELECTED)
                 } else {
@@ -1222,11 +1271,15 @@ impl Board {
             .when(
                 matches!(
                     self.page,
-                    Page::Monitor | Page::History | Page::Usage | Page::Performance
+                    Page::Monitor
+                        | Page::History
+                        | Page::Usage
+                        | Page::ToolCalls
+                        | Page::Performance
                 ),
                 |bar| {
                     let search_w = if compact {
-                        if locale().is_en() { 154. } else { 138. }
+                        if locale().is_en() { 132. } else { 134. }
                     } else {
                         204.
                     };
@@ -1234,10 +1287,10 @@ impl Board {
                         .small()
                         .appearance(false)
                         .bordered(false)
-                        .aria_label(if self.page == Page::Usage {
-                            t("사용량 검색", "Search usage")
-                        } else {
-                            t("세션 검색", "Search sessions")
+                        .aria_label(match self.page {
+                            Page::Usage => t("사용량 검색", "Search usage"),
+                            Page::ToolCalls => t("툴콜 검색", "Search tool calls"),
+                            _ => t("세션 검색", "Search sessions"),
                         })
                         .prefix(glyph("search", MUTED, 13.))
                         .cleanable(true);
@@ -1297,11 +1350,15 @@ impl Render for Board {
     fn render(&mut self, w: &mut Window, c: &mut Context<Self>) -> impl IntoElement {
         begin_text_frame();
         self.update_chrome_prompt(c);
+        if self.detail && self.page != Page::Onboarding {
+            self.sync_session_tool_calls(w, c);
+        }
         #[cfg(target_os = "macos")]
         if self.detail {
             self.ensure_terminal_origin(c);
         }
         let viewport_width = f32::from(w.viewport_size().width);
+        let viewport_height = f32::from(w.viewport_size().height);
         let compact = viewport_width < COMPACT_BREAKPOINT;
         let full_detail = self.detail && (compact || self.detail_expanded);
         if full_detail && self.row_focus.values().any(|f| f.is_focused(w)) {
@@ -1315,6 +1372,9 @@ impl Render for Board {
                 Page::History => self.history(compact, c),
                 Page::Performance => self.performance(viewport_width, compact, c),
                 Page::Usage => self.usage_page(viewport_width, compact, c),
+                Page::ToolCalls => {
+                    self.tool_calls_page(viewport_width, viewport_height, compact, c)
+                }
                 Page::Settings => self.settings(compact, c),
             };
             center = center.child(content);
@@ -1764,6 +1824,7 @@ mod perf_bench {
         let feed = Feed {
             data: feed_snap.clone(),
             prompts: Rc::default(),
+            tool_calls_revision: None,
             status: None,
             received: Some(1_700_000_060_000),
         };

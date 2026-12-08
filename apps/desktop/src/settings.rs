@@ -104,6 +104,7 @@ pub(super) fn setting_switch(
 
 const TIMELINE_SETTING: &str = "show-timeline";
 const HIDE_PROMPTS_SETTING: &str = "hide-prompt-preview";
+const HIDE_TOOL_TARGETS_SETTING: &str = "hide-tool-targets";
 
 pub(super) fn timeline_enabled() -> bool {
     aitm::ipc::dir().is_ok_and(|dir| dir.join(TIMELINE_SETTING).is_file())
@@ -113,8 +114,15 @@ pub(super) fn prompts_enabled() -> bool {
     !aitm::ipc::dir().is_ok_and(|dir| dir.join(HIDE_PROMPTS_SETTING).is_file())
 }
 
-pub(super) fn save_toggle(name: &str, on: bool) -> std::io::Result<()> {
-    let dir = aitm::ipc::dir().map_err(std::io::Error::other)?;
+pub(super) fn tool_targets_enabled() -> bool {
+    aitm::ipc::dir().map_or(true, |dir| tool_targets_enabled_in(&dir))
+}
+
+pub(super) fn tool_targets_enabled_in(dir: &std::path::Path) -> bool {
+    !dir.join(HIDE_TOOL_TARGETS_SETTING).is_file()
+}
+
+pub(super) fn save_toggle_in(dir: &std::path::Path, name: &str, on: bool) -> std::io::Result<()> {
     let path = dir.join(name);
     if on {
         std::fs::create_dir_all(dir)?;
@@ -125,6 +133,16 @@ pub(super) fn save_toggle(name: &str, on: bool) -> std::io::Result<()> {
             result => result,
         }
     }
+}
+
+pub(super) fn save_toggle(name: &str, on: bool) -> std::io::Result<()> {
+    let dir = aitm::ipc::dir().map_err(std::io::Error::other)?;
+    save_toggle_in(&dir, name, on)
+}
+
+#[cfg(test)]
+pub(super) fn save_tool_targets_in(dir: &std::path::Path, on: bool) -> std::io::Result<()> {
+    save_toggle_in(dir, HIDE_TOOL_TARGETS_SETTING, !on)
 }
 
 impl Board {
@@ -181,6 +199,22 @@ impl Board {
                     format!("Could not save prompt preview setting. {e}")
                 } else {
                     format!("프롬프트 표시 설정을 저장하지 못했습니다. {e}")
+                }
+            }
+        }
+    }
+
+    pub(super) fn set_show_tool_targets(&mut self, on: bool) {
+        match save_toggle(HIDE_TOOL_TARGETS_SETTING, !on) {
+            Ok(()) => {
+                self.show_tool_targets = on;
+                self.notice.clear();
+            }
+            Err(e) => {
+                self.notice = if locale().is_en() {
+                    format!("Could not save tool argument summary setting. {e}")
+                } else {
+                    format!("도구 인자 요약 표시 설정을 저장하지 못했습니다. {e}")
                 }
             }
         }
@@ -450,6 +484,27 @@ impl Board {
                         self.show_prompts,
                         c,
                         |b, _, _| b.set_show_prompts(!b.show_prompts),
+                    )),
+            )
+            .child(
+                row()
+                    .py(px(9.))
+                    .gap(px(16.))
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .child(preference_title(
+                        t("도구 인자 요약 표시", "Show tool argument summaries"),
+                        t(
+                            "툴콜 목록과 상세에 민감 정보가 마스킹된 1줄 대상 요약을 표시합니다. 끄면 도구 이름·상태·소요 시간만 표시합니다.",
+                            "Show secret-redacted 1-line target summaries in tool call lists and details. Turn off to show tool names, statuses, and durations only.",
+                        ),
+                    ))
+                    .child(setting_switch(
+                        "show-tool-targets",
+                        t("도구 인자 요약 표시", "Show tool argument summaries"),
+                        self.show_tool_targets,
+                        c,
+                        |b, _, _| b.set_show_tool_targets(!b.show_tool_targets),
                     )),
             )
             .child(

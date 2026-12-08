@@ -1377,6 +1377,7 @@ mod tests {
         let mut feed = Feed {
             data,
             prompts: Rc::default(),
+            tool_calls_revision: None,
             status: None,
             received: None,
         };
@@ -1467,6 +1468,7 @@ mod tests {
                 ..Default::default()
             })),
             prompts: Rc::default(),
+            tool_calls_revision: None,
             status: None,
             received: Some(1),
         };
