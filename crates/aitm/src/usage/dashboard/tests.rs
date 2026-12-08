@@ -1,0 +1,295 @@
+use super::*;
+use chrono::DateTime;
+
+fn date(s: &str) -> NaiveDate {
+    s.parse().unwrap()
+}
+fn obs(
+    client: &str,
+    model: &str,
+    id: &str,
+    stamp: &str,
+    input: i64,
+    cached: i64,
+    cost: Option<f64>,
+) -> Record {
+    Record {
+        client: client.into(),
+        model: model.into(),
+        provider: if client == "codex" {
+            "openai"
+        } else {
+            "anthropic"
+        }
+        .into(),
+        at: Some(
+            DateTime::parse_from_rfc3339(stamp)
+                .unwrap()
+                .timestamp_millis(),
+        ),
+        session: Some(id.into()),
+        project: Some((format!("{client}-opaque-key"), "demo".into())),
+        input,
+        cache_read: cached,
+        cache_write: 5,
+        output: 3,
+        messages: 1,
+        cost,
+        price: if cost.is_some() {
+            "estimated"
+        } else {
+            "unpriced"
+        }
+        .into(),
+        ..Default::default()
+    }
+}
+fn fixture() -> Vec<Record> {
+    vec![
+        obs(
+            "codex",
+            "same",
+            "s",
+            "2026-11-01T03:59:00Z",
+            20,
+            5,
+            Some(0.),
+        ),
+        obs(
+            "codex",
+            "second",
+            "s",
+            "2026-11-01T04:01:00Z",
+            10,
+            10,
+            Some(0.4),
+        ),
+        obs("claude", "same", "s", "2026-11-01T05:30:00Z", 12, 20, None),
+        obs(
+            "claude",
+            "same",
+            "s",
+            "2026-11-01T06:30:00Z",
+            50,
+            30,
+            Some(0.2),
+        ),
+        Record {
+            client: "warp".into(),
+            model: "account".into(),
+            aggregate: true,
+            messages: 12,
+            cost: Some(1.25),
+            price: "reported".into(),
+            ..Default::default()
+        },
+        Record {
+            client: "pi".into(),
+            model: "undated".into(),
+            input: 100,
+            messages: 1,
+            price: "unpriced".into(),
+            ..Default::default()
+        },
+    ]
+}
+#[test]
+fn calendar_inclusive_local_periods_and_timezone_change() {
+    let today = date("2026-11-01");
+    assert_eq!(Period::Week.dates(today), Some((date("2026-10-26"), today)));
+    assert_eq!(
+        Period::ThirtyDays.dates(today),
+        Some((date("2026-10-03"), today))
+    );
+    assert_eq!(Period::Month.dates(today), Some((today, today)));
+    for (zone, count) in [
+        (chrono_tz::America::New_York, 3),
+        (chrono_tz::Asia::Seoul, 4),
+    ] {
+        let index = Index::new(fixture(), zone);
+        let r = index.report(
+            &Query {
+                period: Period::Custom(today, today),
+                ..Default::default()
+            },
+            today,
+        );
+        assert_eq!(r.summary.messages, Some(count));
+        assert_eq!(r.summary.sessions, 2);
+        assert_eq!(r.summary.requests, None);
+    }
+}
+#[test]
+fn repeated_hours_profile_and_midnight_distinct_sessions() {
+    let today = date("2026-11-01");
+    let index = Index::new(fixture(), chrono_tz::America::New_York);
+    let mut q = Query {
+        group: Group::Hour,
+        period: Period::Week,
+        sort: Sort::Name,
+        ascending: true,
+        ..Default::default()
+    };
+    let r = index.report(&q, today);
+    assert_eq!(r.rows.len(), 4);
+    assert_eq!(r.summary.sessions, 2);
+    assert_eq!(r.rows[2].key, Key::Hour(today, 1, -14400));
+    assert_eq!(r.rows[3].key, Key::Hour(today, 1, -18000));
+    q.group = Group::Profile;
+    let r = index.report(&q, today);
+    assert_eq!(r.rows.len(), 24);
+    assert_eq!(r.rows[1].values.messages, Some(2));
+    q.group = Group::ClientModel;
+    q.scope.push(Key::Hour(today, 1, -18000));
+    let r = index.report(&q, today);
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!(r.rows[0].values.input, Some(50));
+    assert_eq!(r.rows[0].values.cost_usd, Some(0.2));
+}
+#[test]
+fn faceted_groups_and_privacy_safe_full_exports() {
+    let today = date("2026-11-01");
+    let index = Index::new(fixture(), chrono_tz::UTC);
+    let mut q = Query {
+        period: Period::All,
+        group: Group::Session,
+        ..Default::default()
+    };
+    q.clients.extend(["codex".into(), "claude".into()]);
+    q.models.insert(("openai".into(), "same".into()));
+    q.providers.insert("openai".into());
+    q.search = "s".into();
+    let r = index.report(&q, today);
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!(r.summary.cost_usd, Some(0.));
+    assert_eq!(r.summary.reasoning, None);
+    assert_eq!(
+        r.rows[0].key,
+        Key::Session("codex".into(), Some("s".into()))
+    );
+    q.providers.insert("anthropic".into());
+    q.models.insert(("anthropic".into(), "same".into()));
+    let r = index.report(&q, today);
+    assert_eq!(r.rows.len(), 2);
+    assert_eq!(r.summary.coverage(), "partial");
+    assert_eq!(r.summary.unpriced, 1);
+    assert!((r.summary.cache_hit_rate.unwrap() - 55. / 152.).abs() < 1e-12);
+    q.group = Group::Project;
+    q.search.clear();
+    let projects = index.report(&q, today);
+    assert_eq!(projects.rows.len(), 2);
+    assert_ne!(projects.rows[0].key, projects.rows[1].key);
+    q.scope.push(projects.rows[0].key.clone());
+    q.group = Group::Session;
+    let r = index.report(&q, today);
+    assert_eq!(r.rows.len(), 1);
+    let json = export(&r.rows, &q, "UTC", 1, false);
+    let data: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(data["metadata"]["version"], 1);
+    assert!(data["rows"][0]["reasoning"].is_null());
+    let csv = export(&r.rows, &q, "UTC", 1, true);
+    assert_eq!(csv.lines().count(), 2);
+    assert!(csv.starts_with("name,group_key_json,tokens,"));
+    q.search = "/private/hidden-prompt".into();
+    let r = index.report(&q, today);
+    assert!(r.rows.is_empty());
+    assert!(r.summary.tokens.is_some());
+    assert!(!export(&r.rows, &q, "UTC", 1, false).contains("hidden-prompt"));
+}
+#[test]
+fn account_only_rows_unknown_sessions_cost_sort_and_activity() {
+    let today = date("2026-11-01");
+    let index = Index::new(fixture(), chrono_tz::America::New_York);
+    let mut q = Query {
+        period: Period::All,
+        group: Group::Session,
+        sort: Sort::Cost,
+        ..Default::default()
+    };
+    let r = index.report(&q, today);
+    assert_eq!(r.rows.len(), 4);
+    assert_eq!(r.summary.requests, Some(12));
+    assert_eq!(r.summary.sessions, 2);
+    assert!(r.summary.unidentified_session);
+    let account = r
+        .rows
+        .iter()
+        .find(|r| matches!(r.key, Key::Account(_)))
+        .unwrap();
+    assert_eq!(account.values.tokens, None);
+    assert_eq!(account.values.sessions, 0);
+    assert_eq!(r.active_days, 2);
+    assert_eq!(r.longest_streak, 2);
+    assert_eq!(r.current_streak, 2);
+    assert_eq!(r.rows.last().unwrap().values.cost_usd, None);
+    q.ascending = true;
+    assert_eq!(
+        index.report(&q, today).rows.last().unwrap().values.cost_usd,
+        None
+    );
+    q.period = Period::Today;
+    q.group = Group::Month;
+    let r = index.report(&q, today);
+    assert_eq!(r.summary.requests, None);
+    assert_eq!(r.rows.len(), 1);
+}
+#[test]
+#[ignore = "run with cargo test --release -p aitm usage_cached_100k -- --ignored --nocapture"]
+fn usage_cached_100k() {
+    let today = date("2026-11-01");
+    let events = (0..100_000)
+        .map(|i| {
+            let mut r = obs(
+                if i % 3 == 0 { "claude" } else { "codex" },
+                &format!("model-{}", i % 7),
+                &format!("session-{i:06}"),
+                "2026-11-01T10:30:00Z",
+                i % 19000,
+                i % 800,
+                Some((i % 1000) as f64 / 100.),
+            );
+            r.at = Some(r.at.unwrap() - i % 720 * 3_600_000);
+            r
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    let index = Index::new(events, chrono_tz::America::New_York);
+    let build = started.elapsed();
+    let mut samples = vec![];
+    for i in 0..32 {
+        let mut q = Query {
+            period: Period::All,
+            group: Group::Session,
+            sort: if i % 3 == 0 { Sort::Cost } else { Sort::Tokens },
+            ascending: i % 2 == 0,
+            ..Default::default()
+        };
+        match i % 4 {
+            0 => {}
+            1 => {
+                q.clients.insert("codex".into());
+            }
+            2 => {
+                q.providers.insert("anthropic".into());
+            }
+            _ => {
+                q.models.insert(("openai".into(), "model-4".into()));
+            }
+        }
+        let start = std::time::Instant::now();
+        let report = std::hint::black_box(index.report(&q, today));
+        let elapsed = start.elapsed();
+        assert!(!report.rows.is_empty());
+        if i >= 4 {
+            samples.push(elapsed);
+        }
+    }
+    samples.sort();
+    println!(
+        "100,000 session × model observations; index {build:?}; {} cached filter+sort runs; median {:?}, p95 {:?}, max {:?}",
+        samples.len(),
+        samples[samples.len() / 2],
+        samples[(samples.len() * 95).div_ceil(100) - 1],
+        samples.last().unwrap()
+    );
+}

@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 from zipfile import ZipFile, ZIP_DEFLATED
 
-from install_tokscale import install
+from install_tokscale import install, install_events
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -19,6 +19,8 @@ def main():
     a.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as helpers, ZipFile(a.output, "w", ZIP_DEFLATED) as z:
         z.write(install(Path(helpers), "win32-x64-msvc"), "tokscale.exe")
+        triple = "x86_64-pc-windows-gnullvm" if a.llvm_mingw else None
+        z.write(install_events(Path(helpers), "win32-x64-msvc", triple), "aitm-usage-events.exe")
         z.write(ROOT/"adapters/tokscale/LICENSE", "licenses/tokscale.txt")
         for name in ("aitm", "aitm-daemon", "aitm-desktop"):
             z.write(a.bin_dir / (name+".exe"), name+".exe")

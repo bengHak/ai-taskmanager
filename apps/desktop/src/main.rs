@@ -151,7 +151,7 @@ impl Board {
             c.new(|c| InputState::new(w, c).placeholder(t("세션 검색", "Search sessions")));
         let rename = c.new(|c| InputState::new(w, c).placeholder(t("세션 이름", "Session name")));
         let usage_search =
-            c.new(|c| InputState::new(w, c).placeholder(t("클라이언트 검색", "Search clients")));
+            c.new(|c| InputState::new(w, c).placeholder(t("현재 보기 검색", "Search this view")));
         let extension = c.new(|c| {
             InputState::new(w, c)
                 .placeholder(t("Chrome 확장 ID (32자)", "Chrome extension ID (32 chars)"))
@@ -190,7 +190,7 @@ impl Board {
             }),
             c.subscribe(&usage_search, |b, _, e: &InputEvent, c| {
                 if matches!(e, InputEvent::Change) {
-                    b.usage.page = 0;
+                    b.usage_search_changed();
                     c.notify();
                 }
             }),
@@ -519,13 +519,8 @@ impl Board {
                 self.rename.update(c, |input, c| {
                     input.set_placeholder(t("세션 이름", "Session name"), w, c);
                 });
-                let usage_placeholder = if self.usage.has_client() {
-                    t("세션·모델 검색", "Search sessions & models")
-                } else {
-                    t("클라이언트 검색", "Search clients")
-                };
                 self.usage_search.update(c, |input, c| {
-                    input.set_placeholder(usage_placeholder, w, c);
+                    input.set_placeholder(t("현재 보기 검색", "Search this view"), w, c);
                 });
                 self.extension.update(c, |input, c| {
                     input.set_placeholder(
@@ -892,6 +887,9 @@ impl Board {
         self.fallback = false;
     }
     fn go(&mut self, page: Page) {
+        if self.page == Page::Usage && page != Page::Usage {
+            self.stop_usage_subscriptions();
+        }
         self.page = page;
         self.detail = false;
         self.display = false;
@@ -1071,6 +1069,8 @@ impl Board {
             && self.page != Page::Onboarding
         {
             self.focus_search(w, c);
+        } else if self.page == Page::Usage && self.usage_key(e, search, w, c) {
+            // Handled by the dashboard.
         } else if key == "escape" {
             if search || source_search || extension_focused {
                 self.root.focus(w, c);
@@ -1572,6 +1572,7 @@ fn open_new_board(c: &mut App, route: Option<Route>) {
     {
         match std::env::var("AITM_QA_WINDOW").as_deref() {
             Ok("compact") => size(px(820.), px(540.)),
+            Ok("medium") => size(px(1280.), px(800.)),
             Ok("narrow") => size(px(1060.), px(760.)),
             _ => dimensions,
         }

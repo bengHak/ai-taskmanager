@@ -1,0 +1,15 @@
+[package]
+name = "aitm-usage-events"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Keep the pinned parser's native SQLite ABI isolated from AITM's store.
+[workspace]
+
+[dependencies]
+tokscale-core = { git = "https://github.com/junhoyeo/tokscale", rev = "b265e836c58f085f50a836525aa60b8d45bd8d57" }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"

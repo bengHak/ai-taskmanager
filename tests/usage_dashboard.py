@@ -1,0 +1,147 @@
+"""Check the pinned CLI and the richer offline event contract on synthetic logs."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+EXE = ".exe" if os.name == "nt" else ""
+THREAD = "019af000-0000-7000-8000-000000000001"
+PRIVATE = "NEVER_EXPORT_TEST_PROMPT"
+TIMES = ["2026-11-01T03:59:00Z", "2026-11-01T04:01:00Z",
+         "2026-11-01T05:30:00Z", "2026-11-01T06:30:00Z"]
+
+
+def put(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def logs(profile, times=TIMES, multiplier=None):
+    """Session / date / model keys are visible on the same source observations."""
+    weights = multiplier or [1] * len(times)
+    config = profile / ("AppData/Roaming/tokscale" if os.name == "nt" else ".config/tokscale")
+    put(config/"settings.json", json.dumps({"scanner": {"bucketTimezone": "America/New_York"}}))
+    prices = {model: {"input_cost_per_token": .000002, "output_cost_per_token": .00001,
+                      "cache_read_input_token_cost": .000001, "cache_creation_input_token_cost": .000003}
+              for model in ["gpt-5", "claude-sonnet-4-6"]}
+    for name in ["litellm", "models-dev", "openrouter"]:
+        put(config/"cache"/f"pricing-{name}.json", json.dumps({"timestamp": int(time.time()), "data": prices}))
+    codex = [dict(type="session_meta", payload=dict(id=THREAD, cwd="/private/synthetic-team-a/console",
+                                                   model_provider="openai"))]
+    claude = []
+    for i, (stamp, weight) in enumerate(zip(times, weights)):
+        codex.extend([dict(type="turn_context", timestamp=stamp, payload=dict(model="gpt-5")),
+                      dict(type="event_msg", timestamp=stamp, payload=dict(type="token_count", info=dict(
+                          last_token_usage=dict(input_tokens=(100+i)*weight, cached_input_tokens=20*weight,
+                                                output_tokens=30*weight, reasoning_output_tokens=8*weight))))])
+        claude.append(dict(type="assistant", sessionId="design-review", uuid=f"row-{i}", timestamp=stamp,
+                           cwd="/private/synthetic-team-b/console", requestId=f"reply-{i}",
+                           message=dict(role="assistant", id=f"msg-{i}",
+                                        model="claude-sonnet-4-6" if i % 3 else "unknown-test-model",
+                                        usage=dict(input_tokens=32*weight, output_tokens=19*weight,
+                                                   cache_read_input_tokens=12*weight, cache_creation_input_tokens=2*weight),
+                                        content=[dict(type="text", text=PRIVATE)])))
+    def write_rows(path, rows):
+        put(profile/path, "".join(json.dumps(v)+"\n" for v in rows))
+    write_rows(f".codex/sessions/rollout-2026-11-01T03-59-00-{THREAD}.jsonl", codex)
+    write_rows(".claude/projects/-private-synthetic-team-b-console/design-review.jsonl", claude)
+    put(config/"warp-cache/usage.json", json.dumps({"syncedAt": times[-1], "usage": {"requestsUsed": 4, "spendCents": 125}}))
+    return config
+
+
+def safe(raw):
+    for private in [PRIVATE, "/private/synthetic", "synthetic-team-b-console", "msg-0", "reply-0"]:
+        assert private.encode() not in raw, "Private source data reached the usage contract"
+    return raw
+
+
+def exercise(bins, root):
+    profile = root/"profile"
+    config = logs(profile)
+    helpers = root/"helpers"
+    helpers.mkdir()
+    for name in ["tokscale", "aitm-usage-events"]:
+        shutil.copy2(bins/(name+EXE), helpers/(name+EXE))
+    env = dict(os.environ, TZ="America/New_York", AITM_HOME=str(root/"data"),
+               AITM_AUTO_DISCOVERY="0", AITM_TOKSCALE="1", AITM_TOKSCALE_HOME=str(profile),
+               AITM_TOKSCALE_BIN=str(helpers/("tokscale"+EXE)), TOKSCALE_CONFIG_DIR=str(config))
+    # A failing local proxy also makes an accidental catalog refresh visible on Windows.
+    env.update({k: "http://127.0.0.1:1" for k in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"]})
+    deny = []
+    if shutil.which("sandbox-exec"):
+        sandbox = ["sandbox-exec", "-p", "(version 1)(allow default)(deny network*)"]
+        if subprocess.run([*sandbox, "/usr/bin/true"], capture_output=True).returncode == 0:
+            deny = sandbox
+    def run(cmd):
+        return subprocess.check_output(cmd, env=env, timeout=100)
+    def helper(command, *args):
+        return json.loads(run([*deny, helpers/("tokscale"+EXE), "--home", profile, "--offline",
+                               command, "--client", "codex,claude", *args]))
+    graph = helper("graph")
+    session = helper("models", "--json", "--group-by", "client,session,model")
+    monthly = helper("monthly", "--json")
+    hourly = helper("hourly", "--json")
+    assert graph["meta"]["version"] == "4.23.1"
+    assert [d["date"] for d in graph["contributions"]] == ["2026-10-31", "2026-11-01"]
+    assert [r["month"] for r in monthly["entries"]] == ["2026-10", "2026-11"]
+    assert len([r for r in hourly["entries"] if r["hour"].endswith("01:00")]) == 1
+    assert all("reasoning" not in r and "sessionId" not in r for r in hourly["entries"])
+    assert all("workspaceKey" not in r and "costProvenance" not in r for r in session["entries"])
+    lines = safe(run([*deny, helpers/("aitm-usage-events"+EXE)])).splitlines()
+    assert lines[0] == b"AITM usage events 1 / Tokscale 4.23.1"
+    events = [json.loads(s) for s in lines[1:]]
+    exact = [r for r in events if not r["aggregate"]]
+    assert len(exact) == 8 and len(events) == 9
+    assert {v["project"][1] for v in exact} == {"console"} and len({v["project"][0] for v in exact}) == 2
+    assert {r["session"] for r in exact} == {THREAD, "design-review"}
+    for source in ["codex", "claude"]:
+        subset = [v for v in exact if v["client"] == source]
+        total = sum(sum(v[k] or 0 for k in ["input", "output", "cache_read", "cache_write", "reasoning"]) for v in subset)
+        ref = [v for d in graph["contributions"] for v in d["clients"] if v["client"] == source]
+        assert total == sum(sum(v["tokens"].values()) for v in ref)
+        assert abs(sum(v["cost"] or 0 for v in subset) - sum(v["cost"] for v in ref)) < 1e-9
+        assert any(v["cost"] is not None and v["cost"] > 0 for v in subset), source
+    assert all(v["reasoning"] is None for v in exact if v["client"] == "claude")
+    assert all(v["cost"] is None for v in exact if v["model"] == "unknown-test-model")
+    warp = next(r for r in events if r["aggregate"])
+    assert warp["at"] is None and warp["session"] is None and warp["messages"] == 4 and warp["cost"] == 1.25
+
+    daemon = subprocess.Popen([bins/("aitm-daemon"+EXE)], env=env, stderr=subprocess.DEVNULL)
+    try:
+        cli = [bins/("aitm"+EXE), "usage", "dashboard"]
+        def wait(status, *args):
+            deadline = time.monotonic()+100
+            while time.monotonic()<deadline:
+                proc = subprocess.run([*cli, *args], env=env, capture_output=True, timeout=10)
+                if proc.returncode == 0:
+                    result = json.loads(safe(proc.stdout))
+                    if result["status"] == status:
+                        return result
+                time.sleep(.15)
+            raise AssertionError(f"Usage did not reach {status}")
+        q = ["--query", json.dumps({"group":"Hour","period":"All","clients":["codex","claude"]})]
+        good = wait("ready", *q)
+        hours = [r["key"]["Hour"] for r in good["report"]["rows"]]
+        assert sorted(h[2] for h in hours if h[1]==1)==[-18000,-14400]
+        assert good["report"]["summary"]["sessions"] == 2
+        (helpers/("aitm-usage-events"+EXE)).rename(helpers/"held-helper")
+        run([*cli, "--refresh", *q])
+        failed = wait("failed", *q)
+        assert failed["collected_at_ms"] == good["collected_at_ms"] and failed["report"] == good["report"]
+        print("Passed pinned graph/models/monthly/hourly, native Codex + Claude reconciliation, UTC offsets, Warp, privacy, and retained last-good IPC.")
+    finally:
+        daemon.terminate()
+        daemon.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin-dir", type=Path, default=ROOT/"target/debug")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="aitm-dashboard-") as directory:
+        exercise(args.bin_dir.resolve(), Path(directory))

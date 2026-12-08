@@ -172,6 +172,11 @@ fn main() -> Result<()> {
             serde_json::to_string_pretty(&send(Request::Snapshot)?.snapshot)?
         ),
         Some("usage") => {
+            let mut args = args.peekable();
+            if args.peek().is_some_and(|a| a == "dashboard") {
+                args.next();
+                return usage::dashboard::print_report(args);
+            }
             let mut query = usage::Query::default();
             while let Some(arg) = args.next() {
                 match arg.as_str() {

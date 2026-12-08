@@ -24,6 +24,7 @@ jobs:
       - run: python tests/integration.py
       - run: python scripts/install_tokscale.py target/debug
       - run: python tests/tokscale.py
+      - run: python tests/usage_dashboard.py
       - run: npx --no-install playwright-core install chromium
         working-directory: extension
       - run: node test/native.cjs
