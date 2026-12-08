@@ -478,10 +478,6 @@ impl Board {
             },
         ))
     }
-    pub(super) fn recovery(&mut self, source: String) {
-        self.open_settings(SettingsSection::Observation);
-        self.connection_source = Some(source);
-    }
     fn details(&self, s: &Session, c: &Context<Self>) -> Div {
         let mut body = local::summary(s, c);
         if self
@@ -771,7 +767,6 @@ impl Board {
                 }
                 monitor::IssueCause::Paused => {
                     let resume_source = s.source.clone();
-                    let review_source = s.source.clone();
                     let ack_key = key.clone();
                     actions = actions
                         .child(button(
@@ -791,13 +786,6 @@ impl Board {
                             false,
                             c,
                             move |b, _, c| b.ack_issue(&ack_key, !acked_issue, c),
-                        ))
-                        .child(button(
-                            "review-source",
-                            t("연결 확인", "Check connection"),
-                            false,
-                            c,
-                            move |b, _, _| b.recovery(review_source.clone()),
                         ));
                 }
                 monitor::IssueCause::BrowserLost => {
@@ -829,7 +817,6 @@ impl Board {
                     let sync_key = key.clone();
                     let reopen_key = key.clone();
                     let ack_key = key.clone();
-                    let review_source = s.source.clone();
                     actions = actions
                         .child(button(
                             "detail-resync-browser",
@@ -861,18 +848,10 @@ impl Board {
                             false,
                             c,
                             move |b, _, c| b.ack_issue(&ack_key, !acked_issue, c),
-                        ))
-                        .child(button(
-                            "review-source",
-                            t("연결 확인", "Check connection"),
-                            false,
-                            c,
-                            move |b, _, _| b.recovery(review_source.clone()),
                         ));
                 }
                 monitor::IssueCause::LocalLost => {
                     let ack_key = key.clone();
-                    let review_source = s.source.clone();
                     actions = actions
                         .child(button(
                             "detail-rescan-local",
@@ -895,13 +874,6 @@ impl Board {
                             false,
                             c,
                             move |b, _, c| b.ack_issue(&ack_key, !acked_issue, c),
-                        ))
-                        .child(button(
-                            "review-source",
-                            t("연결 확인", "Check connection"),
-                            false,
-                            c,
-                            move |b, _, _| b.recovery(review_source.clone()),
                         ));
                 }
                 monitor::IssueCause::Failed => {
@@ -934,6 +906,13 @@ impl Board {
                     }
                 }
             }
+            actions = actions.child(button(
+                "review-source",
+                t("연결 확인", "Check connection"),
+                false,
+                c,
+                move |b, _, c| b.open_doctor(key.0.clone(), Some(key.1.clone()), c),
+            ));
             card = card.child(actions);
         }
         if !s.results.is_empty() {

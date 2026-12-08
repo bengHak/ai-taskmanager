@@ -19,6 +19,21 @@ function listenForCommands(profile) {
     });
     port.onMessage.addListener(async (command) => {
         let ok = command.kind === "ping";
+        let tab;
+        if (ok && Array.isArray(command.target)) {
+            const [source, session] = command.target;
+            try {
+                const matches = chrome.runtime.getManifest().content_scripts?.[0]?.matches;
+                if (matches) {
+                    const tabs = (await chrome.tabs.query({ url: matches })).filter((candidate) => {
+                        const route = candidate.url && identifyConversation(candidate.url);
+                        return route && route.session === session && route.site + " · " + profile.slice(0, 8) === source;
+                    });
+                    tab = !tabs.length ? "missing" : tabs.some(t => !t.discarded) ? "matching" : "discarded";
+                }
+            }
+            catch { /* Older or restricted profiles can still answer the bridge ping. */ }
+        }
         let prompt;
         let focus_issue;
         const supported = command.kind === "focus" ||
@@ -175,7 +190,7 @@ function listenForCommands(profile) {
             }
         }
         if (port === browserPort)
-            port.postMessage({ ok, prompt, focus_issue: ok ? undefined : focus_issue });
+            port.postMessage({ ok, tab, prompt, focus_issue: ok ? undefined : focus_issue });
     });
     port.postMessage({ op: "listen", profile });
 }

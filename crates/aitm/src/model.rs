@@ -549,9 +549,12 @@ impl Session {
         })
     }
     pub fn current(&self) -> Option<&Run> {
+        self.current_run().map(|(_, run)| run)
+    }
+    pub(crate) fn current_run(&self) -> Option<(&String, &Run)> {
         self.runs
-            .values()
-            .max_by_key(|r| (!r.phase.ended(), r.phase == Phase::Waiting, r.at))
+            .iter()
+            .max_by_key(|(_, r)| (!r.phase.ended(), r.phase == Phase::Waiting, r.at))
     }
     pub fn phase(&self) -> Phase {
         if let Some(run) = self.current() {
@@ -869,8 +872,19 @@ pub struct Snapshot {
     pub total: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryState {
+    Idle,
+    Observing,
+    Partial,
+    Error,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Service {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<DiscoveryState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     pub name: String,
@@ -982,6 +996,7 @@ mod tests {
     #[test]
     fn service_source_name_strips_korean_and_english_auto_discovery_suffixes() {
         let ko = Service {
+            discovery: None,
             source: None,
             name: "Codex · 자동 감지".into(),
             connected: true,
@@ -989,6 +1004,7 @@ mod tests {
             at: 0,
         };
         let en = Service {
+            discovery: None,
             source: None,
             name: "Codex · Auto-discovered".into(),
             connected: true,

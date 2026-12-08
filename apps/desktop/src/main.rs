@@ -7,6 +7,7 @@ mod attention;
 mod collector;
 mod connections;
 mod detail;
+mod doctor;
 mod explorer;
 mod feed;
 mod local;
@@ -117,6 +118,7 @@ struct Board {
     settings_section: SettingsSection,
     observation_search: Entity<InputState>,
     connection_source: Option<String>,
+    doctor: doctor::Doctor,
     setup: Option<connections::SetupFiles>,
     chrome_host: aitm::setup::ChromeHostStatus,
     chrome_check: connections::ChromeCheck,
@@ -245,6 +247,7 @@ impl Board {
             settings_section: SettingsSection::General,
             observation_search,
             connection_source: None,
+            doctor: Default::default(),
             setup: connections::SetupFiles::locate(),
             chrome_host: aitm::setup::chrome_host_status(),
             chrome_check: connections::ChromeCheck::default(),
@@ -878,6 +881,7 @@ impl Board {
         self.resource = None;
         self.editing = false;
         self.connection_source = None;
+        self.clear_doctor();
         self.notice.clear();
     }
     fn close_detail(&mut self, w: &mut Window, c: &mut Context<Self>) {

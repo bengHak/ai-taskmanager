@@ -194,12 +194,14 @@ fn in_memory_prompts_survive_completion_clear_on_pause_and_never_hit_sqlite_or_s
                     break;
                 };
                 let ack = match cmd {
-                    BrowserCommand::Ping => BrowserAck {
+                    BrowserCommand::Ping { .. } => BrowserAck {
+                        tab: None,
                         ok: true,
                         prompt: None,
                         focus_issue: None,
                     },
                     BrowserCommand::Prompt { request, .. } => BrowserAck {
+                        tab: None,
                         ok: true,
                         prompt: Some(BrowserPrompt {
                             text: format!("SECRET_BROWSER_{request}"),
@@ -208,6 +210,7 @@ fn in_memory_prompts_survive_completion_clear_on_pause_and_never_hit_sqlite_or_s
                         focus_issue: None,
                     },
                     _ => BrowserAck {
+                        tab: None,
                         ok: false,
                         prompt: None,
                         focus_issue: None,

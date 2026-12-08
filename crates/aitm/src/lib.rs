@@ -19,3 +19,6 @@ pub mod tool_calls;
 pub mod tool_indexer;
 pub mod update;
 pub mod usage;
+
+pub mod collector;
+pub mod doctor;

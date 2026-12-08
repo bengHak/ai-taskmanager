@@ -33,7 +33,7 @@ impl RescanTrigger {
         self.wake.notify_all();
     }
 
-    fn rescan_now(&self, timeout: Duration) {
+    fn rescan_now(&self, timeout: Duration) -> Result<()> {
         let (tx, rx) = mpsc::sync_channel(1);
         {
             let mut state = self.state.lock().unwrap();
@@ -41,7 +41,8 @@ impl RescanTrigger {
             state.waiters.push(tx);
             self.wake.notify_all();
         }
-        let _ = rx.recv_timeout(timeout);
+        rx.recv_timeout(timeout)
+            .context("local scan did not finish")
     }
 
     fn take(&self) -> (bool, Vec<mpsc::SyncSender<()>>) {
@@ -142,6 +143,7 @@ fn main() -> Result<()> {
         let rescan = rescan.clone();
         thread::spawn(move || {
             let mut prompt = None;
+            let mut browser_coverage = None;
             let mut session_prompts = None;
             let mut prompt_revision = None;
             let mut usage_page = None;
@@ -180,6 +182,10 @@ fn main() -> Result<()> {
                         tool_calls_revision = Some(store.tool_calls_revision());
                         return Ok(None);
                     }
+                    Request::BrowserCoverage { source, session } => {
+                        browser_coverage = Some(browsers.coverage(source, session));
+                        return Ok(None);
+                    }
                     Request::ListenBrowser { profile } => {
                         browsers.listen(profile, &mut stream)?;
                         return Ok(None);
@@ -205,8 +211,12 @@ fn main() -> Result<()> {
                         browsers.reopen(profile, site, source, session, url)?;
                         return Ok(None);
                     }
+                    Request::ReconcileSession { source, session } => {
+                        discovery::reconcile_session(&db, &source, &session)?;
+                        return Ok(None);
+                    }
                     Request::Rescan => {
-                        rescan.rescan_now(Duration::from_secs(3));
+                        rescan.rescan_now(Duration::from_secs(3))?;
                         return Ok(None);
                     }
                     Request::Prompt {
@@ -295,10 +305,12 @@ fn main() -> Result<()> {
                 let result = {
                     let mut db = db.lock().unwrap();
                     match env.request {
-                        Request::ListenBrowser { .. }
+                        Request::BrowserCoverage { .. }
+                        | Request::ListenBrowser { .. }
                         | Request::Focus { .. }
                         | Request::RefreshBrowser { .. }
                         | Request::ReopenBrowser { .. }
+                        | Request::ReconcileSession { .. }
                         | Request::Rescan
                         | Request::Prompt { .. }
                         | Request::Prompts { .. }
@@ -495,6 +507,7 @@ fn main() -> Result<()> {
             })();
             let reply = match reply {
                 Ok(s) => Reply {
+                    browser_coverage,
                     collector_version: s.as_ref().map(|_| env!("CARGO_PKG_VERSION").into()),
                     collector_build: s.as_ref().map(|_| aitm::COLLECTOR_BUILD_ID.into()),
                     snapshot: s,
@@ -508,6 +521,7 @@ fn main() -> Result<()> {
                     prompt_revision,
                 },
                 Err(e) => Reply {
+                    browser_coverage: None,
                     collector_version: None,
                     collector_build: None,
                     snapshot: None,
@@ -815,5 +829,14 @@ fn sample(
         } else {
             Duration::from_secs(2)
         });
+    }
+}
+
+#[cfg(test)]
+mod rescan_tests {
+    use super::*;
+    #[test]
+    fn timeout_is_not_scan_completion() {
+        assert!(RescanTrigger::default().rescan_now(Duration::ZERO).is_err());
     }
 }

@@ -15,7 +15,10 @@ use uuid::Uuid;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BrowserCommand {
-    Ping,
+    Ping {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target: Option<(String, String)>,
+    },
     Focus {
         source: String,
         session: String,
@@ -72,6 +75,8 @@ pub fn is_verified_browser_url(site: &str, session_id: &str, url: &str) -> bool 
 }
 #[derive(Serialize, Deserialize)]
 pub struct BrowserAck {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<TabCoverage>,
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<BrowserPrompt>,
@@ -104,7 +109,46 @@ pub struct Browsers {
     profiles: Mutex<HashMap<String, (Uuid, mpsc::SyncSender<Pending>)>>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TabCoverage {
+    Matching,
+    Missing,
+    Discarded,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", tag = "profile")]
+pub enum BrowserCoverage {
+    NoListener,
+    Unresponsive,
+    Unsupported,
+    Responding { tab: Option<TabCoverage> },
+}
+
 impl Browsers {
+    pub fn coverage(&self, source: Option<String>, session: Option<String>) -> BrowserCoverage {
+        let prefix = source
+            .as_deref()
+            .and_then(|s| s.split_once(" · "))
+            .map(|(_, p)| p);
+        let profile = self
+            .profiles
+            .lock()
+            .unwrap()
+            .keys()
+            .find(|id| prefix.is_none_or(|p| id.starts_with(p)))
+            .cloned();
+        let Some(profile) = profile else {
+            return BrowserCoverage::NoListener;
+        };
+        let target = source.zip(session);
+        match self.command(&profile, |_| BrowserCommand::Ping { target }) {
+            Ok(ack) if ack.ok => BrowserCoverage::Responding { tab: ack.tab },
+            _ => BrowserCoverage::Unresponsive,
+        }
+    }
+
     pub fn focus(&self, profile: &str, tab: u32, source: String, session: String) -> Result<()> {
         let ack = self.command(profile, |expires_at| BrowserCommand::FocusTab {
             source,
@@ -243,6 +287,7 @@ impl Browsers {
                     Ok(p) if Instant::now() >= p.deadline => {
                         let _ = p.done.send(BrowserAck {
                             ok: false,
+                            tab: None,
                             prompt: None,
                             focus_issue: None,
                         });
@@ -254,7 +299,7 @@ impl Browsers {
                 };
                 let command = pending
                     .as_ref()
-                    .map_or(&BrowserCommand::Ping, |p| &p.command);
+                    .map_or(&BrowserCommand::Ping { target: None }, |p| &p.command);
                 write_json(stream, command)?;
                 let ack: BrowserAck = read_json(&mut *stream, 8192)?;
                 if let Some(p) = pending {

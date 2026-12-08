@@ -532,7 +532,7 @@ impl Store {
             )
             .optional()?;
         let now = chrono::Utc::now().timestamp_millis();
-        if !pending_antigravity_recovery(&session) {
+        if !pending_antigravity_recovery(&session) || session.recovered_outcome.is_some() {
             return Ok(false);
         }
         let (at, outcome) = if end.killed {
@@ -543,13 +543,17 @@ impl Store {
             if settings.is_some_and(|(enabled, since)| !enabled || at < since) {
                 return Ok(false);
             }
-            (at, Outcome::Interrupted)
+            (at, Some(Outcome::Interrupted))
         } else {
             let Some(at) = end.at else {
                 return Ok(false);
             };
             if settings.is_some_and(|(enabled, since)| !enabled || at < since)
-                || at <= session.agent_state_at
+                || at
+                    <= session
+                        .agent_state_at
+                        .max(session.progress)
+                        .max(session.since)
                 || at > now
                 || session
                     .local
@@ -559,13 +563,14 @@ impl Store {
             {
                 return Ok(false);
             }
-            (at, Outcome::Completed)
+            (at, None)
         };
         session.agent_state = Some(AgentState::Done);
         session.agent_state_at = at;
-        session.recovered_outcome = Some(outcome);
+        session.recovered_outcome = outcome;
         session.progress = session.progress.max(at);
-        let phase = Phase::from_outcome(outcome);
+        // An IDLE summary proves there is no active turn. It carries no execution outcome.
+        let phase = outcome.map_or(Phase::Inactive, Phase::from_outcome);
         let local = session.local.get_or_insert_with(Default::default);
         local.state = Some(AgentState::Done);
         local.activity_at = Some(local.activity_at.map_or(at, |prev| prev.max(at)));
@@ -600,7 +605,12 @@ impl Store {
             .optional()?;
         if !pending_local_recovery(&session)
             || settings.is_some_and(|(enabled, since)| !enabled || updated_at < since)
-            || updated_at <= session.agent_state_at
+            || updated_at
+                <= session
+                    .agent_state_at
+                    .max(session.progress)
+                    .max(session.since)
+            || session.recovered_outcome.is_some()
             || updated_at > chrono::Utc::now().timestamp_millis()
             || session
                 .local
@@ -970,6 +980,14 @@ fn discovery_id(
 }
 impl Store {
     pub fn inventory(&mut self, report: &crate::inventory::Inventory) -> Result<()> {
+        self.discovery_inventory(report, None)
+    }
+
+    pub(crate) fn discovery_inventory(
+        &mut self,
+        report: &crate::inventory::Inventory,
+        discovery: Option<DiscoveryState>,
+    ) -> Result<()> {
         use std::collections::BTreeSet;
         let tx = self.0.transaction()?;
         let enabled = tx
@@ -1219,6 +1237,7 @@ impl Store {
             .optional()?
             .unwrap_or_default();
         let status = Service {
+            discovery,
             source: Some(report.source.clone()),
             name: report.service.clone(),
             at: now.timestamp_millis(),

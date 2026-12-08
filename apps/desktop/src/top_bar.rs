@@ -712,6 +712,7 @@ mod tests {
         let feed = Feed {
             data: Rc::new(FeedSnapshot::from_snapshot(Snapshot {
                 services: vec![aitm::Service {
+                    discovery: None,
                     source: None,
                     name: "Codex · 자동 감지".into(),
                     connected: false,
