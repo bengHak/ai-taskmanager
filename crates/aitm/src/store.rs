@@ -40,6 +40,17 @@ fn pending_local_recovery(s: &Session) -> bool {
         && s.observation_lost()
 }
 
+pub(crate) fn pending_orca_recovery(s: &Session) -> bool {
+    pending_local_recovery(s)
+        || (s.source == "Orca"
+            && s.runs.is_empty()
+            && s.observation_lost()
+            && s.observers.len() == 1
+            && s.observers
+                .keys()
+                .any(|id| id == "agent-list" || id.starts_with("agent-list/")))
+}
+
 fn pending_codex_recovery(s: &Session) -> bool {
     s.source == "Codex" && pending_local_recovery(s)
 }
@@ -603,7 +614,7 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if !pending_local_recovery(&session)
+        if !pending_orca_recovery(&session)
             || settings.is_some_and(|(enabled, since)| !enabled || updated_at < since)
             || updated_at
                 <= session
@@ -661,7 +672,7 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if !pending_local_recovery(&session)
+        if !pending_orca_recovery(&session)
             || settings.is_some_and(|(enabled, since)| !enabled || end.at < since)
             || end.at <= session.agent_state_at
             || end.at > chrono::Utc::now().timestamp_millis()
@@ -1091,8 +1102,10 @@ impl Store {
                 let mut existing = load(&tx, &report.source, &row.id)?;
                 // A sampled provider file/list can race a new active turn. Read
                 // the projection again under this transaction before applying idle.
-                if report.observer == "local-discovery"
-                    && discovery.is_some()
+                let orca_listing = report.source == "Orca"
+                    && (report.observer == "agent-list"
+                        || report.observer.starts_with("agent-list/"));
+                if (orca_listing || (report.observer == "local-discovery" && discovery.is_some()))
                     && row.state == Some(AgentState::Done)
                     && existing.has_unsettled_work()
                 {
@@ -1107,7 +1120,13 @@ impl Store {
                                 .and_then(|l| l.activity_at)
                                 .unwrap_or(0),
                         );
-                    let proof = row.details.as_ref().and_then(|d| d.idle_proof_at);
+                    let proof = row.details.as_ref().and_then(|d| {
+                        if orca_listing {
+                            d.activity_at
+                        } else {
+                            d.idle_proof_at
+                        }
+                    });
                     if proof.is_none_or(|at| at <= latest || at > now.timestamp_millis()) {
                         row.state = None;
                         if let Some(d) = &mut row.details {

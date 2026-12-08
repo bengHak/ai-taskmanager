@@ -210,6 +210,19 @@ def exercise(home):
         assert not find(agy_id).get("acknowledged_issue")
         assert find(codex_id)["agent_state"] == "working"  # scoped fix left the other issue alone
         assert cli(*args, "--fix", check=False).returncode == 2
+        # Standalone Orca inventory uses the host ID directly. Its domain's
+        # settled turn outranks a generic idle state.
+        for seq, kind in enumerate(["agent.state", "observer.lost"], 1):
+            event = dict(schema_version=1, event_id=f"direct-orca-{seq}", source_id="Orca",
+                         session_id=orca_closed_id, observer_id="agent-list", epoch=1,
+                         seq=seq, observed_at=(started+dt.timedelta(seconds=seq)).isoformat(),
+                         evidence="direct fixture", kind=kind)
+            if seq == 1:
+                event["payload"] = {"state":"working"}
+            cli("replay", stdin=(json.dumps(event)+"\n").encode())
+        direct = json.loads(cli("doctor", "--source", "Orca", "--session", orca_closed_id,
+                                "--fix", "--json").stdout)
+        assert direct["repair"] == "confirmed_end", direct
         cli("rescan")
         after_rescan = find(codex_id)
         assert after_rescan["recovered_outcome"] == "completed"
@@ -219,7 +232,7 @@ def exercise(home):
         assert after_agy.get("recovered_outcome") is None and after_agy["agent_state"] == "done"
         assert any(m["phase"] == "Gap" for m in after_agy["marks"])
         assert any(m["phase"] == "Inactive" for m in after_agy["marks"])
-        after_orca = find(orca_closed_id)
+        after_orca = next(s for s in snap() if s["source"] == "Antigravity" and s["id"] == orca_closed_id)
         assert after_orca["recovered_outcome"] == "completed"
         assert any(m["phase"] == "Gap" for m in after_orca["marks"])
         assert any(m["phase"] == "Completed" for m in after_orca["marks"])

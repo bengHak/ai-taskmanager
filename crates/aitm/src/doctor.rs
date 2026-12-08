@@ -675,7 +675,7 @@ fn inspect(mut target: Target) -> Result<Inspection> {
         if !paused
             && s.observation_lost()
             && s.runs.is_empty()
-            && s.observers.contains_key("local-discovery")
+            && crate::store::pending_orca_recovery(s)
             && let Some((phase, when)) = discovery::recorded_terminal(s)
         {
             let watermark = s.agent_state_at.max(s.progress).max(s.since);
@@ -764,8 +764,7 @@ fn verify_session(
     }
     if before.observation_lost()
         && after.agent_state == Some(AgentState::Done)
-        && before.observers.len() == 1
-        && before.observers.get("local-discovery") == Some(&false)
+        && crate::store::pending_orca_recovery(before)
         && before.observers == after.observers
         && before.runs.is_empty()
         && after.runs.is_empty()

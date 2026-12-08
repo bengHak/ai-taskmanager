@@ -116,6 +116,7 @@ pub fn orca(worktree: Option<String>) -> Result<()> {
     #[serde(rename_all = "camelCase")]
     struct Row {
         orca_session_id: Option<String>,
+        updated_at: Option<i64>,
         state: Option<AgentState>,
     }
     let executable = std::env::var_os("ORCA_CLI_COMMAND").unwrap_or_else(|| "orca".into());
@@ -139,7 +140,10 @@ pub fn orca(worktree: Option<String>) -> Result<()> {
                 Some(InventoryRow {
                     orca_id: None,
                     label: None,
-                    details: None,
+                    details: r.updated_at.map(|at| crate::telemetry::LocalDetails {
+                        activity_at: Some(at),
+                        ..Default::default()
+                    }),
                     id: r.orca_session_id?,
                     state: r.state,
                     active_runs: None,

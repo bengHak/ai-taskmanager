@@ -794,6 +794,14 @@ fn reconcile_orca_done(
     if pending.is_empty() {
         return Ok(());
     }
+    reconcile_orca_rows(db, listed, orca_domain, pending)
+}
+fn reconcile_orca_rows(
+    db: &Mutex<Store>,
+    listed: &Listing,
+    orca_domain: Option<&OrcaDomainSnapshot>,
+    pending: Vec<Session>,
+) -> Result<()> {
     let mut done_rows = BTreeMap::<&'static str, BTreeMap<String, i64>>::new();
     for r in &listed.agents {
         if r.state != Some(AgentState::Done) {
@@ -802,6 +810,12 @@ fn reconcile_orca_done(
         let Some(updated_at) = r.updated_at.filter(|&ts| ts > 0) else {
             continue;
         };
+        if let Some(id) = r.orca_session_id.as_ref() {
+            done_rows
+                .entry("Orca")
+                .or_default()
+                .insert(id.clone(), updated_at);
+        }
         let Some(source) = r.agent.as_deref().and_then(provider) else {
             continue;
         };
@@ -946,6 +960,18 @@ fn antigravity_end(
 }
 
 fn domain_end(domain: &OrcaDomainSnapshot, s: &Session) -> Option<crate::telemetry::OrcaTurnEnd> {
+    if s.source == "Orca" {
+        let mut matches = domain
+            .by_orca
+            .values()
+            .filter_map(|sessions| sessions.get(&s.id));
+        let record = matches.next()?;
+        return matches
+            .next()
+            .is_none()
+            .then_some(record.last_turn_settled)
+            .flatten();
+    }
     domain
         .get_by_orca(&s.source, &s.id)
         .or_else(|| domain.get_by_native(&s.source, &s.id))?
@@ -1111,11 +1137,29 @@ pub fn reconcile_session(db: &Mutex<Store>, source: &str, id: &str) -> Result<()
     if s.source == "Codex" {
         reconcile_codex(db, &mut cache, &default_codex_homes(), &s)?;
     }
-    if let Some(domain) = default_orca_domain_db().and_then(|path| cache.orca_domain(&path)) {
-        reconcile_orca_domain(db, &domain, &s)?;
+    let domain = default_orca_domain_db().and_then(|p| cache.orca_domain(&p));
+    if let Some(domain) = &domain {
+        reconcile_orca_domain(db, domain, &s)?;
     }
     if s.source == "Antigravity" {
         reconcile_antigravity(db, &mut cache, &default_antigravity_homes(), &s)?;
+    }
+    // Query the Orca CLI only for a session known to belong to it.
+    let still_pending = db.lock().unwrap().session(source, id)?;
+    if crate::store::pending_orca_recovery(&still_pending)
+        && (source == "Orca"
+            || domain.as_ref().is_some_and(|d| {
+                d.get_by_orca(source, id).is_some() || d.get_by_native(source, id).is_some()
+            })
+            || !db
+                .lock()
+                .unwrap()
+                .alias_hosts_for_native(source, id)?
+                .is_empty())
+        && let Some(cli) = orca_executable()
+    {
+        let listed = orca_list(&cli)?;
+        reconcile_orca_rows(db, &listed, domain.as_deref(), vec![still_pending])?;
     }
     Ok(())
 }
@@ -1427,9 +1471,8 @@ pub fn start(
                 };
                 let state = if group.failed {
                     crate::DiscoveryState::Error
-                } else if group.partial {
-                    crate::DiscoveryState::Partial
-                } else if cfg!(windows) && group.present && group.rows.is_empty() {
+                } else if group.partial || (cfg!(windows) && group.present && group.rows.is_empty())
+                {
                     crate::DiscoveryState::Partial
                 } else if !group.present || group.rows.is_empty() {
                     crate::DiscoveryState::Idle
