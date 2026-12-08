@@ -1,17 +1,18 @@
 use super::*;
 pub fn summary(s: &Session, c: &Context<Board>) -> Div {
-    let mut p = col().gap(px(3.));
+    let mut p = col().gap(px(1.));
     let Some(d) = &s.local else {
         return p;
     };
     let live = s.observers.get("local-discovery") == Some(&true);
+    let key_width = if locale().is_en() { 96. } else { 80. };
     p = p.child(
         section(if live {
             t("로컬 세션 추적", "Local session tracking")
         } else {
             t("마지막 로컬 관측", "Last local observation")
         })
-        .mt(px(2.)),
+        .mt_0(),
     );
     if d.project.is_none()
         && d.model.is_none()
@@ -24,7 +25,7 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
                 "프로젝트·프로세스 상세 정보 미제공",
                 "Project and process details unavailable",
             ),
-            12.,
+            11.5,
             MUTED,
         ));
     }
@@ -34,15 +35,14 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
                 "세션 연결을 확인했습니다. 현재 작업 상태는 아직 확인되지 않았습니다.",
                 "Session connection verified. Active work status is not yet confirmed.",
             ),
-            12.,
+            11.5,
             SUB,
         ));
     }
     if let Some(project) = &d.project {
         let dir = std::path::PathBuf::from(project);
-        p = p.child(pair(t("프로젝트", "Project"), project.clone()));
-        if dir.is_absolute() {
-            p = p.child(row().pt(px(2.)).child(button(
+        let open_btn = dir.is_absolute().then(|| {
+            control(
                 "open-project",
                 t("프로젝트 폴더 열기", "Open project folder"),
                 false,
@@ -60,8 +60,35 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
                         .into()
                     };
                 },
-            )));
-        }
+            )
+            .h(px(20.))
+            .px(px(6.))
+            .gap(px(4.))
+            .text_size(px(10.5))
+            .tooltip(tip(t("프로젝트 폴더 열기", "Open project folder")))
+            .child(glyph("folder-open", SUB, 11.5))
+        });
+        p = p.child(
+            row()
+                .flex_none()
+                .py(px(density::PAIR_PY))
+                .gap(px(6.))
+                .items_center()
+                .child(
+                    txt(t("프로젝트", "Project"), 11.5, MUTED)
+                        .w(px(key_width))
+                        .flex_none(),
+                )
+                .child(
+                    txt(project.clone(), 12., TEXT)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .id("local-project-path")
+                        .tooltip(tip(project.clone())),
+                )
+                .children(open_btn),
+        );
     }
     if let Some(model) = &d.model {
         p = p.child(provider_icon::model_pair(s, model));
@@ -108,26 +135,18 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
         p = p.child(pair(t("하위 에이전트", "Subagents"), n.to_string()));
     }
     if let Some(proc) = &d.process {
-        p = p.child(pair(
-            if live {
-                "PID"
-            } else {
-                t("마지막 관측 PID", "Last seen PID")
-            },
-            proc.pid.to_string(),
-        ));
-        if live {
+        let children_btn = live.then(|| {
             let id = format!("children-{}-{}", s.source, s.id);
-            p = p.child(row().pt(px(2.)).child(button(
+            button(
                 "children",
                 if locale().is_en() {
                     if d.child_count == 1 {
-                        "1 child process".into()
+                        "1 child".into()
                     } else {
-                        format!("{} child processes", d.child_count)
+                        format!("{} children", d.child_count)
                     }
                 } else {
-                    format!("자식 프로세스 {}개", d.child_count)
+                    format!("자식 {}개", d.child_count)
                 },
                 false,
                 c,
@@ -136,21 +155,46 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
                         b.expanded.insert(id.clone());
                     }
                 },
-            )));
-            if let Some(ports) = &d.ports {
-                p = p.child(pair(
-                    t("TCP 수신 포트", "TCP ports"),
-                    if ports.is_empty() {
-                        t("없음", "None").into()
-                    } else {
-                        ports
-                            .iter()
-                            .map(u16::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    },
-                ));
-            }
+            )
+            .h(px(20.))
+            .px(px(6.))
+            .text_size(px(10.5))
+        });
+        p = p.child(
+            row()
+                .flex_none()
+                .py(px(density::PAIR_PY))
+                .gap(px(6.))
+                .items_center()
+                .child(
+                    txt(
+                        if live {
+                            "PID"
+                        } else {
+                            t("마지막 관측 PID", "Last seen PID")
+                        },
+                        11.5,
+                        MUTED,
+                    )
+                    .w(px(key_width))
+                    .flex_none(),
+                )
+                .child(mono(proc.pid.to_string(), 12., TEXT))
+                .children(children_btn),
+        );
+        if live && let Some(ports) = &d.ports {
+            p = p.child(pair(
+                t("TCP 수신 포트", "TCP ports"),
+                if ports.is_empty() {
+                    t("없음", "None").into()
+                } else {
+                    ports
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+            ));
         }
     }
     p
@@ -226,7 +270,7 @@ pub fn quota_rows(s: &Session) -> Vec<Div> {
             } else {
                 format!("계정 한도 · {span} 사용 {:.0}%{reset}", q.used)
             },
-            11.5,
+            11.,
             if q.used >= 80. { AMBER } else { SUB },
         ));
     }

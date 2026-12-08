@@ -198,55 +198,105 @@ pub(super) fn outline<'a>(
 }
 
 pub(super) struct Columns {
+    #[cfg(test)]
     pub(super) dense: bool,
+    pub(super) show_metrics: bool,
+    pub(super) show_action: bool,
+    pub(super) pad_x: f32,
+    pub(super) lead_x: f32,
+    pub(super) gap: f32,
     pub(super) source: f32,
     pub(super) state: f32,
+    pub(super) metrics: f32,
     pub(super) activity: f32,
+    pub(super) action: f32,
 }
 
 impl Columns {
-    pub(super) fn for_width(width: f32) -> Self {
+    pub(super) fn for_width(width: f32, detail_open: bool, loc: Locale) -> Self {
         let width = width.max(0.);
         let dense = width < 820.;
+        let show_metrics = width >= 960.;
+        let show_action = !detail_open && width >= 760.;
         Self {
+            #[cfg(test)]
             dense,
-            source: (width * if dense { 0.23 } else { 0.25 }).clamp(124., 352.),
-            state: (width * if dense { 0.18 } else { 0.19 }).clamp(104., 232.),
-            activity: (width * 0.13).clamp(78., 165.),
+            show_metrics,
+            show_action,
+            pad_x: if dense {
+                density::PAGE_PAD_X_COMPACT
+            } else {
+                density::PAGE_PAD_X
+            },
+            lead_x: if dense { 8. } else { 12. },
+            gap: if dense { 8. } else { 10. },
+            source: if dense {
+                (width * 0.21).clamp(116., 180.)
+            } else {
+                (width * 0.18).clamp(144., 224.)
+            },
+            state: if dense {
+                (width * 0.17).clamp(96., 136.)
+            } else {
+                (width * 0.13).clamp(112., 156.)
+            },
+            metrics: if show_metrics { 124. } else { 0. },
+            activity: if dense { 74. } else { 90. },
+            action: if show_action {
+                if loc.is_en() { 104. } else { 84. }
+            } else {
+                0.
+            },
         }
     }
 
     fn heading(&self) -> Div {
-        let pad = if self.dense { 12. } else { 20. };
-        let gap = if self.dense { 10. } else { 14. };
-        table_heading()
-            .px(px(pad))
-            .gap(px(gap))
+        let mut h = table_heading()
+            .px(px(self.pad_x))
+            .gap(px(self.gap))
             .child(
-                txt(t("세션", "Session"), 11.5, MUTED)
+                txt(t("세션", "Session"), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .flex_1(),
             )
             .child(
-                txt(t("도구 / 브랜치", "Tool / Branch"), 11.5, MUTED)
+                txt(t("도구 / 브랜치", "Tool / Branch"), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .w(px(self.source)),
             )
             .child(
-                txt(t("상태", "Status"), 11.5, MUTED)
+                txt(t("상태", "Status"), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .w(px(self.state)),
-            )
-            .child(
-                txt(t("최근 활동", "Last Activity"), 11.5, MUTED)
+            );
+        if self.show_metrics {
+            h = h.child(
+                txt(t("TPS / 컨텍스트", "TPS / Context"), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(self.activity)),
-            )
+                    .w(px(self.metrics))
+                    .text_right(),
+            );
+        }
+        h = h.child(
+            txt(t("최근 활동", "Last Activity"), 11., MUTED)
+                .font_weight(FontWeight::SEMIBOLD)
+                .w(px(self.activity))
+                .text_right(),
+        );
+        if self.show_action {
+            h = h.child(
+                txt(t("작업", "Action"), 11., DIM)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(self.action))
+                    .text_right(),
+            );
+        }
+        h
     }
 }
 
-pub(super) fn explorer_heading(width: f32) -> Div {
-    Columns::for_width(width).heading()
+pub(super) fn explorer_heading(width: f32, detail_open: bool) -> Div {
+    Columns::for_width(width, detail_open, locale()).heading()
 }
 
 impl Board {
@@ -323,7 +373,7 @@ impl Board {
             })
             .or_else(|| rows.first());
         let selected = current.map(ExplorerRow::key);
-        let columns = Columns::for_width(width);
+        let columns = Columns::for_width(width, self.detail, locale());
         let at = now();
         let list = col()
             .id("board-rows")
@@ -349,14 +399,14 @@ impl Board {
         let issue_bar = (!issue_keys.is_empty()).then(|| {
             let count = issue_keys.len();
             row()
-                .h(px(38.))
+                .h(px(density::ISSUE_STRIP_H))
                 .flex_none()
-                .px(px(20.))
-                .gap(px(8.))
+                .px(px(columns.pad_x))
+                .gap(px(6.))
                 .bg(tint(RED, 0.08))
                 .border_b_1()
                 .border_color(tint(RED, 0.24))
-                .child(glyph("unplug", RED, 14.))
+                .child(glyph("unplug", RED, 13.))
                 .child(
                     txt(
                         if locale().is_en() {
@@ -368,7 +418,7 @@ impl Board {
                         } else {
                             format!("관측 문제 {count}건")
                         },
-                        12.,
+                        11.5,
                         RED_SOFT,
                     )
                     .font_weight(FontWeight::SEMIBOLD),
@@ -382,7 +432,9 @@ impl Board {
                         c,
                         move |b, _, c| b.ack_all_issues(issue_keys.clone(), c),
                     )
-                    .h(px(26.))
+                    .h(px(20.))
+                    .px(px(7.))
+                    .text_size(px(11.))
                     .tooltip(tip(if locale().is_en() {
                         format!(
                             "Acknowledge all {count} observation issues.\nGap and failure history is preserved; new issues will resurface."
@@ -398,11 +450,6 @@ impl Board {
             .children(issue_bar)
             .child(columns.heading())
             .child(list)
-            .children(
-                (!self.detail)
-                    .then(|| current.map(|r| self.explorer_actions(r, c)))
-                    .flatten(),
-            )
     }
 
     fn explorer_row(
@@ -451,9 +498,11 @@ impl Board {
         };
         let parent = parent_caption(&self.data, s);
         let unmeasured = t("미측정", "Unmeasured");
-        let tps = RowTps::read(s, at, self.status.is_none() && !paused)
-            .map_or_else(|| unmeasured.into(), RowTps::description);
+        let row_tps = RowTps::read(s, at, self.status.is_none() && !paused);
+        let tps = row_tps.map_or_else(|| unmeasured.into(), RowTps::description);
         let ctx = context(s);
+        let ctx_pct = monitor::percent(s);
+        let ctx_warn = ctx_pct.is_some_and(|n| n >= 80.);
         let activity_at = s
             .local
             .as_ref()
@@ -468,9 +517,9 @@ impl Board {
         } else {
             format!("{} 전", elapsed(at - activity_at))
         };
+        let display_name = session_label(s);
         let row_label = format!(
-            "{} · {source} · {status}{}{}{} · {} {ctx} · TPS {tps}",
-            session_label(s),
+            "{display_name} · {source} · {status}{}{}{} · {} {ctx} · TPS {tps}",
             branch.map_or_else(String::new, |branch| format!(" · {branch}")),
             parent
                 .as_ref()
@@ -495,11 +544,15 @@ impl Board {
         let label = col()
             .flex_1()
             .min_w_0()
-            .gap(px(if prompt.is_some() && has_meta { 2. } else { 3. }))
+            .gap(px(if prompt.is_some() && has_meta {
+                1.
+            } else {
+                1.5
+            }))
             .child(
                 txt(
                     name.to_owned(),
-                    14.,
+                    13.,
                     if node.context_only { SUB } else { TEXT },
                 )
                 .font_weight(FontWeight::SEMIBOLD)
@@ -507,18 +560,18 @@ impl Board {
                 .truncate(),
             )
             .when_some(prompt, |label, text| {
-                label.child(txt(text, 12., PROMPT).min_w_0().w_full().truncate())
+                label.child(txt(text, 11.5, PROMPT).min_w_0().w_full().truncate())
             })
             .when(has_meta, |label| {
                 label.child(
                     row()
-                        .gap(px(5.))
+                        .gap(px(4.))
                         .min_w_0()
                         .when(node.context_only, |r| {
                             r.child(tag(t("상위 맥락", "Parent context"), MUTED))
                         })
                         .when_some(root_hint.filter(|_| !node.context_only), |r, hint| {
-                            r.child(mono(hint.to_owned(), 11., DIM).flex_shrink_1().truncate())
+                            r.child(mono(hint.to_owned(), 10.5, DIM).flex_shrink_1().truncate())
                         })
                         .when(node.total_children > 0, |r| {
                             let prefix = t("하위", "Sub");
@@ -539,11 +592,11 @@ impl Board {
             });
         let branch = branch.map(|branch| {
             row()
-                .gap(px(5.))
+                .gap(px(4.))
                 .min_w_0()
-                .child(glyph("git-branch", DIM, 11.))
+                .child(glyph("git-branch", DIM, 10.5))
                 .child(
-                    mono(branch.to_owned(), 11., DIM)
+                    mono(branch.to_owned(), 10.5, DIM)
                         .flex_1()
                         .min_w_0()
                         .truncate(),
@@ -552,7 +605,7 @@ impl Board {
         let ax_key = key.clone();
         let click_key = key.clone();
         let entity = c.weak_entity();
-        let primary = row()
+        let mut primary = row()
             .id(format!("session-{}-{}", s.source, s.id))
             .role(Role::Button)
             .aria_label(row_label.clone())
@@ -563,7 +616,7 @@ impl Board {
             .h_full()
             .flex_1()
             .min_w_0()
-            .gap(px(if columns.dense { 10. } else { 14. }))
+            .gap(px(columns.gap))
             .cursor_pointer()
             .focus_visible(|r| r.border_color(rgb(ACCENT)))
             .border_1()
@@ -591,33 +644,33 @@ impl Board {
             .child(label)
             .child(
                 col()
-                    .gap(px(3.))
+                    .gap(px(1.5))
                     .w(px(columns.source))
                     .flex_none()
                     .child(provider_icon::session_meta_row(
-                        s, 13., 12.5, TEXT_SOFT, false, false, None,
+                        s, 12., 12., TEXT_SOFT, false, false, None,
                     ))
                     .children(branch),
             )
             .child(
                 col()
-                    .gap(px(3.))
+                    .gap(px(2.))
                     .w(px(columns.state))
                     .flex_none()
                     .child(
                         row().min_w_0().child(
                             row()
-                                .gap(px(6.))
-                                .px(px(8.))
-                                .py(px(3.))
-                                .rounded(px(6.))
+                                .gap(px(5.))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(5.))
                                 .bg(tint(color, 0.14))
                                 .border_1()
                                 .border_color(tint(color, 0.30))
                                 .min_w_0()
                                 .child(dot(color))
                                 .child(
-                                    txt(status, 11.5, soft_color(color))
+                                    txt(status, 11., soft_color(color))
                                         .font_weight(FontWeight::MEDIUM)
                                         .flex_shrink_1()
                                         .min_w_0()
@@ -625,25 +678,73 @@ impl Board {
                                 ),
                         ),
                     )
-                    .when(monitor::percent(s).is_some_and(|n| n >= 80.), |p| {
+                    .when(!columns.show_metrics && ctx_warn, |p| {
                         p.child(
-                            mono(format!("{} {ctx}", t("컨텍스트", "Context")), 11., AMBER)
-                                .pl(px(4.)),
+                            mono(format!("{} {ctx}", t("컨텍스트", "Context")), 10.5, AMBER)
+                                .pl(px(3.)),
                         )
                     }),
-            )
-            .child(
-                col()
-                    .gap(px(3.))
-                    .w(px(columns.activity))
-                    .flex_none()
-                    .child(mono(time, 12., SUB))
-                    .when(tps != unmeasured, |p| {
-                        p.child(mono(tps, 11., DIM).truncate())
-                    }),
             );
+        if columns.show_metrics {
+            let (tps_text, tps_color) = match row_tps {
+                Some(v) => {
+                    let (text, live) = v.compact_text();
+                    (text, if live { GREEN } else { DIM })
+                }
+                None => ("—".into(), DIM),
+            };
+            let mut metrics_cell = col()
+                .w(px(columns.metrics))
+                .flex_none()
+                .gap(px(2.))
+                .items_end()
+                .child(mono(tps_text, 11., tps_color).truncate());
+            if let Some(pct) = ctx_pct {
+                let pct_text = if ctx_warn {
+                    format!("! {pct:.0}%")
+                } else {
+                    format!("{pct:.0}%")
+                };
+                metrics_cell = metrics_cell.child(
+                    row()
+                        .w_full()
+                        .gap(px(5.))
+                        .justify_end()
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(4.))
+                                .rounded_full()
+                                .overflow_hidden()
+                                .bg(rgb(TRACK))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .rounded_full()
+                                        .w(relative((pct / 100.).clamp(0., 1.) as f32))
+                                        .bg(rgb(if ctx_warn { AMBER } else { ACCENT })),
+                                ),
+                        )
+                        .child(mono(pct_text, 10.5, if ctx_warn { AMBER } else { SUB })),
+                );
+            } else if ctx != "—" {
+                metrics_cell = metrics_cell.child(mono(ctx.clone(), 10.5, MUTED).truncate());
+            }
+            primary = primary.child(metrics_cell);
+        }
+        primary = primary.child(
+            col()
+                .gap(px(1.5))
+                .w(px(columns.activity))
+                .flex_none()
+                .items_end()
+                .child(mono(time, 11.5, SUB))
+                .when(!columns.show_metrics && tps != unmeasured, |p| {
+                    p.child(mono(tps, 10.5, DIM).truncate())
+                }),
+        );
 
-        let indent = (node.depth.min(5) as f32) * 15.;
+        let indent = (node.depth.min(5) as f32) * 14.;
         let icon = if node.total_children > 0 && !lost && !(unread > 0 && category(s) == 2) {
             "git-branch"
         } else {
@@ -652,10 +753,10 @@ impl Board {
         let action = key.clone();
         let disclose = if node.child_count == 0 || reveal {
             div()
-                .w(px(23.))
+                .w(px(18.))
                 .flex_none()
                 .when(node.child_count > 0, |r| {
-                    r.child(glyph("chevron-down", MUTED, 13.))
+                    r.child(glyph("chevron-down", MUTED, 12.))
                 })
                 .into_any_element()
         } else {
@@ -665,12 +766,12 @@ impl Board {
                     format!(
                         "{} {} sub-sessions",
                         if node.open { "Collapse" } else { "Expand" },
-                        session_label(s)
+                        display_name
                     )
                 } else {
                     format!(
                         "{} 하위 세션 {}",
-                        session_label(s),
+                        display_name,
                         if node.open { "접기" } else { "펼치기" }
                     )
                 },
@@ -683,7 +784,8 @@ impl Board {
                 },
             )
             .aria_expanded(node.open)
-            .w(px(23.))
+            .h(px(22.))
+            .w(px(18.))
             .justify_center()
             .bg(gpui::transparent_black())
             .border_color(gpui::transparent_black())
@@ -694,20 +796,20 @@ impl Board {
                     "chevron-right"
                 },
                 SUB,
-                13.,
+                12.,
             ))
             .into_any_element()
         };
-        let pad_x = if columns.dense { 12. } else { 20. };
-        let lead_x = if columns.dense { 10. } else { 18. };
-        row()
+        let pad_x = columns.pad_x;
+        let lead_x = columns.lead_x;
+        let mut r = row()
             .relative()
             .w_full()
             .h(px(row_height))
             .flex_none()
             .pl(px(lead_x + indent))
             .pr(px(pad_x))
-            .gap(px(8.))
+            .gap(px(6.))
             .border_b_1()
             .border_color(rgb(BORDER_SUBTLE))
             .bg(rgb(if selected { SELECTED } else { BG }))
@@ -746,243 +848,103 @@ impl Board {
                         .absolute()
                         .left(px(lead_x + indent))
                         .top(px(connector_top))
-                        .w(px(14.))
+                        .w(px(12.))
                         .h(px(1.))
                         .bg(rgb(BORDER_NODE)),
                 )
             })
             .child(disclose)
-            .child(icon_badge(icon, color, 28., 15.))
-            .child(primary)
-    }
-
-    fn explorer_actions(&self, node: &ExplorerRow<'_>, c: &Context<Self>) -> Div {
-        let s = node.session;
-        let key = node.key();
-        let lost = self.observation_lost(s);
-        let active_issue = self.has_active_issue(s);
-        let acked_issue = !self.collector_lost(s) && s.issue_acknowledged();
-        let cause = self.issue_cause(s);
-        let show_fallback = self.selected.as_ref() == Some(&key);
-        let detail = key.clone();
-        let recover = key.0.clone();
-        let source_action = (!lost)
-            .then(|| self.return_button(s, "explorer-return", !active_issue && !acked_issue, c))
-            .flatten();
-        let metadata = branch_label(s).map_or_else(
-            || source_label(s).to_owned(),
-            |branch| format!("{} · {branch}", source_label(s)),
-        );
-        let mut bar = row()
-            .min_h(px(48.))
-            .flex_none()
-            .flex_wrap()
-            .px(px(20.))
-            .py(px(8.))
-            .gap(px(10.))
-            .bg(rgb(SURFACE_DIM))
-            .border_t_1()
-            .border_color(rgb(BORDER_SUBTLE))
             .child(icon_badge(
-                session_glyph(s, node.total_children > 0),
-                ACCENT,
-                26.,
-                14.,
+                icon,
+                color,
+                density::ICON_BADGE_ROW,
+                density::ICON_GLYPH_ROW,
             ))
-            .child(
-                txt(s.name().to_owned(), 13., TEXT)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .flex_1()
-                    .min_w_0()
-                    .truncate(),
-            )
-            .child(provider_icon::session_source_badge(s, metadata, 13.))
-            .child(button(
-                "explorer-details",
-                t("상세 열기", "Open detail"),
-                !active_issue && !acked_issue && source_action.is_none(),
-                c,
-                move |b, w, c| {
-                    b.select(detail.clone());
-                    if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
-                        b.root.focus(w, c);
-                    }
-                },
-            ));
-        if active_issue {
-            match cause {
-                Some(IssueCause::CollectorOffline) => {
-                    bar = bar.child(button(
-                        "explorer-restart-collector",
-                        t("수집기 재시작", "Restart collector"),
-                        true,
+            .child(primary);
+        if columns.show_action {
+            let kind = category(s);
+            let cause = self.issue_cause(s);
+            let browser = Self::original(s).is_some();
+            let quick = if lost {
+                match cause {
+                    Some(IssueCause::CollectorOffline) => Some(t("수집기 재시작", "Restart")),
+                    Some(IssueCause::Paused) => Some(t("관측 재개", "Resume")),
+                    _ => Some(t("연결 확인", "Check link")),
+                }
+            } else if kind == 2 {
+                Some(t("결과 보기", "View result"))
+            } else if kind == 3 {
+                Some(t("문제 확인함", "Ack issue"))
+            } else if selected {
+                Some(t("상세 열기", "Open detail"))
+            } else if browser {
+                Some(t("원본 열기 ↗", "Open tab ↗"))
+            } else {
+                None
+            };
+            let mut action_slot = row()
+                .justify_end()
+                .ml(px((columns.gap - 6.).max(0.)))
+                .w(px(columns.action))
+                .flex_none();
+            if let Some(btn_label) = quick {
+                let id = format!("explorer-action-{}-{}", s.source, s.id);
+                let action_key = key.clone();
+                let open_detail_only = !lost && kind != 2 && kind != 3 && selected;
+                action_slot = action_slot.child(
+                    button(
+                        id,
+                        btn_label,
+                        selected && open_detail_only,
                         c,
-                        |b, _, c| b.restart_collector(c),
-                    ));
-                }
-                Some(IssueCause::Paused) => {
-                    let resume_source = key.0.clone();
-                    let ack_key = key.clone();
-                    let recovery_key = key.clone();
-                    bar = bar
-                        .child(button(
-                            "explorer-resume-observe",
-                            t("관측 재개", "Resume"),
-                            true,
-                            c,
-                            move |b, _, c| b.resume_observation(resume_source.clone(), c),
-                        ))
-                        .child(button(
-                            "explorer-ack-issue",
-                            t("문제 확인함", "Ack issue"),
-                            false,
-                            c,
-                            move |b, _, c| b.ack_issue(&ack_key, true, c),
-                        ))
-                        .child(button(
-                            "explorer-recovery",
-                            t("연결 확인", "Check connection"),
-                            false,
-                            c,
-                            move |b, _, _| {
-                                b.select(recovery_key.clone());
-                                b.recovery(recover.clone());
-                            },
-                        ));
-                }
-                Some(IssueCause::BrowserLost) => {
-                    let sync_key = key.clone();
-                    let reopen_key = key.clone();
-                    let ack_key = key.clone();
-                    let recovery_key = key.clone();
-                    let has_url = Self::original(s).is_some();
-                    bar = bar
-                        .child(button(
-                            "explorer-resync-browser",
-                            if self.browser_syncing.as_ref() == Some(&key) {
-                                t("스냅샷 요청 중…", "Requesting snapshot…")
+                        move |b, w, c| {
+                            if lost {
+                                match cause {
+                                    Some(IssueCause::CollectorOffline) => {
+                                        b.select(action_key.clone());
+                                        if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
+                                            b.root.focus(w, c);
+                                        }
+                                        b.restart_collector(c);
+                                    }
+                                    Some(IssueCause::Paused) => {
+                                        b.resume_observation(action_key.0.clone(), c);
+                                    }
+                                    _ => {
+                                        b.select(action_key.clone());
+                                        b.recovery(action_key.0.clone());
+                                    }
+                                }
+                            } else if kind == 3 {
+                                b.ack_issue(&action_key, true, c);
+                            } else if !open_detail_only && browser && kind != 2 {
+                                b.select(action_key.clone());
+                                b.open_original(action_key.clone(), c);
                             } else {
-                                t("스냅샷 다시 받기", "Resync snapshot")
-                            },
-                            true,
-                            c,
-                            move |b, _, c| {
-                                b.select(sync_key.clone());
-                                b.resync_browser(sync_key.clone(), c);
-                            },
-                        ))
-                        .when(has_url, |bar| {
-                            bar.child(button(
-                                "explorer-reopen-browser",
-                                t("대화 다시 열기", "Reopen chat"),
-                                false,
-                                c,
-                                move |b, _, c| {
-                                    b.select(reopen_key.clone());
-                                    b.reopen_browser(reopen_key.clone(), c);
-                                },
-                            ))
-                        })
-                        .child(button(
-                            "explorer-ack-issue",
-                            t("문제 확인함", "Ack issue"),
-                            false,
-                            c,
-                            move |b, _, c| b.ack_issue(&ack_key, true, c),
-                        ))
-                        .child(button(
-                            "explorer-recovery",
-                            t("연결 확인", "Check connection"),
-                            false,
-                            c,
-                            move |b, _, _| {
-                                b.select(recovery_key.clone());
-                                b.recovery(recover.clone());
-                            },
-                        ));
-                }
-                Some(IssueCause::LocalLost) => {
-                    let ack_key = key.clone();
-                    let recovery_key = key.clone();
-                    bar = bar
-                        .child(button(
-                            "explorer-rescan-local",
-                            if self.rescanning {
-                                t("다시 스캔 중…", "Rescanning…")
-                            } else {
-                                t("다시 스캔", "Rescan")
-                            },
-                            true,
-                            c,
-                            |b, _, c| b.rescan_local(c),
-                        ))
-                        .child(button(
-                            "explorer-ack-issue",
-                            t("문제 확인함", "Ack issue"),
-                            false,
-                            c,
-                            move |b, _, c| b.ack_issue(&ack_key, true, c),
-                        ))
-                        .child(button(
-                            "explorer-recovery",
-                            t("연결 확인", "Check connection"),
-                            false,
-                            c,
-                            move |b, _, _| {
-                                b.select(recovery_key.clone());
-                                b.recovery(recover.clone());
-                            },
-                        ));
-                }
-                Some(IssueCause::Failed) => {
-                    let ack_key = key.clone();
-                    bar = bar
-                        .child(button(
-                            "explorer-ack-issue",
-                            t("문제 확인함", "Ack issue"),
-                            true,
-                            c,
-                            move |b, _, c| b.ack_issue(&ack_key, true, c),
-                        ))
-                        .children(source_action);
-                }
-                None => {}
+                                b.select(action_key.clone());
+                                if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
+                                    b.root.focus(w, c);
+                                }
+                            }
+                        },
+                    )
+                    .h(px(22.))
+                    .px(px(7.))
+                    .text_size(px(11.))
+                    .aria_label(format!("{btn_label} · {display_name}")),
+                );
             }
-        } else if acked_issue {
-            let undo_key = key.clone();
-            bar = bar
-                .child(button(
-                    "explorer-undo-issue",
-                    t("문제 확인 되돌리기", "Undo issue ack"),
-                    false,
-                    c,
-                    move |b, _, c| b.ack_issue(&undo_key, false, c),
-                ))
-                .children(source_action);
-        } else {
-            bar = bar.children(source_action).when(show_fallback, |bar| {
-                bar.children(self.browser_fallback(s, c))
-            });
+            r = r.child(action_slot);
         }
-        bar
+        r
     }
 }
 
 fn explorer_row_height(has_prompt: bool, has_meta: bool) -> (f32, f32) {
     match (has_prompt, has_meta) {
-        (true, true) => (76., 38.),
-        (true, false) | (false, true) => (66., 33.),
-        (false, false) => (60., 30.),
-    }
-}
-
-fn session_glyph(s: &Session, has_children: bool) -> &'static str {
-    if has_children {
-        "git-branch"
-    } else if s.browser_site().is_some() {
-        "globe"
-    } else {
-        "terminal"
+        (true, true) => (density::TREE_ROW_3, density::TREE_ROW_3 / 2.),
+        (true, false) | (false, true) => (density::TREE_ROW_2, density::TREE_ROW_2 / 2.),
+        (false, false) => (density::TREE_ROW_BASE, density::TREE_ROW_BASE / 2.),
     }
 }
 
@@ -1043,34 +1005,54 @@ mod tests {
 
     #[test]
     fn explorer_row_height_expands_only_when_prompt_and_meta_coexist() {
-        assert_eq!(super::explorer_row_height(false, false), (60., 30.));
-        assert_eq!(super::explorer_row_height(true, false), (66., 33.));
-        assert_eq!(super::explorer_row_height(false, true), (66., 33.));
-        assert_eq!(super::explorer_row_height(true, true), (76., 38.));
+        assert_eq!(super::explorer_row_height(false, false), (40., 20.));
+        assert_eq!(super::explorer_row_height(true, false), (48., 24.));
+        assert_eq!(super::explorer_row_height(false, true), (48., 24.));
+        assert_eq!(super::explorer_row_height(true, true), (58., 29.));
     }
 
     #[test]
     fn tree_columns_leave_usable_session_column_with_right_sidebar_open() {
         use super::Columns;
-        use crate::{COMPACT_BREAKPOINT, board_available_width};
+        use crate::{COMPACT_BREAKPOINT, Locale, board_available_width};
 
-        for (viewport, detail_open, expect_dense, min_session_w) in [
-            (1440., false, false, 400.),
-            (1440., true, false, 300.),
-            (1280., true, false, 240.),
-            (1060., true, true, 190.),
-            (COMPACT_BREAKPOINT, true, true, 175.),
-        ] {
-            let board_w = board_available_width(viewport, detail_open);
-            let cols = Columns::for_width(board_w);
-            assert_eq!(cols.dense, expect_dense, "viewport={viewport}");
-            let fixed =
-                cols.source + cols.state + cols.activity + if cols.dense { 105. } else { 130. };
-            let session_w = board_w - fixed;
-            assert!(
-                session_w >= min_session_w,
-                "viewport={viewport} detail={detail_open}: session column {session_w} < {min_session_w}"
-            );
+        for loc in [Locale::Ko, Locale::En] {
+            for (
+                viewport,
+                detail_open,
+                expect_dense,
+                expect_metrics,
+                expect_action,
+                min_session_w,
+            ) in [
+                (1440., false, false, true, true, 480.),
+                (1440., true, false, true, false, 360.),
+                (1280., true, false, false, false, 380.),
+                (1060., true, true, false, false, 240.),
+                (COMPACT_BREAKPOINT, true, true, false, false, 215.),
+                (820., false, false, false, true, 240.),
+            ] {
+                let board_w = board_available_width(viewport, detail_open);
+                let cols = Columns::for_width(board_w, detail_open, loc);
+                assert_eq!(cols.dense, expect_dense, "viewport={viewport}");
+                assert_eq!(cols.show_metrics, expect_metrics, "viewport={viewport}");
+                assert_eq!(cols.show_action, expect_action, "viewport={viewport}");
+                let fixed = cols.source
+                    + cols.state
+                    + cols.metrics
+                    + cols.activity
+                    + cols.action
+                    + cols.lead_x
+                    + cols.pad_x
+                    + 18.
+                    + 22.
+                    + cols.gap * 6.;
+                let session_w = board_w - fixed;
+                assert!(
+                    session_w >= min_session_w,
+                    "viewport={viewport} detail={detail_open} loc={loc:?}: session column {session_w} < {min_session_w}"
+                );
+            }
         }
     }
 }

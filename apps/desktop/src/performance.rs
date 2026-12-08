@@ -8,7 +8,7 @@ pub fn sparkline_chart(values: &[(i64, f64)], color: u32) -> Div {
     let max = values.iter().map(|(_, v)| *v).fold(0., f64::max).max(0.001);
     let values = values.to_vec();
     let gap_ms: i64 = 5_000;
-    div().w_full().h(px(58.)).child(
+    div().w_full().h(px(density::DETAIL_SPARKLINE_H)).child(
         canvas(
             |_, _, _| (),
             move |bounds, _, w, _| {
@@ -247,16 +247,30 @@ pub fn resource_charts(r: &Resource) -> Div {
 }
 
 fn metric_label(value: impl Into<SharedString>, color: u32) -> Div {
-    txt(value, 12., color).w_full().text_right().truncate()
+    mono(value, 11.5, color).w_full().text_right().truncate()
+}
+
+fn metric_heading(value: impl Into<SharedString>, width: Pixels) -> Div {
+    txt(value, 11., MUTED)
+        .font_weight(FontWeight::SEMIBOLD)
+        .w(width)
+        .flex_none()
+        .text_right()
+        .truncate()
 }
 
 fn metric_cell(width: Pixels, value: String, color: u32, chart: Option<Div>) -> Div {
     col()
         .w(width)
         .flex_none()
-        .gap(px(2.))
+        .gap(px(1.))
         .child(metric_label(value, color))
-        .child(div().w_full().h(px(19.)).children(chart))
+        .child(
+            div()
+                .w_full()
+                .h(px(density::PERF_SPARKLINE_H))
+                .children(chart),
+        )
 }
 
 fn trend(values: impl Iterator<Item = (i64, f64)>, end: i64, color: u32) -> Option<Div> {
@@ -298,13 +312,13 @@ fn resource_labels(usage: Option<&Resource>) -> [String; 2] {
 fn resource_cells(
     usage: Option<&Resource>,
     [cpu, ram]: [String; 2],
-    column: Pixels,
+    [cpu_w, ram_w]: [Pixels; 2],
     at: i64,
 ) -> [Div; 2] {
     let history = usage.into_iter().flat_map(|r| &r.history);
     [
         metric_cell(
-            column,
+            cpu_w,
             cpu,
             SUB,
             trend(
@@ -314,7 +328,7 @@ fn resource_cells(
             ),
         ),
         metric_cell(
-            column,
+            ram_w,
             ram,
             SUB,
             trend(history.map(|&(t, _, ram)| (t, ram as f64)), at, VIOLET),
@@ -327,7 +341,7 @@ fn context_cell(column: Pixels, value: String, percent: Option<f64>) -> Div {
     let chart = percent.map(|v| {
         col().h_full().justify_center().child(
             div()
-                .h(px(5.))
+                .h(px(4.))
                 .w_full()
                 .rounded_full()
                 .overflow_hidden()
@@ -519,7 +533,7 @@ impl Board {
         }
     }
 
-    pub(super) fn performance(&self, compact: bool, c: &Context<Self>) -> Div {
+    pub(super) fn performance(&self, viewport_width: f32, compact: bool, c: &Context<Self>) -> Div {
         let loc = locale();
         let offline = self.status.is_some();
         let query = self.query(c);
@@ -535,6 +549,23 @@ impl Board {
             .as_deref()
             .filter(|id| should_keep_resource(Some(id), &filtered.sources))
             .and_then(|id| resource_map.get(id).copied());
+
+        let board_w = board_available_width(viewport_width, self.detail)
+            - if res.is_some() && !compact { 320. } else { 0. };
+        let show_status_col = !compact && res.is_none() && board_w >= 1120.;
+        let status_col_w = px(216.);
+        let [cpu_w, ram_w, tps_w, ctx_w] = if show_status_col {
+            [px(124.), px(132.), px(142.), px(146.)]
+        } else if !compact && !self.detail && res.is_none() {
+            [px(110.), px(118.), px(128.), px(132.)]
+        } else {
+            [px(86.), px(94.), px(102.), px(102.)]
+        };
+        let pad_x = if compact {
+            density::PAGE_PAD_X_COMPACT
+        } else {
+            density::PAGE_PAD_X
+        };
 
         let running_only = self.perf_running_only;
         let has_running = filtered.running_sessions > 0;
@@ -555,10 +586,10 @@ impl Board {
 
         let filter_control = row()
             .flex_none()
-            .h(px(32.))
+            .h(px(density::CONTROL_H))
             .p(px(2.))
             .gap(px(2.))
-            .rounded(px(8.))
+            .rounded(px(6.))
             .bg(rgb(BG))
             .border_1()
             .border_color(rgb(BORDER_NODE))
@@ -571,10 +602,10 @@ impl Board {
                     "모든 소스와 세션을 표시합니다",
                     "Show all sources and sessions",
                 )))
-                .h(px(26.))
-                .px(px(10.))
-                .gap(px(6.))
-                .rounded(px(6.))
+                .h(px(20.))
+                .px(px(8.))
+                .gap(px(5.))
+                .rounded(px(4.))
                 .border_color(if !running_only {
                     tint(ACCENT, 0.35)
                 } else {
@@ -585,7 +616,7 @@ impl Board {
                 } else {
                     gpui::transparent_black().into()
                 })
-                .text_size(px(12.))
+                .text_size(px(11.5))
                 .font_weight(if !running_only {
                     FontWeight::SEMIBOLD
                 } else {
@@ -603,7 +634,7 @@ impl Board {
                 .child(
                     mono(
                         filtered.total_sessions.to_string(),
-                        11.5,
+                        11.,
                         if !running_only { ACCENT } else { DIM },
                     )
                     .font_weight(FontWeight::SEMIBOLD),
@@ -622,10 +653,10 @@ impl Board {
                     "실행 중인 세션만 표시합니다",
                     "Show only running sessions",
                 )))
-                .h(px(26.))
-                .px(px(10.))
-                .gap(px(6.))
-                .rounded(px(6.))
+                .h(px(20.))
+                .px(px(8.))
+                .gap(px(5.))
+                .rounded(px(4.))
                 .border_color(if running_only {
                     tint(GREEN, 0.55)
                 } else {
@@ -636,7 +667,7 @@ impl Board {
                 } else {
                     gpui::transparent_black().into()
                 })
-                .text_size(px(12.))
+                .text_size(px(11.5))
                 .font_weight(if running_only {
                     FontWeight::SEMIBOLD
                 } else {
@@ -662,67 +693,38 @@ impl Board {
                         s.bg(rgb(RAISED)).text_color(rgb(TEXT))
                     }
                 })
-                .child(glyph("activity", running_icon_color, 13.))
+                .child(glyph("activity", running_icon_color, 12.))
                 .child(t("실행 중", "Running"))
                 .child(
                     mono(
                         filtered.running_sessions.to_string(),
-                        11.5,
+                        11.,
                         running_count_color,
                     )
                     .font_weight(FontWeight::SEMIBOLD),
                 ),
             );
 
-        let mut p = panel().flex_1().child(
-            row()
-                .h(px(54.))
-                .px(px(if compact { 12. } else { 20. }))
-                .gap(px(10.))
-                .bg(rgb(SURFACE_DIM))
-                .border_b_1()
-                .border_color(rgb(BORDER_SUBTLE))
-                .child(icon_badge("gauge", ACCENT, 28., 15.))
-                .child(
-                    title(t("소스와 세션 성능", "Source & Session Performance"))
-                        .flex_1()
-                        .min_w_0()
-                        .truncate(),
-                )
-                .child(filter_control),
+        let sys_metrics = format!(
+            "CPU {:.1}% · RAM {:.1}/{:.1} GiB",
+            self.data.cpu,
+            self.data.memory as f64 / 1073741824.,
+            self.data.total as f64 / 1073741824.
         );
-
-        let mut summary = row()
-            .flex_wrap()
-            .py(px(6.))
-            .child(txt(
-                format!(
-                    "CPU {:.1}%   ·   RAM {:.1} / {:.1} GiB   ·",
-                    self.data.cpu,
-                    self.data.memory as f64 / 1073741824.,
-                    self.data.total as f64 / 1073741824.
-                ),
-                14.,
-                TEXT,
-            ))
-            .child(txt(
-                if loc.is_en() {
-                    format!("Context warning: {}", filtered.context_warnings)
-                } else {
-                    format!("컨텍스트 주의 {}개", filtered.context_warnings)
-                },
-                12.,
-                AMBER,
-            ));
-
-        if let Some(scope_label) = filtered_scope_label(
+        let warn_text = if loc.is_en() {
+            format!("Context warning: {}", filtered.context_warnings)
+        } else {
+            format!("컨텍스트 주의 {}개", filtered.context_warnings)
+        };
+        let scope_badge = filtered_scope_label(
             running_only,
             filtered.shown_sessions,
             filtered.running_sessions,
             filtered.total_sessions,
             !query.is_empty(),
             loc,
-        ) {
+        )
+        .map(|scope_label| {
             let badge_color = if filtered.shown_sessions > 0 {
                 GREEN
             } else {
@@ -733,44 +735,104 @@ impl Board {
             } else {
                 SUB
             };
-            summary = summary.child(div().flex_1()).child(
+            row()
+                .flex_none()
+                .px(px(7.))
+                .py(px(2.))
+                .gap(px(5.))
+                .rounded_full()
+                .bg(tint(badge_color, 0.14))
+                .border_1()
+                .border_color(tint(badge_color, 0.34))
+                .child(dot(badge_color))
+                .child(mono(scope_label, 11., badge_text).font_weight(FontWeight::MEDIUM))
+        });
+
+        let inline_summary = board_w >= 980.;
+        let mut toolbar = row()
+            .h(px(density::SUBHEADER_H))
+            .flex_none()
+            .px(px(pad_x))
+            .gap(px(8.))
+            .bg(rgb(SURFACE_DIM))
+            .border_b_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .child(icon_badge(
+                "gauge",
+                ACCENT,
+                density::ICON_BADGE_ROW,
+                density::ICON_GLYPH_ROW,
+            ))
+            .child(title(t("소스와 세션 성능", "Source & Session Performance")).truncate());
+        if inline_summary {
+            toolbar = toolbar
+                .child(div().h(px(14.)).w(px(1.)).flex_none().bg(rgb(LINE)))
+                .child(mono(sys_metrics.clone(), 11.5, SUB).truncate())
+                .child(txt("·", 11.5, DIM))
+                .child(
+                    txt(
+                        warn_text.clone(),
+                        11.5,
+                        if filtered.context_warnings > 0 {
+                            AMBER
+                        } else {
+                            MUTED
+                        },
+                    )
+                    .truncate(),
+                );
+        }
+        toolbar = toolbar
+            .child(div().flex_1())
+            .children(scope_badge)
+            .child(filter_control);
+
+        let mut p = panel().flex_1().child(toolbar);
+        if !inline_summary {
+            p = p.child(
                 row()
+                    .h(px(26.))
                     .flex_none()
-                    .px(px(9.))
-                    .py(px(3.))
+                    .px(px(pad_x))
                     .gap(px(6.))
-                    .rounded_full()
-                    .bg(tint(badge_color, 0.14))
-                    .border_1()
-                    .border_color(tint(badge_color, 0.34))
-                    .child(dot(badge_color))
-                    .child(mono(scope_label, 11.5, badge_text).font_weight(FontWeight::MEDIUM)),
+                    .bg(rgb(SURFACE_DIM))
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .child(mono(sys_metrics, 11., SUB).truncate())
+                    .child(txt("·", 11., DIM))
+                    .child(txt(
+                        warn_text,
+                        11.,
+                        if filtered.context_warnings > 0 {
+                            AMBER
+                        } else {
+                            MUTED
+                        },
+                    )),
             );
         }
 
-        let mut list = scroll_content().child(summary);
-        let at = now();
-        let column = px(if compact || self.detail || res.is_some() {
-            100.
-        } else {
-            132.
-        });
-        list = list.child(
-            table_heading()
-                .px(px(8.))
-                .h(px(30.))
-                .flex_none()
-                .child(txt(t("소스 / 세션", "Source / Session"), 12., MUTED).flex_1())
-                .children(
-                    [
-                        "CPU",
-                        "RAM",
-                        t("세션 TPS", "Session TPS"),
-                        t("컨텍스트", "Context"),
-                    ]
-                    .map(|s| metric_label(s, MUTED).w(column).flex_none()),
-                ),
+        let mut heading = table_heading().px(px(pad_x)).gap(px(8.)).child(
+            txt(t("소스 / 세션", "Source / Session"), 11., MUTED)
+                .font_weight(FontWeight::SEMIBOLD)
+                .flex_1(),
         );
+        if show_status_col {
+            heading = heading.child(
+                txt(t("상태 / 모델", "Status / Model"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(status_col_w)
+                    .flex_none(),
+            );
+        }
+        heading = heading
+            .child(metric_heading("CPU", cpu_w))
+            .child(metric_heading("RAM", ram_w))
+            .child(metric_heading(t("세션 TPS", "Session TPS"), tps_w))
+            .child(metric_heading(t("컨텍스트", "Context"), ctx_w));
+
+        let mut list = col().w_full().gap_0();
+        let at = now();
         if filtered.sources.is_empty() {
             if running_only {
                 let (icon_name, heading, detail_copy) = if query.is_empty() {
@@ -872,22 +934,19 @@ impl Board {
 
                 list = list.child(
                     col()
-                        .mt(px(28.))
-                        .py(px(28.))
-                        .px(px(24.))
+                        .mt(px(24.))
+                        .mx(px(pad_x))
+                        .py(px(24.))
+                        .px(px(20.))
                         .items_center()
                         .gap(px(8.))
-                        .rounded(px(12.))
+                        .rounded(px(density::CARD_RADIUS))
                         .bg(rgb(SURFACE))
                         .border_1()
                         .border_color(rgb(BORDER_SUBTLE))
-                        .child(icon_badge(icon_name, MUTED, 36., 18.))
-                        .child(txt(heading, 15., TEXT).font_weight(FontWeight::SEMIBOLD))
-                        .child(
-                            txt(detail_copy, 12.5, SUB)
-                                .text_center()
-                                .whitespace_normal(),
-                        )
+                        .child(icon_badge(icon_name, MUTED, 32., 16.))
+                        .child(txt(heading, 14., TEXT).font_weight(FontWeight::SEMIBOLD))
+                        .child(txt(detail_copy, 12., SUB).text_center().whitespace_normal())
                         .child(actions),
                 );
             } else {
@@ -904,10 +963,10 @@ impl Board {
                                 "No sources or sessions match your search",
                             )
                         },
-                        13.,
+                        12.5,
                         SUB,
                     )
-                    .px(px(8.))
+                    .px(px(pad_x))
                     .py(px(12.)),
                 );
             }
@@ -924,14 +983,15 @@ impl Board {
             let toggle = src.clone();
             let show = src.clone();
             let mut r = row()
-                .h(px(50.))
+                .h(px(density::PERF_ROW_H))
                 .flex_none()
-                .px(px(8.))
+                .px(px(pad_x))
+                .gap(px(8.))
                 .border_b_1()
-                .border_color(rgb(LINE))
+                .border_color(rgb(BORDER_SUBTLE))
                 .bg(rgb(if expanded { SELECTED } else { SURFACE }));
             if ss.is_empty() {
-                r = r.child(div().w(px(24.)).flex_none());
+                r = r.child(div().w(px(20.)).flex_none());
             } else {
                 r = r.child(
                     control(
@@ -950,8 +1010,11 @@ impl Board {
                         },
                     )
                     .aria_expanded(expanded)
-                    .w(px(24.))
+                    .h(px(22.))
+                    .w(px(20.))
                     .justify_center()
+                    .bg(gpui::transparent_black())
+                    .border_color(gpui::transparent_black())
                     .child(glyph(
                         if expanded {
                             "chevron-down"
@@ -959,7 +1022,7 @@ impl Board {
                             "chevron-right"
                         },
                         SUB,
-                        13.,
+                        12.5,
                     )),
                 );
             }
@@ -981,14 +1044,53 @@ impl Board {
                 )
                 .border_0()
                 .bg(gpui::transparent_black())
-                .px(px(6.))
+                .px(px(4.))
                 .flex_1()
+                .min_w_0()
                 .children(provider_icon::source_icon_opt(&src, 13.))
-                .child(txt(row_title, 13., TEXT).truncate())
+                .child(
+                    txt(row_title, 12.5, TEXT)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .truncate(),
+                )
                 .when(usage.is_some(), |r| {
-                    r.child(glyph("chart-no-axes-combined", MUTED, 13.))
+                    r.child(glyph("chart-no-axes-combined", MUTED, 12.5))
                 }),
             );
+            if show_status_col {
+                let live_count = ss
+                    .iter()
+                    .filter(|s| monitor::is_running_session(s, &self.data, offline))
+                    .count();
+                let top_model = ss
+                    .iter()
+                    .find_map(|s| provider_icon::session_model(s))
+                    .map(str::to_owned);
+                let state_text = if live_count > 0 {
+                    if loc.is_en() {
+                        format!("{live_count} running")
+                    } else {
+                        format!("실행 중 {live_count}개")
+                    }
+                } else if ss.is_empty() {
+                    t("공유 프로세스", "Shared process").to_owned()
+                } else {
+                    t("대기 / 완료", "Idle / Done").to_owned()
+                };
+                let state_color = if live_count > 0 { GREEN } else { MUTED };
+                r = r.child(
+                    row()
+                        .w(status_col_w)
+                        .flex_none()
+                        .gap(px(6.))
+                        .min_w_0()
+                        .child(dot(state_color))
+                        .child(txt(state_text, 11.5, state_color).flex_none())
+                        .when_some(top_model, |cell, model| {
+                            cell.child(mono(model, 10.5, DIM).flex_1().min_w_0().truncate())
+                        }),
+                );
+            }
             let max = ss
                 .iter()
                 .filter(|s| s.connected() && !s.phase().ended())
@@ -999,24 +1101,29 @@ impl Board {
                 .filter_map(|s| monitor::live_speed(s, at))
                 .max_by(|a, b| a.0.total_cmp(&b.0));
             list = list.child(
-                r.children(resource_cells(usage, resource_labels(usage), column, at))
-                    .child(metric_cell(
-                        column,
-                        peak.map_or("—".into(), |rate| {
-                            format!("{} {}", t("최대", "Peak"), monitor::format_speed(rate))
-                        }),
+                r.children(resource_cells(
+                    usage,
+                    resource_labels(usage),
+                    [cpu_w, ram_w],
+                    at,
+                ))
+                .child(metric_cell(
+                    tps_w,
+                    peak.map_or("—".into(), |rate| {
+                        format!("{} {}", t("최대", "Peak"), monitor::format_speed(rate))
+                    }),
+                    if peak.is_some() { GREEN } else { MUTED },
+                    trend(
+                        ss.iter().flat_map(|s| s.speeds.iter().copied()),
+                        at,
                         if peak.is_some() { GREEN } else { MUTED },
-                        trend(
-                            ss.iter().flat_map(|s| s.speeds.iter().copied()),
-                            at,
-                            if peak.is_some() { GREEN } else { MUTED },
-                        ),
-                    ))
-                    .child(context_cell(
-                        column,
-                        max.map_or("—".into(), |v| format!("{} {v:.0}%", t("최대", "Peak"))),
-                        max,
-                    )),
+                    ),
+                ))
+                .child(context_cell(
+                    ctx_w,
+                    max.map_or("—".into(), |v| format!("{} {v:.0}%", t("최대", "Peak"))),
+                    max,
+                )),
             );
             if expanded {
                 for s in ss {
@@ -1036,62 +1143,88 @@ impl Board {
                     let context = monitor::context(s);
                     let [cpu, ram] = resource_labels(u);
                     let name = session_label(s);
+                    let mut child_row = raw_control(
+                        format!("perf-{}-{}", s.source, s.id),
+                        format!(
+                            "{name} · CPU {cpu} · RAM {ram} · {} {rate} · {} {context}",
+                            t("세션 TPS", "Session TPS"),
+                            t("컨텍스트", "Context"),
+                        ),
+                        is_selected,
+                        c,
+                        move |b, _, _| {
+                            b.resource = None;
+                            b.select(k.clone());
+                        },
+                    )
+                    .aria_selected(is_selected)
+                    .rounded_none()
+                    .border_0()
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .bg(rgb(if is_selected { SELECTED } else { BG }))
+                    .hover(move |r| r.bg(rgb(if is_selected { SELECTED } else { HOVER })))
+                    .h(px(density::PERF_ROW_H))
+                    .px(px(pad_x))
+                    .gap(px(8.))
+                    .child(provider_icon::performance_session_cell(s, name));
+                    if show_status_col {
+                        let phase = s.phase();
+                        let p_color = tone(phase);
+                        let model = provider_icon::session_model(s).map(str::to_owned);
+                        child_row = child_row.child(
+                            row()
+                                .w(status_col_w)
+                                .flex_none()
+                                .gap(px(6.))
+                                .min_w_0()
+                                .child(dot(p_color))
+                                .child(txt(phase.label(), 11.5, p_color).flex_none())
+                                .when_some(model, |cell, m| {
+                                    cell.child(mono(m, 10.5, DIM).flex_1().min_w_0().truncate())
+                                }),
+                        );
+                    }
                     list = list.child(
-                        control(
-                            format!("perf-{}-{}", s.source, s.id),
-                            format!(
-                                "{name} · CPU {cpu} · RAM {ram} · {} {rate} · {} {context}",
-                                t("세션 TPS", "Session TPS"),
-                                t("컨텍스트", "Context"),
-                            ),
-                            is_selected,
-                            c,
-                            move |b, _, _| {
-                                b.resource = None;
-                                b.select(k.clone());
-                            },
-                        )
-                        .aria_selected(is_selected)
-                        .rounded_none()
-                        .border_0()
-                        .border_b_1()
-                        .h(px(46.))
-                        .px(px(8.))
-                        .child(provider_icon::performance_session_cell(s, name))
-                        .children(resource_cells(u, [cpu, ram], column, at))
-                        .child(metric_cell(
-                            column,
-                            rate,
-                            rate_color,
-                            trend(s.speeds.iter().copied(), at, rate_color),
-                        ))
-                        .child(context_cell(
-                            column,
-                            context,
-                            monitor::percent(s),
-                        )),
+                        child_row
+                            .children(resource_cells(u, [cpu, ram], [cpu_w, ram_w], at))
+                            .child(metric_cell(
+                                tps_w,
+                                rate,
+                                rate_color,
+                                trend(s.speeds.iter().copied(), at, rate_color),
+                            ))
+                            .child(context_cell(ctx_w, context, monitor::percent(s))),
                     );
                 }
             }
         }
-        let mut layout = row().items_stretch().flex_1().min_h_0();
+        let mut layout = row().items_stretch().gap_0().flex_1().min_h_0();
         if !compact || res.is_none() {
-            layout = layout.child(scroll(
-                "resource-list",
-                list.child(
-                    txt(
-                        t(
-                            "최근 5분 · 소스 TPS는 세션 최고값 · 공유 프로세스는 소스에서 한 번 집계",
-                            "Last 5m · Source TPS shows session peak · Shared processes counted once per source",
+            layout = layout.child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(heading)
+                    .child(scroll(
+                        "resource-list",
+                        list.child(
+                            txt(
+                                t(
+                                    "최근 5분 · 소스 TPS는 세션 최고값 · 공유 프로세스는 소스에서 한 번 집계",
+                                    "Last 5m · Source TPS shows session peak · Shared processes counted once per source",
+                                ),
+                                11.,
+                                MUTED,
+                            )
+                            .px(px(pad_x))
+                            .mt(px(8.))
+                            .pb(px(10.))
+                            .flex_none(),
                         ),
-                        12.,
-                        MUTED,
-                    )
-                    .mt(px(12.))
-                    .pb(px(12.))
-                    .flex_none(),
-                ),
-            ));
+                    )),
+            );
         }
         if let Some(r) = res {
             let side = scroll(

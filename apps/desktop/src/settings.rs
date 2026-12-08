@@ -62,9 +62,9 @@ fn source_guide(source: &str) -> Option<&'static str> {
 pub(super) fn preference_title(label: &'static str, description: &'static str) -> Div {
     col()
         .flex_1()
-        .gap(px(5.))
-        .child(txt(label, 14., TEXT).font_weight(FontWeight::SEMIBOLD))
-        .child(txt(description, 13., SUB))
+        .gap(px(2.))
+        .child(txt(label, 13., TEXT).font_weight(FontWeight::SEMIBOLD))
+        .child(txt(description, 12., SUB).whitespace_normal())
 }
 
 pub(super) fn setting_switch(
@@ -77,25 +77,25 @@ pub(super) fn setting_switch(
     control(id, label, on, c, update)
         .role(Role::CheckBox)
         .aria_toggled(if on { Toggled::True } else { Toggled::False })
-        .h(px(32.))
-        .gap(px(7.))
-        .px(px(8.))
+        .h(px(density::CONTROL_H))
+        .gap(px(6.))
+        .px(px(7.))
         .child(txt(
             if on { t("켬", "On") } else { t("끔", "Off") },
-            12.,
+            11.5,
             SUB,
         ))
         .child(
             row()
-                .w(px(34.))
-                .h(px(19.))
-                .px(px(3.))
+                .w(px(30.))
+                .h(px(16.))
+                .px(px(2.5))
                 .when(on, |r| r.justify_end())
                 .bg(rgb(if on { ACCENT } else { CONTROL_BORDER }))
                 .rounded_full()
                 .child(
                     div()
-                        .size(px(13.))
+                        .size(px(11.))
                         .bg(rgb(if on { BG } else { TEXT }))
                         .rounded_full(),
                 ),
@@ -196,9 +196,13 @@ impl Board {
 
     fn settings_navigation(&self, compact: bool, c: &Context<Self>) -> Div {
         let mut nav = if compact {
-            row().p(px(8.)).gap(px(6.)).border_b_1()
+            row().p(px(6.)).gap(px(4.)).border_b_1()
         } else {
-            col().w(px(182.)).p(px(12.)).gap(px(4.)).border_r_1()
+            col()
+                .w(px(density::SETTINGS_NAV_W))
+                .p(px(8.))
+                .gap(px(2.))
+                .border_r_1()
         }
         .flex_none()
         .bg(rgb(BG))
@@ -226,15 +230,15 @@ impl Board {
                 .aria_selected(selected)
                 .when(compact, |tab| tab.flex_1().justify_center())
                 .when(!compact, |tab| tab.w_full())
-                .h(px(38.))
-                .px(px(11.))
-                .text_size(px(13.))
+                .h(px(density::SETTINGS_NAV_ITEM_H))
+                .px(px(10.))
+                .text_size(px(12.5))
                 .bg(rgb(if selected { RAISED } else { BG }))
                 .border_color(rgb(if selected { LINE } else { BG }))
                 .child(glyph(
                     section.icon(),
                     if selected { VIOLET } else { SUB },
-                    16.,
+                    14.5,
                 ))
                 .child(section.name())
                 .when(show_update_dot && !compact, |tab| tab.child(div().flex_1()))
@@ -295,31 +299,45 @@ impl Board {
 
     pub(super) fn settings(&self, compact: bool, c: &Context<Self>) -> Div {
         let section = self.settings_section;
-        let padding = px(if compact { 20. } else { 28. });
+        let padding = px(if compact { 14. } else { 20. });
         let header = col()
-            .gap(px(8.))
+            .gap(px(6.))
             .flex_none()
             .px(padding)
-            .py(px(17.))
+            .py(px(12.))
             .border_b_1()
             .border_color(rgb(LINE))
             .children(self.settings_route(c))
-            .child(txt(section.name(), 22., TEXT).font_weight(FontWeight::SEMIBOLD))
+            .child(txt(section.name(), 17., TEXT).font_weight(FontWeight::SEMIBOLD))
             .when(!self.notice.is_empty(), |header| {
                 header.child(
-                    txt(self.notice.clone(), 13., TEXT)
-                        .px(px(10.))
-                        .py(px(7.))
+                    txt(self.notice.clone(), 12., TEXT)
+                        .px(px(9.))
+                        .py(px(5.))
                         .bg(rgb(RAISED))
                         .rounded(px(6.)),
                 )
             });
-        let body = scroll_content()
-            .w_full()
-            .px(padding)
-            .pt(px(18.))
-            .pb(px(24.))
-            .gap(px(12.));
+        let compact_list = matches!(section, SettingsSection::General) || {
+            #[cfg(target_os = "macos")]
+            {
+                section == SettingsSection::TopBar
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                false
+            }
+        };
+        let body = if compact_list {
+            col().w_full().px(padding).pt(px(6.)).pb(px(16.)).gap_0()
+        } else {
+            col()
+                .w_full()
+                .px(padding)
+                .pt(px(10.))
+                .pb(px(16.))
+                .gap(px(density::CARD_GAP))
+        };
         let body = match section {
             SettingsSection::General => self.general_settings(body, c),
             #[cfg(target_os = "macos")]
@@ -348,12 +366,16 @@ impl Board {
     fn general_settings(&self, body: Div, c: &Context<Self>) -> Div {
         let prioritize_update = self.update_status.has_available_update();
         let body = if prioritize_update {
-            body.child(self.update_settings(c)).child(line())
+            body.child(
+                self.update_settings(c)
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SUBTLE)),
+            )
         } else {
             body
         };
         let active_locale = locale();
-        let mut locale_choices = row().flex_wrap().gap(px(6.));
+        let mut locale_choices = row().flex_wrap().gap(px(5.));
         for candidate in Locale::ALL {
             let label = match candidate {
                 Locale::Ko => active_locale.pick("한국어", "Korean"),
@@ -367,7 +389,7 @@ impl Board {
                     c,
                     move |b, w, c| b.set_locale(candidate, w, c),
                 )
-                .h(px(32.))
+                .h(px(density::CONTROL_H))
                 .aria_selected(active_locale == candidate),
             );
         }
@@ -375,7 +397,9 @@ impl Board {
             .child(
                 row()
                     .py(px(9.))
-                    .gap(px(20.))
+                    .gap(px(16.))
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SUBTLE))
                     .child(preference_title(
                         t("언어", "Language"),
                         t(
@@ -385,11 +409,12 @@ impl Board {
                     ))
                     .child(locale_choices),
             )
-            .child(line())
             .child(
                 row()
                     .py(px(9.))
-                    .gap(px(20.))
+                    .gap(px(16.))
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SUBTLE))
                     .child(preference_title(
                         t("타임라인 표시", "Show Timeline"),
                         t(
@@ -405,11 +430,12 @@ impl Board {
                         |b, _, _| b.set_timeline(!b.timeline),
                     )),
             )
-            .child(line())
             .child(
                 row()
                     .py(px(9.))
-                    .gap(px(20.))
+                    .gap(px(16.))
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SUBTLE))
                     .child(preference_title(
                         t("마지막 프롬프트 표시", "Show Last Prompt"),
                         t(
@@ -425,11 +451,12 @@ impl Board {
                         |b, _, _| b.set_show_prompts(!b.show_prompts),
                     )),
             )
-            .child(line())
             .child(
                 row()
                     .py(px(9.))
-                    .gap(px(20.))
+                    .gap(px(16.))
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SUBTLE))
                     .child(preference_title(
                         t("움직임 줄이기", "Reduce Motion"),
                         t(
@@ -449,10 +476,12 @@ impl Board {
                     )),
             );
         #[cfg(target_os = "macos")]
-        let body = body.child(line()).child(
+        let body = body.child(
             row()
                 .py(px(9.))
-                .gap(px(20.))
+                .gap(px(16.))
+                .border_b_1()
+                .border_color(rgb(BORDER_SUBTLE))
                 .child(
                     preference_title(
                         t("확인 필요 전역 단축키", "Global Attention Shortcut"),
@@ -462,7 +491,7 @@ impl Board {
                         ),
                     )
                     .children(
-                        attention::registration_error().map(|error| txt(error, 12., AMBER)),
+                        attention::registration_error().map(|error| txt(error, 11.5, AMBER)),
                     ),
                 )
                 .child(setting_switch(
@@ -486,29 +515,29 @@ impl Board {
                     },
                 )),
         );
-        body.child(line())
-            .child(
-                row()
-                    .py(px(9.))
-                    .gap(px(20.))
-                    .child(preference_title(
-                        t("시작 가이드", "Getting Started"),
-                        t(
-                            "상태 그룹 안내, 연결 절차, 상단 표시 방식과 핵심 단축키를 다시 확인합니다.",
-                            "Revisit status groups, connection guides, top-bar modes, and key shortcuts.",
-                        ),
-                    ))
-                    .child(button(
-                        "reopen-onboarding",
-                        t("시작 가이드 열기", "Open guide"),
-                        false,
-                        c,
-                        |b, _, _| b.open_onboarding(true),
-                    )),
-            )
-            .when(!prioritize_update, |body| {
-                body.child(line()).child(self.update_settings(c))
-            })
+        body.child(
+            row()
+                .py(px(9.))
+                .gap(px(16.))
+                .when(!prioritize_update, |r| {
+                    r.border_b_1().border_color(rgb(BORDER_SUBTLE))
+                })
+                .child(preference_title(
+                    t("시작 가이드", "Getting Started"),
+                    t(
+                        "상태 그룹 안내, 연결 절차, 상단 표시 방식과 핵심 단축키를 다시 확인합니다.",
+                        "Revisit status groups, connection guides, top-bar modes, and key shortcuts.",
+                    ),
+                ))
+                .child(button(
+                    "reopen-onboarding",
+                    t("시작 가이드 열기", "Open guide"),
+                    false,
+                    c,
+                    |b, _, _| b.open_onboarding(true),
+                )),
+        )
+        .when(!prioritize_update, |body| body.child(self.update_settings(c)))
     }
 
     fn update_settings(&self, c: &Context<Self>) -> Div {
@@ -659,9 +688,9 @@ impl Board {
         ));
 
         let mut card = col()
-            .p(px(14.))
-            .gap(px(11.))
-            .rounded(px(10.))
+            .p(px(11.))
+            .gap(px(8.))
+            .rounded(px(density::CARD_RADIUS))
             .border_1()
             .border_color(rgb(if has_update { CONTROL_BORDER } else { LINE }))
             .bg(rgb(BG))
@@ -670,15 +699,15 @@ impl Board {
                     .w_full()
                     .flex_wrap()
                     .justify_between()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .child(
                         row()
                             .flex_wrap()
                             .max_w_full()
-                            .gap(px(8.))
-                            .child(glyph(icon, icon_color, 16.))
+                            .gap(px(6.))
+                            .child(glyph(icon, icon_color, 14.5))
                             .child(
-                                txt(t("업데이트", "Updates"), 14., TEXT)
+                                txt(t("업데이트", "Updates"), 13., TEXT)
                                     .font_weight(FontWeight::SEMIBOLD),
                             )
                             .child(tag(
@@ -949,10 +978,10 @@ impl Board {
             }
         }
 
-        col().py(px(9.)).gap(px(12.)).child(card).child(
+        col().pt(px(10.)).pb(px(6.)).gap(px(8.)).child(card).child(
             row()
                 .py(px(4.))
-                .gap(px(20.))
+                .gap(px(16.))
                 .child(preference_title(
                     t("시작 시 업데이트 자동 확인", "Check for updates on startup"),
                     t(
@@ -1230,8 +1259,8 @@ impl Board {
 
         let mut expanded_preview = col()
             .w_full()
-            .p(px(9.))
-            .gap(px(5.))
+            .p(px(7.))
+            .gap(px(4.))
             .rounded(px(8.))
             .bg(rgb(BG))
             .border_1()
@@ -1301,9 +1330,11 @@ impl Board {
         }
 
         let preview_card = col()
-            .p(px(12.))
-            .gap(px(8.))
-            .rounded(px(10.))
+            .mt(px(4.))
+            .mb(px(6.))
+            .p(px(10.))
+            .gap(px(6.))
+            .rounded(px(density::CARD_RADIUS))
             .border_1()
             .border_color(rgb(LINE))
             .bg(rgb(SURFACE_DIM))
@@ -1391,7 +1422,7 @@ impl Board {
                             });
                     },
                 )
-                .h(px(34.))
+                .h(px(density::CONTROL_H))
                 .aria_selected(selected == mode),
             );
         }
@@ -1437,8 +1468,8 @@ impl Board {
                                 });
                     },
                 )
-                .w(px(38.))
-                .h(px(32.))
+                .w(px(32.))
+                .h(px(density::CONTROL_H))
                 .px_0()
                 .justify_center()
                 .aria_selected(active),
@@ -1448,11 +1479,12 @@ impl Board {
         let hover_applies = matches!(selected, Mode::Auto | Mode::Capsule);
 
         body.child(preview_card)
-            .child(line())
             .child(
                 col()
-                    .py(px(5.))
-                    .gap(px(8.))
+                    .py(px(8.))
+                    .gap(px(6.))
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SUBTLE))
                     .child(preference_title(
                         t("표시 위치", "Display Mode"),
                         t(
@@ -1461,13 +1493,14 @@ impl Board {
                         ),
                     ))
                     .child(mode_choices)
-                    .child(txt(mode_description, 12.5, SUB).whitespace_normal()),
+                    .child(txt(mode_description, 11.5, SUB).whitespace_normal()),
             )
-            .child(line())
             .child(
                 row()
-                    .py(px(5.))
-                    .gap(px(20.))
+                    .py(px(8.))
+                    .gap(px(16.))
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SUBTLE))
                     .child(preference_title(
                         t("관측 문제 인디케이터 표시", "Show observation issue indicator"),
                         t(
@@ -1494,16 +1527,19 @@ impl Board {
                         },
                     )),
             )
-            .child(line())
             .child(
-                txt(t("펼침 패널 옵션", "Expanded Panel Options"), 12., MUTED)
-                    .font_weight(FontWeight::SEMIBOLD),
+                txt(t("펼침 패널 옵션", "Expanded Panel Options"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .pt(px(8.))
+                    .pb(px(2.)),
             )
             .child(
                 row()
                     .when(compact, |r| r.flex_wrap())
-                    .py(px(4.))
-                    .gap(px(if compact { 12. } else { 20. }))
+                    .py(px(8.))
+                    .gap(px(if compact { 10. } else { 16. }))
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SUBTLE))
                     .child(preference_title(
                         t("최대 실행 중 세션 표시 수", "Maximum running sessions"),
                         t(
@@ -1513,11 +1549,12 @@ impl Board {
                     ))
                     .child(row_limit_choices),
             )
-            .child(line())
             .child(
                 row()
-                    .py(px(4.))
-                    .gap(px(20.))
+                    .py(px(8.))
+                    .gap(px(16.))
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SUBTLE))
                     .child(preference_title(
                         t("실시간 속도·컨텍스트 표시", "Show live TPS & context"),
                         t(
@@ -1544,11 +1581,10 @@ impl Board {
                         },
                     )),
             )
-            .child(line())
             .child(
                 row()
-                    .py(px(4.))
-                    .gap(px(20.))
+                    .py(px(8.))
+                    .gap(px(16.))
                     .child(
                         preference_title(
                             t("마우스 호버로 펼치기", "Expand notch on hover"),
@@ -1563,7 +1599,7 @@ impl Board {
                                     "자동(노치) 또는 플로팅 캡슐 모드에서 동작합니다.",
                                     "Applies when Auto (notch) or Floating Capsule mode is active.",
                                 ),
-                                12.,
+                                11.5,
                                 MUTED,
                             ))
                         }),

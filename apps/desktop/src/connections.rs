@@ -208,18 +208,18 @@ impl Board {
                     })
                     .aria_expanded(open)
                     .aria_description(hint)
-                    .h(px(60.))
+                    .h(px(density::SETTINGS_ACCORDION_H))
                     .w_full()
-                    .px(px(14.))
+                    .px(px(12.))
                     .rounded_none()
                     .border_color(rgb(if open { RAISED } else { SURFACE }))
                     .bg(rgb(if open { RAISED } else { SURFACE }))
                     .child(
                         col()
                             .flex_1()
-                            .gap(px(3.))
-                            .child(txt(name, 14., TEXT).font_weight(FontWeight::SEMIBOLD))
-                            .child(txt(hint, 12., SUB)),
+                            .gap(px(1.5))
+                            .child(txt(name, 13., TEXT).font_weight(FontWeight::SEMIBOLD))
+                            .child(txt(hint, 11.5, SUB)),
                     )
                     .child(glyph(
                         if open {
@@ -228,13 +228,13 @@ impl Board {
                             "chevron-right"
                         },
                         SUB,
-                        15.,
+                        14.,
                     )),
                 );
             if open {
                 let details = col()
-                    .gap(px(13.))
-                    .p(px(14.))
+                    .gap(px(10.))
+                    .p(px(12.))
                     .border_t_1()
                     .border_color(rgb(LINE));
                 let details = match (&self.setup, id) {
@@ -943,15 +943,15 @@ impl Board {
         let heading = col()
             .flex_1()
             .min_w_0()
-            .gap(px(3.))
-            .child(txt(source.to_owned(), 14., TEXT).font_weight(FontWeight::SEMIBOLD))
-            .child(txt(metadata.clone(), 12., SUB));
+            .gap(px(1.5))
+            .child(txt(source.to_owned(), 13., TEXT).font_weight(FontWeight::SEMIBOLD))
+            .child(txt(metadata.clone(), 11.5, SUB));
         let heading = if scoped {
             row()
                 .flex_1()
                 .min_w_0()
-                .px(px(12.))
-                .py(px(10.))
+                .px(px(10.))
+                .py(px(7.))
                 .child(heading)
         } else {
             row().flex_1().min_w_0().child(
@@ -971,9 +971,9 @@ impl Board {
                 .flex_1()
                 .min_w_0()
                 .h_auto()
-                .min_h(px(56.))
+                .min_h(px(density::SETTINGS_OBS_ROW_MIN_H))
                 .px(px(10.))
-                .py(px(6.))
+                .py(px(4.))
                 .border_color(rgb(SURFACE))
                 .child(glyph(
                     if open {
@@ -982,7 +982,7 @@ impl Board {
                         "chevron-right"
                     },
                     SUB,
-                    13.,
+                    12.5,
                 ))
                 .child(heading),
             )
@@ -1043,9 +1043,9 @@ impl Board {
             .bg(rgb(BG))
             .border_t_1()
             .border_color(rgb(LINE))
-            .px(px(15.))
-            .py(px(11.))
-            .gap(px(8.));
+            .px(px(12.))
+            .py(px(9.))
+            .gap(px(6.));
         if info.services.is_empty() && info.sessions.is_empty() {
             return body.child(txt(
                 t(

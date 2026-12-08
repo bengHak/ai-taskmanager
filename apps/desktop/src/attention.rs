@@ -109,10 +109,13 @@ pub(super) fn show(c: &mut App) {
     }
     let feed = c.global::<Desktop>().feed.clone();
     let items = entries(feed.read(c));
-    let rows = items.len().clamp(2, 4) as f32;
+    let rows = items.len().clamp(2, 6) as f32;
     let bounds = Bounds::centered(
         None,
-        size(px(748.), px((134. + 92. * rows).clamp(260., 530.))),
+        size(
+            px(density::ATTENTION_W),
+            px((96. + 66. * rows).clamp(230., 512.)),
+        ),
         c,
     );
     c.activate(true);
@@ -679,10 +682,10 @@ impl Render for Attention {
         };
         let mut list = col()
             .id("attention-list")
-            .pl(px(16.))
-            .pr(px(20.))
-            .py(px(16.))
-            .gap(px(11.))
+            .pl(px(10.))
+            .pr(px(14.))
+            .py(px(8.))
+            .gap(px(5.))
             .flex_1()
             .overflow_y_scroll()
             .track_scroll(&self.scroll);
@@ -823,7 +826,7 @@ impl Render for Attention {
             };
             let row_bg: gpui::Hsla = rgb(if active { SELECTED } else { ELEVATED }).into();
 
-            let mut right_actions = row().gap(px(8.)).flex_shrink_0();
+            let mut right_actions = row().gap(px(6.)).flex_shrink_0();
             if group == Group::Result && !self.pending {
                 let ack_id = id.clone();
                 let ax_ack_id = id.clone();
@@ -833,10 +836,10 @@ impl Render for Attention {
                         .id(SharedString::from(format!("att-ack:{}:{}", id.0, id.1)))
                         .role(Role::Button)
                         .aria_label(t("최근 결과 확인함", "Acknowledge result"))
-                        .h(px(34.))
-                        .px(px(12.))
-                        .gap(px(7.))
-                        .rounded(px(8.))
+                        .h(px(density::CONTROL_H))
+                        .px(px(9.))
+                        .gap(px(5.))
+                        .rounded(px(6.))
                         .border_1()
                         .border_color(rgb(CONTROL_BORDER))
                         .bg(rgb(SURFACE_DIM))
@@ -851,7 +854,7 @@ impl Render for Attention {
                                 .update(c, |this, c| this.confirm_result_for(ax_ack_id.clone(), c));
                         })
                         .child(
-                            txt(t("확인함", "Acknowledge"), 12.5, TEXT)
+                            txt(t("확인함", "Acknowledge"), 11.5, TEXT)
                                 .font_weight(FontWeight::MEDIUM),
                         )
                         .child(kbd("R")),
@@ -868,10 +871,10 @@ impl Render for Attention {
                         )))
                         .role(Role::Button)
                         .aria_label(t("문제 확인함", "Acknowledge issue"))
-                        .h(px(34.))
-                        .px(px(11.))
-                        .gap(px(6.))
-                        .rounded(px(8.))
+                        .h(px(density::CONTROL_H))
+                        .px(px(9.))
+                        .gap(px(5.))
+                        .rounded(px(6.))
                         .border_1()
                         .border_color(tint(RED, 0.35))
                         .bg(tint(RED, 0.10))
@@ -886,7 +889,7 @@ impl Render for Attention {
                                 .update(c, |this, c| this.confirm_issue_for(ax_ack_id.clone(), c));
                         })
                         .child(
-                            txt(t("확인함", "Ack"), 12., RED_SOFT).font_weight(FontWeight::MEDIUM),
+                            txt(t("확인함", "Ack"), 11.5, RED_SOFT).font_weight(FontWeight::MEDIUM),
                         )
                         .child(kbd("R")),
                 );
@@ -906,9 +909,9 @@ impl Render for Attention {
                         .id("attention-return")
                         .role(Role::Button)
                         .aria_label(action)
-                        .h(px(36.))
-                        .px(px(15.))
-                        .rounded(px(9.))
+                        .h(px(density::PRIMARY_CTA_H))
+                        .px(px(11.))
+                        .rounded(px(7.))
                         .bg(rgb(ACCENT))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(0x9ff0df)))
@@ -921,7 +924,7 @@ impl Render for Attention {
                                 this.open_session(ax_go_id.clone(), w, c);
                             });
                         })
-                        .child(txt(cta_label, 13., ACCENT_INK).font_weight(FontWeight::BOLD)),
+                        .child(txt(cta_label, 12., ACCENT_INK).font_weight(FontWeight::BOLD)),
                 );
             } else if group == Group::Recovery {
                 let insp_id = id.clone();
@@ -932,9 +935,9 @@ impl Render for Attention {
                         .id(SharedString::from(format!("att-inspect:{}:{}", id.0, id.1)))
                         .role(Role::Button)
                         .aria_label(t("상세 보기", "Inspect"))
-                        .h(px(34.))
-                        .px(px(14.))
-                        .rounded(px(8.))
+                        .h(px(density::CONTROL_H))
+                        .px(px(10.))
+                        .rounded(px(6.))
                         .border_1()
                         .border_color(rgb(CONTROL_BORDER))
                         .bg(rgb(SURFACE_DIM))
@@ -950,7 +953,7 @@ impl Render for Attention {
                             });
                         })
                         .child(
-                            txt(t("확인", "Inspect"), 12.5, TEXT).font_weight(FontWeight::MEDIUM),
+                            txt(t("확인", "Inspect"), 11.5, TEXT).font_weight(FontWeight::MEDIUM),
                         ),
                 );
             } else if group == Group::Response {
@@ -962,9 +965,9 @@ impl Render for Attention {
                         .id(SharedString::from(format!("att-open:{}:{}", id.0, id.1)))
                         .role(Role::Button)
                         .aria_label(action)
-                        .h(px(34.))
-                        .px(px(13.))
-                        .rounded(px(8.))
+                        .h(px(density::CONTROL_H))
+                        .px(px(10.))
+                        .rounded(px(6.))
                         .border_1()
                         .border_color(rgb(CONTROL_BORDER))
                         .bg(rgb(SURFACE_DIM))
@@ -979,7 +982,7 @@ impl Render for Attention {
                                 this.open_session(ax_open_id.clone(), w, c);
                             });
                         })
-                        .child(txt(action, 12.5, TEXT).font_weight(FontWeight::MEDIUM)),
+                        .child(txt(action, 11.5, TEXT).font_weight(FontWeight::MEDIUM)),
                 );
             }
 
@@ -995,12 +998,12 @@ impl Render for Attention {
                 .aria_label(format!("{name}, {context}, {state}, {action}"))
                 .tooltip(tip(context))
                 .aria_selected(active)
-                .min_h(px(78.))
+                .min_h(px(density::ATTENTION_CARD_MIN_H))
                 .flex_none()
-                .px(px(16.))
-                .py(px(13.))
-                .gap(px(14.))
-                .rounded(px(12.))
+                .px(px(12.))
+                .py(px(7.))
+                .gap(px(10.))
+                .rounded(px(8.))
                 .border_1()
                 .border_color(row_border)
                 .bg(row_bg)
@@ -1016,27 +1019,27 @@ impl Render for Attention {
                     col()
                         .flex_1()
                         .min_w_0()
-                        .gap(px(8.))
+                        .gap(px(3.))
                         .child(
                             row()
-                                .gap(px(9.))
+                                .gap(px(7.))
                                 .min_w_0()
                                 .child(
                                     row()
-                                        .h(px(22.))
-                                        .px(px(9.))
-                                        .rounded(px(6.))
+                                        .h(px(19.))
+                                        .px(px(6.))
+                                        .rounded(px(5.))
                                         .bg(tint(color, 0.16))
                                         .border_1()
                                         .border_color(tint(color, 0.28))
                                         .flex_shrink_0()
                                         .child(
-                                            txt(group.badge_label(), 11.5, color)
+                                            txt(group.badge_label(), 11., color)
                                                 .font_weight(FontWeight::SEMIBOLD),
                                         ),
                                 )
                                 .child(
-                                    txt(name, 15., TEXT)
+                                    txt(name, 13.5, TEXT)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .min_w_0()
                                         .truncate(),
@@ -1049,7 +1052,7 @@ impl Render for Attention {
                         )
                         .child(
                             row()
-                                .gap(px(9.))
+                                .gap(px(7.))
                                 .min_w_0()
                                 .when_some(origin, |line, (icon, label)| {
                                     line.child(origin_pill(
@@ -1061,7 +1064,7 @@ impl Render for Attention {
                                 .child(
                                     txt(
                                         detail_line,
-                                        12.,
+                                        11.5,
                                         if group == Group::Recovery {
                                             RED_SOFT
                                         } else {
@@ -1076,10 +1079,10 @@ impl Render for Attention {
                         .when_some(parent, |identity, parent| {
                             identity.child(
                                 row()
-                                    .gap(px(5.))
+                                    .gap(px(4.))
                                     .min_w_0()
-                                    .child(glyph("git-branch", MUTED, 11.))
-                                    .child(txt(parent, 11., MUTED).truncate()),
+                                    .child(glyph("git-branch", MUTED, 10.5))
+                                    .child(txt(parent, 10.5, MUTED).truncate()),
                             )
                         }),
                 )
@@ -1099,9 +1102,9 @@ impl Render for Attention {
         };
         let key_hint = |k: &'static str, label: &'static str| {
             row()
-                .gap(px(5.))
-                .child(txt(k, 11.5, TEXT).font_weight(FontWeight::BOLD))
-                .child(txt(label, 11.5, SUB))
+                .gap(px(4.))
+                .child(txt(k, 11., TEXT).font_weight(FontWeight::BOLD))
+                .child(txt(label, 11., SUB))
         };
 
         col()
@@ -1114,29 +1117,29 @@ impl Render for Attention {
             .capture_key_down(c.listener(|this, e, w, c| this.on_key(e, w, c)))
             .child(
                 row()
-                    .h(px(58.))
+                    .h(px(density::ATTENTION_HEADER_H))
                     .flex_none()
-                    .px(px(20.))
-                    .gap(px(10.))
+                    .px(px(14.))
+                    .gap(px(8.))
                     .border_b_1()
                     .border_color(rgb(BORDER_CARD))
                     .bg(rgb(HEADER_ELEVATED))
-                    .child(aitm_logo(26.))
+                    .child(aitm_logo(20.))
                     .child(
-                        txt(t("확인 필요", "Needs Attention"), 16.5, TEXT)
+                        txt(t("확인 필요", "Needs Attention"), 14., TEXT)
                             .font_weight(FontWeight::SEMIBOLD),
                     )
                     .when(!entry_keys.is_empty(), |header| {
                         header.child(
                             row()
-                                .h(px(23.))
-                                .px(px(9.))
+                                .h(px(20.))
+                                .px(px(7.))
                                 .rounded(px(99.))
                                 .bg(tint(AMBER, 0.14))
                                 .border_1()
                                 .border_color(tint(AMBER, 0.28))
                                 .child(
-                                    txt(item_count_label, 11.5, AMBER)
+                                    txt(item_count_label, 11., AMBER)
                                         .font_weight(FontWeight::SEMIBOLD),
                                 ),
                         )
@@ -1151,13 +1154,13 @@ impl Render for Attention {
                                 .id("attention-ack-all-issues")
                                 .role(Role::Button)
                                 .aria_label(t("모두 확인함", "Acknowledge all"))
-                                .px(px(9.))
-                                .py(px(3.))
-                                .rounded(px(6.))
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(5.))
                                 .border_1()
                                 .border_color(tint(RED, 0.35))
                                 .bg(tint(RED, 0.10))
-                                .text_size(px(11.5))
+                                .text_size(px(11.))
                                 .text_color(rgb(RED_SOFT))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(tint(RED, 0.18)).text_color(rgb(TEXT)))
@@ -1174,12 +1177,12 @@ impl Render for Attention {
                     })
                     .child(
                         row()
-                            .gap(px(4.))
+                            .gap(px(3.))
                             .child(kbd("⌃"))
                             .child(kbd("⌥"))
                             .child(kbd("⌘"))
                             .child(kbd("A"))
-                            .child(txt(t("전역 단축키", "Global Shortcut"), 12., MUTED).ml(px(4.))),
+                            .child(txt(t("전역 단축키", "Global Shortcut"), 11., MUTED).ml(px(3.))),
                     ),
             )
             .child(if entry_keys.is_empty() {
@@ -1275,11 +1278,11 @@ impl Render for Attention {
             })
             .child(
                 row()
-                    .min_h(px(44.))
+                    .h(px(density::ATTENTION_FOOTER_H))
                     .flex_none()
-                    .gap(px(14.))
-                    .px(px(20.))
-                    .py(px(8.))
+                    .gap(px(10.))
+                    .px(px(14.))
+                    .py(px(5.))
                     .border_t_1()
                     .border_color(rgb(BORDER_SUBTLE))
                     .bg(rgb(SURFACE_DIM))
@@ -1290,14 +1293,14 @@ impl Render for Attention {
                     .child(key_hint("Esc", t("닫기", "Close")))
                     .child(div().flex_1())
                     .child(if self.pending {
-                        txt(t("처리 중…", "Working…"), 11.5, ACCENT)
+                        txt(t("처리 중…", "Working…"), 11., ACCENT)
                     } else if let Some(msg) = footer_msg {
                         txt(
                             msg.to_owned(),
-                            11.5,
+                            11.,
                             if self.error.is_some() { AMBER } else { ACCENT },
                         )
-                        .max_w(px(260.))
+                        .max_w(px(220.))
                         .truncate()
                     } else {
                         txt(
@@ -1305,7 +1308,7 @@ impl Render for Attention {
                                 "모니터가 닫혀 있어도 동작합니다",
                                 "Works even when Monitor is closed",
                             ),
-                            11.5,
+                            11.,
                             ACCENT,
                         )
                     }),

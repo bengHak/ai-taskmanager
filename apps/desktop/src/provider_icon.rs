@@ -543,12 +543,6 @@ pub fn session_meta_row(
     }
 }
 
-/// Source badge pill with the session's small provider/model icon.
-pub fn session_source_badge(s: &Session, text: impl Into<SharedString>, icon_size: f32) -> Div {
-    let icon = for_session(s);
-    badge_with_icon(Some(icon), text, icon_size)
-}
-
 fn badge_with_icon(
     icon: Option<ProviderIcon>,
     text: impl Into<SharedString>,
@@ -556,18 +550,18 @@ fn badge_with_icon(
 ) -> Div {
     row()
         .flex_none()
-        .gap(px(6.))
-        .px(px(10.))
-        .py(px(4.))
-        .rounded(px(7.))
+        .gap(px(5.))
+        .px(px(7.))
+        .py(px(2.))
+        .rounded(px(6.))
         .bg(rgb(HEADER_ELEVATED))
         .border_1()
         .border_color(rgb(CONTROL_BORDER))
         .when_some(icon, |badge, icon| badge.child(icon_svg(icon, icon_size)))
         .child(
-            mono(text, 12., SUB)
+            mono(text, 11.5, SUB)
                 .font_weight(FontWeight::SEMIBOLD)
-                .max_w(px(260.))
+                .max_w(px(240.))
                 .truncate(),
         )
 }
@@ -604,14 +598,15 @@ pub fn detail_header_chips(s: &Session, source_text: String, icon_size: f32) -> 
 
 /// Key-value row for `Model` in Local session tracking with small provider icon.
 pub fn model_pair(s: &Session, model: &str) -> Div {
-    let key_width = if locale().is_en() { 108. } else { 92. };
+    let key_width = if locale().is_en() { 96. } else { 80. };
     let icon = resolve(source_label(s), Some(model));
     row()
         .flex_none()
-        .py(px(3.))
+        .py(px(density::PAIR_PY))
+        .gap(px(6.))
         .items_center()
         .child(
-            txt(t("모델", "Model"), 12., MUTED)
+            txt(t("모델", "Model"), 11.5, MUTED)
                 .w(px(key_width))
                 .flex_none(),
         )
@@ -619,10 +614,10 @@ pub fn model_pair(s: &Session, model: &str) -> Div {
             row()
                 .flex_1()
                 .min_w_0()
-                .gap(px(6.))
-                .child(icon_svg(icon, 13.))
+                .gap(px(5.))
+                .child(icon_svg(icon, 12.))
                 .child(
-                    txt(model.to_owned(), 13., TEXT)
+                    txt(model.to_owned(), 12., TEXT)
                         .flex_1()
                         .min_w_0()
                         .truncate(),
@@ -633,12 +628,17 @@ pub fn model_pair(s: &Session, model: &str) -> Div {
 /// Performance tab expanded session cell showing session title plus provider/model metadata.
 pub fn performance_session_cell(s: &Session, name: String) -> Div {
     col()
-        .pl(px(23.))
+        .pl(px(20.))
         .flex_1()
         .min_w_0()
-        .gap(px(2.))
-        .child(txt(name, 13., TEXT).min_w_0().truncate())
-        .child(session_meta_row(s, 12., 11., DIM, true, false, None))
+        .gap(px(1.))
+        .child(
+            txt(name, 12.5, TEXT)
+                .font_weight(FontWeight::MEDIUM)
+                .min_w_0()
+                .truncate(),
+        )
+        .child(session_meta_row(s, 11., 10.5, DIM, true, false, None))
 }
 
 /// History table source column cell with the session's provider/model icon.
@@ -647,7 +647,7 @@ pub fn history_source_cell(s: &Session, width: f32) -> Div {
         .w(px(width))
         .flex_none()
         .min_w_0()
-        .child(session_meta_row(s, 12.5, 12., SUB, false, false, None))
+        .child(session_meta_row(s, 12., 11.5, SUB, false, false, None))
 }
 
 /// Needs Attention overlay inline source/model caption with small provider icon.
@@ -663,22 +663,22 @@ pub fn attention_source_caption(s: &Session, source_display: String, active: boo
             };
             row()
                 .flex_shrink_0()
-                .max_w(px(230.))
+                .max_w(px(200.))
                 .min_w_0()
-                .gap(px(5.))
-                .child(icon_svg(icon, 12.5))
-                .child(mono(label, 12., text_color).min_w_0().truncate())
+                .gap(px(4.))
+                .child(icon_svg(icon, 11.5))
+                .child(mono(label, 11.5, text_color).min_w_0().truncate())
         }
         MetaIconPlacement::BeforeModel { model_icon, .. } => row()
             .flex_shrink_0()
-            .max_w(px(250.))
+            .max_w(px(220.))
             .min_w_0()
             .gap(px(4.))
-            .child(mono(source_display, 12., text_color).flex_shrink_0())
-            .child(mono("·", 12., text_color))
-            .child(icon_svg(model_icon, 12.5))
+            .child(mono(source_display, 11.5, text_color).flex_shrink_0())
+            .child(mono("·", 11.5, text_color))
+            .child(icon_svg(model_icon, 11.5))
             .child(
-                mono(model.unwrap_or_default().to_owned(), 12., text_color)
+                mono(model.unwrap_or_default().to_owned(), 11.5, text_color)
                     .min_w_0()
                     .truncate(),
             ),

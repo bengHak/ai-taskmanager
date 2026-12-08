@@ -91,16 +91,16 @@ fn event_trail(s: &Session, limit: usize, evidence_limit: usize) -> (Div, usize,
         let gap = mark.phase == Phase::Gap;
         let older = marks.peek().map(|(_, mark)| *mark);
         let connect_next = !gap && shown < limit && older.is_some_and(|m| m.phase != Phase::Gap);
-        let stem = || div().absolute().left(px(5.)).w(px(1.)).bg(rgb(LINE));
+        let stem = || div().absolute().left(px(4.5)).w(px(1.)).bg(rgb(LINE));
         let marker = div()
             .relative()
-            .w(px(11.))
+            .w(px(10.))
             .flex_none()
             .when(!gap && newer.is_some_and(|m| m.phase != Phase::Gap), |p| {
-                p.child(stem().top_0().h(px(13.)))
+                p.child(stem().top_0().h(px(10.)))
             })
-            .when(connect_next, |p| p.child(stem().top(px(13.)).bottom_0()))
-            .child(dot(tone(mark.phase)).absolute().left(px(2.)).top(px(9.)));
+            .when(connect_next, |p| p.child(stem().top(px(10.)).bottom_0()))
+            .child(dot(tone(mark.phase)).absolute().left(px(2.)).top(px(7.)));
         let call = mark.call.trim();
         let tool = mark.phase == Phase::Tool && !call.is_empty();
         let label = if tool {
@@ -116,19 +116,19 @@ fn event_trail(s: &Session, limit: usize, evidence_limit: usize) -> (Div, usize,
         let recovered = older.is_some_and(|m| m.phase == Phase::Gap && m.at <= mark.at);
         let timing = event_timing(mark, newer, recovered);
         let show_evidence = shown <= evidence_limit && !evidence.is_empty();
-        let item = row().items_stretch().gap(px(8.)).child(marker).child(
+        let item = row().items_stretch().gap(px(7.)).child(marker).child(
             col()
                 .flex_1()
-                .gap(px(1.5))
-                .py(px(4.))
+                .gap(px(1.))
+                .py(px(3.))
                 .child(
                     row()
                         .items_start()
-                        .gap(px(8.))
+                        .gap(px(6.))
                         .child(
                             txt(
                                 label,
-                                12.,
+                                11.5,
                                 if gap { RED_SOFT } else { soft_tone(mark.phase) },
                             )
                             .font_weight(FontWeight::MEDIUM)
@@ -136,10 +136,10 @@ fn event_trail(s: &Session, limit: usize, evidence_limit: usize) -> (Div, usize,
                             .min_w_0()
                             .whitespace_normal(),
                         )
-                        .child(mono(timing, 11., MUTED)),
+                        .child(mono(timing, 10.5, MUTED)),
                 )
                 .when(show_evidence, |p| {
-                    p.child(txt(evidence.clone(), 11., DIM).whitespace_normal())
+                    p.child(txt(evidence.clone(), 10.5, DIM).whitespace_normal())
                 }),
         );
         trail = if !show_evidence && !evidence.is_empty() {
@@ -229,23 +229,23 @@ impl Board {
             )
         };
         let mut part = col()
-            .gap(px(4.))
-            .px(px(10.))
-            .py(px(8.))
-            .rounded(px(8.))
+            .gap(px(3.))
+            .px(px(9.))
+            .py(px(7.))
+            .rounded(px(7.))
             .bg(rgb(BG))
             .border_1()
             .border_color(rgb(LINE))
-            .child(txt(heading, 10.5, MUTED).font_weight(FontWeight::SEMIBOLD))
+            .child(txt(heading, 10., MUTED).font_weight(FontWeight::SEMIBOLD))
             .child(
-                txt(preview.text.clone(), 12., TEXT_SOFT)
+                txt(preview.text.clone(), 11.5, TEXT_SOFT)
                     .w_full()
                     .whitespace_normal(),
             );
         if preview.truncated {
             part = part.child(txt(
                 t("프롬프트 일부 표시", "Partial prompt shown"),
-                11.,
+                10.5,
                 DIM,
             ));
         }
@@ -262,14 +262,14 @@ impl Board {
             )
         };
         let mut part = col()
-            .gap(px(4.))
-            .px(px(10.))
-            .py(px(8.))
-            .rounded(px(8.))
+            .gap(px(3.))
+            .px(px(9.))
+            .py(px(7.))
+            .rounded(px(7.))
             .bg(rgb(BG))
             .border_1()
             .border_color(rgb(LINE))
-            .child(txt(heading, 10.5, MUTED).font_weight(FontWeight::SEMIBOLD));
+            .child(txt(heading, 10., MUTED).font_weight(FontWeight::SEMIBOLD));
         let target = self.prompt_target();
         let cache = self
             .chrome_prompt
@@ -278,14 +278,14 @@ impl Board {
         match cache.and_then(|p| p.result.as_ref()) {
             Some(Ok(p)) => {
                 part = part.child(
-                    txt(p.text.clone(), 12., TEXT_SOFT)
+                    txt(p.text.clone(), 11.5, TEXT_SOFT)
                         .w_full()
                         .whitespace_normal(),
                 );
                 if p.truncated {
                     part = part.child(txt(
                         t("프롬프트 일부 표시", "Partial prompt shown"),
-                        11.,
+                        10.5,
                         DIM,
                     ));
                 }
@@ -519,11 +519,11 @@ impl Board {
             } else {
                 state.into()
             };
-            let mut card = col().gap(px(6.)).py(px(8.)).child(
+            let mut card = col().gap(px(4.)).py(px(5.)).child(
                 row()
                     .gap(px(5.))
                     .child(dot(color))
-                    .child(txt(label, 12., color)),
+                    .child(txt(label, 11.5, color)),
             );
             if let Some(result) = s.result_observations.get(id) {
                 card = card.child(
@@ -533,7 +533,7 @@ impl Board {
                             clock(result.at),
                             display_evidence(&result.evidence)
                         ),
-                        12.,
+                        11.5,
                         SUB,
                     )
                     .whitespace_normal(),
@@ -672,9 +672,9 @@ impl Board {
             None
         };
         let mut card = col()
-            .gap(px(4.))
-            .p(px(11.))
-            .rounded(px(10.))
+            .gap(px(3.))
+            .p(px(density::CARD_PAD))
+            .rounded(px(density::CARD_RADIUS))
             .border_1()
             .border_color(if has_gap_state {
                 tint(RED, 0.38)
@@ -692,11 +692,11 @@ impl Board {
                     .justify_between()
                     .child(
                         row()
-                            .gap(px(6.))
+                            .gap(px(5.))
                             .child(dot(color))
-                            .child(txt(status, 12.5, color).font_weight(FontWeight::SEMIBOLD)),
+                            .child(txt(status, 12., color).font_weight(FontWeight::SEMIBOLD)),
                     )
-                    .when_some(timing, |r, timing| r.child(mono(timing, 11., MUTED))),
+                    .when_some(timing, |r, timing| r.child(mono(timing, 10.5, MUTED))),
             );
         if has_gap_state {
             card = card.child(pair(t("마지막 작업 상태", "Last state"), phase.label()));
@@ -1005,7 +1005,7 @@ impl Board {
         let pct = monitor::percent(s);
         let warning = pct.is_some_and(|v| v >= 80.);
 
-        let mut kpis = row().flex_wrap().items_baseline().gap(px(14.));
+        let mut kpis = row().flex_wrap().items_baseline().gap(px(12.));
         if let Some((v, est, _)) = &live_tps {
             kpis = kpis.child(
                 row()
@@ -1014,20 +1014,20 @@ impl Board {
                     .child(
                         mono(
                             format!("{}{v:.1}", if *est { "≈" } else { "" }),
-                            19.,
+                            18.,
                             ACCENT,
                         )
                         .font_weight(FontWeight::BOLD),
                     )
-                    .child(txt("tok/s", 11.5, PROMPT).font_weight(FontWeight::MEDIUM)),
+                    .child(txt("tok/s", 11., PROMPT).font_weight(FontWeight::MEDIUM)),
             );
         } else if let Some((_, last_v)) = s.speeds.last() {
             kpis = kpis.child(
                 row()
                     .items_baseline()
                     .gap(px(4.))
-                    .child(mono(format!("{last_v:.1}"), 19., SUB).font_weight(FontWeight::BOLD))
-                    .child(txt("tok/s", 11.5, MUTED)),
+                    .child(mono(format!("{last_v:.1}"), 18., SUB).font_weight(FontWeight::BOLD))
+                    .child(txt("tok/s", 11., MUTED)),
             );
         }
         if let Some(p) = pct {
@@ -1036,11 +1036,11 @@ impl Board {
                     .items_baseline()
                     .gap(px(4.))
                     .child(
-                        mono(format!("{p:.0}%"), 19., if warning { AMBER } else { TEXT })
+                        mono(format!("{p:.0}%"), 18., if warning { AMBER } else { TEXT })
                             .font_weight(FontWeight::BOLD),
                     )
                     .child(
-                        txt(t("컨텍스트", "context"), 11.5, PROMPT).font_weight(FontWeight::MEDIUM),
+                        txt(t("컨텍스트", "context"), 11., PROMPT).font_weight(FontWeight::MEDIUM),
                     ),
             );
         } else if let Some(used) = ctx_used {
@@ -1048,29 +1048,29 @@ impl Board {
                 row()
                     .items_baseline()
                     .gap(px(4.))
-                    .child(mono(tokens(used), 18., TEXT).font_weight(FontWeight::BOLD))
-                    .child(txt(t("컨텍스트 tok", "context tok"), 11.5, PROMPT)),
+                    .child(mono(tokens(used), 17., TEXT).font_weight(FontWeight::BOLD))
+                    .child(txt(t("컨텍스트 tok", "context tok"), 11., PROMPT)),
             );
         }
 
         let mut card = col()
             .w_full()
             .min_w_0()
-            .p(px(12.))
-            .gap(px(8.))
-            .rounded(px(10.))
+            .p(px(density::CARD_PAD))
+            .gap(px(6.))
+            .rounded(px(density::CARD_RADIUS))
             .bg(rgb(SURFACE))
             .border_1()
             .border_color(rgb(BORDER_CARD))
             .child(
                 row()
                     .justify_between()
-                    .gap(px(8.))
+                    .gap(px(6.))
                     .child(
-                        txt(t("세션 성능", "Session performance"), 12.5, TEXT)
+                        txt(t("세션 성능", "Session performance"), 12., TEXT)
                             .font_weight(FontWeight::SEMIBOLD),
                     )
-                    .child(mono(window_caption, 11., MUTED)),
+                    .child(mono(window_caption, 10.5, MUTED)),
             );
         if live_tps.is_some() || !s.speeds.is_empty() || ctx_used.is_some() {
             card = card.child(kpis);
@@ -1079,14 +1079,14 @@ impl Board {
             card = card.child(
                 div()
                     .w_full()
-                    .h(px(6.))
-                    .rounded(px(3.))
+                    .h(px(5.))
+                    .rounded(px(2.5))
                     .bg(rgb(TRACK))
                     .overflow_hidden()
                     .child(
                         div()
                             .h_full()
-                            .rounded(px(3.))
+                            .rounded(px(2.5))
                             .w(relative((p / 100.).clamp(0., 1.) as f32))
                             .bg(rgb(if warning { AMBER } else { ACCENT })),
                     ),
@@ -1111,10 +1111,10 @@ impl Board {
             card = card.child(
                 row()
                     .justify_between()
-                    .gap(px(8.))
-                    .when_some(left_meta, |r, v| r.child(mono(v, 11., MUTED)))
+                    .gap(px(6.))
+                    .when_some(left_meta, |r, v| r.child(mono(v, 10.5, MUTED)))
                     .child(div().flex_1())
-                    .when_some(right_meta, |r, v| r.child(mono(v, 11., MUTED))),
+                    .when_some(right_meta, |r, v| r.child(mono(v, 10.5, MUTED))),
             );
         }
         if !s.speeds.is_empty() {
@@ -1122,24 +1122,29 @@ impl Board {
             card = card.child(performance::sparkline_chart(&s.speeds, chart_color));
         }
         if !counters.is_empty() {
-            let mut pills = row().flex_wrap().gap(px(6.));
-            for (label, n) in counters {
-                pills = pills.child(
+            let mut strip = row()
+                .flex_wrap()
+                .px(px(8.))
+                .py(px(4.))
+                .gap(px(8.))
+                .rounded(px(6.))
+                .bg(rgb(BG))
+                .border_1()
+                .border_color(rgb(BORDER_SUBTLE));
+            for (idx, (label, n)) in counters.into_iter().enumerate() {
+                if idx > 0 {
+                    strip = strip.child(txt("·", 10.5, DIM));
+                }
+                strip = strip.child(
                     row()
                         .id(format!("tokens-{label}"))
                         .tooltip(tip(exact_tokens(n)))
-                        .px(px(7.))
-                        .py(px(2.5))
                         .gap(px(4.))
-                        .rounded(px(6.))
-                        .bg(rgb(BG))
-                        .border_1()
-                        .border_color(rgb(BORDER_SUBTLE))
-                        .child(txt(label, 11., MUTED))
-                        .child(mono(tokens(n), 11., TEXT_SOFT).font_weight(FontWeight::SEMIBOLD)),
+                        .child(txt(label, 10.5, MUTED))
+                        .child(mono(tokens(n), 10.5, TEXT_SOFT).font_weight(FontWeight::SEMIBOLD)),
                 );
             }
-            card = card.child(pills);
+            card = card.child(strip);
         }
         if online {
             for ((run, call), v) in s.call_rates(at) {
@@ -1209,40 +1214,41 @@ impl Board {
             (s.last > 0).then(|| format!("{} {}", t("관측", "Observed"), clock(s.last)));
 
         let header = row()
-            .h(px(42.))
+            .h(px(36.))
             .flex_none()
-            .px(px(14.))
-            .gap(px(8.))
+            .px(px(12.))
+            .gap(px(6.))
             .bg(rgb(SURFACE_DIM))
             .border_b_1()
             .border_color(rgb(BORDER_SUBTLE))
-            .child(glyph("panel-right", MUTED, 14.))
+            .child(glyph("panel-right", MUTED, 13.))
             .child(
                 txt(t("세션 상세", "Session Detail"), 12., SUB).font_weight(FontWeight::SEMIBOLD),
             )
             .child(div().flex_1())
             .when_some(observed_clock, |r, ts| {
-                r.child(mono(ts, 11., DIM).truncate())
+                r.child(mono(ts, 10.5, DIM).truncate())
             })
             .child(
                 button("dismiss", t("닫기", "Close"), false, c, |b, w, c| {
                     b.close_detail(w, c)
                 })
-                .h(px(26.))
-                .px(px(9.)),
+                .h(px(24.))
+                .px(px(8.))
+                .text_size(px(11.5)),
             );
 
         let mut body = col()
             .w_full()
-            .px(px(if compact { 16. } else { 14. }))
-            .py(px(12.))
-            .gap(px(10.));
+            .px(px(if compact { 14. } else { 12. }))
+            .py(px(10.))
+            .gap(px(density::CARD_GAP));
 
         // Identity block: title (or inline rename), provider/model/branch chips, status pill, and actions
         if self.editing {
             body = body.child(
                 col()
-                    .gap(px(8.))
+                    .gap(px(6.))
                     .child(Input::new(&self.rename).aria_label(t("세션 이름", "Session name")))
                     .child(
                         row()
@@ -1268,15 +1274,15 @@ impl Board {
             let return_cta = self.return_button(s, "inspector-return", true, c);
             let chips = row()
                 .flex_wrap()
-                .gap(px(5.))
-                .children(provider_icon::detail_header_chips(s, source_text, 12.5))
+                .gap(px(4.))
+                .children(provider_icon::detail_header_chips(s, source_text, 11.5))
                 .child(status_pill(status_label, status_color, true))
                 .when_some(self.origin_badge(s), |r, (icon, ic_color, origin_text)| {
                     r.child(origin_pill(icon, ic_color, origin_text))
                 });
             let actions = row()
                 .flex_wrap()
-                .gap(px(6.))
+                .gap(px(5.))
                 .children(return_cta)
                 .child(
                     button(
@@ -1292,14 +1298,14 @@ impl Board {
                             });
                         },
                     )
-                    .h(px(28.)),
+                    .h(px(density::CONTROL_H)),
                 )
                 .children(self.parent_link(s, c));
             body = body.child(
                 col()
-                    .gap(px(7.))
+                    .gap(px(5.))
                     .child(
-                        txt(session_label(s), if compact { 18. } else { 16.5 }, TEXT)
+                        txt(session_label(s), if compact { 16.5 } else { 16. }, TEXT)
                             .font_weight(FontWeight::SEMIBOLD)
                             .whitespace_normal(),
                     )
@@ -1363,9 +1369,9 @@ impl Board {
                 col()
                     .w_full()
                     .min_w_0()
-                    .p(px(12.))
-                    .gap(px(6.))
-                    .rounded(px(10.))
+                    .p(px(density::CARD_PAD))
+                    .gap(px(5.))
+                    .rounded(px(density::CARD_RADIUS))
                     .bg(rgb(SURFACE))
                     .border_1()
                     .border_color(rgb(BORDER_CARD))
@@ -1381,13 +1387,18 @@ impl Board {
                                     } else {
                                         t("최근 단계", "Recent steps")
                                     },
-                                    12.5,
+                                    12.,
                                     TEXT,
                                 )
                                 .font_weight(FontWeight::SEMIBOLD),
                             )
                             .when(count > 0, |r| {
-                                r.child(self.events_button(count, c).h(px(24.)).px(px(8.)))
+                                r.child(
+                                    self.events_button(count, c)
+                                        .h(px(22.))
+                                        .px(px(7.))
+                                        .text_size(px(11.)),
+                                )
                             }),
                     )
                     .when(shown > 0, |card| card.child(trail))
@@ -1421,9 +1432,9 @@ impl Board {
         if s.local.is_some() || s.parent_id().is_some() || first_child.is_some() {
             let mut local_card = col()
                 .w_full()
-                .p(px(12.))
-                .gap(px(5.))
-                .rounded(px(10.))
+                .p(px(density::CARD_PAD))
+                .gap(px(4.))
+                .rounded(px(density::CARD_RADIUS))
                 .bg(rgb(SURFACE))
                 .border_1()
                 .border_color(rgb(BORDER_CARD));
@@ -1520,7 +1531,7 @@ impl Board {
             b.event_limit = EVENT_PAGE_SIZE;
         })
     }
-    pub(super) fn history(&self, c: &Context<Self>) -> Div {
+    pub(super) fn history(&self, compact: bool, c: &Context<Self>) -> Div {
         let query = self.query(c);
         let matching: Vec<(&Session, String)> = self
             .data
@@ -1536,16 +1547,51 @@ impl Board {
             .filter(|(_, _, mark)| self.history_filter.is_none_or(|f| f.includes(mark.phase)))
             .collect();
         marks.sort_by_key(|(_, _, m)| std::cmp::Reverse(m.at));
-        let status_col = if locale().is_en() { 114. } else { 86. };
-        let source_col = if locale().is_en() { 200. } else { 188. };
-        let mut body = scroll_content().gap_0();
+        let pad_x = if compact {
+            density::PAGE_PAD_X_COMPACT
+        } else {
+            density::PAGE_PAD_X
+        };
+        let status_col = if locale().is_en() { 106. } else { 84. };
+        let source_col = if locale().is_en() { 184. } else { 172. };
+        let heading = (!marks.is_empty()).then(|| {
+            table_heading()
+                .px(px(pad_x))
+                .gap(px(8.))
+                .child(
+                    txt(t("시각", "Time"), 11., MUTED)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .w(px(64.)),
+                )
+                .child(
+                    txt(t("상태", "Status"), 11., MUTED)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .w(px(status_col)),
+                )
+                .child(
+                    txt(t("세션", "Session"), 11., MUTED)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .flex_1(),
+                )
+                .child(
+                    txt(t("소스", "Source"), 11., MUTED)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .w(px(source_col)),
+                )
+                .child(
+                    txt(t("근거 / 호출", "Evidence / Call"), 11., MUTED)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .flex_1(),
+                )
+        });
+        let mut body = col().w_full().gap_0();
         if marks.is_empty() {
             body = body.child(
                 col()
-                    .mt(px(85.))
+                    .mt(px(72.))
                     .items_center()
-                    .gap(px(12.))
-                    .child(glyph("clock-3", MUTED, 28.))
+                    .gap(px(10.))
+                    .child(glyph("clock-3", MUTED, 26.))
                     .child(title(if !query.is_empty() {
                         t("검색과 일치하는 이벤트가 없습니다", "No matching events")
                     } else if self.history_filter.is_some() {
@@ -1570,18 +1616,6 @@ impl Board {
                     }),
             );
         }
-        if !marks.is_empty() {
-            body = body.child(
-                table_heading()
-                    .px(px(8.))
-                    .py(px(6.))
-                    .child(txt(t("시각", "Time"), 12., MUTED).w(px(68.)))
-                    .child(txt(t("상태", "Status"), 12., MUTED).w(px(status_col)))
-                    .child(txt(t("세션", "Session"), 12., MUTED).flex_1())
-                    .child(txt(t("소스", "Source"), 12., MUTED).w(px(source_col)))
-                    .child(txt(t("근거 / 호출", "Evidence / Call"), 12., MUTED).flex_1()),
-            );
-        }
         let mut date = String::new();
         for (si, index, m) in marks {
             let (s, n) = &matching[si];
@@ -1597,18 +1631,26 @@ impl Board {
                 date = day;
                 body = body.child(
                     row()
-                        .h(px(34.))
-                        .px(px(8.))
+                        .h(px(density::HISTORY_DATE_H))
+                        .px(px(pad_x))
+                        .gap(px(6.))
+                        .bg(rgb(SURFACE_DIM))
                         .border_b_1()
-                        .border_color(rgb(LINE))
-                        .child(glyph("calendar", MUTED, 13.))
-                        .child(txt(date.clone(), 12., SUB).font_weight(FontWeight::SEMIBOLD)),
+                        .border_color(rgb(BORDER_SUBTLE))
+                        .child(glyph("calendar", MUTED, 12.))
+                        .child(mono(date.clone(), 11.5, SUB).font_weight(FontWeight::SEMIBOLD)),
                 );
             }
             let k = (s.source.clone(), s.id.clone());
             let ev_text = display_evidence(&m.evidence);
+            let call_suffix = m.call.trim();
+            let ev_display = if call_suffix.is_empty() {
+                ev_text.to_string()
+            } else {
+                format!("{ev_text} · {call_suffix}")
+            };
             body = body.child(
-                control(
+                raw_control(
                     format!("event-{}-{}-{index}", s.source, s.id),
                     format!(
                         "{} · {} · {} · {} · {}",
@@ -1627,37 +1669,46 @@ impl Board {
                         }
                     },
                 )
-                .h(px(42.))
+                .h(px(density::HISTORY_ROW_H))
                 .rounded_none()
                 .border_0()
                 .border_b_1()
-                .px(px(8.))
-                .child(txt(time, 12., MUTED).w(px(68.)))
+                .border_color(rgb(BORDER_SUBTLE))
+                .bg(rgb(BG))
+                .hover(|r| r.bg(rgb(HOVER)))
+                .px(px(pad_x))
+                .gap(px(8.))
+                .child(mono(time, 11.5, MUTED).w(px(64.)))
                 .child(
-                    txt(m.phase.label(), 12., tone(m.phase))
+                    row()
                         .w(px(status_col))
-                        .truncate(),
+                        .flex_none()
+                        .gap(px(5.))
+                        .min_w_0()
+                        .child(dot(tone(m.phase)))
+                        .child(txt(m.phase.label(), 11.5, tone(m.phase)).truncate()),
                 )
-                .child(txt(n.clone(), 13., TEXT).flex_1().truncate())
+                .child(txt(n.clone(), 12.5, TEXT).flex_1().min_w_0().truncate())
                 .child(provider_icon::history_source_cell(s, source_col))
-                .child(
-                    txt(format!("{ev_text} {}", m.call), 12., MUTED)
-                        .flex_1()
-                        .truncate(),
-                ),
+                .child(txt(ev_display, 11.5, MUTED).flex_1().min_w_0().truncate()),
             );
         }
         panel()
             .flex_1()
             .child(
                 row()
-                    .px(px(20.))
-                    .h(px(54.))
-                    .gap(px(10.))
+                    .px(px(pad_x))
+                    .h(px(density::SUBHEADER_H))
+                    .gap(px(8.))
                     .bg(rgb(SURFACE_DIM))
                     .border_b_1()
                     .border_color(rgb(BORDER_SUBTLE))
-                    .child(icon_badge("clock-3", VIOLET, 28., 15.))
+                    .child(icon_badge(
+                        "clock-3",
+                        VIOLET,
+                        density::ICON_BADGE_ROW,
+                        density::ICON_GLYPH_ROW,
+                    ))
                     .child(title(t("기록", "History")).flex_1())
                     .children(HistoryFilter::ALL.into_iter().map(|filter| {
                         let on = self.history_filter == Some(filter);
@@ -1667,6 +1718,7 @@ impl Board {
                         .aria_selected(on)
                     })),
             )
+            .children(heading)
             .child(scroll("history", body))
     }
 }
