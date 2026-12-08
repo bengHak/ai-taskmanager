@@ -8,13 +8,13 @@ A desktop task manager that monitors Chrome chats, terminal agents, local models
 
 ![AITM desktop displaying 9 sample sessions in timeline view](docs/screens/gpui/monitor.png)
 
-By default, Explorer displays a status-grouped session list. Enable **Settings → General → Show Timeline** to view activity bars for all sessions on a shared time axis. You can also switch between **Tree List** and **Timeline** directly from the Explorer toolbar, and your choice persists across restarts. [Session Detail](docs/screens/gpui/inspector.png) · [Execution Flow](docs/screens/gpui/flow.png) · [Performance](docs/screens/gpui/performance.png)
+By default, Explorer displays a status-grouped session list. Enable **Settings → General → Show Timeline** to view activity bars for all sessions on a shared time axis. You can also switch between **Tree List** and **Timeline** directly from the Explorer toolbar, and your choice persists across restarts. Selecting any session opens the right-side Session Detail sidebar alongside the Explorer list. [Session Detail](docs/screens/gpui/inspector.png) · [Performance](docs/screens/gpui/performance.png)
 
 > **Language:** AITM supports Korean (default) and English. Switch anytime in **Settings → General → Language**, or launch with `AITM_LOCALE=en` (which also localizes the built-in `aitm demo` fixture).
 
 ## Running
 
-On Apple Silicon Macs, unzip `AITM-macos-arm64.zip`, drag **AITM.app** into **Applications** (or `~/Applications`), and open it from there so macOS does not run it under App Translocation. The app starts the user collector automatically, and in-app updates can also install directly into **Applications** if launched from another folder. Open **AITM Demo.command** to explore the session list and execution flow with 9 sample sessions. Standard runs and demos from a release bundle do not require Rust or Python. This macOS build uses local ad-hoc signing and is not notarized by Apple.
+On Apple Silicon Macs, unzip `AITM-macos-arm64.zip`, drag **AITM.app** into **Applications** (or `~/Applications`), and open it from there so macOS does not run it under App Translocation. The app starts the user collector automatically, and in-app updates can also install directly into **Applications** if launched from another folder. Open **AITM Demo.command** to explore the session list and right-side session detail sidebar with 9 sample sessions. Standard runs and demos from a release bundle do not require Rust or Python. This macOS build uses local ad-hoc signing and is not notarized by Apple.
 
 On macOS, enable **Settings → General → Top-bar Task Status** to display task status alongside the notch or in the menu bar. Select a status card to filter sessions, and keep tracking status even after closing the Monitor window. Demo mode starts with `Auto` enabled. To end a demo session, right-click the AITM icon in the menu bar and choose **Quit AITM**. [Top-bar Task Status Design](docs/macos-top-bar.md)
 
@@ -30,7 +30,7 @@ To run from source on macOS or Windows with the repository's pinned Rust toolcha
 python3 scripts/start.py --demo
 ```
 
-This opens a temporary SQLite database with 9 sample sessions (prefix with `AITM_LOCALE=en` to launch the demo in English). The two Codex sample rows each receive a separate output token stream. Select the **Test hardening** row to open its execution flow, or expand sources under **Performance**. Closing the window cleans up the demo collector and temporary DB.
+This opens a temporary SQLite database with 9 sample sessions (prefix with `AITM_LOCALE=en` to launch the demo in English). The two Codex sample rows each receive a separate output token stream. Select the **Test hardening** row to inspect its performance and recent steps in the right-side detail sidebar, or expand sources under **Performance**. Closing the window cleans up the demo collector and temporary DB.
 
 ```sh
 python3 scripts/start.py
@@ -50,7 +50,7 @@ For source builds, run `python3 scripts/install_tokscale.py target/debug` to dow
 
 ## Viewing Already-Running Sessions
 
-Open **AITM → Monitor** to see local sessions and sessions observed through Orca. Select a row and inspect **Local Session Tracking** for the project, model, last action, or token counts reported by the client. You can search by project name, model, or Git branch. Press `⌘K` to search, then `↓` to jump to the first session. Press `Enter` to open Session Detail or `Shift+Enter` to open Execution Flow.
+Open **AITM → Monitor** to see local sessions and sessions observed through Orca. Select a row and inspect **Local Session Tracking** for the project, model, last action, or token counts reported by the client. You can search by project name, model, or Git branch. Press `⌘K` to search, then `↓` to jump to the first session. Press `Enter` to open the Session Detail sidebar.
 
 Sessions from Codex, OpenCode, or Hermes whose local metadata includes a parent session ID display **Parent Session** in Monitor and the **Needs Attention** list. If the parent session has also been observed, its name is shown and you can jump to it from Session Detail; otherwise, its ID is shown.
 
@@ -130,7 +130,7 @@ python3 tests/integration.py
 ```
 
 - [Architecture and Event Contract](docs/design.md) · [Event JSON Schema generated from Rust types](protocol/event-v1.schema.json) (`aitm schema`)
-- [Original UI Mockups](docs/reference/monitor.jpg) · [Execution Flow](docs/reference/flow.jpg) · [Observation Recovery](docs/reference/recovery.jpg) · [Performance](docs/reference/performance.jpg)
+- [Original UI Mockups](docs/reference/monitor.jpg) · [Observation Recovery](docs/reference/recovery.jpg) · [Performance](docs/reference/performance.jpg)
 - [Verification Log](docs/verification.md) · [Replayable Event Fixture](fixtures/session.jsonl)
 
 Project source code is licensed under the MIT License. Licenses for bundled components are included in each release package. User-provided UI mockups are design reference materials.

@@ -147,8 +147,8 @@ fn preview_rows(loc: Locale) -> [PreviewRow; 4] {
                 source: "Codex",
                 status: "응답 생성",
                 metric: "42.6 tok/s",
-                action: "흐름 보기",
-                summary: "지금 응답 생성이나 도구 실행이 진행 중인 세션입니다. 실시간 출력 속도(TPS), 컨텍스트 점유율, 호출 흐름을 추적합니다.",
+                action: "상세 열기",
+                summary: "지금 응답 생성이나 도구 실행이 진행 중인 세션입니다. 실시간 출력 속도(TPS)와 컨텍스트 점유율을 추적합니다.",
             },
             PreviewRow {
                 group: "미확인 결과",
@@ -193,8 +193,8 @@ fn preview_rows(loc: Locale) -> [PreviewRow; 4] {
                 source: "Codex",
                 status: "Generating",
                 metric: "42.6 tok/s",
-                action: "View flow",
-                summary: "Sessions actively generating output or running tools. Track live output rate (TPS), context usage, and execution flow.",
+                action: "Open detail",
+                summary: "Sessions actively generating output or running tools. Track live output rate (TPS) and context usage.",
             },
             PreviewRow {
                 group: "Unread Results",
@@ -1556,11 +1556,11 @@ impl Board {
             ),
         ))
         .child(shortcut_card(
-            "Enter / ⇧Enter",
-            t("상세 · 실행 흐름", "Detail & Flow"),
+            "Enter",
+            t("세션 상세", "Session Detail"),
             t(
-                "Enter로 상세, Shift+Enter로 호출 그래프를 엽니다.",
-                "Press Enter for Session Detail, or Shift+Enter for Execution Flow.",
+                "Enter로 선택한 세션의 오른쪽 상세 사이드바를 엽니다.",
+                "Press Enter to open the right-side Session Detail sidebar.",
             ),
         ))
         .when(self.timeline, |shortcuts| {

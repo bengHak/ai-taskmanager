@@ -22,7 +22,7 @@ Verified by running the Rust native desktop app and Chrome extension on macOS `a
 
 The current GPUI screenshots were captured against an isolated demo DB connected to the live collector. On macOS, even when the window is occluded by other windows, the real GPUI scene can be rendered offscreen to a Metal texture for inspection. Screen capture hooks are compiled only when the `visual-tests` feature is enabled.
 
-[Monitor](screens/gpui/monitor.png) · [Detail](screens/gpui/inspector.png) · [Execution Flow](screens/gpui/flow.png) · [Performance](screens/gpui/performance.png) · [History](screens/gpui/history.png) · [Connections](screens/gpui/connections.png) · [820px Monitor](screens/gpui/compact-monitor.png) · [820px Execution Flow](screens/gpui/compact-flow.png)
+[Monitor](screens/gpui/monitor.png) · [Detail](screens/gpui/inspector.png) · [Performance](screens/gpui/performance.png) · [History](screens/gpui/history.png) · [Connections](screens/gpui/connections.png) · [820px Monitor](screens/gpui/compact-monitor.png)
 
 On November 28, 2026, binaries extracted from the macOS release ZIP were tested for search, keyboard navigation, renaming, result acknowledge/undo, returning from Execution Flow, and per-source pause/restart. Connecting the same build to the default DB displayed 6 Codex, 4 Antigravity, and 1 Hermes sessions in Monitor. Against a fresh temporary DB, the same three sources were discovered in `0.64s` on cold start and `0.65s` after restarting the collector.
 

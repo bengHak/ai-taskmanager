@@ -222,6 +222,7 @@ pub const LINE: u32 = 0x26303c;
 pub const BORDER_CARD: u32 = 0x28323f;
 pub const BORDER_NODE: u32 = 0x2d3845;
 pub const CONTROL_BORDER: u32 = 0x354352;
+#[cfg(target_os = "macos")]
 pub const EDGE_IDLE: u32 = 0x4c5c6e;
 pub const ACCENT: u32 = 0x78ddd1;
 #[cfg(target_os = "macos")]

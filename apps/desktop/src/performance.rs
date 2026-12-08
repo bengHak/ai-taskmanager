@@ -1,14 +1,5 @@
 use super::*;
 
-enum Plot {
-    Bars,
-    Line { gap_ms: i64 },
-}
-
-pub fn rate_chart(values: &[(i64, f64)], color: u32) -> Div {
-    chart(values, color, "tok/s", Plot::Bars)
-}
-
 pub fn sparkline_chart(values: &[(i64, f64)], color: u32) -> Div {
     let Some(&(start, _)) = values.first() else {
         return div().h(px(16.));
@@ -136,7 +127,7 @@ fn paint_bars(
     }
 }
 
-fn chart(values: &[(i64, f64)], color: u32, unit: &str, plot: Plot) -> Div {
+fn line_chart(values: &[(i64, f64)], color: u32, unit: &str, gap_ms: i64) -> Div {
     let Some(&(start, _)) = values.first() else {
         return txt(t("측정값 없음", "No readings"), 12., MUTED);
     };
@@ -155,10 +146,6 @@ fn chart(values: &[(i64, f64)], color: u32, unit: &str, plot: Plot) -> Div {
             if let Ok(p) = grid.build() {
                 w.paint_path(p, rgb(LINE));
             }
-            let Plot::Line { gap_ms } = plot else {
-                paint_bars(&values, (start, end), bounds, max, color, w);
-                return;
-            };
             let xy = |t: i64, v: f64| {
                 point(
                     bounds.left()
@@ -238,24 +225,24 @@ pub fn resource_charts(r: &Resource) -> Div {
     col()
         .gap(px(7.))
         .child(section(format!("CPU · {}", display_resource_name(&r.name))))
-        .child(chart(
+        .child(line_chart(
             &r.history
                 .iter()
                 .map(|(t, v, _)| (*t, *v as f64))
                 .collect::<Vec<_>>(),
             GREEN,
             "%",
-            Plot::Line { gap_ms: 5000 },
+            5000,
         ))
         .child(section("RAM"))
-        .child(chart(
+        .child(line_chart(
             &r.history
                 .iter()
                 .map(|(t, _, v)| (*t, *v as f64 / 1048576.))
                 .collect::<Vec<_>>(),
             VIOLET,
             "MiB",
-            Plot::Line { gap_ms: 5000 },
+            5000,
         ))
 }
 

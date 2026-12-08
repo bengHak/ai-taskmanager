@@ -9,7 +9,6 @@ mod connections;
 mod detail;
 mod explorer;
 mod feed;
-mod graph;
 mod local;
 mod monitor;
 mod motion;
@@ -24,7 +23,7 @@ mod update;
 mod usage;
 
 use aitm::{
-    Phase, Resource, Run, Session, Snapshot,
+    Phase, Resource, Session, Snapshot,
     ipc::{Request, send},
 };
 use feed::Feed;
@@ -47,7 +46,6 @@ type Key = (String, String);
 enum Page {
     Onboarding,
     Monitor,
-    Flow,
     Performance,
     Usage,
     Settings,
@@ -63,7 +61,6 @@ impl Page {
             Locale::Ko => match self {
                 Self::Onboarding => "시작 가이드",
                 Self::Monitor => "모니터",
-                Self::Flow => "실행 흐름",
                 Self::Performance => "성능",
                 Self::Usage => "사용량",
                 Self::Settings => "설정",
@@ -72,7 +69,6 @@ impl Page {
             Locale::En => match self {
                 Self::Onboarding => "Getting Started",
                 Self::Monitor => "Explorer",
-                Self::Flow => "Execution Flow",
                 Self::Performance => "Performance",
                 Self::Usage => "Usage",
                 Self::Settings => "Settings",
@@ -88,7 +84,6 @@ struct Board {
     status: Option<String>,
     received: Option<i64>,
     page: Page,
-    back: (Page, bool),
     selected: Option<Key>,
     detail: bool,
     search: Entity<InputState>,
@@ -101,7 +96,6 @@ struct Board {
     row_focus: BTreeMap<Key, FocusHandle>,
     board_scroll: ScrollHandle,
     inspector_scroll: ScrollHandle,
-    flow_scroll: ScrollHandle,
     groups: [bool; 5],
     collapsed: BTreeSet<usize>,
     collapsed_parents: BTreeSet<Key>,
@@ -114,11 +108,9 @@ struct Board {
     camera: motion::TimeCamera,
     frame: Instant,
     reduced: bool,
-    tab: usize,
+    show_all_events: bool,
     event_limit: usize,
     history_filter: Option<detail::HistoryFilter>,
-    pinned: Option<(String, String)>,
-    hovered: Option<(String, String)>,
     expanded: BTreeSet<String>,
     resource: Option<String>,
     perf_running_only: bool,
@@ -219,7 +211,6 @@ impl Board {
             status: feed.status.clone(),
             received: feed.received,
             page: initial_page,
-            back: (Page::Monitor, false),
             selected: None,
             detail: false,
             search,
@@ -232,7 +223,6 @@ impl Board {
             row_focus: BTreeMap::new(),
             board_scroll: ScrollHandle::new(),
             inspector_scroll: ScrollHandle::new(),
-            flow_scroll: ScrollHandle::new(),
             groups: [false; 5],
             collapsed: BTreeSet::new(),
             collapsed_parents: BTreeSet::new(),
@@ -246,11 +236,9 @@ impl Board {
             frame: Instant::now(),
             reduced: std::env::var_os("AITM_REDUCED_MOTION").is_some()
                 || aitm::ipc::dir().is_ok_and(|d| d.join("reduce-motion").is_file()),
-            tab: 1,
+            show_all_events: false,
             event_limit: detail::EVENT_PAGE_SIZE,
             history_filter: None,
-            pinned: None,
-            hovered: None,
             expanded: BTreeSet::new(),
             resource: None,
             perf_running_only: false,
@@ -870,12 +858,12 @@ impl Board {
             self.refresh_chrome_host();
         }
         self.detail = true;
+        self.show_all_events = false;
+        self.event_limit = detail::EVENT_PAGE_SIZE;
         self.inspector_scroll.set_offset(Point::default());
         self.editing = false;
         self.notice.clear();
         self.fallback = false;
-        self.pinned = None;
-        self.hovered = None;
     }
     fn go(&mut self, page: Page) {
         self.page = page;
@@ -886,21 +874,9 @@ impl Board {
         self.connection_source = None;
         self.notice.clear();
     }
-    fn flow(&mut self) {
-        self.back = (self.page, self.detail);
-        self.page = Page::Flow;
-        self.detail = false;
-        let tab = if self.chosen().is_some_and(|s| s.runs.is_empty()) {
-            0
-        } else {
-            1
-        };
-        self.open_flow_tab(tab);
-        self.pinned = None;
-        self.hovered = None;
-    }
     fn close_detail(&mut self, w: &mut Window, c: &mut Context<Self>) {
         self.detail = false;
+        self.show_all_events = false;
         self.editing = false;
         self.sync_selected_row(w, c);
     }
@@ -915,14 +891,6 @@ impl Board {
         } else if self.display {
             self.display = false;
             self.notice.clear();
-        } else if self.pinned.take().is_some() {
-            self.notice.clear();
-        } else if self.page == Page::Flow {
-            (self.page, self.detail) = self.back;
-            self.notice.clear();
-            if self.page == Page::Monitor && !self.detail {
-                self.sync_selected_row(w, c);
-            }
         } else if self.connection_source.take().is_some() {
             self.page = Page::Monitor;
             self.detail = true;
@@ -1048,7 +1016,7 @@ impl Board {
         ) {
             self.go(Page::Monitor);
         }
-        if f32::from(w.viewport_size().width) < 1020. {
+        if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
             self.detail = false;
         }
         self.active_search().update(c, |s, c| s.focus(w, c));
@@ -1069,7 +1037,7 @@ impl Board {
             && self.observation_search.focus_handle(c).is_focused(w);
         let search = self.active_search().focus_handle(c).is_focused(w);
         let extension_focused = self.extension.focus_handle(c).is_focused(w);
-        let compact = f32::from(w.viewport_size().width) < 1020.;
+        let compact = f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT;
         let list_visible = !compact || !self.detail;
         if (k.modifiers.platform || k.modifiers.control)
             && key == "k"
@@ -1125,12 +1093,8 @@ impl Board {
                 .find(|(_, f)| f.is_focused(w))
                 .map(|(id, _)| id.clone())
         {
-            let restore = self.detail;
             self.select(id);
-            if k.modifiers.shift {
-                self.detail = restore;
-                self.flow();
-            } else if compact && self.detail {
+            if compact && self.detail {
                 self.root.focus(w, c);
             }
         } else if !search
@@ -1174,7 +1138,7 @@ impl Board {
             (Page::History, "clock-3"),
             (Page::Settings, "sliders-vertical"),
         ] {
-            let active = self.page == page || (self.page == Page::Flow && self.back.0 == page);
+            let active = self.page == page;
             let show_update_dot =
                 page == Page::Settings && self.update_status.has_available_update();
             bar = bar.child(
@@ -1302,19 +1266,19 @@ impl Render for Board {
         begin_text_frame();
         self.update_chrome_prompt(c);
         #[cfg(target_os = "macos")]
-        if self.detail || self.page == Page::Flow {
+        if self.detail {
             self.ensure_terminal_origin(c);
         }
-        let compact = f32::from(w.viewport_size().width) < 1020.;
+        let viewport_width = f32::from(w.viewport_size().width);
+        let compact = viewport_width < COMPACT_BREAKPOINT;
         if compact && self.detail && self.row_focus.values().any(|f| f.is_focused(w)) {
             self.root.focus(w, c);
         }
-        let mut center = row().items_stretch().gap_0().flex_1().min_h_0();
+        let mut center = row().items_stretch().gap_0().flex_1().min_h_0().min_w_0();
         if !compact || !self.detail {
             let content = match self.page {
                 Page::Onboarding => self.onboarding_page(compact, c),
                 Page::Monitor => self.monitor(compact, w, c),
-                Page::Flow => self.flow_page(c),
                 Page::History => self.history(c),
                 Page::Performance => self.performance(compact, c),
                 Page::Usage => self.usage_page(compact, c),
@@ -1322,17 +1286,15 @@ impl Render for Board {
             };
             center = center.child(content);
         }
-        // On wide Monitor, monitor() itself renders the split [Compact Session Rail | Rich Detail].
         if self.detail
             && self.page != Page::Onboarding
-            && (compact || self.page != Page::Monitor)
             && let Some(s) = self.chosen_rc()
         {
             center = center.child(if compact {
-                self.detail_workspace(&s, true, c).flex_1()
+                self.inspector(&s, true, c).flex_1()
             } else {
-                self.inspector(&s, c)
-                    .w(px(400.))
+                self.inspector(&s, false, c)
+                    .w(px(detail_sidebar_width(viewport_width)))
                     .flex_none()
                     .border_l_1()
                     .border_color(rgb(LINE))
@@ -1451,8 +1413,28 @@ impl Render for Board {
         root.child(center).child(footer)
     }
 }
+pub(crate) const COMPACT_BREAKPOINT: f32 = 1020.;
+const SIDEBAR_MIN_WIDTH: f32 = 352.;
+const SIDEBAR_MAX_WIDTH: f32 = 392.;
+
+pub(crate) fn detail_sidebar_width(viewport_width: f32) -> f32 {
+    if viewport_width < COMPACT_BREAKPOINT {
+        viewport_width.max(0.)
+    } else {
+        (viewport_width * 0.28).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
+    }
+}
+
+pub(crate) fn board_available_width(viewport_width: f32, detail_open: bool) -> f32 {
+    if !detail_open || viewport_width < COMPACT_BREAKPOINT {
+        viewport_width.max(0.)
+    } else {
+        (viewport_width - detail_sidebar_width(viewport_width)).max(0.)
+    }
+}
+
 fn panel() -> Div {
-    col().bg(rgb(BG)).overflow_hidden()
+    col().bg(rgb(BG)).min_w_0().overflow_hidden()
 }
 struct Desktop {
     feed: Entity<Feed>,
@@ -1493,7 +1475,7 @@ impl Route {
                 let groups = board.groups_of(c);
                 if let Some(first) = groups[3].first() {
                     let key = (first.source.clone(), first.id.clone());
-                    if f32::from(w.viewport_size().width) >= 1020. {
+                    if f32::from(w.viewport_size().width) >= COMPACT_BREAKPOINT {
                         board.select(key);
                     } else {
                         board.selected = Some(key);
@@ -1550,9 +1532,12 @@ fn open_new_board(c: &mut App, route: Option<Route>) {
     #[cfg(all(target_os = "macos", feature = "visual-tests"))]
     let dimensions = if std::env::var_os("AITM_QA_CAPTURE").is_some()
         && std::env::var("AITM_AUTO_DISCOVERY").as_deref() == Ok("0")
-        && std::env::var("AITM_QA_WINDOW").as_deref() == Ok("compact")
     {
-        size(px(820.), px(540.))
+        match std::env::var("AITM_QA_WINDOW").as_deref() {
+            Ok("compact") => size(px(820.), px(540.)),
+            Ok("narrow") => size(px(1060.), px(760.)),
+            _ => dimensions,
+        }
     } else {
         dimensions
     };
@@ -1832,34 +1817,38 @@ mod perf_bench {
             assert!(v["runningCount"].is_u64());
         });
 
-        let dag: Vec<graph::Node> = (0usize..200)
-            .map(|i| graph::Node {
-                id: format!("n-{i}"),
-                name: format!("node-{i}"),
-                phase: Phase::Tool,
-                start: i as i64 * 100,
-                end: Some(i as i64 * 100 + 50),
-                parents: if i == 0 {
-                    vec![]
-                } else if i.is_multiple_of(5) {
-                    vec![format!("n-{}", i - 1), format!("n-{}", i - 2)]
-                } else {
-                    vec![format!("n-{}", i - 1)]
-                },
-            })
-            .collect();
-        bench("desktop: graph::layers + family (200 nodes)", 500, || {
-            let cols = graph::layers(&dag);
-            let fam = graph::family(&dag, "n-100");
-            assert_eq!(cols.len(), 200);
-            assert!(!fam.is_empty());
-        });
-
         bench("desktop: style::txt x 2000 elements/frame", 500, || {
             begin_text_frame();
             for _ in 0..2000 {
                 let _ = txt("label", 12., TEXT);
             }
         });
+    }
+
+    #[core::prelude::v1::test]
+    fn detail_sidebar_and_board_widths_stay_responsive_and_non_overlapping() {
+        // Wide screen (1440px): capped sidebar leaves >= 1040px for Explorer Timeline / Tree.
+        assert_eq!(detail_sidebar_width(1440.), 392.);
+        assert_eq!(board_available_width(1440., true), 1048.);
+        assert_eq!(board_available_width(1440., false), 1440.);
+
+        // Medium screen (1280px): proportional sidebar (28%) within [352, 392].
+        let side_1280 = detail_sidebar_width(1280.);
+        assert!((352.0..=392.0).contains(&side_1280));
+        assert!((board_available_width(1280., true) + side_1280 - 1280.).abs() < 1e-3);
+
+        // Narrow non-compact screens (1060px and exact 1020px threshold): clamped min width 352px,
+        // leaving >= 668px for Explorer so Timeline and Tree remain usable without crushing.
+        assert_eq!(detail_sidebar_width(1060.), 352.);
+        assert_eq!(board_available_width(1060., true), 708.);
+        assert_eq!(detail_sidebar_width(COMPACT_BREAKPOINT), 352.);
+        assert_eq!(board_available_width(COMPACT_BREAKPOINT, true), 668.);
+
+        // Compact viewport (< 1020px): detail fills the central pane; board keeps full width when closed.
+        assert_eq!(detail_sidebar_width(820.), 820.);
+        assert_eq!(board_available_width(820., true), 820.);
+        assert_eq!(board_available_width(820., false), 820.);
+        assert_eq!(detail_sidebar_width(-10.), 0.);
+        assert_eq!(board_available_width(-10., true), 0.);
     }
 }
