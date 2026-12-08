@@ -68,6 +68,8 @@ labels!(Finding {
     Inventory => ("최근 세션 목록 수신", "Recent source inventory"),
     EventDriven => ("다음 CLI 이벤트 대기", "Event-driven CLI, awaiting activity"),
     HistoryOnly => ("이전 관측만 확인됨", "Only historical observations available"),
+    Disconnected => ("진행 중 작업의 관측 연결 끊김", "Observer disconnected with work outstanding"),
+    StaleRecord => ("이전 실행의 기록 또는 시각 불일치", "Record predates active work or has an invalid timestamp"),
     NoCoverage => ("선택한 세션의 관측 신호 없음", "No observer evidence for selected session"),
     GapUnknown => ("관측 공백 · 당시 활동 확인 불가", "Recorded gap · activity during gap unknown"),
     Failed => ("실행 실패 · 원본 실행 기록 확인", "Upstream run failed · inspect the original run"),
@@ -85,6 +87,7 @@ labels!(Finding {
     SelectSession => ("해당 소스의 세션을 선택하세요", "Select a session from this source"),
     CheckAccess => ("로컬 어댑터의 데이터 및 읽기 권한 확인", "Check the source data and its read permissions"),
     OpenOriginal => ("원래 대화 탭을 직접 여세요", "Open the original conversation in its Chrome profile"),
+    UpdateCollector => ("실행 중인 수집기와 앱의 설치 버전 확인", "Use the app and collector from the same installation"),
     SetupChrome => ("연결 설정에서 Chrome 확장 및 호스트 확인", "Check the extension and host in Connections"),
     WaitForEvent => ("다음 실제 소스 이벤트 대기", "Wait for the next source event"),
 });
@@ -350,7 +353,9 @@ fn chrome_manifest() -> Finding {
 }
 
 fn recent(at: i64, checked: i64) -> bool {
-    (0..=LEASE_MS).contains(&(checked - at))
+    checked
+        .checked_sub(at)
+        .is_some_and(|age| (0..=LEASE_MS).contains(&age))
 }
 fn observed(s: &Session, live_only: bool) -> Option<i64> {
     s.observed
@@ -498,7 +503,17 @@ fn inspect(mut target: Target) -> Result<Inspection> {
             };
             r.check("Build", finding, None);
             if !compatible {
-                r.action(Action::Restart);
+                r.guide(Finding::UpdateCollector);
+                if cfg!(target_os = "macos")
+                    && crate::collector::should_replace_collector(
+                        r.collector_version.as_deref(),
+                        r.collector_build.as_deref(),
+                        VERSION,
+                        crate::COLLECTOR_BUILD_ID,
+                    )
+                {
+                    r.action(Action::Restart);
+                }
             }
             reply.snapshot.unwrap()
         }
@@ -573,7 +588,12 @@ fn inspect(mut target: Target) -> Result<Inspection> {
                 r.action(Action::RegisterHost);
             }
         }
-        if online {
+        if online
+            && !target
+                .source
+                .as_ref()
+                .is_some_and(|s| snap.paused.contains(s))
+        {
             let coverage = if compatible {
                 request(Request::BrowserCoverage {
                     source: target.source.clone(),
@@ -638,7 +658,9 @@ fn inspect(mut target: Target) -> Result<Inspection> {
     if target.session.is_some() {
         let last = selected.and_then(|s| observed(s, false));
         let signal = selected.and_then(|s| observed(s, true));
-        let state = if online && signal.is_some_and(|t| recent(t, at)) {
+        let state = if online && selected.is_some_and(|s| s.observation_lost()) {
+            Finding::Disconnected
+        } else if online && signal.is_some_and(|t| recent(t, at)) {
             Finding::Observing
         } else if last.is_some() {
             Finding::HistoryOnly
@@ -650,6 +672,31 @@ fn inspect(mut target: Target) -> Result<Inspection> {
     if let Some(s) = selected {
         history_checks(&mut r, s);
         let paused = snap.paused.contains(&s.source);
+        if !paused
+            && s.observation_lost()
+            && s.runs.is_empty()
+            && s.observers.contains_key("local-discovery")
+            && let Some((phase, when)) = discovery::recorded_terminal(s)
+        {
+            let watermark = s.agent_state_at.max(s.progress).max(s.since);
+            let finding = if when <= watermark
+                || when > at
+                || s.local
+                    .as_ref()
+                    .and_then(|d| d.activity_at)
+                    .is_some_and(|t| t > when)
+            {
+                Finding::StaleRecord
+            } else {
+                match phase {
+                    Phase::Inactive => Finding::SessionIdle,
+                    Phase::Completed => Finding::Completed,
+                    Phase::Failed => Finding::Failed,
+                    _ => Finding::Interrupted,
+                }
+            };
+            r.check("Provider record", finding, Some(when));
+        }
         if compatible && !paused && s.phase() != Phase::Failed {
             if is_web(&s.source) {
                 r.action(Action::Resync);

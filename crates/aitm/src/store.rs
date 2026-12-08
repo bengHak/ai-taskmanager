@@ -980,7 +980,12 @@ fn discovery_id(
 }
 impl Store {
     pub fn inventory(&mut self, report: &crate::inventory::Inventory) -> Result<()> {
-        self.discovery_inventory(report, None)
+        let coverage = match (&report.rows, report.complete) {
+            (Some(_), false) => Some(DiscoveryState::Partial),
+            (Some(rows), true) if rows.is_empty() => Some(DiscoveryState::Idle),
+            _ => None,
+        };
+        self.discovery_inventory(report, coverage)
     }
 
     pub(crate) fn discovery_inventory(
@@ -1086,7 +1091,8 @@ impl Store {
                 let mut existing = load(&tx, &report.source, &row.id)?;
                 // A sampled provider file/list can race a new active turn. Read
                 // the projection again under this transaction before applying idle.
-                if discovery.is_some()
+                if report.observer == "local-discovery"
+                    && discovery.is_some()
                     && row.state == Some(AgentState::Done)
                     && existing.has_unsettled_work()
                 {

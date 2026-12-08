@@ -754,9 +754,10 @@ fn sample(
         } else if forced {
             if let Err(e) = discovery::recover_offline_now(&store) {
                 eprintln!("Offline recovery: {e}");
-            }
-            for waiter in waiters {
-                let _ = waiter.try_send(());
+            } else {
+                for waiter in waiters {
+                    let _ = waiter.try_send(());
+                }
             }
         }
         let mut owners: BTreeMap<ProcessKey, Vec<(String, String)>> = BTreeMap::new();

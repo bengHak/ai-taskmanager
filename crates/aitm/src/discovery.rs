@@ -892,16 +892,21 @@ fn reconcile_codex(
     homes: &[PathBuf],
     s: &Session,
 ) -> Result<()> {
-    let recorded_home = s.local.as_ref().and_then(|d| d.codex_home.as_ref());
-    let sources = recorded_home.map_or(homes, std::slice::from_ref);
-    // Inspect only sessions formerly tracked by this collector, outside the writer lock.
-    let details = sources
-        .iter()
-        .find_map(|home| cache.codex(home, &s.id).ok());
-    if let Some(end) = details.and_then(|d| d.codex_turn_end) {
+    if let Some(end) = codex_end(cache, homes, s) {
         db.lock().unwrap().recover_codex_turn(&s.id, end)?;
     }
     Ok(())
+}
+
+fn codex_end(
+    cache: &mut Cache,
+    homes: &[PathBuf],
+    s: &Session,
+) -> Option<crate::telemetry::CodexTurnEnd> {
+    let home = s.local.as_ref().and_then(|d| d.codex_home.as_ref());
+    home.map_or(homes, std::slice::from_ref)
+        .iter()
+        .find_map(|home| cache.codex(home, &s.id).ok()?.codex_turn_end)
 }
 
 fn recover_antigravity(db: &Mutex<Store>, cache: &mut Cache, homes: &[PathBuf]) -> Result<()> {
@@ -918,23 +923,62 @@ fn reconcile_antigravity(
     homes: &[PathBuf],
     s: &Session,
 ) -> Result<()> {
-    let recorded_home = s.local.as_ref().and_then(|d| d.antigravity_home.as_ref());
-    let sources = recorded_home.map_or(homes, std::slice::from_ref);
-    let summary = sources
-        .iter()
-        .find_map(|home| cache.antigravity_summary_entry(home, &s.id));
-    if let Some(summary) = summary
-        && (summary.killed || summary.state == Some(AgentState::Done))
-    {
-        db.lock().unwrap().recover_antigravity_turn(
-            &s.id,
-            AntigravityTurnEnd {
-                at: summary.modified_at,
-                killed: summary.killed,
-            },
-        )?;
+    if let Some(end) = antigravity_end(cache, homes, s) {
+        db.lock().unwrap().recover_antigravity_turn(&s.id, end)?;
     }
     Ok(())
+}
+
+fn antigravity_end(
+    cache: &mut Cache,
+    homes: &[PathBuf],
+    s: &Session,
+) -> Option<AntigravityTurnEnd> {
+    let home = s.local.as_ref().and_then(|d| d.antigravity_home.as_ref());
+    let summary = home
+        .map_or(homes, std::slice::from_ref)
+        .iter()
+        .find_map(|h| cache.antigravity_summary_entry(h, &s.id))?;
+    (summary.killed || summary.state == Some(AgentState::Done)).then_some(AntigravityTurnEnd {
+        at: summary.modified_at,
+        killed: summary.killed,
+    })
+}
+
+fn domain_end(domain: &OrcaDomainSnapshot, s: &Session) -> Option<crate::telemetry::OrcaTurnEnd> {
+    domain
+        .get_by_orca(&s.source, &s.id)
+        .or_else(|| domain.get_by_native(&s.source, &s.id))?
+        .last_turn_settled
+}
+
+/// Source-time evidence only. Doctor may inspect these records with the
+/// collector offline. The store independently checks freshness on a repair.
+pub(crate) fn recorded_terminal(s: &Session) -> Option<(crate::Phase, i64)> {
+    let mut cache = Cache::default();
+    if s.source == "Codex"
+        && let Some(end) = codex_end(&mut cache, &default_codex_homes(), s)
+    {
+        return Some((crate::Phase::from_outcome(end.outcome), end.at));
+    }
+    if let Some(domain) = default_orca_domain_db().and_then(|p| cache.orca_domain(&p))
+        && let Some(end) = domain_end(&domain, s)
+    {
+        return Some((crate::Phase::from_outcome(end.outcome), end.at));
+    }
+    if s.source == "Antigravity"
+        && let Some(end) = antigravity_end(&mut cache, &default_antigravity_homes(), s)
+    {
+        return Some((
+            if end.killed {
+                crate::Phase::Interrupted
+            } else {
+                crate::Phase::Inactive
+            },
+            end.at?,
+        ));
+    }
+    None
 }
 
 fn recover_orca_domain(
@@ -963,14 +1007,7 @@ fn reconcile_orca_domain(
     domain: &OrcaDomainSnapshot,
     s: &Session,
 ) -> Result<()> {
-    let mut end = domain
-        .get_by_orca(&s.source, &s.id)
-        .and_then(|record| record.last_turn_settled)
-        .or_else(|| {
-            domain
-                .get_by_native(&s.source, &s.id)
-                .and_then(|record| record.last_turn_settled)
-        });
+    let mut end = domain_end(domain, s);
     if end.is_none() {
         let hosts = db
             .lock()

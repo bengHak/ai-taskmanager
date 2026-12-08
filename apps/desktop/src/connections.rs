@@ -1037,6 +1037,9 @@ impl Board {
                             b.set_feed_paused(c, &source, !paused);
                             b.notice = format!("{source} · {}", b.notice);
                             b.poll_collector(c);
+                            if b.connection_source.as_deref() == Some(source.as_str()) {
+                                b.run_doctor(None, c);
+                            }
                         }
                     }
                 })

@@ -26,7 +26,7 @@ impl Board {
         self.run_doctor(None, c);
     }
 
-    fn run_doctor(&mut self, action: Option<Action>, c: &mut Context<Self>) {
+    pub(super) fn run_doctor(&mut self, action: Option<Action>, c: &mut Context<Self>) {
         if self.doctor.busy {
             return;
         }
@@ -147,6 +147,7 @@ impl Board {
                 "Session" => t("세션", "Session"),
                 "Chrome host" => t("Chrome 호스트", "Chrome host"),
                 "Chrome bridge" => t("Chrome 브리지", "Chrome bridge"),
+                "Provider record" => t("원본 기록", "Provider record"),
                 "Chrome tab" => t("Chrome 탭", "Chrome tab"),
                 s => s,
             };
