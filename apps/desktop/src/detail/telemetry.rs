@@ -279,7 +279,7 @@ pub(super) fn context_card(s: &Session) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Session, allocation, local};
 
     #[test]
     fn partial_counters_do_not_produce_an_allocation_or_cross_source_occupancy() {

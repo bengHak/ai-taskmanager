@@ -445,7 +445,7 @@ fn legend(label: &'static str, color: u32, span: bool) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Chart, Phase, Session, steps};
 
     fn mark(at: i64, run: &str, call: &str, phase: Phase) -> aitm::Mark {
         aitm::Mark {

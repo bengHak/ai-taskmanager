@@ -1045,10 +1045,23 @@ impl Board {
         } else {
             let name = s.name().to_string();
             let return_cta = self.return_button(s, "inspector-return", true, c);
+            let source_tip = source_text.clone();
             let chips = row()
                 .flex_wrap()
                 .gap(px(8.))
-                .children(provider_icon::detail_header_chips(s, source_text, 12.))
+                .children(
+                    provider_icon::detail_header_chips(s, source_text, 12.)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, chip)| {
+                            let caption = if index == 0 {
+                                source_tip.clone()
+                            } else {
+                                provider_icon::session_model(s).unwrap_or("").to_owned()
+                            };
+                            chip.id(("detail-provider", index)).tooltip(tip(caption))
+                        }),
+                )
                 .when_some(observed_clock, |r, ts| {
                     r.child(
                         row()
@@ -1098,8 +1111,11 @@ impl Board {
                                     .child(
                                         txt(session_label(s), if wide { 25. } else { 18. }, TEXT)
                                             .font_weight(FontWeight::SEMIBOLD)
+                                            .max_w_full()
                                             .min_w_0()
-                                            .whitespace_normal(),
+                                            .truncate()
+                                            .id("detail-title")
+                                            .tooltip(tip(session_label(s))),
                                     )
                                     .child(status_pill(status_label, status_color, true)),
                             )
