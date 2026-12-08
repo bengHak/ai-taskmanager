@@ -1078,13 +1078,37 @@ impl Store {
             resolved.extend(keys.into_values());
         }
         if report.rows.is_some() {
-            let rows = &resolved;
-            for row in rows {
+            for row in &mut resolved {
                 ensure!(
                     seen.insert(row.id.as_str()),
                     "duplicate session in source inventory"
                 );
                 let mut existing = load(&tx, &report.source, &row.id)?;
+                // A sampled provider file/list can race a new active turn. Read
+                // the projection again under this transaction before applying idle.
+                if discovery.is_some()
+                    && row.state == Some(AgentState::Done)
+                    && existing.has_unsettled_work()
+                {
+                    let latest = existing
+                        .agent_state_at
+                        .max(existing.progress)
+                        .max(existing.since)
+                        .max(
+                            existing
+                                .local
+                                .as_ref()
+                                .and_then(|l| l.activity_at)
+                                .unwrap_or(0),
+                        );
+                    let proof = row.details.as_ref().and_then(|d| d.idle_proof_at);
+                    if proof.is_none_or(|at| at <= latest || at > now.timestamp_millis()) {
+                        row.state = None;
+                        if let Some(d) = &mut row.details {
+                            d.state = existing.agent_state;
+                        }
+                    }
+                }
                 let automatic = report.observer == "local-discovery";
                 let same_epoch = previous == Some(report.epoch);
                 let connected = existing.observers.get(&report.observer) == Some(&true);

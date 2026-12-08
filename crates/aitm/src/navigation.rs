@@ -127,20 +127,35 @@ pub enum BrowserCoverage {
 }
 
 impl Browsers {
-    pub fn coverage(&self, source: Option<String>, session: Option<String>) -> BrowserCoverage {
+    pub fn coverage(
+        &self,
+        tracked_profile: Option<String>,
+        source: Option<String>,
+        session: Option<String>,
+    ) -> BrowserCoverage {
         let prefix = source
             .as_deref()
             .and_then(|s| s.split_once(" · "))
             .map(|(_, p)| p);
-        let profile = self
-            .profiles
-            .lock()
-            .unwrap()
-            .keys()
-            .find(|id| prefix.is_none_or(|p| id.starts_with(p)))
-            .cloned();
-        let Some(profile) = profile else {
-            return BrowserCoverage::NoListener;
+        let profile = {
+            let profiles = self.profiles.lock().unwrap();
+            if let Some(profile) = tracked_profile {
+                if !profiles.contains_key(&profile) {
+                    return BrowserCoverage::NoListener;
+                }
+                profile
+            } else {
+                let mut candidates = profiles
+                    .keys()
+                    .filter(|id| prefix.is_none_or(|p| id.starts_with(p)));
+                let Some(first) = candidates.next() else {
+                    return BrowserCoverage::NoListener;
+                };
+                if prefix.is_some() && candidates.next().is_some() {
+                    return BrowserCoverage::Unsupported;
+                }
+                first.clone()
+            }
         };
         let target = source.zip(session);
         match self.command(&profile, |_| BrowserCommand::Ping { target }) {

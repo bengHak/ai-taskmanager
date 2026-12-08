@@ -183,7 +183,15 @@ fn main() -> Result<()> {
                         return Ok(None);
                     }
                     Request::BrowserCoverage { source, session } => {
-                        browser_coverage = Some(browsers.coverage(source, session));
+                        let profile = if let (Some(src), Some(id)) = (&source, &session) {
+                            let tracked = db.lock().unwrap().session(src, id)?;
+                            browser_target(&tracked, false)
+                                .ok()
+                                .map(|(p, _)| p.to_owned())
+                        } else {
+                            None
+                        };
+                        browser_coverage = Some(browsers.coverage(profile, source, session));
                         return Ok(None);
                     }
                     Request::ListenBrowser { profile } => {

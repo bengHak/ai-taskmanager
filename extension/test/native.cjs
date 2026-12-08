@@ -182,6 +182,12 @@ async function test() {
       () => read("test-chat")?.results["answer-1"] === true,
     );
     const source = read("test-chat").source;
+    await eventually("read-only Doctor identified the matching profile and tab", () => {
+      const output = cli("doctor", "--source", source, "--session", "test-chat", "--json");
+      const findings = JSON.parse(output).checks.map(c => c.finding);
+      assert(!output.includes("test-chat") && !output.includes(conversationTitle));
+      return findings.includes("bridge") && findings.includes("matching_tab");
+    });
     assert.equal(read("test-chat").discovered_name, conversationTitle);
     const addTurn = (html) =>
       page.evaluate(

@@ -226,7 +226,10 @@ fn history(path: &Path, target: &Target) -> Result<Snapshot> {
     Ok(snap)
 }
 fn live() -> Result<Reply> {
-    let r = request(Request::Changes { after: None })?;
+    let r = match request(Request::Changes { after: None }) {
+        Err(e) if e.to_string().contains("unknown variant") => request(Request::Snapshot)?,
+        result => result?,
+    };
     ensure!(r.snapshot.is_some(), "missing snapshot");
     Ok(r)
 }
@@ -284,7 +287,8 @@ fn data_file(source: &str, selected: Option<&Session>) -> Option<Finding> {
     let mut status = Finding::Missing;
     for path in paths {
         match fs::File::open(path) {
-            Ok(_) => return Some(Finding::FileReadable),
+            Ok(f) if f.metadata().is_ok_and(|m| m.is_file()) => return Some(Finding::FileReadable),
+            Ok(_) => status = Finding::Unreadable,
             Err(e) if e.kind() != io::ErrorKind::NotFound => status = io_finding(&e),
             _ => {}
         }
@@ -373,7 +377,13 @@ fn source_check(
         .filter(|s| s.source == source)
         .filter_map(|s| observed(s, true))
         .max();
-    let at = service.map(|s| s.at).max(last);
+    let at = service.map(|s| s.at).max(
+        snap.sessions
+            .iter()
+            .filter(|s| s.source == source)
+            .filter_map(|s| observed(s, false))
+            .max(),
+    );
     if snap.paused.iter().any(|p| p == source) {
         return (Finding::Paused, at);
     }
@@ -448,7 +458,7 @@ struct Inspection {
     report: Report,
     target: Target,
     session: Option<Session>,
-    instance: Option<String>,
+    cursor: Option<crate::Cursor>,
 }
 fn inspect(mut target: Target) -> Result<Inspection> {
     let at = now();
@@ -501,7 +511,11 @@ fn inspect(mut target: Target) -> Result<Inspection> {
                 _ => Finding::Unresponsive,
             };
             r.check("IPC", f, Some(at));
-            r.action(Action::Restart);
+            if f == Finding::Offline {
+                r.action(Action::Restart);
+            } else {
+                r.guide(Finding::CheckAccess);
+            }
             let path = ipc::dir()?.join("events.sqlite3");
             match fs::File::open(&path) {
                 Ok(_) => match history(&path, &target) {
@@ -646,7 +660,10 @@ fn inspect(mut target: Target) -> Result<Inspection> {
                 || s.observers.contains_key("local-discovery")
             {
                 r.action(Action::Rescan);
-                if s.observation_lost() && s.runs.is_empty() {
+                if s.observation_lost()
+                    && s.runs.is_empty()
+                    && source_check(&s.source, &snap, online, at).0 != Finding::AdapterError
+                {
                     r.action(Action::Fix);
                 }
             }
@@ -661,12 +678,12 @@ fn inspect(mut target: Target) -> Result<Inspection> {
             Finding::SelectSession
         });
     }
-    let instance = snap.sync.as_ref().map(|s| s.cursor.instance.clone());
+    let cursor = snap.sync.as_ref().map(|s| s.cursor.clone());
     Ok(Inspection {
         report: r,
         target,
         session: selected.cloned(),
-        instance,
+        cursor,
     })
 }
 
@@ -700,10 +717,17 @@ fn verify_session(
     }
     if before.observation_lost()
         && after.agent_state == Some(AgentState::Done)
+        && before.observers.len() == 1
+        && before.observers.get("local-discovery") == Some(&false)
+        && before.observers == after.observers
         && before.runs.is_empty()
         && after.runs.is_empty()
         && after.agent_state_at > before.agent_state_at.max(before.progress)
         && after.agent_state_at <= checked
+        && after
+            .marks
+            .iter()
+            .any(|m| m.at == after.agent_state_at && m.phase == after.phase())
     {
         match after.phase() {
             Phase::Inactive => return Some(Finding::RestoredIdle),
@@ -716,6 +740,10 @@ fn verify_session(
         let relevant = if browser {
             id.rsplit_once('-').is_some_and(|(profile, tab)| {
                 uuid::Uuid::parse_str(profile).is_ok()
+                    && before
+                        .observers
+                        .keys()
+                        .any(|id| id.rsplit_once('-').is_some_and(|(p, _)| p == profile))
                     && tab.parse::<u32>().is_ok()
                     && after
                         .source
@@ -786,7 +814,7 @@ fn perform(i: &Inspection, action: Action) -> Result<Finding> {
         return Ok(Finding::NotApplicable);
     }
     match action {
-        Action::Restart => return restart(i.instance.as_deref()),
+        Action::Restart => return restart(i.cursor.as_ref().map(|c| c.instance.as_str())),
         Action::RegisterHost => {
             let id = crate::setup::chrome_host_status()
                 .extension_id()
@@ -828,8 +856,13 @@ fn perform(i: &Inspection, action: Action) -> Result<Finding> {
     })?;
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        let snapshot = live()?.snapshot.context("missing snapshot")?;
-        if snapshot.sync.as_ref().map(|s| &s.cursor.instance) != i.instance.as_ref()
+        let snapshot = request(Request::Changes {
+            after: i.cursor.clone(),
+        })?
+        .snapshot
+        .context("missing snapshot")?;
+        if snapshot.sync.as_ref().map(|s| &s.cursor.instance)
+            != i.cursor.as_ref().map(|c| &c.instance)
             || snapshot.paused.contains(&before.source)
         {
             return Ok(Finding::NoChange);

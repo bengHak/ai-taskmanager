@@ -542,9 +542,10 @@ fn collect(
             }
             if p.source == "Antigravity"
                 && let Some(home) = &p.home
-                && let Some(summary_state) = cache.antigravity_summary(home, &id)
+                && let Some(summary) = cache.antigravity_summary_entry(home, &id)
             {
-                details.state = Some(summary_state);
+                details.state = summary.state;
+                details.idle_proof_at = summary.modified_at;
             }
             if details.project.is_none() {
                 details.project = p.cwd.clone();
@@ -590,6 +591,16 @@ fn collect(
                     && !((p.managed.is_some() || row_orca_id.is_some()) && orca_partial(orca)))
                 .then_some(AgentState::Unknown)
             });
+            if state == Some(AgentState::Done) {
+                details.idle_proof_at =
+                    if row_meta.is_some_and(|r| r.state == Some(AgentState::Done)) {
+                        row_meta.and_then(|r| r.updated_at)
+                    } else if p.source == "Codex" {
+                        details.codex_turn_end.map(|end| end.at)
+                    } else {
+                        details.idle_proof_at
+                    };
+            }
             let mut entry = row(id.clone(), state, title);
             entry.orca_id = row_orca_id;
             entry.details = Some(details);
@@ -647,6 +658,12 @@ fn collect(
             let row_id = resolved_native.unwrap_or_else(|| id.clone());
             let title = label(r.workspace.as_deref(), &row_id);
             let mut entry = row(row_id.clone(), r.state, title);
+            if r.state == Some(AgentState::Done) {
+                entry.details = Some(crate::telemetry::LocalDetails {
+                    idle_proof_at: r.updated_at,
+                    ..Default::default()
+                });
+            }
             entry.orca_id = Some(id);
             group.rows.insert(row_id, entry);
         }
@@ -824,6 +841,9 @@ fn reconcile_orca_done(
             best = Some(best.map_or(ts, |prev| prev.max(ts)));
         }
         if let Some(updated_at) = best {
+            if let Some(domain) = orca_domain {
+                reconcile_orca_domain(db, domain, &s)?;
+            }
             db.lock()
                 .unwrap()
                 .recover_orca_done(&s.source, &s.id, updated_at)?;
@@ -1371,6 +1391,8 @@ pub fn start(
                 let state = if group.failed {
                     crate::DiscoveryState::Error
                 } else if group.partial {
+                    crate::DiscoveryState::Partial
+                } else if cfg!(windows) && group.present && group.rows.is_empty() {
                     crate::DiscoveryState::Partial
                 } else if !group.present || group.rows.is_empty() {
                     crate::DiscoveryState::Idle
@@ -2090,6 +2112,70 @@ mod tests {
             );
         }
 
+        // A proof fetched before a new turn cannot be applied afterwards. An
+        // actual execution failure also survives attempts to apply idle.
+        {
+            let mut store = db.lock().unwrap();
+            let current = Utc::now();
+            let mut event = Event {
+                schema_version: 1,
+                event_id: "new-turn".into(),
+                source_id: "Antigravity".into(),
+                session_id: id_idle.into(),
+                observer_id: "local-discovery".into(),
+                epoch: 2,
+                seq: 1,
+                observed_at: current,
+                request_id: String::new(),
+                run_id: String::new(),
+                call_id: String::new(),
+                evidence: "fixture".into(),
+                change: Change::AgentState {
+                    state: AgentState::Working,
+                },
+            };
+            store.ingest(&event).unwrap();
+            let session = store.session("Antigravity", id_idle).unwrap();
+            store
+                .disconnect(&session, "local-discovery", "fixture")
+                .unwrap();
+            for at in [None, Some(finished.timestamp_millis())] {
+                assert!(
+                    !store
+                        .recover_antigravity_turn(id_idle, AntigravityTurnEnd { at, killed: false })
+                        .unwrap()
+                );
+                assert!(
+                    store
+                        .session("Antigravity", id_idle)
+                        .unwrap()
+                        .has_unacknowledged_issue()
+                );
+            }
+            event.event_id = "failed-turn".into();
+            event.seq = 3;
+            event.run_id = "actual-run".into();
+            event.request_id = "request".into();
+            event.change = Change::Ended {
+                outcome: crate::Outcome::Failed,
+            };
+            store.ingest(&event).unwrap();
+            assert!(
+                !store
+                    .recover_antigravity_turn(
+                        id_idle,
+                        AntigravityTurnEnd {
+                            at: Some(current.timestamp_millis()),
+                            killed: false
+                        }
+                    )
+                    .unwrap()
+            );
+            assert_eq!(
+                store.session("Antigravity", id_idle).unwrap().phase(),
+                Phase::Failed
+            );
+        }
         drop(native);
         std::fs::remove_dir_all(dir).unwrap();
     }
