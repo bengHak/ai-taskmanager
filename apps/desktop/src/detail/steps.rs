@@ -66,7 +66,6 @@ impl Board {
         for (i, step) in recent {
             let selected = self.inspected_step.as_ref() == Some(&step.id);
             let id = step.id.clone();
-            let label = format!("{} · {} · {}", step.name, step.phase.label(), step.timing());
             let timing = if step.start <= 0 {
                 step.timing()
             } else if let StepId::Mark(index, _) = &step.id {
@@ -77,6 +76,11 @@ impl Board {
                 event_timing(&s.marks[*index], s.marks.get(index + 1), recovered)
             } else {
                 step.timing()
+            };
+            let label = if step.name == step.phase.label() {
+                format!("{} · {timing}", step.name)
+            } else {
+                format!("{} · {} · {timing}", step.name, step.phase.label())
             };
             rows = rows.child(
                 raw_control(
