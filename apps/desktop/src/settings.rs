@@ -1176,12 +1176,13 @@ impl Board {
         };
 
         let mut preview_rows: Vec<(String, String, String, Option<String>)> = Vec::new();
-        if self.status.is_none() {
+        let offline = self.status.is_some();
+        if !offline {
             let mut running: Vec<&Session> = self
                 .data
                 .sessions
                 .iter()
-                .filter(|s| !self.data.is_paused(&s.source) && monitor::category(s) == 1)
+                .filter(|s| monitor::is_running_session(s, &self.data, offline))
                 .map(Rc::as_ref)
                 .collect();
             monitor::sort_sessions(&mut running);

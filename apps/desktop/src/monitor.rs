@@ -187,6 +187,14 @@ pub(super) fn category(s: &Session) -> usize {
     }
 }
 
+/// Canonical definition of a live Running ("실행 중") session across AITM:
+/// collector is online, the session's source is not paused, and its monitor
+/// category is `1` (connected & active/submitted/generating/tool, with no
+/// unacknowledged issue, not waiting/blocked, and no unread result).
+pub(super) fn is_running_session(s: &Session, data: &feed::FeedSnapshot, offline: bool) -> bool {
+    !offline && !data.is_paused(&s.source) && category(s) == 1
+}
+
 pub(super) fn sort_sessions(sessions: &mut [&Session]) {
     sessions.sort_by(|a, b| {
         b.progress
