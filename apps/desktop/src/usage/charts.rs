@@ -275,15 +275,21 @@ impl Board {
             ));
         }
         let mut plot = row().items_end().gap(px(3.)).h(px(105.)).w_full();
+        let labeled = bars.len() < 12;
         for (i, (key, value)) in bars.iter().enumerate() {
             let key = key.clone();
             let height = value
                 .filter(|_| max > 0.)
-                .map_or(0., |v| (v / max * 89.) as f32);
+                .map_or(0., |v| (v / max * if labeled { 69. } else { 89. }) as f32);
             let display = match value {
                 Some(v) if costs => format!("${v:.4}"),
                 Some(v) => exact_tokens(*v as u64),
                 None => "—".into(),
+            };
+            let tick = match &key {
+                Bucket::Day(day) | Bucket::Week(day) => day.format("%m-%d").to_string(),
+                Bucket::Hour(_, h, _) => format!("{h:02}:00"),
+                _ => label(&key),
             };
             let tooltip = format!("{} · {display}", label(&key));
             let color = if costs { VIOLET } else { ACCENT };
@@ -294,6 +300,7 @@ impl Board {
                 c,
                 move |b, w, c| b.open_usage_bucket(key.clone(), w, c),
             )
+            .track_focus(&self.usage_bucket_focus(c))
             .tooltip(tip(tooltip))
             .flex_1()
             .min_w_0()
@@ -305,18 +312,20 @@ impl Board {
             .rounded(px(0.))
             .border_color(rgb(BORDER_SUBTLE))
             .hover(|s| s.bg(rgb(HOVER)));
-            if bars.len() < 12 {
+            if labeled {
                 cell = cell.child(mono(display, 10., SUB).truncate());
             }
-            plot = plot.child(
-                cell.child(
-                    div()
-                        .w(relative(0.70))
-                        .max_w(px(92.))
-                        .h(px(height.max(1.)))
-                        .bg(rgb(if value.is_some() { color } else { LINE })),
-                ),
+            cell = cell.child(
+                div()
+                    .w(relative(0.70))
+                    .max_w(px(92.))
+                    .h(px(height.max(1.)))
+                    .bg(rgb(if value.is_some() { color } else { LINE })),
             );
+            if labeled {
+                cell = cell.child(mono(tick, 10., SUB).truncate());
+            }
+            plot = plot.child(cell);
         }
         let end = |n: Option<&(Bucket, Option<f64>)>| n.map(|(k, _)| label(k)).unwrap_or_default();
         col()
@@ -389,6 +398,7 @@ impl Board {
                     .rounded(px(2.))
                     .bg(rgb(color))
                     .border_color(rgb(BORDER_SUBTLE))
+                    .track_focus(&self.usage_bucket_focus(c))
                     .tooltip(tip(hint)),
                 );
             }

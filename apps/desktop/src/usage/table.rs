@@ -95,8 +95,16 @@ impl Board {
         out = out.child(head);
         let columns = [
             (Sort::Tokens, t("총 토큰", "Tokens"), 78.),
-            (Sort::Messages, t("기록 수", "Records"), 65.),
-            (Sort::Cost, t("비용 (USD)", "Cost (USD)"), 104.),
+            (
+                Sort::Messages,
+                if r.main.summary.requests.is_none() {
+                    t("메시지", "Messages")
+                } else {
+                    t("기록 수", "Records")
+                },
+                65.,
+            ),
+            (Sort::Cost, t("비용 (USD)", "Cost (USD)"), 132.),
             (Sort::Sessions, t("세션", "Sessions"), 62.),
             (Sort::CacheHit, t("캐시 적중률", "Cache hit"), 74.),
         ];
@@ -218,11 +226,7 @@ impl Board {
                 .min_w_0()
                 .child(txt(name.clone(), 12., TEXT).truncate());
             if q.group == Group::Agent {
-                let share = v
-                    .tokens
-                    .zip(r.main.summary.tokens)
-                    .filter(|(_, b)| *b > 0)
-                    .map(|(a, b)| a as f64 / b as f64);
+                let share = item.period_token_share;
                 name_cell = name_cell.child(
                     txt(
                         format!(
@@ -292,7 +296,7 @@ impl Board {
                 }
             }
             let trend_key = item.key.clone();
-            let copy = serde_json::to_string(item).unwrap_or_default();
+            let copy = serde_json::to_string(item.as_ref()).unwrap_or_default();
             let mut table_row = col().child(
                 row()
                     .w_full()
@@ -461,7 +465,7 @@ impl Board {
                 ));
             }
             body = body.child(section(t("모델 / 공급자", "Model / provider")));
-            for item in &d.rows {
+            for item in d.rows.iter() {
                 body = body
                     .child(
                         row()

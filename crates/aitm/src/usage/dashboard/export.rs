@@ -1,4 +1,4 @@
-use super::{Query, Row};
+use super::{Arc, Query, Row, serialize_rows};
 use chrono::NaiveDate;
 use serde::Serialize;
 use serde_json::json;
@@ -8,7 +8,7 @@ use std::{
 };
 
 pub struct Export<'a> {
-    pub rows: &'a [Row],
+    pub rows: &'a [Arc<Row>],
     pub query: &'a Query,
     pub timezone: &'a str,
     pub collected: i64,
@@ -34,7 +34,7 @@ impl Export<'_> {
         if csv {
             writeln!(
                 out,
-                "name,group_key_json,tokens,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,messages,requests,observed_sessions,estimated_cost_usd,cost_coverage,cache_hit_ratio,metadata_json\r"
+                "name,group_key_json,tokens,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,messages,requests,observed_sessions,estimated_cost_usd,cost_coverage,cache_hit_ratio,period_token_share,top_model,metadata_json\r"
             )?;
             let metadata = field(&meta.to_string());
             for row in self.rows {
@@ -57,6 +57,10 @@ impl Export<'_> {
                     v.cost_usd.map(|n| n.to_string()).unwrap_or_default(),
                     v.coverage().into(),
                     v.cache_hit_rate.map(|n| n.to_string()).unwrap_or_default(),
+                    row.period_token_share
+                        .map(|n| n.to_string())
+                        .unwrap_or_default(),
+                    field(row.top_model.as_deref().unwrap_or("")),
                 ];
                 writeln!(out, "{},{metadata}\r", fields.join(","))?;
             }
@@ -64,7 +68,8 @@ impl Export<'_> {
             #[derive(Serialize)]
             struct Document<'a> {
                 metadata: serde_json::Value,
-                rows: &'a [Row],
+                #[serde(serialize_with = "serialize_rows")]
+                rows: &'a [Arc<Row>],
             }
             serde_json::to_writer_pretty(
                 &mut out,

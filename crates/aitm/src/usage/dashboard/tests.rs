@@ -1,7 +1,7 @@
 use super::*;
 use chrono::DateTime;
 
-fn export(rows: &[Row], query: &Query, timezone: &str, collected: i64, csv: bool) -> String {
+fn export(rows: &[Arc<Row>], query: &Query, timezone: &str, collected: i64, csv: bool) -> String {
     let mut output = vec![];
     Export {
         rows,
@@ -247,6 +247,46 @@ fn account_only_rows_unknown_sessions_cost_sort_and_activity() {
     assert_eq!(r.rows.len(), 1);
 }
 #[test]
+fn cached_columns_preserve_order_and_scope() {
+    let index = Index::new(fixture(), chrono_tz::UTC);
+    let today = date("2026-11-01");
+    let mut q = Query {
+        period: Period::All,
+        group: Group::Session,
+        ..Default::default()
+    };
+    let initial = index.report(&q, today);
+    for sort in [
+        Sort::Name,
+        Sort::Tokens,
+        Sort::Cost,
+        Sort::Sessions,
+        Sort::Messages,
+        Sort::CacheHit,
+    ] {
+        for ascending in [true, false] {
+            q.sort = sort;
+            q.ascending = ascending;
+            let mut expected = initial.rows.to_vec();
+            expected.sort_unstable_by(|a, b| compare_rows(a, b, sort, ascending));
+            let actual = index.report(&q, today);
+            assert!(
+                actual
+                    .rows
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| Arc::ptr_eq(a, b))
+            );
+            assert!(Arc::ptr_eq(&actual.rows, &index.report(&q, today).rows));
+        }
+    }
+    q.clients.insert("codex".into());
+    let filtered = index.report(&q, today);
+    assert!(filtered.rows.len() < initial.rows.len());
+    assert!(!Arc::ptr_eq(&initial.rows, &filtered.rows));
+}
+
+#[test]
 #[ignore = "run with cargo test --release -p aitm usage_cached_100k -- --ignored --nocapture"]
 fn usage_cached_100k() {
     let today = date("2026-11-01");
@@ -269,6 +309,7 @@ fn usage_cached_100k() {
     let index = Index::new(events, chrono_tz::America::New_York);
     let build = started.elapsed();
     let mut samples = vec![];
+    let mut first_queries = vec![];
     for i in 0..32 {
         let mut q = Query {
             period: Period::All,
@@ -293,13 +334,15 @@ fn usage_cached_100k() {
         let report = std::hint::black_box(index.report(&q, today));
         let elapsed = start.elapsed();
         assert!(!report.rows.is_empty());
-        if i >= 4 {
+        if i < 4 {
+            first_queries.push(elapsed);
+        } else {
             samples.push(elapsed);
         }
     }
     samples.sort();
     println!(
-        "100,000 session × model observations; index {build:?}; {} cached filter+sort runs; median {:?}, p95 {:?}, max {:?}",
+        "100,000 session × model observations; index {build:?}; first four filter scopes {first_queries:?}; {} cached filter+sort runs; median {:?}, p95 {:?}, max {:?}",
         samples.len(),
         samples[samples.len() / 2],
         samples[(samples.len() * 95).div_ceil(100) - 1],

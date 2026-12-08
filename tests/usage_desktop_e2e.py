@@ -47,7 +47,13 @@ else:
     assert len(v['usage']['disabledProviders'])==14 and 'claude' not in v['usage']['disabledProviders']
     print(json.dumps([{'provider':'Claude','plan':'Max','freshness':{'fetched_at':int(time.time()),'stale':False},'metrics':[{'label':'Session','used_percent':18},{'label':'Opus','used_percent':49}]}]))
 """)
-    (root/"aitm-usage-events").symlink_to(bins/"aitm-usage-events")
+    executable("aitm-usage-events", """import os,sys,time,pathlib
+gate=os.environ.get('AITM_TEST_SCAN_GATE')
+if gate:
+    while not pathlib.Path(gate).exists():time.sleep(.1)
+binary=os.environ['AITM_TEST_EVENTS']
+os.execv(binary,[binary])
+""")
 
 
 def journey(bins, output, lang, size):
@@ -68,6 +74,9 @@ def journey(bins, output, lang, size):
                    AITM_TOKSCALE_BIN=str(root/"bin/tokscale"), TOKSCALE_CONFIG_DIR=str(config),
                    AITM_LOCALE=lang, AITM_DISABLE_UPDATE_CHECK="1", TZ="Asia/Seoul",
                    PATH=str(root/"bin")+os.pathsep+os.environ["PATH"])
+        env["AITM_TEST_EVENTS"]=str(bins/"aitm-usage-events")
+        slow=lang=="en" and size=="wide"
+        if slow:env["AITM_TEST_SCAN_GATE"]=str(root/"allow-scan")
         output.mkdir(parents=True,exist_ok=True)
         processes=[]
         def start(name):
@@ -101,9 +110,14 @@ def journey(bins, output, lang, size):
         def capture(name):
             shot=home/"capture.png"
             shot.unlink(missing_ok=True)
-            (home/"capture.request").touch()
-            deadline=time.monotonic()+30
-            while not shot.exists() and time.monotonic()<deadline:time.sleep(.1)
+            request=home/"capture.request"
+            deadline=time.monotonic()+75
+            # A covered window can temporarily have no drawable. Ask for a
+            # fresh native frame if the request was consumed without an image.
+            while not shot.exists() and time.monotonic()<deadline:
+                if app.poll() is not None:raise RuntimeError("Desktop exited before capture")
+                if not request.exists():request.touch()
+                time.sleep(.4)
             if not shot.exists():raise RuntimeError("Native Metal capture unavailable")
             dst=output/f"{lang}-{size}-{name}.png"
             shutil.copyfile(shot,dst)
@@ -120,6 +134,14 @@ def journey(bins, output, lang, size):
                 assert not json.loads(s.makefile("rb").readline()).get("error")
             app=start("aitm-desktop")
             click(loc("Usage","사용량"))
+            if slow:
+                ui("wait","--text","Reading local usage history")
+                click("Models")
+                click("Custom")
+                button("Apply")
+                (root/"allow-scan").touch()
+                click("Done")
+                click("Overview")
             button("CSV")
             capture("overview")
             click(spike+" · ",False)
@@ -136,9 +158,21 @@ def journey(bins, output, lang, size):
             ui("hotkey","--key","cmd+k","--no-screenshot")
             key("Down");key("Return")
             click(loc("Open in Session Explorer","세션 탐색기에서 열기"))
-            find("text "+re.escape(loc("Session Detail","세션 상세")))
+            ui("wait","--text",loc("Session Detail","세션 상세"))
             click(loc("Usage","사용량"))
             click(loc("Close","닫기"))
+            # Restore the three drilldown levels, including the original period and filters.
+            for _ in range(3):
+                click(loc("Back","뒤로"))
+            button(spike+" · ",False)
+            if size=="wide":
+                click("Claude Code")
+                click("design-review · claude")
+                ui("wait","--text",loc("No matching session was observed in AITM.",
+                                      "AITM에서 일치하는 세션을 확인할 수 없습니다."))
+                button(loc("Copy ID","ID 복사"))
+                click(loc("Close","닫기"))
+                click(loc("Back","뒤로"))
             click(loc("Activity","활동"))
             button("CSV")
             capture("activity")
@@ -146,7 +180,7 @@ def journey(bins, output, lang, size):
             click(loc("Check OpenAI · Codex","확인 OpenAI · Codex"))
             click(loc("Details (2)","상세 (2)"))
             click(loc("Check Claude","확인 Claude"))
-            find("text Opus")
+            ui("wait","--text","Opus")
             capture("subscriptions")
         finally:
             for proc in reversed(processes):

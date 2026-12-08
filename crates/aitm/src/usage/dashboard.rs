@@ -6,7 +6,8 @@ use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    sync::{Arc, Mutex},
 };
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -192,6 +193,7 @@ impl Metrics {
             *dst = Some(dst.unwrap_or(0).saturating_add(n));
         }
         if v.aggregate {
+            self.unidentified_session = true;
             if !v.unknown_requests {
                 add(&mut self.requests, v.messages);
             }
@@ -253,11 +255,20 @@ pub struct Row {
     #[serde(flatten)]
     pub values: Metrics,
     pub top_model: Option<String>,
+    pub period_token_share: Option<f64>,
 }
-#[derive(Default, Serialize)]
+fn serialize_rows<S: serde::Serializer>(
+    rows: &[Arc<Row>],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(rows.iter().map(Arc::as_ref))
+}
+
+#[derive(Clone, Default, Serialize)]
 pub struct Report {
     pub summary: Metrics,
-    pub rows: Vec<Row>,
+    #[serde(serialize_with = "serialize_rows")]
+    pub rows: Arc<[Arc<Row>]>,
     pub models: Vec<Row>,
     pub agents: Vec<Row>,
     pub active_days: usize,
@@ -284,6 +295,7 @@ pub struct Index {
     pub timezone: Tz,
     pub choices: Choices,
     events: Vec<(Record, Option<Bucket>)>,
+    grouped: Mutex<VecDeque<cache::GroupReport>>,
 }
 pub fn system_zone() -> Option<Tz> {
     std::env::var("TZ")
@@ -317,13 +329,14 @@ impl Index {
             timezone,
             choices,
             events,
+            grouped: Mutex::default(),
         }
     }
     pub fn is_empty(&self) -> bool {
         self.events.is_empty()
     }
 
-    pub fn report(&self, q: &Query, today: NaiveDate) -> Report {
+    fn group(&self, q: &Query, today: NaiveDate) -> Report {
         let dates = q.period.dates(today);
         let model_filter: HashSet<_> = q
             .models
@@ -336,7 +349,7 @@ impl Index {
         let mut agents = HashMap::<&str, Accumulator>::new();
         let mut agent_models = HashMap::<(&str, &str), i64>::new();
         let mut days = BTreeSet::new();
-        let mut unknown = Metrics::default();
+        let mut unknown = Accumulator::default();
         for (v, b) in &self.events {
             if dates.is_some_and(|(s, e)| b.is_none_or(|b| b.day < s || b.day > e))
                 || (!q.clients.is_empty() && !q.clients.contains(&v.client))
@@ -376,7 +389,7 @@ impl Index {
                 );
             }
         }
-        if q.group == Group::Profile && !groups.is_empty() {
+        if q.group == Group::Profile && groups.keys().any(|k| matches!(k, Key::Profile(_))) {
             for hour in 0..24 {
                 groups.entry(Key::Profile(hour)).or_default();
             }
@@ -388,33 +401,41 @@ impl Index {
                 *top = (m, n);
             }
         }
-        let needle = q.search.trim().to_lowercase();
+        let total = all.values.tokens;
+        fn share(value: Option<i64>, total: Option<i64>) -> Option<f64> {
+            value
+                .zip(total)
+                .filter(|(_, d)| *d > 0)
+                .map(|(n, d)| n as f64 / d as f64)
+        }
         let mut rows: Vec<_> = groups
             .into_iter()
-            .filter(|(k, _)| needle.is_empty() || k.label().to_lowercase().contains(&needle))
             .map(|(key, a)| {
                 let top_model = if let Key::Agent(c) = &key {
                     tops.get(c.as_str()).map(|v| v.0.to_owned())
                 } else {
                     None
                 };
-                Row {
+                Arc::new(Row {
                     key,
+                    period_token_share: share(a.values.tokens, total),
                     values: a.finish(),
                     top_model,
-                }
+                })
             })
             .collect();
-        sort_rows(&mut rows, q.sort, q.ascending);
-        fn rank(items: impl Iterator<Item = (Key, Metrics)>) -> Vec<Row> {
+        // This canonical order also supplies the tie-break rank for numeric sorts.
+        rows.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        fn rank(total: Option<i64>, items: impl Iterator<Item = (Key, Metrics)>) -> Vec<Row> {
             let mut rows: Vec<_> = items
                 .map(|(key, values)| Row {
                     key,
+                    period_token_share: share(values.tokens, total),
                     values,
                     top_model: None,
                 })
                 .collect();
-            sort_rows(&mut rows, Sort::Tokens, false);
+            rows.sort_unstable_by(|a, b| compare_rows(a, b, Sort::Tokens, false));
             rows.truncate(5);
             rows
         }
@@ -433,13 +454,15 @@ impl Index {
         };
         Report {
             summary: all.finish(),
-            rows,
+            rows: rows.into(),
             models: rank(
+                total,
                 models
                     .into_iter()
                     .map(|((p, m), v)| (Key::Model(p.into(), m.into()), v.finish())),
             ),
             agents: rank(
+                total,
                 agents
                     .into_iter()
                     .map(|(c, v)| (Key::Agent(c.into()), v.finish())),
@@ -449,7 +472,7 @@ impl Index {
             last_day: days.last().copied(),
             longest_streak: longest,
             current_streak: current,
-            unknown_date: unknown,
+            unknown_date: unknown.finish(),
         }
     }
 }
@@ -524,7 +547,7 @@ fn group_key(group: Group, v: &Record, b: Option<Bucket>) -> Key {
     }
 }
 
-pub fn sort_rows(rows: &mut [Row], sort: Sort, asc: bool) {
+fn compare_rows(a: &Row, b: &Row, sort: Sort, asc: bool) -> Ordering {
     fn compare<T: PartialOrd>(a: Option<T>, b: Option<T>, asc: bool) -> Ordering {
         match (a, b) {
             (Some(a), Some(b)) => {
@@ -536,27 +559,26 @@ pub fn sort_rows(rows: &mut [Row], sort: Sort, asc: bool) {
             _ => Ordering::Equal,
         }
     }
-    rows.sort_unstable_by(|a, b| {
-        let x = &a.values;
-        let y = &b.values;
-        match sort {
-            Sort::Name => {
-                if asc {
-                    a.key.display_order(&b.key)
-                } else {
-                    b.key.display_order(&a.key)
-                }
+    let x = &a.values;
+    let y = &b.values;
+    match sort {
+        Sort::Name => {
+            if asc {
+                a.key.display_order(&b.key)
+            } else {
+                b.key.display_order(&a.key)
             }
-            Sort::Tokens => compare(x.tokens, y.tokens, asc),
-            Sort::Cost => compare(x.cost_usd, y.cost_usd, asc),
-            Sort::Messages => compare(x.messages.or(x.requests), y.messages.or(y.requests), asc),
-            Sort::Sessions => compare(x.observed_sessions(), y.observed_sessions(), asc),
-            Sort::CacheHit => compare(x.cache_hit_rate, y.cache_hit_rate, asc),
         }
-        .then_with(|| a.key.cmp(&b.key))
-    });
+        Sort::Tokens => compare(x.tokens, y.tokens, asc),
+        Sort::Cost => compare(x.cost_usd, y.cost_usd, asc),
+        Sort::Messages => compare(x.messages.or(x.requests), y.messages.or(y.requests), asc),
+        Sort::Sessions => compare(x.observed_sessions(), y.observed_sessions(), asc),
+        Sort::CacheHit => compare(x.cache_hit_rate, y.cache_hit_rate, asc),
+    }
+    .then_with(|| a.key.cmp(&b.key))
 }
 
+mod cache;
 mod export;
 pub use export::Export;
 

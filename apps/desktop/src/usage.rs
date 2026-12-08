@@ -70,8 +70,8 @@ struct Results {
     key: QueryKey,
     main: Report,
     detail: Option<Report>,
-    timeline: Vec<Row>,
-    projects: Vec<Row>,
+    timeline: Vec<Arc<Row>>,
+    projects: Vec<Arc<Row>>,
 }
 
 #[derive(Default)]
@@ -86,6 +86,8 @@ pub(super) struct View {
     detail: Option<Bucket>,
     return_focus: Option<FocusHandle>,
     scroll: ScrollHandle,
+    chart_focus: std::cell::RefCell<Vec<FocusHandle>>,
+    chart_count: std::cell::Cell<usize>,
     menu: Option<toolbar::Menu>,
     dates: Option<(Entity<InputState>, Entity<InputState>)>,
     hint: String,
@@ -99,6 +101,15 @@ pub(super) struct View {
 }
 
 impl Board {
+    fn usage_bucket_focus(&self, c: &Context<Self>) -> FocusHandle {
+        let i = self.usage.chart_count.get();
+        self.usage.chart_count.set(i + 1);
+        let mut handles = self.usage.chart_focus.borrow_mut();
+        if handles.len() == i {
+            handles.push(c.focus_handle().tab_stop(true));
+        }
+        handles[i].clone()
+    }
     pub(super) fn usage_search_changed(&mut self, value: String) {
         if self.usage.location.query.search == value {
             return;
@@ -228,9 +239,9 @@ impl Board {
                             Screen::Overview | Screen::Time | Screen::Activity | Screen::Models
                         ) {
                             let mut rows = if trend == key.query {
-                                main.rows.clone()
+                                main.rows.to_vec()
                             } else {
-                                index.report(&trend, key.today).rows
+                                index.report(&trend, key.today).rows.to_vec()
                             };
                             rows.retain(|r| {
                                 matches!(
@@ -262,7 +273,7 @@ impl Board {
                                 q.search.clear();
                                 q.scope.push(session.clone());
                                 q.group = Group::Project;
-                                index.report(&q, key.today).rows
+                                index.report(&q, key.today).rows.to_vec()
                             })
                             .unwrap_or_default();
                         Arc::new(Results {
@@ -436,6 +447,26 @@ impl Board {
         if self.usage.detail.is_some() || self.usage.menu.is_some() {
             return false;
         }
+        if !search && matches!(k, "left" | "right" | "up" | "down") {
+            let handles = self.usage.chart_focus.borrow();
+            let n = self.usage.chart_count.get();
+            if let Some(i) = handles[..n].iter().position(|h| h.is_focused(w)) {
+                let step = if self.usage.location.screen == Screen::Activity
+                    && matches!(k, "left" | "right")
+                {
+                    7
+                } else {
+                    1
+                };
+                let next = if matches!(k, "left" | "up") {
+                    i.saturating_sub(step)
+                } else {
+                    (i + step).min(n - 1)
+                };
+                handles[next].focus(w, c);
+                return true;
+            }
+        }
         if !matches!(k, "down" | "up" | "enter") || (search && k != "down") {
             return false;
         }
@@ -480,6 +511,7 @@ impl Board {
     }
 
     pub(super) fn usage_page(&mut self, width: f32, compact: bool, c: &mut Context<Self>) -> Div {
+        self.usage.chart_count.set(0);
         if self.usage.show_legacy {
             let body = self.legacy_usage_page(width, compact, c);
             return col()
