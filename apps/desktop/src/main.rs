@@ -1463,7 +1463,9 @@ impl Global for Desktop {}
 enum Route {
     Monitor,
     #[cfg(target_os = "macos")]
-    Settings,
+    TopBarSettings,
+    #[cfg(target_os = "macos")]
+    ObservationIssues,
     #[cfg(target_os = "macos")]
     Session(Key),
 }
@@ -1472,13 +1474,30 @@ impl Route {
     fn apply(
         self,
         board: &mut Board,
-        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] c: &App,
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] w: &mut Window,
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] c: &mut Context<Board>,
     ) {
         board.go(Page::Monitor);
         match self {
             Self::Monitor => {}
             #[cfg(target_os = "macos")]
-            Self::Settings => board.open_settings(SettingsSection::General),
+            Self::TopBarSettings => board.open_settings(SettingsSection::TopBar),
+            #[cfg(target_os = "macos")]
+            Self::ObservationIssues => {
+                board.clear(w, c);
+                board.groups[3] = true;
+                board.collapsed.remove(&3);
+                let groups = board.groups_of(c);
+                if let Some(first) = groups[3].first() {
+                    let key = (first.source.clone(), first.id.clone());
+                    if f32::from(w.viewport_size().width) >= 1020. {
+                        board.select(key);
+                    } else {
+                        board.selected = Some(key);
+                    }
+                    board.reveal_selected_row(c);
+                }
+            }
             #[cfg(target_os = "macos")]
             Self::Session(key) => {
                 if board.data.get_session(&key.0, &key.1).is_some() {
@@ -1503,7 +1522,7 @@ fn open_board(c: &mut App, route: Option<Route>) {
         let opened = window.update(c, |_, w, c| {
             if let Some(route) = route.take() {
                 board.update(c, |board, c| {
-                    route.apply(board, c);
+                    route.apply(board, w, c);
                     board.root.focus(w, c);
                     c.notify();
                 });
@@ -1550,7 +1569,7 @@ fn open_new_board(c: &mut App, route: Option<Route>) {
             c.new(|c| {
                 let mut board = Board::new(w, c, &feed, &updater);
                 if let Some(route) = route {
-                    route.apply(&mut board, c);
+                    route.apply(&mut board, w, c);
                 }
                 board
             })
@@ -1806,7 +1825,8 @@ mod perf_bench {
         #[cfg(target_os = "macos")]
         bench("desktop: top_bar::summarize (200 sessions)", 500, || {
             let v = top_bar::summarize(&feed);
-            assert!(v["groups"].is_array());
+            assert!(v["rows"].is_array());
+            assert!(v["runningCount"].is_u64());
         });
 
         let dag: Vec<graph::Node> = (0usize..200)

@@ -232,7 +232,7 @@ def main():
             wait("표시 방식을 정하고 시작하세요")
             wait("핵심 단축키")
             button("자동 (권장)")
-            wait("마우스를 올려 펼치기")
+            wait("마우스 호버로 펼치기")
             capture("00-onboarding-4-finish")
             button("끔")
             button("모니터 시작하기")
@@ -441,14 +441,36 @@ def main():
             button("Grok · 예시 관측 재개")
             wait("관측을 재개했습니다")
             button("일반")
+            absent("표시 위치")
+            absent("관측 문제 인디케이터 표시")
             click(r"checkbox .*움직임 줄이기")
-            button("자동")
-            wait("마우스를 올려 펼치기")
-            click(r"checkbox .*마우스를 올려 펼치기")
-            assert (Path(env["AITM_HOME"]) / "top-bar-hover").read_text() == "on"
-            button("끔")
             click(r"checkbox .*타임라인 표시")
             capture("07-recovery")
+            button("상단 바")
+            wait("상단 바 미리보기")
+            wait("표시 위치")
+            wait("관측 문제 인디케이터 표시")
+            wait("최대 실행 중 세션 표시 수")
+            wait("실시간 속도·컨텍스트 표시")
+            wait("마우스 호버로 펼치기")
+            button("자동")
+            wait("실행 중 (4)")
+            button("6")
+            wait("최대 6개 표시")
+            click(r"checkbox .*실시간 속도·컨텍스트 표시")
+            click(r"checkbox .*마우스 호버로 펼치기")
+            assert (Path(env["AITM_HOME"]) / "top-bar-hover").read_text() == "off"
+            click(r"checkbox .*마우스 호버로 펼치기")
+            assert (Path(env["AITM_HOME"]) / "top-bar-hover").read_text() == "on"
+            capture("08-top-bar-settings")
+            click(r"checkbox .*관측 문제 인디케이터 표시")
+            prefs = json.loads((Path(env["AITM_HOME"]) / "top-bar-prefs.json").read_text())
+            assert prefs["mode"] == "auto", prefs
+            assert prefs["show_issue_indicator"] is False, prefs
+            assert prefs["row_limit"] == 6, prefs
+            assert prefs["show_metrics"] is False, prefs
+            assert prefs["hover_expand"] is True, prefs
+            button("끔")
             desktop.terminate()
             desktop.wait(timeout=10)
             desktop = start("aitm-desktop")
@@ -457,6 +479,13 @@ def main():
             button("설정")
             assert re.search(r"움직임 줄이기, Value: 1", tree())
             assert re.search(r"타임라인 표시, Value: 1", tree())
+            button("상단 바")
+            wait("상단 바 미리보기")
+            top_bar_tree = tree()
+            assert re.search(r"관측 문제 인디케이터 표시, Value: 0", top_bar_tree), top_bar_tree
+            assert re.search(r"실시간 속도·컨텍스트 표시, Value: 0", top_bar_tree), top_bar_tree
+            assert re.search(r"마우스 호버로 펼치기, Value: 1", top_bar_tree), top_bar_tree
+            button("일반")
             click(r"checkbox .*타임라인 표시")
             button("모니터")
             wait("도구 / 브랜치")

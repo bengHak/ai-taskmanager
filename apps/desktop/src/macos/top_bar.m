@@ -22,7 +22,6 @@ static const CGFloat WingLabelX = 35;
 static const CGFloat WingLabelTrailing = 10;
 static const uint32_t NotchSurface = 0x000000;
 static const uint32_t PanelSurface = 0x141920;
-static const uint32_t PanelSelected = 0x1c3439;
 static const uint32_t PanelText = 0xeaf0f4;
 static const uint32_t PanelSecondary = 0xb7c4ce;
 static const uint32_t PanelMuted = 0x96a6b4;
@@ -59,7 +58,6 @@ static NSImage *Symbol(NSString *name, CGFloat size) {
 
 @interface AITMButton : NSButton
 @property(nonatomic) NSDictionary *session;
-@property(nonatomic, copy) NSString *group;
 @property(nonatomic) BOOL hovered;
 @property(nonatomic) NSTrackingArea *hoverTracking;
 @end
@@ -225,6 +223,27 @@ static AITMButton *PanelAction(NSView *parent, NSRect frame, NSString *label, NS
     return hit;
 }
 
+static CGFloat CompactIssueBadgeWidth(NSInteger issues) {
+    if (issues <= 0) return 0;
+    NSString *text = [@(issues) stringValue];
+    return 14 + TextWidth(text, 10, NSFontWeightBold, YES) + 8;
+}
+
+static void AddCompactIssueBadge(NSView *parent, NSRect frame, NSInteger issues) {
+    NSColor *red = Accent(@"lost");
+    AITMView *badge = Surface(frame, floor(NSHeight(frame) / 2),
+                              [red colorWithAlphaComponent:.20],
+                              [red colorWithAlphaComponent:.45]);
+    [parent addSubview:badge];
+    CGFloat h = NSHeight(frame);
+    Icon(badge, @"circle.fill", NSMakeRect(6, floor((h - 8) / 2), 8, 8), 5.5, red);
+    NSString *text = [@(issues) stringValue];
+    CGFloat textX = 14;
+    NSTextField *label = Text(badge, text, NSMakeRect(textX, 0, NSWidth(frame) - textX - 4, h),
+                              10, NSFontWeightBold, red, YES);
+    label.alignment = NSTextAlignmentCenter;
+}
+
 @class AITMTopBar;
 @interface AITMPanel : NSPanel
 @property(nonatomic, weak) AITMTopBar *controller;
@@ -238,7 +257,6 @@ static AITMButton *PanelAction(NSView *parent, NSRect frame, NSString *label, NS
 @property(nonatomic, weak) AITMTopBar *controller;
 @property(nonatomic) NSTrackingArea *tracking;
 @property(nonatomic) NSScrollView *listScroll;
-@property(nonatomic, copy) NSString *listFilter;
 @end
 
 @interface AITMTopBar : NSObject
@@ -253,7 +271,6 @@ static AITMButton *PanelAction(NSView *parent, NSRect frame, NSString *label, NS
 @property(nonatomic) id mouseMonitor;
 @property(nonatomic) BOOL expanded;
 @property(nonatomic) BOOL hoverExpanded;
-@property(nonatomic, copy) NSString *selectedGroup;
 @property(nonatomic) NSUInteger hoverGeneration;
 @property(nonatomic) NSRect anchor;
 @property(nonatomic) CGFloat anchorX;
@@ -297,8 +314,7 @@ static void PreserveListScroll(NSView *before, NSView *after) {
     if (![before isKindOfClass:AITMTrackedView.class] || ![after isKindOfClass:AITMTrackedView.class]) return;
     AITMTrackedView *old = (AITMTrackedView *)before;
     AITMTrackedView *next = (AITMTrackedView *)after;
-    if (!old.listScroll || !next.listScroll ||
-        (old.listFilter != next.listFilter && ![old.listFilter isEqualToString:next.listFilter])) return;
+    if (!old.listScroll || !next.listScroll) return;
     NSScrollView *scroll = next.listScroll;
     CGFloat last = NSHeight(scroll.documentView.frame) - NSHeight(scroll.contentView.bounds);
     CGFloat y = MIN(MAX(0, NSMinY(old.listScroll.contentView.bounds)), MAX(0, last));
@@ -368,6 +384,14 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     return [self.data[@"reduced"] boolValue] || [NSWorkspace sharedWorkspace].accessibilityDisplayShouldReduceMotion;
 }
 
+- (NSInteger)runningCount {
+    return MAX(0, [self.data[@"runningCount"] integerValue]);
+}
+
+- (NSInteger)issueCount {
+    return MAX(0, [self.data[@"issueCount"] integerValue]);
+}
+
 - (void)preparePanel {
     if (self.panel) return;
     AITMPanel *panel = [[AITMPanel alloc] initWithContentRect:NSMakeRect(0, 0, 232, CapsuleHeight)
@@ -418,16 +442,6 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     [button setAccessibilityLabel:@"AITM 작업 상태"];
 }
 
-- (NSInteger)backgroundRunningCount {
-    NSString *kind = self.data[@"lead"][@"kind"];
-    if ([kind isEqualToString:@"waiting"] || [kind isEqualToString:@"lost"]) {
-        for (NSDictionary *group in self.data[@"groups"]) {
-            if ([group[@"kind"] isEqualToString:@"running"]) return [group[@"count"] integerValue];
-        }
-    }
-    return 0;
-}
-
 - (NSSize)notchWingWidths {
     NSDictionary *lead = self.data[@"lead"];
     CGFloat fitted = WingLabelX + TextWidth(lead[@"label"], 11, NSFontWeightMedium, NO) + WingLabelTrailing;
@@ -439,57 +453,67 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
                                11, NSFontWeightMedium, Color(PanelText), NO);
     if (NSHeight(label.frame) > NSHeight(self.notch) - 2) return NSZeroSize;
     CGFloat right = MAX(NotchControlWidth, floor(left * .72));
-    NSNumber *count = lead[@"count"];
-    if (count.integerValue > 0) {
-        CGFloat required = 42 + TextWidth(count.stringValue, 12, NSFontWeightSemibold, YES);
-        NSInteger running = [self backgroundRunningCount];
-        if (running) required += 14 + TextWidth([@(running) stringValue], 9, NSFontWeightMedium, YES);
-        right = MAX(right, required);
+    NSInteger count = [lead[@"count"] integerValue];
+    NSInteger issues = [self issueCount];
+    CGFloat contentWidth = 14; // chevron
+    if (count > 0) {
+        contentWidth += TextWidth([@(count) stringValue], 12, NSFontWeightSemibold, YES) + 4;
     }
+    if (issues > 0) {
+        if (count > 0) contentWidth += 6;
+        contentWidth += CompactIssueBadgeWidth(issues);
+    }
+    if (count > 0 || issues > 0) contentWidth += 8;
+    right = MAX(right, contentWidth + 28);
     if (right > floor(self.notchAuxiliaryWidths.height) - 16) return NSZeroSize;
     return NSMakeSize(left, right);
 }
 
 - (NSView *)notchWing:(NSRect)frame leading:(BOOL)leading {
     NSDictionary *lead = self.data[@"lead"];
-    NSNumber *count = lead[@"count"];
+    NSInteger count = [lead[@"count"] integerValue];
+    NSInteger issues = [self issueCount];
     NSColor *tone = Accent(lead[@"kind"]);
     NSSize size = frame.size;
     CGFloat middle = size.height / 2;
     AITMView *view = [[AITMView alloc] initWithFrame:frame];
-    NSInteger running = [self backgroundRunningCount];
     if (leading) {
         Icon(view, lead[@"icon"], NSMakeRect(16, middle - 9, 14, 18), 12, tone);
         Text(view, lead[@"label"], NSMakeRect(WingLabelX, 0, size.width - WingLabelX - WingLabelTrailing, size.height), 11,
              NSFontWeightMedium, Color(PanelText), NO);
     } else {
-        CGFloat chevronX = (size.width - 14) / 2;
-        if (count.integerValue > 0) {
-            CGFloat countWidth = TextWidth(count.stringValue, 12, NSFontWeightSemibold, YES);
-            NSString *runningText = [@(running) stringValue];
-            CGFloat runningWidth = running ? 14 + TextWidth(runningText, 9, NSFontWeightMedium, YES) : 0;
-            CGFloat x = floor((size.width - 8 - countWidth - runningWidth - 24) / 2);
-            NSTextField *number = Text(view, count.stringValue, NSMakeRect(x, 0, countWidth, size.height), 12,
+        NSString *countStr = count > 0 ? [@(count) stringValue] : nil;
+        CGFloat countWidth = countStr ? TextWidth(countStr, 12, NSFontWeightSemibold, YES) + 4 : 0;
+        CGFloat issueWidth = CompactIssueBadgeWidth(issues);
+        CGFloat contentWidth = countWidth
+            + (countWidth > 0 && issueWidth > 0 ? 6 : 0)
+            + issueWidth
+            + ((countWidth > 0 || issueWidth > 0) ? 8 : 0)
+            + 14;
+        CGFloat x = MAX(6, floor((size.width - NotchEar - contentWidth) / 2));
+        if (countWidth > 0) {
+            NSTextField *number = Text(view, countStr, NSMakeRect(x, 0, countWidth, size.height), 12,
                                        NSFontWeightSemibold, tone, YES);
             number.alignment = NSTextAlignmentCenter;
-            if (running) {
-                NSColor *green = Accent(@"running");
-                Icon(view, @"circle.fill", NSMakeRect(x + countWidth + 5, middle - 5, 8, 10), 4, green);
-                Text(view, runningText, NSMakeRect(x + countWidth + 14, 0, runningWidth - 14, size.height),
-                     9, NSFontWeightMedium, green, YES);
-            }
-            chevronX = x + countWidth + runningWidth + 10;
+            x += countWidth;
+            if (issueWidth > 0) x += 6;
         }
-        Icon(view, @"chevron.down", NSMakeRect(chevronX, middle - 8, 14, 16), 9, Color(PanelSecondary));
+        if (issueWidth > 0) {
+            AddCompactIssueBadge(view, NSMakeRect(x, floor(middle - 9), issueWidth, 18), issues);
+            x += issueWidth;
+        }
+        if (countWidth > 0 || issueWidth > 0) x += 8;
+        Icon(view, @"chevron.down", NSMakeRect(x, middle - 8, 14, 16), 9, Color(PanelSecondary));
     }
     AITMButton *hit = Button(view, @"", view.bounds, self, @selector(toggleNotch:));
     hit.bordered = NO;
     BOOL en = [self.data[@"locale"] isEqualToString:@"en"];
-    NSString *summary = count.integerValue > 0
-        ? [NSString stringWithFormat:(en ? @"%@ %@" : @"%@ %@건"), lead[@"label"], count]
+    NSString *summary = count > 0
+        ? [NSString stringWithFormat:(en ? @"%@ %ld" : @"%@ %ld건"), lead[@"label"], (long)count]
         : lead[@"label"];
-    if (running) {
-        summary = [summary stringByAppendingFormat:(en ? @" · Running %ld" : @" · 실행 중 %ld건"), (long)running];
+    if (issues > 0) {
+        summary = [summary stringByAppendingFormat:(en ? (issues == 1 ? @" · %ld observation issue" : @" · %ld observation issues")
+                                                       : @" · 관측 문제 %ld건"), (long)issues];
     }
     [hit setAccessibilityLabel:[summary stringByAppendingString:(en ? @" · Expand" : @" · 펼치기")]];
     return view;
@@ -524,12 +548,21 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     return count.integerValue > 0 ? TextWidth(count.stringValue, 12, NSFontWeightBold, YES) + 10 : 0;
 }
 
+- (CGFloat)capsuleTrailingClusterWidth {
+    CGFloat countWidth = [self capsuleCountWidth];
+    CGFloat issueWidth = CompactIssueBadgeWidth([self issueCount]);
+    return (countWidth > 0 ? countWidth + 6 : 0) + (issueWidth > 0 ? issueWidth + 6 : 0);
+}
+
 - (NSView *)compactPanel:(CGFloat)width {
     NSDictionary *lead = self.data[@"lead"];
     NSColor *tone = Accent(lead[@"kind"]);
     NSColor *white = Color(PanelText);
+    NSInteger issues = [self issueCount];
     CGFloat countWidth = [self capsuleCountWidth];
-    CGFloat labelWidth = width - 72 - (countWidth > 0 ? countWidth + 6 : 0);
+    CGFloat issueWidth = CompactIssueBadgeWidth(issues);
+    CGFloat rightCluster = [self capsuleTrailingClusterWidth];
+    CGFloat labelWidth = MAX(40, width - 72 - rightCluster);
     NSTextField *label = Label(lead[@"label"], labelWidth, 13, NSFontWeightSemibold, white, NO);
     CGFloat height = MAX(CapsuleHeight, NSHeight(label.frame) + 16);
     CGFloat middle = height / 2;
@@ -544,9 +577,14 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     Icon(view, lead[@"icon"], NSMakeRect(12, middle - 11, 23, 22), 14, tone);
     [label setFrameOrigin:NSMakePoint(41, floor(middle - NSHeight(label.frame) / 2))];
     [view addSubview:label];
+    CGFloat rightX = width - 31;
+    if (issueWidth > 0) {
+        AddCompactIssueBadge(view, NSMakeRect(rightX - issueWidth, floor(middle - 10), issueWidth, 20), issues);
+        rightX -= issueWidth + 6;
+    }
     if (countWidth > 0) {
-        AITMView *badge = Surface(NSMakeRect(width - 31 - countWidth, middle - 11, countWidth, 22),
-                                 8, [tone colorWithAlphaComponent:.15], nil);
+        AITMView *badge = Surface(NSMakeRect(rightX - countWidth, middle - 11, countWidth, 22),
+                                  8, [tone colorWithAlphaComponent:.15], nil);
         [view addSubview:badge];
         NSTextField *number = Text(badge, [lead[@"count"] stringValue], badge.bounds, 12,
                                    NSFontWeightBold, tone, YES);
@@ -556,9 +594,14 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     AITMButton *hit = Button(view, @"", view.bounds, self, @selector(expand:));
     hit.bordered = NO;
     BOOL en = [self.data[@"locale"] isEqualToString:@"en"];
-    [hit setAccessibilityLabel:countWidth > 0 ?
-        [NSString stringWithFormat:(en ? @"%@ %@ · Expand" : @"%@ %@ · 펼치기"), lead[@"label"], lead[@"count"]] :
-        [NSString stringWithFormat:(en ? @"%@ · Expand" : @"%@ · 펼치기"), lead[@"label"]]];
+    NSString *summary = countWidth > 0
+        ? [NSString stringWithFormat:(en ? @"%@ %@" : @"%@ %@건"), lead[@"label"], lead[@"count"]]
+        : lead[@"label"];
+    if (issues > 0) {
+        summary = [summary stringByAppendingFormat:(en ? (issues == 1 ? @" · %ld observation issue" : @" · %ld observation issues")
+                                                       : @" · 관측 문제 %ld건"), (long)issues];
+    }
+    [hit setAccessibilityLabel:[summary stringByAppendingString:(en ? @" · Expand" : @" · 펼치기")]];
     return view;
 }
 
@@ -625,38 +668,30 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
 
 - (NSView *)dashboard:(CGFloat)width detached:(BOOL)detached {
     NSDictionary *lead = self.data[@"lead"];
-    NSArray<NSDictionary *> *groups = self.data[@"groups"];
-    NSUInteger rowLimit = [self.data[@"rowLimit"] unsignedIntegerValue];
+    NSUInteger rowLimit = MAX(1U, [self.data[@"rowLimit"] unsignedIntegerValue]);
+    NSInteger runningTotal = [self runningCount];
+    NSInteger issues = [self issueCount];
     NSMutableArray<NSDictionary *> *rows = [NSMutableArray arrayWithCapacity:rowLimit];
     for (NSDictionary *row in self.data[@"rows"]) {
-        if (self.selectedGroup && ![row[@"kind"] isEqualToString:self.selectedGroup]) continue;
+        if (![row[@"kind"] isEqualToString:@"running"]) continue;
         if (rows.count == rowLimit) break;
         [rows addObject:row];
     }
-    NSUInteger total = 0;
-    NSUInteger filteredTotal = 0;
-    CGFloat minimumFilterWidth = 0;
-    for (NSDictionary *group in groups) {
-        NSUInteger count = [group[@"count"] unsignedIntegerValue];
-        total += count;
-        if (!self.selectedGroup || [group[@"kind"] isEqualToString:self.selectedGroup]) filteredTotal += count;
-        CGFloat filterWidth = 40 + TextWidth(group[@"label"], 10, NSFontWeightSemibold, NO)
-            + TextWidth([group[@"count"] stringValue], 11, NSFontWeightSemibold, YES);
-        minimumFilterWidth = MAX(minimumFilterWidth, filterWidth);
-    }
-    NSUInteger overflow = filteredTotal > rows.count ? filteredTotal - rows.count : 0;
+    NSUInteger overflow = runningTotal > (NSInteger)rows.count ? (NSUInteger)runningTotal - rows.count : 0;
     BOOL attached = !detached && !NSIsEmptyRect(self.notch);
-    CGFloat header = attached ? NSHeight(self.notch) : 37;
+    CGFloat header = attached ? NSHeight(self.notch) : 38;
     CGFloat padding = 16;
     CGFloat listWidth = width - 2 * padding;
-    NSUInteger columns = (listWidth - 15) / 4 >= minimumFilterWidth ? 4 : 2;
-    CGFloat cellWidth = (listWidth - (columns - 1) * 5) / columns;
-    CGFloat filterY = header + 6;
-    CGFloat listY = filterY + ceil(groups.count / (CGFloat)columns) * 31 + 3;
+    CGFloat stripY = header + 6;
+    CGFloat stripHeight = 24;
+    CGFloat listY = stripY + stripHeight + 6;
 
     BOOL en = [self.data[@"locale"] isEqualToString:@"en"];
-    NSString *moreTitle = overflow ? [NSString stringWithFormat:(en ? @"+%lu more · View all in Explorer" : @"그 외 %lu개 세션 · 모니터에서 전체 보기"),
-                                     (unsigned long)overflow] : nil;
+    NSString *moreTitle = overflow
+        ? [NSString stringWithFormat:(en ? @"+%lu more running · View all in Explorer"
+                                         : @"그 외 실행 중 %lu개 · 모니터에서 전체 보기"),
+                                     (unsigned long)overflow]
+        : nil;
     NSTextField *moreLabel = moreTitle ? Label(moreTitle, listWidth - 36, 11, NSFontWeightMedium, Color(PanelSecondary), NO) : nil;
     CGFloat bottom = moreLabel ? 12 + MAX(23, NSHeight(moreLabel.frame) + 7) : 12;
     NSScreen *screen = self.item.button.window.screen ?: NSScreen.screens.firstObject;
@@ -664,7 +699,11 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
         ? (attached ? NSMaxY(self.notch) : NSMaxY(self.anchor)) - NSMinY(self.anchor)
         : NSHeight(screen.visibleFrame);
     CGFloat listMaxHeight = MAX(1, PanelHeightForRoom(room - ScreenMargin) - listY - bottom);
-    NSString *message = self.selectedGroup ? (en ? @"No sessions in this status" : @"이 상태의 세션 없음") : lead[@"label"];
+    BOOL specialLead = [lead[@"kind"] isEqualToString:@"lost"]
+        || [lead[@"icon"] isEqualToString:@"pause.circle"];
+    NSString *message = specialLead
+        ? lead[@"label"]
+        : (en ? @"No running sessions" : @"실행 중인 세션이 없습니다");
     NSView *list = [self sessionList:rows width:listWidth message:message];
     BOOL scrolls = NSHeight(list.frame) > listMaxHeight;
     if (scrolls) {
@@ -676,7 +715,6 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     CGFloat height = listY + visibleListHeight + bottom;
     AITMTrackedView *tracked = [[AITMTrackedView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
     if (!detached) tracked.controller = self;
-    tracked.listFilter = self.selectedGroup;
     tracked.wantsLayer = YES;
     AITMView *view = Surface(tracked.bounds, attached ? 0 : 16, Color(attached ? NotchSurface : 0x10141a),
                              attached ? nil : Color(PanelRule));
@@ -686,20 +724,19 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     CGFloat headerY = (header - 24) / 2;
     CGFloat titleWidth = attached ? (width - NSWidth(self.notch)) / 2 - padding - 8 : width - 160;
     CGFloat brandWidth = TextWidth(@"AITM", 12, NSFontWeightSemibold, NO);
-    NSString *count = total
-        ? (en ? (total == 1 ? @"1 session" : [NSString stringWithFormat:@"%lu sessions", (unsigned long)total])
-              : [NSString stringWithFormat:@"%lu개 세션", (unsigned long)total])
-        : nil;
+    NSString *count = runningTotal > 0
+        ? (en ? [NSString stringWithFormat:@"%ld running", (long)runningTotal]
+              : [NSString stringWithFormat:@"실행 중 %ld", (long)runningTotal])
+        : (en ? @"Idle" : @"대기");
     CGFloat countWidth = TextWidth(count, 10, NSFontWeightMedium, YES);
-    BOOL stackCount = count && titleWidth < brandWidth + 5 + countWidth;
+    BOOL stackCount = titleWidth < brandWidth + 6 + countWidth;
     Text(view, @"AITM", NSMakeRect(padding, stackCount ? 1 : headerY, brandWidth, stackCount ? 0 : 24),
          12, NSFontWeightSemibold, Color(PanelText), NO);
-    if (count) {
-        CGFloat x = stackCount ? padding : padding + brandWidth + 5;
-        Text(view, count, NSMakeRect(x, stackCount ? header - 14 : headerY,
-                                     stackCount ? titleWidth : countWidth, stackCount ? 0 : 24),
-             10, NSFontWeightMedium, Color(PanelMuted), YES);
-    }
+    CGFloat countX = stackCount ? padding : padding + brandWidth + 6;
+    Text(view, count, NSMakeRect(countX, stackCount ? header - 14 : headerY,
+                                 stackCount ? titleWidth : countWidth, stackCount ? 0 : 24),
+         10, NSFontWeightMedium, runningTotal > 0 ? Accent(@"running") : Color(PanelMuted), YES);
+
     CGFloat actionSize = 22;
     CGFloat actionX = width - padding - actionSize;
     if (!detached) {
@@ -710,7 +747,7 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
         actionX -= actionSize + 1;
     }
     AITMButton *settings = PanelAction(view, NSMakeRect(actionX, headerY, actionSize, 24),
-                                       en ? @"Settings" : @"설정",
+                                       en ? @"Top Bar Settings" : @"상단 바 설정",
                                        nil, @"gearshape", self, @selector(openSettings:));
     settings.identifier = @"settings";
     NSString *monitorLabel = en ? @"Explorer" : @"모니터";
@@ -723,32 +760,44 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
                                       @selector(openMonitor:));
     monitor.identifier = @"monitor";
 
-    [groups enumerateObjectsUsingBlock:^(NSDictionary *group, NSUInteger index, BOOL *stop __unused) {
-        NSColor *tint = Accent(group[@"kind"]);
-        BOOL active = [group[@"count"] integerValue] > 0;
-        BOOL selected = [group[@"kind"] isEqualToString:self.selectedGroup];
-        NSRect frame = NSMakeRect(padding + (cellWidth + 5) * (index % columns),
-                                  filterY + 31 * (index / columns), cellWidth, 26);
-        AITMView *cell = Surface(frame, 7, Color(selected ? PanelSelected : PanelSurface), selected ? tint : nil);
-        [view addSubview:cell];
-        NSString *countText = [group[@"count"] stringValue];
-        CGFloat numberWidth = TextWidth(countText, 11, NSFontWeightSemibold, YES);
-        Icon(cell, group[@"icon"], NSMakeRect(7, 5, 14, 16), 10, active || selected ? tint : Color(PanelMuted));
-        Text(cell, group[@"label"], NSMakeRect(26, 0, cellWidth - 40 - numberWidth, 26), 10,
-             NSFontWeightSemibold, Color(active || selected ? PanelText : PanelMuted), NO);
-        NSTextField *number = Text(cell, countText, NSMakeRect(cellWidth - 8 - numberWidth, 0, numberWidth, 26), 11,
-                                   NSFontWeightSemibold, active || selected ? tint : Color(PanelMuted), YES);
-        number.alignment = NSTextAlignmentRight;
-        AITMButton *hit = Button(cell, @"", cell.bounds, self, @selector(filterGroup:));
-        hit.bordered = NO;
-        hit.group = group[@"kind"];
-        hit.identifier = [@"group:" stringByAppendingString:hit.group];
-        hit.enabled = active || selected;
-        [hit setAccessibilityLabel:[NSString stringWithFormat:(en ? @"%@ %@ · %@" : @"%@ %@건 · %@"),
-                                    group[@"label"], group[@"count"],
-                                    selected ? (en ? @"Clear filter" : @"필터 해제")
-                                             : (en ? @"Filter status" : @"상태 필터")]];
-    }];
+    // Sub-header strip: Running-only heading on the left, compact clickable Observation Issues indicator on the right.
+    NSColor *green = runningTotal > 0 ? Accent(@"running") : Color(PanelMuted);
+    Icon(view, @"circle.fill", NSMakeRect(padding + 2, stripY + floor((stripHeight - 8) / 2), 8, 8), 5.5, green);
+    NSString *sectionTitle = en
+        ? [NSString stringWithFormat:@"Running (%ld)", (long)runningTotal]
+        : [NSString stringWithFormat:@"실행 중 (%ld)", (long)runningTotal];
+    CGFloat issuePillWidth = 0;
+    NSString *issueLabel = nil;
+    if (issues > 0) {
+        issueLabel = [self.data[@"issueLabel"] isKindOfClass:NSString.class]
+            ? self.data[@"issueLabel"]
+            : (en ? (issues == 1 ? @"1 issue" : [NSString stringWithFormat:@"%ld issues", (long)issues])
+                  : [NSString stringWithFormat:@"관측 문제 %ld", (long)issues]);
+        CGFloat labelW = TextWidth(issueLabel, 10.5, NSFontWeightSemibold, NO);
+        issuePillWidth = MIN(floor(listWidth * .55), 24 + labelW + 19);
+    }
+    CGFloat sectionMaxWidth = listWidth - 16 - (issuePillWidth > 0 ? issuePillWidth + 10 : 0);
+    Text(view, sectionTitle, NSMakeRect(padding + 14, stripY, MAX(60, sectionMaxWidth), stripHeight),
+         11, NSFontWeightSemibold, Color(PanelSecondary), YES);
+
+    if (issues > 0 && issuePillWidth > 0) {
+        NSColor *red = Accent(@"lost");
+        NSRect pillFrame = NSMakeRect(width - padding - issuePillWidth, stripY + 1, issuePillWidth, 22);
+        AITMView *pill = Surface(pillFrame, 11, [red colorWithAlphaComponent:.16], [red colorWithAlphaComponent:.45]);
+        [view addSubview:pill];
+        Icon(pill, @"bolt.slash", NSMakeRect(8, 3, 12, 16), 9.5, red);
+        Text(pill, issueLabel, NSMakeRect(23, 0, issuePillWidth - 40, 22),
+             10.5, NSFontWeightSemibold, red, YES);
+        Icon(pill, @"arrow.up.right", NSMakeRect(issuePillWidth - 17, 3, 11, 16), 8.5, red);
+        AITMButton *issueHit = Button(pill, @"", pill.bounds, self, @selector(openObservationIssues:));
+        issueHit.bordered = NO;
+        issueHit.identifier = @"observation-issues";
+        issueHit.toolTip = en ? @"Open Explorer filtered to Observation Issues" : @"관측 문제 필터로 모니터 열기";
+        [issueHit setAccessibilityLabel:en
+            ? [NSString stringWithFormat:@"%@ · Open in Explorer", issueLabel]
+            : [NSString stringWithFormat:@"%@ · 모니터에서 보기", issueLabel]];
+    }
+
     if (scrolls) {
         NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(padding, listY, listWidth, visibleListHeight)];
         scroll.drawsBackground = NO;
@@ -801,9 +850,8 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     self.panel.level = attached ? NSStatusWindowLevel : NSFloatingWindowLevel;
     self.panel.hasShadow = !attached;
     CGFloat available = NSWidth(self.anchor) - 2 * ScreenMargin;
-    CGFloat countWidth = [self capsuleCountWidth];
     CGFloat capsuleWidth = 72 + TextWidth(self.data[@"lead"][@"label"], 13, NSFontWeightSemibold, NO)
-        + (countWidth > 0 ? countWidth + 6 : 0);
+        + [self capsuleTrailingClusterWidth];
     CGFloat preferred = self.expanded ? PanelWidth : MAX(180, capsuleWidth);
     CGFloat width = MIN(available, attached ? MAX(preferred, NSWidth(self.notch) + 256) : preferred);
     CGFloat x = MAX(NSMinX(self.anchor) + ScreenMargin, MIN(self.anchorX - width / 2,
@@ -840,7 +888,6 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
 - (void)refreshPlacement:(NSNotification *)notification {
     self.expanded = NO;
     self.hoverExpanded = NO;
-    self.selectedGroup = nil;
     self.hoverGeneration++;
     [self removeMonitors];
     [self.popover close];
@@ -879,14 +926,42 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
 
 - (void)updateMenuBadge {
     NSDictionary *lead = self.data[@"lead"];
-    NSNumber *count = lead[@"count"];
+    NSInteger running = [self runningCount];
+    NSInteger issues = [self issueCount];
     BOOL menuOnly = NSIsEmptyRect(self.anchor) || (!NSIsEmptyRect(self.notch) && !self.expanded && !self.notchPanel.isVisible);
-    self.item.button.title = menuOnly && count.integerValue > 0
-        ? [NSString stringWithFormat:@" %@", count] : @"";
+    if (menuOnly && (running > 0 || issues > 0)) {
+        NSMutableAttributedString *title = [[NSMutableAttributedString alloc] init];
+        NSFont *font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
+        if (running > 0) {
+            NSAttributedString *runPart = [[NSAttributedString alloc]
+                initWithString:[NSString stringWithFormat:@" %ld", (long)running]
+                    attributes:@{NSFontAttributeName: font}];
+            [title appendAttributedString:runPart];
+        }
+        if (issues > 0) {
+            NSAttributedString *issuePart = [[NSAttributedString alloc]
+                initWithString:[NSString stringWithFormat:@" ●%ld", (long)issues]
+                    attributes:@{
+                        NSFontAttributeName: font,
+                        NSForegroundColorAttributeName: Accent(@"lost"),
+                    }];
+            [title appendAttributedString:issuePart];
+        }
+        self.item.button.attributedTitle = title;
+    } else {
+        self.item.button.attributedTitle = [[NSAttributedString alloc] initWithString:@""];
+        self.item.button.title = @"";
+    }
     self.item.button.contentTintColor = Accent(lead[@"kind"]);
-    self.item.button.toolTip = self.item.button.accessibilityLabel = count.integerValue > 0
-        ? [NSString stringWithFormat:@"AITM · %@ %@", lead[@"label"], count]
+    BOOL en = [self.data[@"locale"] isEqualToString:@"en"];
+    NSString *tip = running > 0
+        ? [NSString stringWithFormat:@"AITM · %@ %ld", lead[@"label"], (long)running]
         : [NSString stringWithFormat:@"AITM · %@", lead[@"label"]];
+    if (issues > 0) {
+        tip = [tip stringByAppendingFormat:(en ? (issues == 1 ? @" · %ld observation issue" : @" · %ld observation issues")
+                                               : @" · 관측 문제 %ld"), (long)issues];
+    }
+    self.item.button.toolTip = self.item.button.accessibilityLabel = tip;
 }
 
 - (void)update:(NSDictionary *)data mode:(uint8_t)mode {
@@ -960,7 +1035,6 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     if (!self.expanded) return;
     self.expanded = NO;
     self.hoverExpanded = NO;
-    self.selectedGroup = nil;
     self.hoverGeneration++;
     [self removeMonitors];
     [self.panel resignKeyWindow];
@@ -1012,8 +1086,8 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
         NSMenu *menu = [[NSMenu alloc] init];
         BOOL en = [self.data[@"locale"] isEqualToString:@"en"];
         NSArray<NSString *> *titles = en
-            ? @[@"Open Explorer", @"Settings", @"Quit AITM"]
-            : @[@"모니터 열기", @"설정", @"AITM 종료"];
+            ? @[@"Open Explorer", @"Top Bar Settings", @"Quit AITM"]
+            : @[@"모니터 열기", @"상단 바 설정", @"AITM 종료"];
         SEL selections[] = {@selector(openMonitor:), @selector(openSettings:), @selector(quit:)};
         for (NSUInteger i = 0; i < titles.count; i++) {
             NSMenuItem *entry = [menu addItemWithTitle:titles[i] action:selections[i] keyEquivalent:@""];
@@ -1027,7 +1101,6 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
         return;
     }
     [self collapse];
-    self.selectedGroup = nil;
     if (!self.popover) {
         self.popover = [[NSPopover alloc] init];
         self.popover.behavior = NSPopoverBehaviorTransient;
@@ -1039,15 +1112,6 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     [self.popover showRelativeToRect:self.item.button.bounds ofView:self.item.button preferredEdge:NSRectEdgeMinY];
 }
 
-- (void)filterGroup:(AITMButton *)sender {
-    self.selectedGroup = [self.selectedGroup isEqualToString:sender.group] ? nil : sender.group;
-    if (self.popover.isShown) {
-        [self replacePopoverContent];
-    } else {
-        [self renderPanel:YES];
-    }
-}
-
 - (void)send:(uint8_t)kind session:(NSDictionary *)session {
     [self.popover close];
     [self collapse];
@@ -1057,6 +1121,7 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
 - (void)openSession:(AITMButton *)sender { [self send:3 session:sender.session]; }
 - (void)openMonitor:(id)sender { [self send:0 session:nil]; }
 - (void)openSettings:(id)sender { [self send:1 session:nil]; }
+- (void)openObservationIssues:(id)sender { [self send:4 session:nil]; }
 - (void)quit:(id)sender { [self send:2 session:nil]; }
 
 - (void)stop {
