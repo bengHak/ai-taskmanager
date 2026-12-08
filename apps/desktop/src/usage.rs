@@ -1,680 +1,651 @@
 use super::*;
-use aitm::usage::{Amounts, Page as ReportPage, Query, Status};
+use aitm::usage::{
+    Status,
+    dashboard::{self, Group, Index, Key as Bucket, Metrics, Period, Query, Report, Row, Sort},
+    events,
+};
+use chrono::{Datelike, Days, NaiveDate};
+use std::sync::Arc;
+
+mod charts;
+mod legacy;
+mod subscriptions;
+mod table;
+mod toolbar;
+
+#[derive(Copy, Clone, Default, Eq, PartialEq, Debug)]
+enum Screen {
+    #[default]
+    Overview,
+    Time,
+    Models,
+    Agents,
+    Projects,
+    Activity,
+    Subscriptions,
+}
+impl Screen {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Overview => t("개요", "Overview"),
+            Self::Time => t("시간·일·월", "Hourly / Daily / Monthly"),
+            Self::Models => t("모델", "Models"),
+            Self::Agents => t("에이전트", "Agents"),
+            Self::Projects => t("프로젝트·세션", "Projects & Sessions"),
+            Self::Subscriptions => t("구독", "Subscriptions"),
+            Self::Activity => t("활동", "Activity"),
+        }
+    }
+    fn group(self) -> Group {
+        match self {
+            Self::Models => Group::Model,
+            Self::Agents => Group::Agent,
+            Self::Projects => Group::Project,
+            Self::Time => Group::Hour,
+            _ => Group::Day,
+        }
+    }
+}
+#[derive(Default, Clone)]
+struct Location {
+    screen: Screen,
+    query: Query,
+    selected: Option<usize>,
+    page: usize,
+    chart_page: usize,
+    cost_chart: bool,
+    breakdown: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct QueryKey {
+    query: Query,
+    detail: Option<Bucket>,
+    revision: i64,
+    today: NaiveDate,
+    screen: Screen,
+}
+
+struct Results {
+    key: QueryKey,
+    main: Report,
+    detail: Option<Report>,
+    timeline: Vec<Arc<Row>>,
+    projects: Vec<Arc<Row>>,
+}
 
 #[derive(Default)]
 pub(super) struct View {
-    local: aitm::usage::Collector,
-    client: Option<String>,
-    pub page: usize,
-    force: bool,
-    requested: Option<(Query, Instant)>,
-    report: Option<(Query, ReportPage)>,
-    error: bool,
-    task: Option<Task<()>>,
-}
-
-impl View {
-    pub(super) fn has_client(&self) -> bool {
-        self.client.is_some()
-    }
+    legacy: legacy::View,
+    quota: subscriptions::State,
+    show_legacy: bool,
+    local: events::Collector,
+    fallback: bool,
+    location: Location,
+    history: Vec<(Location, Point<Pixels>, Option<FocusHandle>)>,
+    detail: Option<Bucket>,
+    return_focus: Option<FocusHandle>,
+    scroll: ScrollHandle,
+    chart_focus: std::cell::RefCell<Vec<FocusHandle>>,
+    chart_count: std::cell::Cell<usize>,
+    menu: Option<toolbar::Menu>,
+    dates: Option<(Entity<InputState>, Entity<InputState>)>,
+    hint: String,
+    status: Option<Status>,
+    refresh: bool,
+    polled: Option<Instant>,
+    scan: Option<Task<()>>,
+    index: Option<(i64, Arc<Index>)>,
+    results: Option<Arc<Results>>,
+    calculation: Option<Task<()>>,
 }
 
 impl Board {
-    fn fetch_usage(&mut self, query: &Query, c: &mut Context<Self>) {
-        let view = &mut self.usage;
-        if view.task.is_some() {
+    fn usage_bucket_focus(&self, c: &Context<Self>) -> FocusHandle {
+        let i = self.usage.chart_count.get();
+        self.usage.chart_count.set(i + 1);
+        let mut handles = self.usage.chart_focus.borrow_mut();
+        if handles.len() == i {
+            handles.push(c.focus_handle().tab_stop(true));
+        }
+        handles[i].clone()
+    }
+    pub(super) fn usage_search_changed(&mut self, value: String) {
+        if self.usage.location.query.search == value {
             return;
         }
-        let interval = if view
-            .report
-            .as_ref()
-            .is_some_and(|(_, page)| page.status == Status::Scanning)
-        {
-            Duration::from_secs(1)
+        self.usage.location.query.search = value;
+        self.usage.legacy.page = 0;
+        self.usage.location.page = 0;
+        self.usage.location.selected = None;
+    }
+    fn poll_dashboard(&mut self, c: &mut Context<Self>) {
+        let v = &mut self.usage;
+        let interval = if v.status == Some(Status::Scanning) {
+            1
         } else {
-            Duration::from_secs(15)
+            15
         };
-        if !view.force
-            && view
-                .requested
-                .as_ref()
-                .is_some_and(|(prior, at)| prior == query && at.elapsed() < interval)
+        if v.scan.is_some()
+            || (!v.refresh
+                && v.polled
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(interval)))
         {
             return;
         }
-        view.requested = Some((query.clone(), Instant::now()));
-        let request = Query {
-            refresh: std::mem::take(&mut view.force),
-            ..query.clone()
-        };
-        let local = view.local.clone();
-        let query = query.clone();
-        view.task = Some(c.spawn(async move |this, c| {
-            let result = c
+        v.polled = Some(Instant::now());
+        let force = std::mem::take(&mut v.refresh);
+        let known = v.index.as_ref().map(|(r, i)| (*r, i.timezone));
+        let local = v.local.clone();
+        v.scan = Some(c.spawn(async move |this, c| {
+            let res = c
                 .background_executor()
                 .spawn(async move {
-                    match send(Request::Usage {
-                        query: request.clone(),
-                    }) {
-                        Ok(reply) => reply.usage,
-                        // A collector from an older app can still own the user's socket.
-                        Err(error) if error.to_string().contains("unknown variant `usage`") => {
-                            Some(local.page(request))
-                        }
-                        Err(_) => None,
-                    }
+                    let zone = dashboard::system_zone()
+                        .ok_or_else(|| anyhow::anyhow!("unavailable time zone"))?;
+                    let known = known.filter(|(_, z)| *z == zone).map(|(r, _)| r);
+                    let (page, fallback) = events::read_snapshot(known, force, &local)?;
+                    let index = page
+                        .revision
+                        .filter(|revision| Some(*revision) != known)
+                        .map(|r| (r, Arc::new(Index::new(page.rows, zone))));
+                    Ok::<_, anyhow::Error>((page.status, fallback, index))
                 })
                 .await;
             let _ = this.update(c, |b, c| {
-                b.usage.task = None;
-                b.usage.error = result.is_none();
-                if let Some(result) = result {
-                    b.usage.report = Some((query, result));
+                b.usage.scan = None;
+                match res {
+                    Ok((status, fallback, new)) => {
+                        b.usage.status = Some(status);
+                        b.usage.fallback = fallback;
+                        if let Some(index) = new {
+                            b.usage.index = Some(index);
+                            b.usage.results = None;
+                        }
+                    }
+                    Err(_) => b.usage.status = Some(Status::Failed),
                 }
                 c.notify();
             });
         }));
     }
 
-    fn usage_client(&mut self, client: Option<String>, w: &mut Window, c: &mut Context<Self>) {
-        self.usage.client = client;
-        self.usage.page = 0;
-        let placeholder = if self.usage.client.is_some() {
-            t("세션·모델 검색", "Search sessions & models")
-        } else {
-            t("클라이언트 검색", "Search clients")
-        };
-        self.usage_search.update(c, |search, c| {
-            search.set_value("", w, c);
-            search.set_placeholder(placeholder, w, c);
-        });
+    fn usage_query_key(&self, c: &Context<Self>) -> Option<QueryKey> {
+        let (revision, index) = self.usage.index.as_ref()?;
+        let today = chrono::Utc::now()
+            .with_timezone(&index.timezone)
+            .date_naive();
+        let mut query = self.usage.location.query.clone();
+        if self.usage.location.screen == Screen::Activity {
+            let (year_start, end) = Period::Year.dates(today)?;
+            let (start, last) = query.period.dates(today).unwrap_or((year_start, end));
+            query.period = Period::Custom(start.max(year_start), last.min(end));
+        }
+        query.search = self.usage_search.read(c).value().trim().to_owned();
+        Some(QueryKey {
+            query,
+            detail: self.usage.detail.clone(),
+            revision: *revision,
+            today,
+            screen: self.usage.location.screen,
+        })
+    }
+    fn update_usage_report(&mut self, c: &mut Context<Self>) -> Option<Arc<Results>> {
+        let key = self.usage_query_key(c)?;
+        if let Some(r) = &self.usage.results
+            && r.key == key
+        {
+            return Some(r.clone());
+        }
+        let prior = self
+            .usage
+            .results
+            .as_ref()
+            .filter(|r| {
+                r.key.revision == key.revision
+                    && r.key.screen == key.screen
+                    && r.key.today == key.today
+                    && r.key.query == key.query
+            })
+            .cloned();
+        if self.usage.calculation.is_none() {
+            let index = self.usage.index.as_ref()?.1.clone();
+            self.usage.calculation = Some(c.spawn(async move |this, c| {
+                let results = c
+                    .background_executor()
+                    .spawn(async move {
+                        let main = index.report(&key.query, key.today);
+                        let mut trend = key.query.clone();
+                        trend.search.clear();
+                        if key.screen == Screen::Models {
+                            trend.group = Group::Day;
+                        }
+                        if key.screen == Screen::Overview && trend.group == Group::Day {
+                            let wide = trend
+                                .period
+                                .dates(key.today)
+                                .is_some_and(|(a, b)| (b - a).num_days() > 90)
+                                || (trend.period == Period::All
+                                    && main
+                                        .first_day
+                                        .zip(main.last_day)
+                                        .is_some_and(|(a, b)| (b - a).num_days() >= 90));
+                            if wide {
+                                trend.group = Group::Week;
+                            }
+                        }
+                        let timeline = if matches!(
+                            key.screen,
+                            Screen::Overview | Screen::Time | Screen::Activity | Screen::Models
+                        ) {
+                            let mut rows = if trend == key.query {
+                                main.rows.to_vec()
+                            } else {
+                                index.report(&trend, key.today).rows.to_vec()
+                            };
+                            rows.retain(|r| {
+                                matches!(
+                                    r.key,
+                                    Bucket::Day(_)
+                                        | Bucket::Month(_)
+                                        | Bucket::Week(_)
+                                        | Bucket::Hour(..)
+                                        | Bucket::Profile(_)
+                                )
+                            });
+                            rows.sort_unstable_by(|a, b| a.key.display_order(&b.key));
+                            rows
+                        } else {
+                            vec![]
+                        };
+                        let detail = key.detail.as_ref().map(|session| {
+                            let mut q = key.query.clone();
+                            q.search.clear();
+                            q.scope.push(session.clone());
+                            q.group = Group::ClientModel;
+                            index.report(&q, key.today)
+                        });
+                        let projects = key
+                            .detail
+                            .as_ref()
+                            .map(|session| {
+                                let mut q = key.query.clone();
+                                q.search.clear();
+                                q.scope.push(session.clone());
+                                q.group = Group::Project;
+                                index.report(&q, key.today).rows.to_vec()
+                            })
+                            .unwrap_or_default();
+                        Arc::new(Results {
+                            key,
+                            main,
+                            detail,
+                            timeline,
+                            projects,
+                        })
+                    })
+                    .await;
+                let _ = this.update(c, |b, c| {
+                    b.usage.calculation = None;
+                    b.usage.results = Some(results);
+                    c.notify();
+                });
+            }));
+        }
+        prior
     }
 
-    pub(super) fn usage_page(
-        &mut self,
-        viewport_width: f32,
-        compact: bool,
-        c: &mut Context<Self>,
-    ) -> Div {
-        let query = Query {
-            client: self.usage.client.clone(),
-            page: self.usage.page,
-            search: self.usage_search.read(c).value().trim().to_string(),
-            refresh: false,
-        };
-        self.fetch_usage(&query, c);
-        let report = self.usage.report.as_ref().map(|(_, report)| report);
-        let current = self
-            .usage
-            .report
-            .as_ref()
-            .filter(|(prior, _)| prior == &query)
-            .map(|(_, report)| report);
-        let fetching = self.usage.task.is_some() || self.usage.force;
-        let scanning = report.is_some_and(|r| r.status == Status::Scanning);
-        let can_refresh = !fetching
-            && !scanning
-            && report.is_none_or(|r| !matches!(r.status, Status::Disabled | Status::Unavailable));
-        let board_w = board_available_width(viewport_width, self.detail);
-        let show_wide = !compact && board_w >= 1120.;
-        let pad_x = if compact {
-            density::PAGE_PAD_X_COMPACT
+    fn save_usage_location(&mut self, w: &Window, c: &Context<Self>) {
+        self.usage.location.query.search = self.usage_search.read(c).value().to_string();
+        self.usage.history.push((
+            self.usage.location.clone(),
+            self.usage.scroll.offset(),
+            w.focused(c),
+        ));
+    }
+    fn set_usage_group(&mut self, group: Group) {
+        let v = &mut self.usage.location;
+        v.query.group = group;
+        v.query.sort = if group.time() {
+            Sort::Name
         } else {
-            density::PAGE_PAD_X
+            Sort::Tokens
         };
-        let detail_label = current
-            .and_then(|r| r.client_label.clone())
-            .or(query.client.clone());
-        let mut header = row()
-            .gap(px(8.))
-            .px(px(pad_x))
-            .h(px(density::SUBHEADER_H))
-            .bg(rgb(SURFACE_DIM))
-            .flex_none();
-        if let Some(label) = detail_label {
-            header = header
+        v.query.ascending = group == Group::Profile;
+        v.page = 0;
+        v.selected = None;
+        v.chart_page = 0;
+        self.usage.scroll.set_offset(Point::default());
+    }
+    fn usage_screen(&mut self, screen: Screen, w: &mut Window, c: &mut Context<Self>) {
+        if self.usage.location.screen == Screen::Subscriptions {
+            self.stop_usage_subscriptions();
+        }
+        self.save_usage_location(w, c);
+        self.usage.location.screen = screen;
+        if screen == Screen::Activity {
+            self.usage.location.query.period = Period::Year;
+        }
+        self.set_usage_group(screen.group());
+        self.usage.menu = None;
+        self.usage.detail = None;
+        self.usage_search.update(c, |s, c| s.set_value("", w, c));
+    }
+    fn open_usage_bucket(&mut self, key: Bucket, w: &mut Window, c: &mut Context<Self>) {
+        self.usage.menu = None;
+        if matches!(key, Bucket::Session(..) | Bucket::Account(..)) {
+            self.usage.return_focus = w.focused(c);
+            self.usage.detail = Some(key);
+            self.root.focus(w, c);
+            return;
+        }
+        self.save_usage_location(w, c);
+        let (screen, group) = match &key {
+            Bucket::Week(_) | Bucket::Month(_) => (Screen::Time, Group::Day),
+            Bucket::Day(_) => (Screen::Time, Group::Hour),
+            Bucket::Hour(..) | Bucket::Profile(_) => (Screen::Models, Group::ClientModel),
+            _ => (Screen::Projects, Group::Session),
+        };
+        if let Bucket::Day(d) = key {
+            self.usage.location.query.period = Period::Custom(d, d);
+        }
+        if let Bucket::Week(d) = key {
+            let last = d + Days::new(6);
+            let (start, end) = self
+                .usage
+                .location
+                .query
+                .period
+                .dates(chrono::Local::now().date_naive())
+                .unwrap_or((d, last));
+            self.usage.location.query.period = Period::Custom(d.max(start), last.min(end));
+        }
+        self.usage.location.query.scope.push(key);
+        self.usage.location.screen = screen;
+        self.set_usage_group(group);
+        self.usage_search.update(c, |s, c| s.set_value("", w, c));
+        self.root.focus(w, c);
+    }
+    fn back_usage(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if self.usage.location.screen == Screen::Subscriptions {
+            self.stop_usage_subscriptions();
+        }
+        if self.usage.menu.take().is_some() {
+            self.root.focus(w, c);
+            return;
+        }
+        if self.usage.detail.take().is_some() {
+            self.usage
+                .return_focus
+                .take()
+                .unwrap_or_else(|| self.root.clone())
+                .focus(w, c);
+        } else if let Some((loc, offset, focus)) = self.usage.history.pop() {
+            self.usage_search
+                .update(c, |s, c| s.set_value(loc.query.search.clone(), w, c));
+            self.usage.location = loc;
+            self.usage.scroll.set_offset(offset);
+            focus.unwrap_or_else(|| self.root.clone()).focus(w, c);
+        }
+    }
+    fn usage_period(&mut self, period: Period) {
+        self.usage.location.query.period = period;
+        self.usage.location.query.scope.retain(|key| {
+            !matches!(
+                key,
+                Bucket::Day(_)
+                    | Bucket::Week(_)
+                    | Bucket::Hour(..)
+                    | Bucket::Profile(_)
+                    | Bucket::Month(_)
+                    | Bucket::UnknownDate
+            )
+        });
+        self.usage.location.page = 0;
+        self.usage.location.chart_page = 0;
+        self.usage.location.selected = None;
+        self.usage.menu = None;
+        self.usage.detail = None;
+        self.usage.hint.clear();
+    }
+
+    pub(super) fn usage_key(
+        &mut self,
+        e: &KeyDownEvent,
+        search: bool,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) -> bool {
+        if self.usage.location.screen == Screen::Subscriptions
+            && e.keystroke.key == "escape"
+            && !search
+        {
+            self.back_usage(w, c);
+            return true;
+        }
+        if self.usage.show_legacy || self.usage.location.screen == Screen::Subscriptions {
+            return false;
+        }
+        let k = e.keystroke.key.as_str();
+        if k == "escape" && (!search || self.usage.detail.is_some()) {
+            self.back_usage(w, c);
+            return true;
+        }
+        if self.usage.menu == Some(toolbar::Menu::Dates) {
+            return false;
+        }
+        if e.keystroke.modifiers.platform
+            || e.keystroke.modifiers.control
+            || e.keystroke.modifiers.alt
+        {
+            return false;
+        }
+        if !search && k == "t" {
+            self.usage_period(Period::Today);
+            return true;
+        }
+        if self.usage.detail.is_some() || self.usage.menu.is_some() {
+            return false;
+        }
+        if !search && matches!(k, "left" | "right" | "up" | "down") {
+            let handles = self.usage.chart_focus.borrow();
+            let n = self.usage.chart_count.get();
+            if let Some(i) = handles[..n].iter().position(|h| h.is_focused(w)) {
+                let step = if self.usage.location.screen == Screen::Activity
+                    && matches!(k, "left" | "right")
+                {
+                    7
+                } else {
+                    1
+                };
+                let next = if matches!(k, "left" | "up") {
+                    i.saturating_sub(step)
+                } else {
+                    (i + step).min(n - 1)
+                };
+                handles[next].focus(w, c);
+                return true;
+            }
+        }
+        if !matches!(k, "down" | "up" | "enter") || (search && k != "down") {
+            return false;
+        }
+        let Some(results) = self
+            .usage
+            .results
+            .clone()
+            .filter(|r| Some(&r.key) == self.usage_query_key(c).as_ref())
+        else {
+            return false;
+        };
+        if results.main.rows.is_empty() {
+            return false;
+        }
+        let loc = &mut self.usage.location;
+        if k == "enter" {
+            // Let focused chart/header controls receive their own Enter activation.
+            if !self.root.is_focused(w) {
+                return false;
+            }
+            let Some(i) = loc.selected else {
+                return false;
+            };
+            if let Some(row) = results.main.rows.get(i) {
+                self.open_usage_bucket(row.key.clone(), w, c);
+            }
+        } else {
+            let max = results.main.rows.len() - 1;
+            let idx = loc.selected.map_or(0, |i| {
+                if k == "down" {
+                    i.saturating_add(1).min(max)
+                } else {
+                    i.saturating_sub(1)
+                }
+            });
+            loc.selected = Some(idx);
+            loc.page = idx / table::PAGE;
+            self.root.focus(w, c);
+            self.usage.scroll.scroll_to_item(2 + idx % table::PAGE);
+        }
+        true
+    }
+
+    pub(super) fn usage_page(&mut self, width: f32, compact: bool, c: &mut Context<Self>) -> Div {
+        self.usage.chart_count.set(0);
+        if self.usage.show_legacy {
+            let body = self.legacy_usage_page(width, compact, c);
+            return col()
+                .flex_1()
                 .child(button(
-                    "usage-all",
-                    t("모든 클라이언트", "All clients"),
+                    "usage-modern",
+                    t("대시보드로 돌아가기", "Back to dashboard"),
                     false,
                     c,
-                    |b, w, c| b.usage_client(None, w, c),
+                    |b, _, _| b.usage.show_legacy = false,
                 ))
-                .child(glyph("chevron-right", MUTED, 13.))
-                .child(title(label));
-        } else {
-            header = header
-                .child(icon_badge(
-                    "database",
-                    VIOLET,
-                    density::ICON_BADGE_ROW,
-                    density::ICON_GLYPH_ROW,
-                ))
-                .child(title(t("토큰 사용량", "Token Usage")));
+                .child(body);
         }
-        let caption = report.map_or_else(
-            || t("전체 기간", "All time").into(),
-            |r| {
-                if query.client.is_some() {
-                    t(
-                        "전체 기간 · 추정 비용 포함",
-                        "All time · includes estimated cost",
-                    )
-                    .into()
-                } else if locale().is_en() {
-                    format!("All time · {} clients", r.clients.len())
+        if self.usage.location.screen == Screen::Subscriptions {
+            return self.subscriptions(c);
+        }
+        self.poll_dashboard(c);
+        let results = self.update_usage_report(c);
+        let detail = self.usage.detail.is_some();
+        let mut layout = row().items_stretch().flex_1().min_w_0().min_h_0();
+        if !detail || !compact {
+            let remaining = width
+                - if detail {
+                    detail_sidebar_width(width)
                 } else {
-                    format!("전체 기간 · 클라이언트 {}개", r.clients.len())
-                }
-            },
-        );
-        let collected_meta = current.filter(|r| r.updated_at.is_some()).map(|r| {
-            if locale().is_en() {
-                format!(
-                    "Collected {} · {} supported · est. cost",
-                    clock(r.updated_at.unwrap_or_default()),
-                    r.supported,
-                )
-            } else {
-                format!(
-                    "{} 수집 · {}개 지원 · 추정 비용 포함",
-                    clock(r.updated_at.unwrap_or_default()),
-                    r.supported,
-                )
+                    0.
+                };
+            let mut panel = col()
+                .flex_1()
+                .min_h_0()
+                .bg(rgb(BG))
+                .child(self.usage_header(c))
+                .child(self.usage_controls(c))
+                .child(line());
+            if let Some((message, color)) = self.usage_status() {
+                panel = panel.child(
+                    row()
+                        .px(px(14.))
+                        .py(px(5.))
+                        .gap(px(12.))
+                        .child(txt(message, 12., color))
+                        .when(
+                            self.usage.fallback || self.usage.status == Some(Status::Unavailable),
+                            |r| {
+                                r.child(button(
+                                    "usage-legacy",
+                                    t("기존 보고서", "Legacy report"),
+                                    false,
+                                    c,
+                                    |b, _, _| b.usage.show_legacy = true,
+                                ))
+                            },
+                        ),
+                );
             }
-        });
-        header = header
-            .child(txt(caption, 11.5, SUB).truncate())
-            .child(div().flex_1())
-            .when(!compact, |h| {
-                h.children(collected_meta.map(|meta| mono(meta, 11., MUTED).truncate()))
-            });
-        if can_refresh {
-            header = header.child(button(
-                "usage-refresh",
-                t("새로 수집", "Recollect"),
-                false,
-                c,
-                |b, _, _| b.usage.force = true,
-            ));
-        } else if scanning {
-            header = header.child(txt(t("수집 중", "Collecting…"), 11.5, SUB));
+            if let Some(results) = &results {
+                let body = self.usage_body(results, remaining, c);
+                panel = panel.child(
+                    div()
+                        .id("usage-content")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.usage.scroll)
+                        .children(body),
+                );
+            } else if self.usage.calculation.is_some() {
+                panel = panel.child(
+                    txt(t("사용량 계산 중…", "Calculating usage…"), 12., SUB)
+                        .px(px(14.))
+                        .py(px(9.)),
+                );
+            }
+            layout = layout.child(panel);
         }
+        if let Some(key) = self.usage.detail.as_ref() {
+            let detail = self.usage_detail_view(
+                key,
+                results
+                    .as_deref()
+                    .filter(|r| r.key.detail.as_ref() == Some(key)),
+                c,
+            );
+            layout = layout.child(if compact {
+                detail.flex_1()
+            } else {
+                detail
+                    .w(px(detail_sidebar_width(width)))
+                    .flex_none()
+                    .border_l_1()
+                    .border_color(rgb(LINE))
+            });
+        }
+        layout
+    }
 
-        let mut body = col().flex_1().min_h_0();
-        let status = if self.usage.error {
-            Some((
+    fn usage_status(&self) -> Option<(&'static str, u32)> {
+        Some(match self.usage.status {
+            Some(Status::Disabled) => (
                 t(
-                    "사용량 수집기에 연결할 수 없습니다",
-                    "Could not connect to usage collector",
+                    "로컬 사용량 수집이 꺼져 있습니다",
+                    "Local usage collection is disabled",
+                ),
+                SUB,
+            ),
+            Some(Status::Unavailable) => (
+                t(
+                    "배포 번들의 사용량 헬퍼를 설치하세요",
+                    "Install the usage helper from the release bundle",
                 ),
                 AMBER,
-            ))
-        } else {
-            match report.map(|r| r.status) {
-                Some(Status::Disabled) => Some((
-                    t(
-                        "로컬 사용량 수집이 꺼져 있습니다",
-                        "Local usage collection is disabled",
-                    ),
-                    MUTED,
-                )),
-                Some(Status::Unavailable) => Some((
-                    t(
-                        "로컬 사용량 수집기를 찾을 수 없습니다. 배포 패키지에 포함된 AITM을 실행해 주세요.",
-                        "Usage collector binary not found. Run AITM from a release bundle or install the usage helper.",
-                    ),
-                    AMBER,
-                )),
-                Some(Status::Failed) => Some((
-                    t(
-                        "로컬 사용량을 수집하지 못했습니다. 새로 수집을 눌러 다시 시도하세요.",
-                        "Could not collect local usage. Click Recollect to try again.",
-                    ),
-                    AMBER,
-                )),
-                _ => None,
-            }
-        };
-        if let Some((message, color)) = status {
-            body = body.child(txt(message, 12., color).px(px(pad_x)).py(px(8.)));
-        }
-        if let Some(report) = current.filter(|r| r.updated_at.is_some()) {
-            body = body.child(report_body(report, &query, compact, show_wide, pad_x, c));
-        } else if status.is_none() {
-            body = body.child(
-                txt(
-                    if scanning {
-                        t(
-                            "로컬 사용 기록을 읽고 있습니다",
-                            "Reading local usage history…",
-                        )
-                    } else {
-                        t("사용량을 불러오는 중", "Loading usage…")
-                    },
-                    12.5,
-                    SUB,
-                )
-                .px(px(pad_x))
-                .py(px(12.)),
-            );
-        }
-        panel()
-            .flex_1()
-            .min_w_0()
-            .child(header)
-            .child(line())
-            .child(body)
+            ),
+            Some(Status::Failed) => (
+                t(
+                    "수집 실패 · 새로 수집으로 다시 시도하세요",
+                    "Collection failed · select Recollect to retry",
+                ),
+                AMBER,
+            ),
+            Some(Status::Scanning) | None => (
+                t(
+                    "로컬 사용 기록을 읽고 있습니다…",
+                    "Reading local usage history…",
+                ),
+                SUB,
+            ),
+            Some(Status::Ready) if self.usage.fallback => (
+                t(
+                    "이전 데몬 · 로컬 사용량 헬퍼 사용 중",
+                    "Older daemon · using local usage helper",
+                ),
+                SUB,
+            ),
+            _ => return None,
+        })
     }
-}
-
-const SHARE_COL_W: f32 = 156.;
-const MSGS_COL_W: f32 = 64.;
-
-fn columns() -> [(&'static str, f32); 6] {
-    [
-        (t("총 토큰", "Total"), 88.),
-        (t("입력", "Input"), 68.),
-        (t("출력", "Output"), 68.),
-        (t("캐시", "Cache"), 74.),
-        (t("추론", "Reasoning"), 74.),
-        (t("비용 (USD)", "Cost (USD)"), 88.),
-    ]
-}
-
-fn metric(values: [String; 6], color: u32, compact: bool, header: bool) -> Div {
-    row().flex_none().gap(px(8.)).children(
-        columns()
-            .into_iter()
-            .zip(values)
-            .enumerate()
-            .filter(|(i, _)| !compact || !matches!(i, 3 | 4))
-            .map(|(_, ((_, width), value))| {
-                let cell = if header {
-                    txt(value, 11., color).font_weight(FontWeight::SEMIBOLD)
-                } else {
-                    mono(value, 11.5, color)
-                };
-                cell.w(px(width)).flex_none().text_right().truncate()
-            }),
-    )
-}
-
-fn share_cell(row_total: i64, grand_total: i64, color: u32) -> Div {
-    let pct = if grand_total > 0 && row_total > 0 {
-        (row_total as f64 / grand_total as f64 * 100.).clamp(0., 100.)
-    } else {
-        0.
-    };
-    let ratio = (pct / 100.).clamp(0., 1.) as f32;
-    let label = if grand_total > 0 && row_total > 0 {
-        format!("{pct:.1}%")
-    } else {
-        "—".into()
-    };
-    row()
-        .w(px(SHARE_COL_W))
-        .flex_none()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex_1()
-                .h(px(5.))
-                .rounded_full()
-                .overflow_hidden()
-                .bg(rgb(TRACK))
-                .when(ratio > 0., |bar| {
-                    bar.child(
-                        div()
-                            .h_full()
-                            .rounded_full()
-                            .w(relative(ratio.max(0.02)))
-                            .bg(rgb(color)),
-                    )
-                }),
-        )
-        .child(mono(label, 11., SUB).w(px(42.)).text_right())
-}
-
-fn msgs_cell(count: i64, color: u32) -> Div {
-    let text = if count > 0 {
-        exact_tokens(count.unsigned_abs())
-    } else {
-        "—".into()
-    };
-    mono(text, 11., color)
-        .w(px(MSGS_COL_W))
-        .flex_none()
-        .text_right()
-        .truncate()
-}
-
-fn values(amounts: Amounts) -> [String; 6] {
-    let format = |n: i64| {
-        if n < 0 {
-            format!("−{}", tokens(n.unsigned_abs()))
-        } else {
-            tokens(n.unsigned_abs())
-        }
-    };
-    let has_tokens = amounts.total() != 0;
-    let [total, input, output, cache, reasoning] = [
-        amounts.total(),
-        amounts.input,
-        amounts.output,
-        amounts.cache_read.saturating_add(amounts.cache_write),
-        amounts.reasoning,
-    ]
-    .map(|n| {
-        if has_tokens || n != 0 {
-            format(n)
-        } else {
-            "—".into()
-        }
-    });
-    let cost = if amounts.cost == 0. {
-        "—".into()
-    } else if amounts.cost.abs() < 0.01 {
-        format!("${:.4}", amounts.cost)
-    } else {
-        format!("${:.2}", amounts.cost)
-    };
-    [total, input, output, cache, reasoning, cost]
-}
-
-fn report_body(
-    report: &ReportPage,
-    query: &Query,
-    compact: bool,
-    show_wide: bool,
-    pad_x: f32,
-    c: &Context<Board>,
-) -> Div {
-    let detail = query.client.is_some();
-    let grand_total = report.summary.total();
-    let mut header = table_heading()
-        .gap(px(10.))
-        .px(px(pad_x))
-        .flex_none()
-        .child(
-            txt(
-                if detail {
-                    t("모델 / 세션", "Model / Session")
-                } else {
-                    t("클라이언트", "Client")
-                },
-                11.,
-                MUTED,
-            )
-            .font_weight(FontWeight::SEMIBOLD)
-            .min_w_0()
-            .flex_1(),
-        );
-    if show_wide {
-        header = header
-            .child(
-                txt(t("비중", "Share"), 11., MUTED)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(SHARE_COL_W))
-                    .flex_none()
-                    .text_right(),
-            )
-            .child(
-                txt(t("메시지", "Msgs"), 11., MUTED)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(MSGS_COL_W))
-                    .flex_none()
-                    .text_right(),
-            );
-    }
-    header = header
-        .child(metric(
-            columns().map(|(label, _)| label.to_owned()),
-            MUTED,
-            compact,
-            true,
-        ))
-        .child(div().w(px(14.)).flex_none());
-
-    let mut total = row()
-        .gap(px(10.))
-        .px(px(pad_x))
-        .h(px(density::USAGE_TOTAL_H))
-        .flex_none()
-        .bg(rgb(SURFACE))
-        .border_b_1()
-        .border_color(rgb(LINE))
-        .child(
-            txt(t("전체 기간 합계", "All-time total"), 12., TEXT)
-                .font_weight(FontWeight::SEMIBOLD)
-                .min_w_0()
-                .flex_1(),
-        );
-    if show_wide {
-        total = total
-            .child(
-                mono(if grand_total > 0 { "100%" } else { "—" }, 11., TEXT_SOFT)
-                    .w(px(SHARE_COL_W))
-                    .flex_none()
-                    .text_right(),
-            )
-            .child(msgs_cell(report.summary.message_count, TEXT_SOFT));
-    }
-    total = total
-        .child(metric(values(report.summary), TEXT, compact, false))
-        .child(div().w(px(14.)).flex_none());
-
-    let mut list = col().w_full().gap_0();
-    if report.clients.is_empty() && report.entries.is_empty() {
-        let message = if !query.search.is_empty() {
-            t(
-                "검색에 일치하는 사용 기록이 없습니다",
-                "No usage records match your search",
-            )
-        } else if detail {
-            t(
-                "이 클라이언트의 로컬 사용 기록이 없습니다",
-                "No local usage records for this client",
-            )
-        } else {
-            t(
-                "로컬 사용 기록이 없습니다. 사용 기록을 남긴 뒤 새로 수집해 주세요.",
-                "No local usage history found. Click Recollect after using supported clients.",
-            )
-        };
-        list = list.child(txt(message, 12.5, SUB).px(px(pad_x)).py(px(16.)));
-    }
-    for client in &report.clients {
-        let id = client.id.clone();
-        let mut r = raw_control(
-            format!("usage-client-{id}"),
-            client.label.clone(),
-            false,
-            c,
-            move |b, w, c| b.usage_client(Some(id.clone()), w, c),
-        )
-        .h(px(density::USAGE_CLIENT_H))
-        .rounded_none()
-        .border_0()
-        .border_b_1()
-        .border_color(rgb(BORDER_SUBTLE))
-        .bg(rgb(BG))
-        .hover(|s| s.bg(rgb(HOVER)))
-        .gap(px(10.))
-        .px(px(pad_x))
-        .child(provider_icon::icon_svg(
-            provider_icon::resolve(&client.id, None),
-            13.,
-        ))
-        .child(
-            txt(client.label.clone(), 12.5, TEXT)
-                .font_weight(FontWeight::MEDIUM)
-                .min_w_0()
-                .flex_1()
-                .truncate(),
-        );
-        if show_wide {
-            r = r
-                .child(share_cell(client.amounts.total(), grand_total, ACCENT))
-                .child(msgs_cell(client.amounts.message_count, MUTED));
-        }
-        list = list.child(
-            r.child(metric(values(client.amounts), SUB, compact, false))
-                .tooltip(tip(if locale().is_en() {
-                    format!(
-                        "Cache read {} · write {}\nReasoning {} tokens",
-                        client.amounts.cache_read,
-                        client.amounts.cache_write,
-                        client.amounts.reasoning,
-                    )
-                } else {
-                    format!(
-                        "캐시 읽기 {} · 쓰기 {}\n추론 {} 토큰",
-                        client.amounts.cache_read,
-                        client.amounts.cache_write,
-                        client.amounts.reasoning,
-                    )
-                }))
-                .child(glyph("chevron-right", MUTED, 13.)),
-        );
-    }
-    for (i, entry) in report.entries.iter().enumerate() {
-        let id = entry
-            .session_id
-            .as_deref()
-            .unwrap_or_else(|| t("집계 기록", "Aggregated"));
-        let aggregate = entry.client == "warp" && entry.model == "aggregate-requests";
-        let model = if aggregate {
-            t("요청 집계", "Aggregate requests").into()
-        } else {
-            entry.model.clone()
-        };
-        let detail = if aggregate {
-            if locale().is_en() {
-                format!("{} requests", entry.amounts.message_count)
-            } else {
-                format!("요청 {}건", entry.amounts.message_count)
-            }
-        } else if entry.provider.is_empty() {
-            id.to_owned()
-        } else {
-            format!("{} · {id}", entry.provider)
-        };
-        let entry_icon = provider_icon::resolve_with_provider(
-            &entry.client,
-            (!entry.provider.is_empty()).then_some(entry.provider.as_str()),
-            (!aggregate).then_some(entry.model.as_str()),
-        );
-        let mut r = row()
-            .id(format!("usage-entry-{i}"))
-            .h(px(density::USAGE_ENTRY_H))
-            .gap(px(10.))
-            .px(px(pad_x))
-            .flex_none()
-            .border_b_1()
-            .border_color(rgb(BORDER_SUBTLE))
-            .hover(|s| s.bg(rgb(SURFACE)))
-            .tooltip(tip(if locale().is_en() {
-                format!(
-                    "{}\n{}\nInput {} · Output {} · Reasoning {}\nCache read {} · write {}",
-                    model,
-                    detail,
-                    entry.amounts.input,
-                    entry.amounts.output,
-                    entry.amounts.reasoning,
-                    entry.amounts.cache_read,
-                    entry.amounts.cache_write
-                )
-            } else {
-                format!(
-                    "{}\n{}\n입력 {} · 출력 {} · 추론 {}\n캐시 읽기 {} · 쓰기 {}",
-                    model,
-                    detail,
-                    entry.amounts.input,
-                    entry.amounts.output,
-                    entry.amounts.reasoning,
-                    entry.amounts.cache_read,
-                    entry.amounts.cache_write
-                )
-            }))
-            .child(
-                col()
-                    .min_w_0()
-                    .flex_1()
-                    .gap(px(1.))
-                    .child(
-                        row()
-                            .min_w_0()
-                            .gap(px(5.))
-                            .child(provider_icon::icon_svg(entry_icon, 12.5))
-                            .child(txt(model, 12.5, TEXT).min_w_0().flex_1().truncate()),
-                    )
-                    .child(txt(detail, 10.5, SUB).truncate()),
-            );
-        if show_wide {
-            r = r
-                .child(share_cell(entry.amounts.total(), grand_total, VIOLET))
-                .child(msgs_cell(entry.amounts.message_count, MUTED));
-        }
-        list = list.child(
-            r.child(metric(values(entry.amounts), SUB, compact, false))
-                .child(div().w(px(14.)).flex_none()),
-        );
-    }
-    let pagination = (report.pages > 1).then(|| {
-        let page = report.page;
-        let mut footer = row()
-            .border_t_1()
-            .border_color(rgb(BORDER_SUBTLE))
-            .bg(rgb(SURFACE_DIM))
-            .h(px(28.))
-            .gap(px(8.))
-            .px(px(pad_x))
-            .flex_none()
-            .child(div().flex_1());
-        if page > 0 {
-            footer = footer.child(
-                button(
-                    "usage-prev",
-                    t("이전", "Prev"),
-                    false,
-                    c,
-                    move |b, _, _| b.usage.page = page - 1,
-                )
-                .h(px(22.))
-                .px(px(8.))
-                .text_size(px(11.)),
-            );
-        }
-        footer = footer.child(mono(format!("{} / {}", page + 1, report.pages), 11., SUB));
-        if page + 1 < report.pages {
-            footer = footer.child(
-                button(
-                    "usage-next",
-                    t("다음", "Next"),
-                    false,
-                    c,
-                    move |b, _, _| b.usage.page = page + 1,
-                )
-                .h(px(22.))
-                .px(px(8.))
-                .text_size(px(11.)),
-            );
-        }
-        footer
-    });
-    col()
-        .flex_1()
-        .min_h_0()
-        .child(header)
-        .child(total)
-        .child(scroll(
-            if detail {
-                "usage-models"
-            } else {
-                "usage-clients"
-            },
-            list,
-        ))
-        .children(pagination)
 }

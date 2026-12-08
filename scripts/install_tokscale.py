@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -71,9 +72,25 @@ def install(bin_dir, target):
     return bin_dir / exe
 
 
+def install_events(bin_dir, target, triple=None):
+    triples = {"darwin-arm64": "aarch64-apple-darwin", "darwin-x64": "x86_64-apple-darwin",
+               "win32-x64-msvc": "x86_64-pc-windows-msvc"}
+    triple = triple or triples[target]
+    manifest = Path(__file__).resolve().parents[1] / "adapters/tokscale/events/Cargo.toml"
+    build = CACHE.parent / "usage-events"
+    subprocess.run(["cargo", "build", "--release", "--locked", "--manifest-path", manifest,
+                    "--target", triple, "--target-dir", build], check=True)
+    name = "aitm-usage-events" + (".exe" if target.startswith("win32") else "")
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(build / triple / "release" / name, bin_dir / name)
+    return bin_dir / name
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bin_dir", type=Path)
     parser.add_argument("--platform", choices=INTEGRITY)
     args = parser.parse_args()
-    print(install(args.bin_dir, args.platform or native_platform()).resolve())
+    target = args.platform or native_platform()
+    print(install(args.bin_dir, target).resolve())
+    print(install_events(args.bin_dir, target).resolve())

@@ -58,11 +58,15 @@ Choose `--repair rescan` to run local discovery and verify the selected session 
 
 ### Token Usage
 
-In the **Usage** tab, view all-time input, output, cache, and reasoning tokens along with estimated cost (USD) per client. Select a client to inspect and search per-session and per-model breakdowns. Click **Recollect** to re-read local history.
+**Usage** opens on the last seven local calendar days. Select a day in Overview to inspect its hours, then choose a model or agent to find the contributing sessions. The 24-hour profile combines the same wall-clock hour across dates. The timeline distinguishes repeated hours by UTC offset. The Activity calendar covers the latest twelve months.
 
-The macOS and Windows x64 release bundles read usage for 64 clients offline from each app's local logs and existing caches. Sources that require separate account synchronization—such as Cursor, Warp, Hindsight, and Capy—appear once their local cache is synced. Warp displays aggregated request counts, and cost is shown when present in usage reports. Live task status and notch notifications rely on the observation connections listed in the table below.
+Client, model and provider filters apply across views. Search narrows the current table. CSV and JSON include every matching row and preserve the reporting zone and cost coverage. Session detail shows the selected period's model breakdown and opens Session Explorer when the source and native ID match. Press **T** for today, **⌘K / Ctrl+K** to search, **↑ / ↓** to select a row, **Enter** to open it and **Esc** to return.
 
-For source builds, run `python3 scripts/install_tokscale.py target/debug` to download the pinned helper binary. To use an already-installed matching version, set `AITM_TOKSCALE_BIN` to the absolute path of the executable when starting the collector. Set `AITM_TOKSCALE=0` to disable usage collection.
+Both release bundles include Tokscale 4.23.1 and an offline companion built from the same parser revision. Sources that synchronize separately appear after their local cache is populated. Missing prices and token counters display as **—**. Warp reports account or workspace requests and spend in All time because its cache omits the start of the billing period. Reconstructed daily estimates are excluded. Codex and Claude transcript times that coincide with a possible file-modification fallback remain undated.
+
+**Subscriptions** checks the selected provider on demand. Codex uses the installed app-server and a managed ChatGPT login. It displays reported quota windows and available banked resets, including expiries when supplied. Claude uses the pinned helper's Claude-only quota read. Claude's reset-credit inventory is available in its account settings. No provider login is needed to browse or export local usage. [Codex rate limits](https://learn.chatgpt.com/docs/app-server) · [Claude Settings](https://claude.ai/settings/usage)
+
+For a source build, run `python3 scripts/install_tokscale.py target/debug` to install both helpers. `AITM_TOKSCALE_BIN` selects a matching Tokscale executable with the companion beside it. `aitm usage` retains the original CLI report. `aitm usage dashboard --all` reads the dashboard report from the local daemon.
 
 ## Viewing Already-Running Sessions
 

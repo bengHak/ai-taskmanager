@@ -1,4 +1,8 @@
 //! Read the bundled Tokscale CLI's local, offline usage report on demand.
+pub mod dashboard;
+pub mod events;
+pub mod subscriptions;
+
 use crate::monitor_clients::catalog as clients;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -343,6 +347,10 @@ fn scan(binary: &Path) -> Result<Data> {
     if let Some(home) = std::env::var_os("AITM_TOKSCALE_HOME") {
         command.arg("--home").arg(home);
     }
+    Data::new(serde_json::from_slice(&run(command)?).context("invalid Tokscale JSON report")?)
+}
+
+fn run(mut command: Command) -> Result<Vec<u8>> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -380,5 +388,5 @@ fn scan(binary: &Path) -> Result<Data> {
         "Tokscale report exceeds the size limit"
     );
     ensure!(status.success(), "Tokscale exited with {status}");
-    Data::new(serde_json::from_slice(&bytes).context("invalid Tokscale JSON report")?)
+    Ok(bytes)
 }

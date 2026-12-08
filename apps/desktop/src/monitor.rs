@@ -786,7 +786,6 @@ impl Board {
         self.group_filters.enabled(self.timeline, i)
     }
 
-    #[cfg(target_os = "macos")]
     pub(super) fn ensure_session_visible(
         &mut self,
         key: &Key,

@@ -24,11 +24,13 @@ jobs:
       - run: python tests/integration.py
       - run: python scripts/install_tokscale.py target/debug
       - run: python tests/tokscale.py
+      - run: python tests/usage_dashboard.py
       - run: npx --no-install playwright-core install chromium
         working-directory: extension
       - run: node test/native.cjs
         working-directory: extension
       - run: cargo build --locked --release --workspace
+      - run: cargo test --locked --release -p aitm --lib usage_cached_100k -- --ignored --nocapture
       - name: Build the pinned abtop metadata helper
         run: cargo install --locked --git https://github.com/graykode/abtop --rev 4b96568666c1f3b887202d14b0a1c6171315e520 --root target/helper abtop
       - if: runner.os == 'macOS'

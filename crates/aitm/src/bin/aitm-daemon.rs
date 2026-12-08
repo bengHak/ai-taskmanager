@@ -130,6 +130,7 @@ fn main() -> Result<()> {
     let browsers = Arc::new(navigation::Browsers::default());
     let browser_prompt_attempts = Arc::new(Mutex::new(BTreeMap::<(String, String), String>::new()));
     let usage = Arc::new(usage::Collector::new());
+    let usage_events = usage::events::Collector::default();
     for stream in listener.incoming() {
         let browsers = browsers.clone();
         let browser_prompt_attempts = browser_prompt_attempts.clone();
@@ -140,6 +141,7 @@ fn main() -> Result<()> {
         let key = key.clone();
         let instance = instance.clone();
         let usage = usage.clone();
+        let usage_events = usage_events.clone();
         let rescan = rescan.clone();
         thread::spawn(move || {
             let mut prompt = None;
@@ -147,6 +149,7 @@ fn main() -> Result<()> {
             let mut session_prompts = None;
             let mut prompt_revision = None;
             let mut usage_page = None;
+            let mut event_page = None;
             let mut tool_calls_page = None;
             let mut tool_call_stats = None;
             let mut tool_calls_revision = None;
@@ -156,6 +159,14 @@ fn main() -> Result<()> {
                 let env: Envelope = read_json(&mut stream, 262144)?;
                 ensure!(env.key == key, "invalid client");
                 match env.request {
+                    Request::UsageEvents {
+                        offset,
+                        known_revision,
+                        refresh,
+                    } => {
+                        event_page = Some(usage_events.page(offset, known_revision, refresh));
+                        return Ok(None);
+                    }
                     Request::Usage { query } => {
                         usage_page = Some(usage.page(query));
                         return Ok(None);
@@ -323,6 +334,7 @@ fn main() -> Result<()> {
                         | Request::Prompt { .. }
                         | Request::Prompts { .. }
                         | Request::UpdatePrompt { .. }
+                        | Request::UsageEvents { .. }
                         | Request::Usage { .. }
                         | Request::ToolCalls { .. }
                         | Request::ToolCallStats { .. }
@@ -520,6 +532,7 @@ fn main() -> Result<()> {
                     collector_build: s.as_ref().map(|_| aitm::COLLECTOR_BUILD_ID.into()),
                     snapshot: s,
                     usage: usage_page,
+                    usage_events: event_page,
                     tool_calls: tool_calls_page,
                     tool_call_stats,
                     tool_calls_revision,
@@ -534,6 +547,7 @@ fn main() -> Result<()> {
                     collector_build: None,
                     snapshot: None,
                     usage: None,
+                    usage_events: None,
                     tool_calls: None,
                     tool_call_stats: None,
                     tool_calls_revision: None,

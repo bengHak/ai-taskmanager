@@ -8,7 +8,7 @@ import tempfile
 import tomllib
 from pathlib import Path
 
-from install_tokscale import install, macos_platform
+from install_tokscale import install, install_events, macos_platform
 
 ROOT = Path(__file__).resolve().parents[1]
 IDENTIFIER = "org.aitm.desktop"
@@ -68,10 +68,12 @@ def main():
         architecture = "universal" if len(archs) > 1 else archs[0]
         if len(archs) > 1:
             with tempfile.TemporaryDirectory(dir=tmp) as helper_dir:
-                slices = [install(Path(helper_dir) / arch, macos_platform(arch)) for arch in archs]
-                subprocess.run(["lipo", "-create", *slices, "-output", binaries / "tokscale"], check=True)
+                for installer in (install, install_events):
+                    slices = [installer(Path(helper_dir) / arch, macos_platform(arch)) for arch in archs]
+                    subprocess.run(["lipo", "-create", *slices, "-output", binaries / slices[0].name], check=True)
         else:
             install(binaries, macos_platform(architecture))
+            install_events(binaries, macos_platform(architecture))
         shutil.copy2(ROOT / "adapters/tokscale/LICENSE", folder / "tokscale-LICENSE")
         if args.abtop:
             shutil.copy2(args.abtop, binaries / "abtop")
