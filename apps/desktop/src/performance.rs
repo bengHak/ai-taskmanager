@@ -345,6 +345,8 @@ fn context_cell(column: Pixels, value: String, percent: Option<f64>) -> Div {
     metric_cell(column, value, if warning { AMBER } else { SUB }, chart)
 }
 
+pub(super) const DEFAULT_RUNNING_ONLY: bool = true;
+
 pub(super) struct SourceGroup<'a> {
     pub source: &'a str,
     pub sessions: Vec<&'a Session>,
@@ -1122,8 +1124,8 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::{
-        Locale, filter_performance, filtered_scope_label, should_keep_resource,
-        should_keep_selected_session, source_count_label,
+        DEFAULT_RUNNING_ONLY, Locale, filter_performance, filtered_scope_label,
+        should_keep_resource, should_keep_selected_session, source_count_label,
     };
     use crate::feed::FeedSnapshot;
     use aitm::{AgentState, Phase, Resource, Run, Session, Snapshot};
@@ -1439,5 +1441,38 @@ mod tests {
         assert_eq!(source_count_label("Codex", 2, 2, true), "Codex  ·  2");
         assert_eq!(source_count_label("Codex", 1, 3, true), "Codex  ·  1 / 3");
         assert_eq!(source_count_label("Codex", 1, 3, false), "Codex  ·  1");
+    }
+
+    #[test]
+    fn default_filter_starts_on_running_and_toggles_cleanly_to_all() {
+        const { assert!(DEFAULT_RUNNING_ONLY) };
+
+        let running = run_session("Codex", "c1", "Active task", Phase::Generating, true);
+        let waiting = run_session("Claude Code", "w1", "Waiting task", Phase::Waiting, true);
+        let done = state_session("Gemini", "g1", "Done task", AgentState::Done, true);
+        let data = snapshot_with(
+            vec![running, waiting, done],
+            vec![resource("Codex"), resource("Chrome 전체")],
+            vec![],
+        );
+
+        let default_view = filter_performance(&data, "", DEFAULT_RUNNING_ONLY, false, Locale::En);
+        assert_eq!(default_view.total_sessions, 3);
+        assert_eq!(default_view.running_sessions, 1);
+        assert_eq!(default_view.shown_sessions, 1);
+        assert_eq!(
+            default_view
+                .sources
+                .iter()
+                .map(|g| g.source)
+                .collect::<Vec<_>>(),
+            vec!["Codex"]
+        );
+
+        let all_view = filter_performance(&data, "", false, false, Locale::En);
+        assert_eq!(all_view.total_sessions, 3);
+        assert_eq!(all_view.running_sessions, 1);
+        assert_eq!(all_view.shown_sessions, 3);
+        assert_eq!(all_view.sources.len(), 4);
     }
 }

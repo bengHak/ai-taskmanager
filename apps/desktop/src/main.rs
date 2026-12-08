@@ -96,7 +96,7 @@ struct Board {
     row_focus: BTreeMap<Key, FocusHandle>,
     board_scroll: ScrollHandle,
     inspector_scroll: ScrollHandle,
-    groups: [bool; 5],
+    group_filters: monitor::MonitorGroupFilters,
     collapsed: BTreeSet<usize>,
     collapsed_parents: BTreeSet<Key>,
     source: Option<String>,
@@ -223,7 +223,7 @@ impl Board {
             row_focus: BTreeMap::new(),
             board_scroll: ScrollHandle::new(),
             inspector_scroll: ScrollHandle::new(),
-            groups: [false; 5],
+            group_filters: monitor::MonitorGroupFilters::default(),
             collapsed: BTreeSet::new(),
             collapsed_parents: BTreeSet::new(),
             source: None,
@@ -241,7 +241,7 @@ impl Board {
             history_filter: None,
             expanded: BTreeSet::new(),
             resource: None,
-            perf_running_only: false,
+            perf_running_only: performance::DEFAULT_RUNNING_ONLY,
             settings_section: SettingsSection::General,
             observation_search,
             connection_source: None,
@@ -1005,7 +1005,7 @@ impl Board {
         }
     }
     fn clear(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        self.groups = [false; 5];
+        self.group_filters.clear_view(self.timeline);
         self.source = None;
         self.search.update(c, |s, c| s.set_value("", w, c));
     }
@@ -1470,7 +1470,7 @@ impl Route {
             #[cfg(target_os = "macos")]
             Self::ObservationIssues => {
                 board.clear(w, c);
-                board.groups[3] = true;
+                board.group_filters.select_only(board.timeline, 3);
                 board.collapsed.remove(&3);
                 let groups = board.groups_of(c);
                 if let Some(first) = groups[3].first() {
@@ -1486,6 +1486,7 @@ impl Route {
             #[cfg(target_os = "macos")]
             Self::Session(key) => {
                 if board.data.get_session(&key.0, &key.1).is_some() {
+                    board.ensure_session_visible(&key, w, c);
                     board.select(key);
                     board.reveal_selected_row(c);
                 } else {
