@@ -3,7 +3,7 @@ use aitm::doctor::{Action, Finding, Report, Target};
 
 #[derive(Default)]
 pub(super) struct Doctor {
-    target: Target,
+    pub(super) target: Target,
     generation: u64,
     busy: bool,
     report: Option<Report>,

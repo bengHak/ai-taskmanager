@@ -467,6 +467,10 @@ struct Inspection {
     cursor: Option<crate::Cursor>,
 }
 fn inspect(mut target: Target) -> Result<Inspection> {
+    ensure!(
+        target.source.as_deref() != Some("Chrome") || target.session.is_none(),
+        "use the exact Chrome source with its profile suffix, or --session without --source"
+    );
     let response = live();
     let at = now();
     let mut r = Report {

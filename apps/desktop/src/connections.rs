@@ -879,7 +879,7 @@ impl Board {
                 .any(|(_, info)| info.sessions.iter().any(|s| s.browser_site().is_some()));
             if scoped_browser && !self.chrome_host.is_ready() {
                 body = body.child(self.chrome_host_banner(c));
-            } else if !scoped_browser {
+            } else if !scoped_browser && self.doctor.target.session.is_none() {
                 body = body.child(row().child(button(
                     "observation-rescan",
                     if self.rescanning {
