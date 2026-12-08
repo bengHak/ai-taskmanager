@@ -208,7 +208,165 @@ pub(super) fn group_meta(index: usize, loc: Locale) -> (&'static str, &'static s
     }
 }
 pub(super) const GROUP_ORDER: [usize; 5] = [0, 2, 3, 1, 4];
+pub(super) const RUNNING_GROUP: usize = 1;
+pub(super) const DEFAULT_TREE_GROUPS: [bool; 5] = [false; 5];
+pub(super) const DEFAULT_TIMELINE_GROUPS: [bool; 5] = [false, true, false, false, false];
 pub(super) const GROUP_HEADER_HEIGHT: f32 = 34.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MonitorGroupFilters {
+    pub tree: [bool; 5],
+    pub timeline: [bool; 5],
+}
+
+impl Default for MonitorGroupFilters {
+    fn default() -> Self {
+        Self {
+            tree: DEFAULT_TREE_GROUPS,
+            timeline: DEFAULT_TIMELINE_GROUPS,
+        }
+    }
+}
+
+impl MonitorGroupFilters {
+    pub(super) fn for_view(&self, timeline: bool) -> &[bool; 5] {
+        if timeline { &self.timeline } else { &self.tree }
+    }
+
+    pub(super) fn for_view_mut(&mut self, timeline: bool) -> &mut [bool; 5] {
+        if timeline {
+            &mut self.timeline
+        } else {
+            &mut self.tree
+        }
+    }
+
+    pub(super) fn enabled(&self, timeline: bool, group: usize) -> bool {
+        let active = self.for_view(timeline);
+        !active.contains(&true) || active[group]
+    }
+
+    pub(super) fn has_active(&self, timeline: bool) -> bool {
+        self.for_view(timeline).contains(&true)
+    }
+
+    pub(super) fn is_running_only(&self, timeline: bool) -> bool {
+        *self.for_view(timeline) == DEFAULT_TIMELINE_GROUPS
+    }
+
+    pub(super) fn toggle(&mut self, timeline: bool, group: usize) {
+        let active = self.for_view_mut(timeline);
+        active[group] = !active[group];
+    }
+
+    pub(super) fn clear_view(&mut self, timeline: bool) {
+        *self.for_view_mut(timeline) = [false; 5];
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn select_only(&mut self, timeline: bool, group: usize) {
+        let active = self.for_view_mut(timeline);
+        *active = [false; 5];
+        active[group] = true;
+    }
+
+    pub(super) fn ensure_group_visible(&mut self, timeline: bool, group: usize) -> bool {
+        if !self.enabled(timeline, group) {
+            self.clear_view(timeline);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RunningEmptyCopy {
+    pub icon: &'static str,
+    pub heading: &'static str,
+    pub detail: String,
+}
+
+pub(super) fn running_empty_copy(
+    total_sessions: usize,
+    running_sessions: usize,
+    other_matches: usize,
+    has_query: bool,
+    offline: bool,
+    loc: Locale,
+) -> RunningEmptyCopy {
+    if !has_query {
+        let detail = if offline {
+            loc.pick(
+                "수집기 연결이 끊겨 실행 중인 세션을 확인할 수 없습니다.",
+                "Collector is offline, so live running sessions cannot be verified.",
+            )
+            .to_owned()
+        } else if total_sessions > 0 {
+            if loc.is_en() {
+                if total_sessions == 1 {
+                    "1 observed session is currently not running.".to_owned()
+                } else {
+                    format!("None of the {total_sessions} observed sessions are currently running.")
+                }
+            } else {
+                format!("관측된 전체 세션 {total_sessions}개 중 현재 실행 중인 세션이 없습니다.")
+            }
+        } else {
+            loc.pick(
+                "현재 관측된 세션이 없습니다.",
+                "No sessions are currently observed.",
+            )
+            .to_owned()
+        };
+        RunningEmptyCopy {
+            icon: "activity",
+            heading: loc.pick("실행 중인 세션이 없습니다", "No running sessions"),
+            detail,
+        }
+    } else {
+        let detail = if other_matches > 0 {
+            if loc.is_en() {
+                if other_matches == 1 {
+                    "1 matching session is in another state. Switch to all sessions to view it."
+                        .to_owned()
+                } else {
+                    format!(
+                        "{other_matches} matching sessions are in other states. Switch to all sessions to view them."
+                    )
+                }
+            } else {
+                format!(
+                    "다른 상태의 일치하는 세션 {other_matches}개가 있습니다. 전체 세션으로 전환해 확인하세요."
+                )
+            }
+        } else if running_sessions > 0 {
+            if loc.is_en() {
+                if running_sessions == 1 {
+                    "1 session is running, but it does not match your search.".to_owned()
+                } else {
+                    format!("{running_sessions} sessions are running, but none match your search.")
+                }
+            } else {
+                format!("실행 중인 세션 {running_sessions}개 중 검색어와 일치하는 항목이 없습니다.")
+            }
+        } else {
+            loc.pick(
+                "현재 실행 중인 세션이 없습니다. 전체 세션으로 전환해 검색 결과를 확인하세요.",
+                "No sessions are currently running. Switch to all sessions to check matches.",
+            )
+            .to_owned()
+        };
+        RunningEmptyCopy {
+            icon: "search",
+            heading: loc.pick(
+                "검색과 일치하는 실행 중인 세션이 없습니다",
+                "No running sessions match your search",
+            ),
+            detail,
+        }
+    }
+}
 
 pub(super) fn timeline_group_header_shell(has_bulk_action: bool) -> Div {
     let container = row().h(px(GROUP_HEADER_HEIGHT)).w_full().flex_none();
@@ -581,6 +739,14 @@ impl Board {
         }
     }
 
+    pub(super) fn session_group(&self, s: &Session) -> usize {
+        if self.collector_lost(s) {
+            3
+        } else {
+            category(s)
+        }
+    }
+
     pub(super) fn groups_for<'a>(
         &self,
         data: &'a feed::FeedSnapshot,
@@ -594,12 +760,7 @@ impl Board {
                 .is_none_or(|source| *source == s.source)
                 && s.matches_search(query)
             {
-                let group = if self.collector_lost(s) {
-                    3
-                } else {
-                    category(s)
-                };
-                groups[group].push(s.as_ref());
+                groups[self.session_group(s)].push(s.as_ref());
             }
         }
         for group in &mut groups {
@@ -612,8 +773,54 @@ impl Board {
         let query = self.query(c);
         self.groups_for(&self.data, &query)
     }
+
+    pub(super) fn active_groups(&self) -> &[bool; 5] {
+        self.group_filters.for_view(self.timeline)
+    }
+
+    pub(super) fn has_active_group_filter(&self) -> bool {
+        self.group_filters.has_active(self.timeline)
+    }
+
     pub(super) fn enabled(&self, i: usize) -> bool {
-        !self.groups.contains(&true) || self.groups[i]
+        self.group_filters.enabled(self.timeline, i)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn ensure_session_visible(
+        &mut self,
+        key: &Key,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        let Some(session) = self.data.get_session(&key.0, &key.1) else {
+            return;
+        };
+        let group = self.session_group(session);
+        let query = self.query(c);
+        let matches_query = session.matches_search(&query);
+        self.group_filters
+            .ensure_group_visible(self.timeline, group);
+        self.collapsed.remove(&group);
+        if self.source.as_ref().is_some_and(|src| src != &key.0) {
+            self.source = None;
+        }
+        if !query.is_empty() && !matches_query {
+            self.search.update(c, |s, c| s.set_value("", w, c));
+        }
+    }
+
+    pub(super) fn ensure_session_group_visible(&mut self, key: &Key) {
+        let Some(session) = self.data.get_session(&key.0, &key.1) else {
+            return;
+        };
+        let group = self.session_group(session);
+        self.group_filters
+            .ensure_group_visible(self.timeline, group);
+        self.collapsed.remove(&group);
+        if self.source.as_ref().is_some_and(|src| src != &key.0) {
+            self.source = None;
+        }
     }
     pub(super) fn visible_keys(&self, c: &App) -> Vec<Key> {
         if !self.timeline {
@@ -723,23 +930,42 @@ impl Board {
             .bg(rgb(SURFACE_DIM))
             .border_b_1()
             .border_color(rgb(BORDER_SUBTLE));
+        let any_active = self.has_active_group_filter();
+        let active_groups = *self.active_groups();
         for i in GROUP_ORDER {
             let (label, icon, color) = group_meta(i, locale());
             let n = groups[i].len();
-            if i == 4 && n == 0 && !self.groups[i] {
+            if i == 4 && n == 0 && !active_groups[i] {
                 continue;
             }
-            let active = self.groups[i];
-            let chip_color = if active || n > 0 { color } else { DIM };
+            let active = active_groups[i];
+            let chip_icon = if active || n > 0 { color } else { DIM };
+            let chip_text = if active {
+                color
+            } else if any_active {
+                if n > 0 { SUB } else { DIM }
+            } else if n > 0 {
+                color
+            } else {
+                DIM
+            };
             let chip_bg = if active {
                 tint(color, 0.24)
+            } else if any_active {
+                rgb(SURFACE)
             } else if n > 0 {
                 tint(color, 0.13)
             } else {
                 rgb(SURFACE)
             };
             let chip_border = if active {
-                tint(color, 0.72)
+                tint(color, 0.78)
+            } else if any_active {
+                if n > 0 {
+                    tint(color, 0.24)
+                } else {
+                    rgb(BORDER_SUBTLE)
+                }
             } else if n > 0 {
                 tint(color, 0.34)
             } else {
@@ -753,7 +979,7 @@ impl Board {
                         active,
                         c,
                         move |b, _, c| {
-                            b.groups[i] = !b.groups[i];
+                            b.group_filters.toggle(b.timeline, i);
                             b.reveal_selected_row(c);
                         },
                     )
@@ -766,7 +992,7 @@ impl Board {
                     .border_color(chip_border)
                     .text_size(px(if compact_toolbar { 12. } else { 12.5 }))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(chip_color))
+                    .text_color(rgb(chip_text))
                     .hover(move |s| {
                         s.bg(if active || n > 0 {
                             tint(color, 0.24)
@@ -780,9 +1006,9 @@ impl Board {
                         })
                         .text_color(rgb(if active || n > 0 { color } else { TEXT }))
                     })
-                    .child(glyph(icon, chip_color, 13.5))
+                    .child(glyph(icon, chip_icon, 13.5))
                     .child(label)
-                    .child(mono(n.to_string(), 12.5, chip_color).font_weight(FontWeight::SEMIBOLD)),
+                    .child(mono(n.to_string(), 12.5, chip_icon).font_weight(FontWeight::SEMIBOLD)),
                 );
         }
         top = top.child(div().flex_1());
@@ -1106,71 +1332,156 @@ impl Board {
             .track_scroll(&self.board_scroll);
         if !has_rows {
             let empty = self.data.sessions.is_empty();
-            let mut empty_view = col()
-                .items_center()
-                .mt(px(if empty { 48. } else { 92. }))
-                .px(px(20.))
-                .pb(px(28.))
-                .gap(px(13.))
-                .child(icon_badge("radio-tower", MUTED, 48., 24.))
-                .child(title(if empty {
-                    t("관측된 세션이 없습니다", "No observed sessions")
-                } else {
-                    t("일치하는 세션이 없습니다", "No matching sessions")
-                }))
-                .child(txt(
-                    if empty {
-                        t(
-                            "사용 중인 터미널 도구에서 작업을 열거나 Chrome을 연결하세요.",
-                            "Open a session in your terminal tool or connect Chrome.",
-                        )
-                    } else {
-                        t(
-                            "검색어나 상태 필터를 조정하세요.",
-                            "Adjust your search query or status filters.",
-                        )
-                    },
-                    13.,
-                    PROMPT,
-                ));
             if empty {
-                empty_view = empty_view.child(
-                    row()
-                        .flex_wrap()
-                        .justify_center()
-                        .gap(px(8.))
-                        .child(button(
-                            "connect-first",
-                            t("연결 상태 보기", "View connections"),
+                list = list.child(
+                    col()
+                        .items_center()
+                        .mt(px(48.))
+                        .px(px(20.))
+                        .pb(px(28.))
+                        .gap(px(13.))
+                        .child(icon_badge("radio-tower", MUTED, 48., 24.))
+                        .child(title(t("관측된 세션이 없습니다", "No observed sessions")))
+                        .child(txt(
+                            t(
+                                "사용 중인 터미널 도구에서 작업을 열거나 Chrome을 연결하세요.",
+                                "Open a session in your terminal tool or connect Chrome.",
+                            ),
+                            13.,
+                            PROMPT,
+                        ))
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .justify_center()
+                                .gap(px(8.))
+                                .child(button(
+                                    "connect-first",
+                                    t("연결 상태 보기", "View connections"),
+                                    true,
+                                    c,
+                                    |b, _, _| b.open_settings(SettingsSection::Connections),
+                                ))
+                                .child(button(
+                                    "empty-usage",
+                                    t("토큰 사용량 보기", "View token usage"),
+                                    false,
+                                    c,
+                                    |b, _, _| b.go(Page::Usage),
+                                ))
+                                .child(button(
+                                    "empty-onboarding",
+                                    t("시작 가이드 다시 보기", "Reopen guide"),
+                                    false,
+                                    c,
+                                    |b, _, _| b.open_onboarding(true),
+                                )),
+                        ),
+                );
+            } else if self.group_filters.is_running_only(self.timeline) && self.source.is_none() {
+                let total_sessions = self.data.sessions.len();
+                let running_sessions = self
+                    .data
+                    .sessions
+                    .iter()
+                    .filter(|s| self.session_group(s) == RUNNING_GROUP)
+                    .count();
+                let other_matches: usize = groups
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| i != RUNNING_GROUP)
+                    .map(|(_, ss)| ss.len())
+                    .sum();
+                let copy = running_empty_copy(
+                    total_sessions,
+                    running_sessions,
+                    other_matches,
+                    !query.is_empty(),
+                    self.status.is_some(),
+                    locale(),
+                );
+                let mut actions = row()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap(px(8.))
+                    .mt(px(4.))
+                    .child(
+                        button(
+                            "monitor-show-all-sessions",
+                            t("전체 세션 보기", "Show all sessions"),
                             true,
                             c,
-                            |b, _, _| b.open_settings(SettingsSection::Connections),
-                        ))
-                        .child(button(
-                            "empty-usage",
-                            t("토큰 사용량 보기", "View token usage"),
+                            |b, _, c| {
+                                b.group_filters.clear_view(b.timeline);
+                                b.reveal_selected_row(c);
+                            },
+                        )
+                        .h(px(32.))
+                        .px(px(12.)),
+                    );
+                if !query.is_empty() {
+                    actions = actions.child(
+                        button(
+                            "monitor-clear-search",
+                            t("검색 지우기", "Clear search"),
                             false,
                             c,
-                            |b, _, _| b.go(Page::Usage),
-                        ))
-                        .child(button(
-                            "empty-onboarding",
-                            t("시작 가이드 다시 보기", "Reopen guide"),
-                            false,
-                            c,
-                            |b, _, _| b.open_onboarding(true),
-                        )),
+                            |b, w, c| {
+                                b.search.update(c, |s, c| s.set_value("", w, c));
+                            },
+                        )
+                        .h(px(32.))
+                        .px(px(12.)),
+                    );
+                }
+                list = list.child(
+                    col()
+                        .mt(px(48.))
+                        .mx(px(if compact { 8. } else { 20. }))
+                        .py(px(28.))
+                        .px(px(24.))
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(12.))
+                        .bg(rgb(SURFACE))
+                        .border_1()
+                        .border_color(rgb(BORDER_SUBTLE))
+                        .child(icon_badge(copy.icon, MUTED, 36., 18.))
+                        .child(txt(copy.heading, 15., TEXT).font_weight(FontWeight::SEMIBOLD))
+                        .child(
+                            txt(copy.detail, 12.5, SUB)
+                                .text_center()
+                                .whitespace_normal(),
+                        )
+                        .child(actions),
                 );
             } else {
-                empty_view = empty_view.child(button(
-                    "clear-filter",
-                    t("필터 해제", "Clear filters"),
-                    false,
-                    c,
-                    |b, w, c| b.clear(w, c),
-                ));
+                list = list.child(
+                    col()
+                        .items_center()
+                        .mt(px(92.))
+                        .px(px(20.))
+                        .pb(px(28.))
+                        .gap(px(13.))
+                        .child(icon_badge("radio-tower", MUTED, 48., 24.))
+                        .child(title(t("일치하는 세션이 없습니다", "No matching sessions")))
+                        .child(txt(
+                            t(
+                                "검색어나 상태 필터를 조정하세요.",
+                                "Adjust your search query or status filters.",
+                            ),
+                            13.,
+                            PROMPT,
+                        ))
+                        .child(button(
+                            "clear-filter",
+                            t("필터 해제", "Clear filters"),
+                            false,
+                            c,
+                            |b, w, c| b.clear(w, c),
+                        )),
+                );
             }
-            list = list.child(empty_view);
         }
         for i in GROUP_ORDER {
             let ss = &groups[i];
@@ -2531,6 +2842,162 @@ mod tests {
                     "identity column must keep room beside status column"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn monitor_group_filters_default_timeline_to_running_and_tree_to_all() {
+        use super::{
+            DEFAULT_TIMELINE_GROUPS, DEFAULT_TREE_GROUPS, MonitorGroupFilters, RUNNING_GROUP,
+        };
+
+        let mut filters = MonitorGroupFilters::default();
+        assert_eq!(filters.tree, DEFAULT_TREE_GROUPS);
+        assert_eq!(filters.timeline, DEFAULT_TIMELINE_GROUPS);
+
+        // Tree List defaults to All (all 5 groups enabled, no active chip filter).
+        assert!(!filters.has_active(false));
+        assert!(!filters.is_running_only(false));
+        for group in 0..5 {
+            assert!(filters.enabled(false, group));
+        }
+
+        // Timeline defaults strictly to Running (group 1).
+        assert!(filters.has_active(true));
+        assert!(filters.is_running_only(true));
+        for group in 0..5 {
+            assert_eq!(filters.enabled(true, group), group == RUNNING_GROUP);
+        }
+
+        // Adding Needs Response (group 0) in Timeline keeps Running active and leaves Tree List untouched.
+        filters.toggle(true, 0);
+        assert!(!filters.is_running_only(true));
+        assert!(filters.enabled(true, 0));
+        assert!(filters.enabled(true, RUNNING_GROUP));
+        assert!(!filters.enabled(true, 2));
+        assert!(!filters.has_active(false));
+
+        // Toggling both chips off in Timeline restores All sessions.
+        filters.toggle(true, 0);
+        assert!(filters.is_running_only(true));
+        filters.toggle(true, RUNNING_GROUP);
+        assert!(!filters.has_active(true));
+        for group in 0..5 {
+            assert!(filters.enabled(true, group));
+        }
+
+        // Tree List filter edits remain independent from Timeline.
+        filters.toggle(false, 2);
+        assert!(filters.enabled(false, 2));
+        assert!(!filters.enabled(false, 0));
+        assert!(!filters.has_active(true));
+
+        // Jumping to a hidden non-running session clears only the active view's filter.
+        let mut jump_filters = MonitorGroupFilters::default();
+        assert!(!jump_filters.ensure_group_visible(true, RUNNING_GROUP));
+        assert!(jump_filters.is_running_only(true));
+        assert!(jump_filters.ensure_group_visible(true, 0));
+        assert!(!jump_filters.has_active(true));
+        for group in 0..5 {
+            assert!(jump_filters.enabled(true, group));
+        }
+
+        // Selecting a single group (e.g., Observation Issues route) works cleanly.
+        jump_filters.select_only(true, 3);
+        assert!(jump_filters.enabled(true, 3));
+        assert!(!jump_filters.enabled(true, RUNNING_GROUP));
+        jump_filters.clear_view(true);
+        assert!(!jump_filters.has_active(true));
+    }
+
+    #[test]
+    fn running_empty_copy_formats_bilingual_zero_running_and_search_states() {
+        use super::{Locale, running_empty_copy};
+
+        let ko_zero = running_empty_copy(5, 0, 0, false, false, Locale::Ko);
+        assert_eq!(ko_zero.icon, "activity");
+        assert_eq!(ko_zero.heading, "실행 중인 세션이 없습니다");
+        assert_eq!(
+            ko_zero.detail,
+            "관측된 전체 세션 5개 중 현재 실행 중인 세션이 없습니다."
+        );
+
+        let en_one = running_empty_copy(1, 0, 0, false, false, Locale::En);
+        assert_eq!(en_one.heading, "No running sessions");
+        assert_eq!(
+            en_one.detail,
+            "1 observed session is currently not running."
+        );
+
+        let en_many = running_empty_copy(5, 0, 0, false, false, Locale::En);
+        assert_eq!(
+            en_many.detail,
+            "None of the 5 observed sessions are currently running."
+        );
+
+        let en_offline = running_empty_copy(3, 0, 0, false, true, Locale::En);
+        assert_eq!(
+            en_offline.detail,
+            "Collector is offline, so live running sessions cannot be verified."
+        );
+
+        let ko_other = running_empty_copy(9, 4, 2, true, false, Locale::Ko);
+        assert_eq!(ko_other.icon, "search");
+        assert_eq!(
+            ko_other.heading,
+            "검색과 일치하는 실행 중인 세션이 없습니다"
+        );
+        assert_eq!(
+            ko_other.detail,
+            "다른 상태의 일치하는 세션 2개가 있습니다. 전체 세션으로 전환해 확인하세요."
+        );
+
+        let en_other_one = running_empty_copy(9, 4, 1, true, false, Locale::En);
+        assert_eq!(
+            en_other_one.heading,
+            "No running sessions match your search"
+        );
+        assert_eq!(
+            en_other_one.detail,
+            "1 matching session is in another state. Switch to all sessions to view it."
+        );
+
+        let en_running_no_match = running_empty_copy(9, 4, 0, true, false, Locale::En);
+        assert_eq!(
+            en_running_no_match.detail,
+            "4 sessions are running, but none match your search."
+        );
+
+        let en_zero_running_search = running_empty_copy(3, 0, 0, true, false, Locale::En);
+        assert_eq!(
+            en_zero_running_search.detail,
+            "No sessions are currently running. Switch to all sessions to check matches."
+        );
+
+        for copy in [
+            en_one,
+            en_many,
+            en_offline,
+            en_other_one,
+            en_running_no_match,
+            en_zero_running_search,
+        ] {
+            assert!(
+                !copy
+                    .heading
+                    .chars()
+                    .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                "unexpected hangul in English heading: {}",
+                copy.heading
+            );
+            assert!(
+                !copy
+                    .detail
+                    .chars()
+                    .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                "unexpected hangul in English detail: {}",
+                copy.detail
+            );
         }
     }
 }

@@ -471,6 +471,9 @@ impl Board {
             false,
             c,
             move |b, _, _| {
+                if b.page == Page::Monitor {
+                    b.ensure_session_group_visible(&key);
+                }
                 b.select(key.clone());
             },
         ))
@@ -1458,7 +1461,12 @@ impl Board {
                             name.clone(),
                             false,
                             c,
-                            move |b, _, _| b.select(key.clone()),
+                            move |b, _, _| {
+                                if b.page == Page::Monitor {
+                                    b.ensure_session_group_visible(&key);
+                                }
+                                b.select(key.clone());
+                            },
                         )
                         .w_full()
                         .min_w_0()
@@ -1556,7 +1564,7 @@ impl Board {
                             c,
                             |b, w, c| {
                                 b.history_filter = None;
-                                b.clear(w, c);
+                                b.search.update(c, |s, c| s.set_value("", w, c));
                             },
                         ))
                     }),

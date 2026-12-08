@@ -251,7 +251,7 @@ pub(super) fn explorer_heading(width: f32) -> Div {
 
 impl Board {
     fn reveal_parents_for(&self, has_query: bool) -> bool {
-        self.groups.contains(&true) || has_query || self.source.is_some()
+        self.has_active_group_filter() || has_query || self.source.is_some()
     }
 
     fn explorer_rows_from<'a>(
