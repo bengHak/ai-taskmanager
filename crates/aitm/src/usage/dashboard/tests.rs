@@ -1,6 +1,19 @@
 use super::*;
 use chrono::DateTime;
 
+fn export(rows: &[Row], query: &Query, timezone: &str, collected: i64, csv: bool) -> String {
+    let mut output = vec![];
+    Export {
+        rows,
+        query,
+        timezone,
+        collected,
+        today: date("2026-11-01"),
+    }
+    .write(&mut output, csv)
+    .unwrap();
+    String::from_utf8(output).unwrap()
+}
 fn date(s: &str) -> NaiveDate {
     s.parse().unwrap()
 }
@@ -292,4 +305,32 @@ fn usage_cached_100k() {
         samples[(samples.len() * 95).div_ceil(100) - 1],
         samples.last().unwrap()
     );
+}
+
+#[test]
+fn exports_include_every_filtered_row_across_pages() {
+    let records = (0..87)
+        .map(|i| {
+            obs(
+                "codex",
+                "same",
+                &format!("session-{i:03}"),
+                "2026-11-01T06:30:00Z",
+                i,
+                1,
+                Some(0.),
+            )
+        })
+        .collect();
+    let q = Query {
+        group: Group::Session,
+        period: Period::All,
+        search: "session-".into(),
+        ..Default::default()
+    };
+    let report = Index::new(records, chrono_tz::UTC).report(&q, date("2026-11-01"));
+    assert_eq!(export(&report.rows, &q, "UTC", 1, true).lines().count(), 88);
+    let doc: serde_json::Value =
+        serde_json::from_str(&export(&report.rows, &q, "UTC", 1, false)).unwrap();
+    assert_eq!(doc["rows"].as_array().unwrap().len(), 87);
 }

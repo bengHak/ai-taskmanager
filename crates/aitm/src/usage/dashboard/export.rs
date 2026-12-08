@@ -1,50 +1,90 @@
 use super::{Query, Row};
+use chrono::NaiveDate;
+use serde::Serialize;
 use serde_json::json;
+use std::{
+    io::{BufWriter, Write},
+    path::Path,
+};
 
-pub fn export(rows: &[Row], query: &Query, timezone: &str, collected: i64, csv: bool) -> String {
-    let mut filters = query.clone();
-    // Never persist arbitrary typed search text, which can contain raw content.
-    let searched = !filters.search.is_empty();
-    filters.search.clear();
-    let meta = json!({"version":1,"timezone":timezone,"collected_at_ms":collected,
-        "exported_at":chrono::Utc::now().to_rfc3339(),"filters":filters,"search_applied":searched,"currency":"USD"});
-    if !csv {
-        return serde_json::to_string_pretty(&json!({"metadata":meta,"rows":rows})).unwrap();
+pub struct Export<'a> {
+    pub rows: &'a [Row],
+    pub query: &'a Query,
+    pub timezone: &'a str,
+    pub collected: i64,
+    pub today: NaiveDate,
+}
+
+impl Export<'_> {
+    pub fn save(&self, path: &Path, csv: bool) -> anyhow::Result<()> {
+        let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+        self.write(BufWriter::new(temp.as_file_mut()), csv)?;
+        temp.persist(path)?;
+        Ok(())
     }
-    fn field(value: &str) -> String {
-        let prefix = if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
-            "'"
+
+    pub fn write(&self, mut out: impl Write, csv: bool) -> anyhow::Result<()> {
+        let mut filters = self.query.clone();
+        // Search can contain a pasted prompt, credential or absolute path.
+        let searched = !filters.search.is_empty();
+        filters.search.clear();
+        let meta = json!({"version":1,"timezone":self.timezone,"collected_at_ms":self.collected,
+            "exported_at":chrono::Utc::now().to_rfc3339(),"local_date_range":filters.period.dates(self.today),
+            "filters":filters,"search_applied":searched,"currency":"USD","token_unit":"tokens"});
+        if csv {
+            writeln!(
+                out,
+                "name,group_key_json,tokens,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,messages,requests,observed_sessions,estimated_cost_usd,cost_coverage,cache_hit_ratio,metadata_json\r"
+            )?;
+            let metadata = field(&meta.to_string());
+            for row in self.rows {
+                let v = &row.values;
+                let number = |x: Option<i64>| x.map(|x| x.to_string()).unwrap_or_default();
+                let fields = [
+                    field(&row.key.label()),
+                    field(&serde_json::to_string(&row.key)?),
+                    number(v.tokens),
+                    number(v.input),
+                    number(v.output),
+                    number(v.cache_read),
+                    number(v.cache_write),
+                    number(v.reasoning),
+                    number(v.messages),
+                    number(v.requests),
+                    v.observed_sessions()
+                        .map(|n| n.to_string())
+                        .unwrap_or_default(),
+                    v.cost_usd.map(|n| n.to_string()).unwrap_or_default(),
+                    v.coverage().into(),
+                    v.cache_hit_rate.map(|n| n.to_string()).unwrap_or_default(),
+                ];
+                writeln!(out, "{},{metadata}\r", fields.join(","))?;
+            }
         } else {
-            ""
-        };
-        format!("\"{prefix}{}\"", value.replace('"', "\"\""))
+            #[derive(Serialize)]
+            struct Document<'a> {
+                metadata: serde_json::Value,
+                rows: &'a [Row],
+            }
+            serde_json::to_writer_pretty(
+                &mut out,
+                &Document {
+                    metadata: meta,
+                    rows: self.rows,
+                },
+            )?;
+            writeln!(out)?;
+        }
+        out.flush()?;
+        Ok(())
     }
-    let mut out = String::from(
-        "name,group_key_json,tokens,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,messages,requests,observed_sessions,estimated_cost_usd,cost_coverage,cache_hit_ratio,metadata_json\r\n",
-    );
-    let metadata = field(&meta.to_string());
-    for row in rows {
-        let v = &row.values;
-        let number = |x: Option<i64>| x.map(|x| x.to_string()).unwrap_or_default();
-        let fields = [
-            field(&row.key.label()),
-            field(&serde_json::to_string(&row.key).unwrap()),
-            number(v.tokens),
-            number(v.input),
-            number(v.output),
-            number(v.cache_read),
-            number(v.cache_write),
-            number(v.reasoning),
-            number(v.messages),
-            number(v.requests),
-            v.sessions.to_string(),
-            v.cost_usd.map(|n| n.to_string()).unwrap_or_default(),
-            v.coverage().into(),
-            v.cache_hit_rate.map(|n| n.to_string()).unwrap_or_default(),
-            metadata.clone(),
-        ];
-        out.push_str(&fields.join(","));
-        out.push_str("\r\n");
-    }
-    out
+}
+
+fn field(value: &str) -> String {
+    let prefix = if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        "'"
+    } else {
+        ""
+    };
+    format!("\"{prefix}{}\"", value.replace('"', "\"\""))
 }

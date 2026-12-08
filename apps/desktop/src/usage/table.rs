@@ -135,7 +135,10 @@ impl Board {
                 header = header.child(heading(sort, name).w(px(width)).justify_end());
             }
         }
-        out = out.child(header.child(div().w(px(42.)))).child(line());
+        let trend_col = r.key.screen == Screen::Models;
+        out = out
+            .child(header.child(div().w(px(if trend_col { 97. } else { 42. }))))
+            .child(line());
 
         if count == 0 {
             let filters = !q.scope.is_empty()
@@ -288,6 +291,7 @@ impl Board {
                     );
                 }
             }
+            let trend_key = item.key.clone();
             let copy = serde_json::to_string(item).unwrap_or_default();
             let mut table_row = col().child(
                 row()
@@ -296,6 +300,25 @@ impl Board {
                     .px(px(14.))
                     .gap(px(8.))
                     .child(item_button)
+                    .when(trend_col, |row| {
+                        row.child(
+                            compact_button(
+                                format!("model-trend-{idx}"),
+                                t("추이", "Trend"),
+                                false,
+                                c,
+                                move |b, w, c| {
+                                    b.save_usage_location(w, c);
+                                    b.usage.location.query.scope.push(trend_key.clone());
+                                    b.usage.location.screen = Screen::Time;
+                                    b.set_usage_group(Group::Day);
+                                    b.usage_search.update(c, |s, c| s.set_value("", w, c));
+                                },
+                            )
+                            .w(px(47.))
+                            .px(px(4.)),
+                        )
+                    })
                     .child(
                         compact_button(
                             format!("copy-usage-{idx}"),
@@ -383,7 +406,18 @@ impl Board {
                 ));
             }
         } else {
-            body=body.child(txt(if matches!(key,Bucket::Account(..)){t("계정 집계입니다. 소스에서 시간·세션별 내역을 제공하지 않습니다.","This source reports account totals. Hour and session detail are unavailable.")}else{t("소스에서 세션 ID를 제공하지 않습니다.","The source did not provide a session ID.")},12.,SUB));
+            let explanation = if matches!(key, Bucket::Account(..)) {
+                t(
+                    "계정 집계입니다. 소스에서 시간·세션별 내역을 제공하지 않습니다.",
+                    "This source reports account totals. Hour and session detail are unavailable.",
+                )
+            } else {
+                t(
+                    "소스에서 세션 ID를 제공하지 않습니다.",
+                    "The source did not provide a session ID.",
+                )
+            };
+            body = body.child(txt(explanation, 12., SUB));
         }
         if let Some(r) = r
             && let Some(d) = &r.detail

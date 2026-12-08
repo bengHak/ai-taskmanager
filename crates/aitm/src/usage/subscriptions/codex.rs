@@ -9,11 +9,15 @@ fn account_info(v: &Value) -> Result<(Option<String>, Option<String>), Failure> 
     if account["type"] != "chatgpt" {
         return Err(Failure::NoSubscription);
     }
-    let key = identity(&[
-        v["userId"].as_str(),
-        account["email"].as_str(),
-        account["workspaceName"].as_str(),
-    ]);
+    let user = v["userId"].as_str().or_else(|| account["email"].as_str());
+    let key = user.and_then(|user| {
+        identity(&[
+            Some(user),
+            account["workspaceName"].as_str(),
+            v.pointer("/workspaceRouting/chatgptAccountId")
+                .and_then(Value::as_str),
+        ])
+    });
     Ok((key, label(account.get("planType"))))
 }
 
@@ -60,8 +64,12 @@ pub(super) fn parse(
         }
     }
     if let Some(b) = v["rateLimits"].as_object() {
-        let id = b.get("limitId").and_then(Value::as_str).unwrap_or("codex");
-        buckets.entry(id).or_insert(&v["rateLimits"]);
+        let id = b.get("limitId").and_then(Value::as_str);
+        if let Some(id) = id {
+            buckets.entry(id).or_insert(&v["rateLimits"]);
+        } else if buckets.is_empty() {
+            buckets.insert("", &v["rateLimits"]);
+        }
     }
     let mut windows = vec![];
     for (id, b) in buckets {

@@ -405,9 +405,15 @@ impl Board {
             let saved = c
                 .background_executor()
                 .spawn(async move {
-                    let text =
-                        dashboard::export(&report.main.rows, &report.key.query, &zone, rev, csv);
-                    std::fs::write(path, text).is_ok()
+                    dashboard::Export {
+                        rows: &report.main.rows,
+                        query: &report.key.query,
+                        timezone: &zone,
+                        collected: rev,
+                        today: report.key.today,
+                    }
+                    .save(&path, csv)
+                    .is_ok()
                 })
                 .await;
             let _ = this.update(c, |b, c| {

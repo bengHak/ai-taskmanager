@@ -143,32 +143,43 @@ fn scan(path: &std::path::Path) -> Result<Vec<Record>> {
 /// Download one generation on a background thread. A changed generation
 /// between pages discards the unfinished download.
 pub fn read_snapshot(known: Option<i64>, refresh: bool, local: &Collector) -> Result<(Page, bool)> {
-    let request = |offset, known_revision, force| -> Result<(Page, bool)> {
-        match crate::ipc::send(crate::ipc::Request::UsageEvents {
-            offset,
-            known_revision,
-            refresh: force,
-        }) {
-            Ok(reply) => Ok((
-                reply
-                    .usage_events
-                    .ok_or_else(|| anyhow::anyhow!("missing usage events"))?,
-                false,
-            )),
-            Err(err) if err.to_string().contains("unknown variant `usage_events`") => {
-                Ok((local.page(offset, known_revision, force), true))
-            }
-            Err(err) => Err(err),
+    collect_pages(
+        known,
+        refresh,
+        |offset, known_revision, force| {
+            crate::ipc::send(crate::ipc::Request::UsageEvents {
+                offset,
+                known_revision,
+                refresh: force,
+            })
+            .map(|reply| reply.usage_events)
+        },
+        |offset, known, force| local.page(offset, known, force),
+    )
+}
+
+fn collect_pages(
+    known: Option<i64>,
+    refresh: bool,
+    mut remote: impl FnMut(usize, Option<i64>, bool) -> Result<Option<Page>>,
+    mut local: impl FnMut(usize, Option<i64>, bool) -> Page,
+) -> Result<(Page, bool)> {
+    let (mut page, fallback) = match remote(0, known, refresh) {
+        Ok(Some(page)) => (page, false),
+        Ok(None) => (local(0, known, refresh), true),
+        Err(err) if err.to_string().contains("unknown variant `usage_events`") => {
+            (local(0, known, refresh), true)
         }
+        Err(err) => return Err(err),
     };
-    let (mut page, fallback) = request(0, known, refresh)?;
     if page.revision != known {
         while page.rows.len() < page.total {
             let offset = page.rows.len();
             let next = if fallback {
-                local.page(offset, None, false)
+                local(offset, None, false)
             } else {
-                request(offset, None, false)?.0
+                remote(offset, None, false)?
+                    .ok_or_else(|| anyhow::anyhow!("missing usage events"))?
             };
             ensure!(
                 next.revision == page.revision && next.total == page.total && !next.rows.is_empty(),
@@ -178,4 +189,56 @@ pub fn read_snapshot(known: Option<i64>, refresh: bool, local: &Collector) -> Re
         }
     }
     Ok((page, fallback))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn page(rev: i64, total: usize) -> Page {
+        Page {
+            status: Status::Ready,
+            revision: Some(rev),
+            total,
+            rows: vec![Record::default()],
+        }
+    }
+    #[test]
+    fn old_daemon_and_absent_extension_use_local_collector() {
+        for missing in [true, false] {
+            let (p, fallback) = collect_pages(
+                None,
+                false,
+                |_, _, _| {
+                    if missing {
+                        Ok(None)
+                    } else {
+                        anyhow::bail!("unknown variant `usage_events`")
+                    }
+                },
+                |_, _, _| page(1, 1),
+            )
+            .unwrap();
+            assert!(fallback);
+            assert_eq!(p.rows.len(), 1);
+        }
+    }
+    #[test]
+    fn immutable_page_generation_cannot_mix_two_scans() {
+        let r = collect_pages(
+            None,
+            false,
+            |offset, _, _| Ok(Some(page(if offset == 0 { 1 } else { 2 }, 2))),
+            |_, _, _| panic!(),
+        );
+        assert!(r.is_err());
+        let (r, local) = collect_pages(
+            None,
+            false,
+            |_, _, _| Ok(Some(page(3, 2))),
+            |_, _, _| panic!(),
+        )
+        .unwrap();
+        assert!(!local);
+        assert_eq!(r.rows.len(), 2);
+    }
 }

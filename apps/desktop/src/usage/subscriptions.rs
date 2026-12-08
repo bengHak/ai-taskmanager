@@ -8,6 +8,7 @@ struct Card {
     task: Option<Task<()>>,
     cancel: Cancel,
     expanded: bool,
+    checked_at: Option<i64>,
 }
 impl Drop for Card {
     fn drop(&mut self) {
@@ -120,6 +121,7 @@ impl Board {
                 let card = b.usage.quota.card_mut(p);
                 card.task = None;
                 card.last = Some(out);
+                card.checked_at = Some(chrono::Utc::now().timestamp());
                 c.notify();
             });
         }));
@@ -144,6 +146,22 @@ impl Board {
             (Provider::Claude, "Claude"),
         ] {
             let card = self.usage.quota.card(provider);
+            let needle = self.usage_search.read(c).value().trim().to_lowercase();
+            if !needle.is_empty()
+                && !name.to_lowercase().contains(&needle)
+                && !card
+                    .last
+                    .as_ref()
+                    .and_then(|r| r.sample.as_ref())
+                    .is_some_and(|s| {
+                        s.windows
+                            .iter()
+                            .filter_map(|w| w.scope.as_ref())
+                            .any(|name| name.to_lowercase().contains(&needle))
+                    })
+            {
+                continue;
+            }
             let mut head = strip()
                 .bg(rgb(SURFACE_DIM))
                 .py(px(6.))
@@ -153,6 +171,15 @@ impl Board {
                 ))
                 .child(txt(name, 13., TEXT).font_weight(FontWeight::SEMIBOLD))
                 .child(div().flex_1());
+            if let Some(ts) = card.checked_at
+                && card.last.as_ref().is_some_and(|r| r.sample.is_none())
+            {
+                head = head.child(mono(
+                    format!("{} {}", t("확인 시각", "Last checked"), local_time(ts)),
+                    11.,
+                    SUB,
+                ));
+            }
             if card.task.is_none() {
                 head = head.child(compact_button(
                     format!("quota-check-{provider:?}"),

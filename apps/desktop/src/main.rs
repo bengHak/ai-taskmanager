@@ -188,9 +188,9 @@ impl Board {
                     c.notify();
                 }
             }),
-            c.subscribe(&usage_search, |b, _, e: &InputEvent, c| {
+            c.subscribe(&usage_search, |b, input, e: &InputEvent, c| {
                 if matches!(e, InputEvent::Change) {
-                    b.usage_search_changed();
+                    b.usage_search_changed(input.read(c).value().to_string());
                     c.notify();
                 }
             }),

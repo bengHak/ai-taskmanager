@@ -53,10 +53,20 @@ pub enum Key {
     Account(String, Option<(String, String)>),
 }
 impl Key {
-    pub fn time_order(&self, other: &Self) -> Ordering {
+    pub fn display_order(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Self::Hour(a, h, off), Self::Hour(b, k, zone)) => {
                 (a, h).cmp(&(b, k)).then_with(|| zone.cmp(off))
+            }
+            (Self::Model(p, m), Self::Model(other_p, other_m)) => (m, p).cmp(&(other_m, other_p)),
+            (Self::Session(c, id), Self::Session(other_c, other_id)) => {
+                (id, c).cmp(&(other_id, other_c))
+            }
+            (Self::Project(Some((id, n))), Self::Project(Some((other_id, other_n)))) => {
+                (n, id).cmp(&(other_n, other_id))
+            }
+            (Self::ClientModel(c, p, m), Self::ClientModel(other_c, other_p, other_m)) => {
+                (m, p, c).cmp(&(other_m, other_p, other_c))
             }
             _ => self.cmp(other),
         }
@@ -160,6 +170,10 @@ pub struct Metrics {
     pub unknown_cache_records: usize,
 }
 impl Metrics {
+    pub fn observed_sessions(&self) -> Option<usize> {
+        (self.sessions > 0 || (!self.unidentified_session && self.requests.is_none()))
+            .then_some(self.sessions)
+    }
     pub fn coverage(&self) -> &'static str {
         if self.cost_usd.is_none() {
             "unpriced"
@@ -247,6 +261,8 @@ pub struct Report {
     pub models: Vec<Row>,
     pub agents: Vec<Row>,
     pub active_days: usize,
+    pub first_day: Option<NaiveDate>,
+    pub last_day: Option<NaiveDate>,
     pub longest_streak: usize,
     pub current_streak: usize,
     pub unknown_date: Metrics,
@@ -309,10 +325,15 @@ impl Index {
 
     pub fn report(&self, q: &Query, today: NaiveDate) -> Report {
         let dates = q.period.dates(today);
+        let model_filter: HashSet<_> = q
+            .models
+            .iter()
+            .map(|(p, m)| (p.as_str(), m.as_str()))
+            .collect();
         let mut all = Accumulator::default();
         let mut groups = HashMap::<Key, Accumulator>::new();
-        let mut models = HashMap::<(&str, &str), Metrics>::new();
-        let mut agents = HashMap::<&str, Metrics>::new();
+        let mut models = HashMap::<(&str, &str), Accumulator>::new();
+        let mut agents = HashMap::<&str, Accumulator>::new();
         let mut agent_models = HashMap::<(&str, &str), i64>::new();
         let mut days = BTreeSet::new();
         let mut unknown = Metrics::default();
@@ -320,11 +341,8 @@ impl Index {
             if dates.is_some_and(|(s, e)| b.is_none_or(|b| b.day < s || b.day > e))
                 || (!q.clients.is_empty() && !q.clients.contains(&v.client))
                 || (!q.providers.is_empty() && !q.providers.contains(&v.provider))
-                || (!q.models.is_empty()
-                    && !q
-                        .models
-                        .iter()
-                        .any(|(p, m)| p == &v.provider && m == &v.model))
+                || (!model_filter.is_empty()
+                    && !model_filter.contains(&(v.provider.as_str(), v.model.as_str())))
                 || !q.scope.iter().all(|k| matches_scope(k, v, *b))
             {
                 continue;
@@ -419,10 +437,16 @@ impl Index {
             models: rank(
                 models
                     .into_iter()
-                    .map(|((p, m), v)| (Key::Model(p.into(), m.into()), v)),
+                    .map(|((p, m), v)| (Key::Model(p.into(), m.into()), v.finish())),
             ),
-            agents: rank(agents.into_iter().map(|(c, v)| (Key::Agent(c.into()), v))),
+            agents: rank(
+                agents
+                    .into_iter()
+                    .map(|(c, v)| (Key::Agent(c.into()), v.finish())),
+            ),
             active_days: days.len(),
+            first_day: days.first().copied(),
+            last_day: days.last().copied(),
             longest_streak: longest,
             current_streak: current,
             unknown_date: unknown,
@@ -518,15 +542,15 @@ pub fn sort_rows(rows: &mut [Row], sort: Sort, asc: bool) {
         match sort {
             Sort::Name => {
                 if asc {
-                    a.key.time_order(&b.key)
+                    a.key.display_order(&b.key)
                 } else {
-                    b.key.time_order(&a.key)
+                    b.key.display_order(&a.key)
                 }
             }
             Sort::Tokens => compare(x.tokens, y.tokens, asc),
             Sort::Cost => compare(x.cost_usd, y.cost_usd, asc),
             Sort::Messages => compare(x.messages.or(x.requests), y.messages.or(y.requests), asc),
-            Sort::Sessions => compare(Some(x.sessions), Some(y.sessions), asc),
+            Sort::Sessions => compare(x.observed_sessions(), y.observed_sessions(), asc),
             Sort::CacheHit => compare(x.cache_hit_rate, y.cache_hit_rate, asc),
         }
         .then_with(|| a.key.cmp(&b.key))
@@ -534,7 +558,7 @@ pub fn sort_rows(rows: &mut [Row], sort: Sort, asc: bool) {
 }
 
 mod export;
-pub use export::export;
+pub use export::Export;
 
 /// Scriptable consumer of the same immutable observations as the desktop.
 pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {

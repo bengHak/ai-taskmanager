@@ -111,6 +111,26 @@ def exercise(bins, root):
     warp = next(r for r in events if r["aggregate"])
     assert warp["at"] is None and warp["session"] is None and warp["messages"] == 4 and warp["cost"] == 1.25
 
+    # Warp distinguishes a real zero from omitted spend, even with requests.
+    warp_cache = config/"warp-cache/usage.json"
+    original = warp_cache.read_bytes()
+    for spend in [0, None]:
+        balance = {"requestsUsed": 7}
+        if spend is not None:
+            balance["spendCents"] = spend
+        put(warp_cache, json.dumps({"syncedAt": TIMES[-1], "usage": balance}))
+        raw = safe(run([*deny, helpers/("aitm-usage-events"+EXE)]))
+        row = next(v for v in map(json.loads,raw.splitlines()[1:]) if v["aggregate"])
+        assert row["cost"] == (0.0 if spend == 0 else None)
+    warp_cache.write_bytes(original)
+    missing = profile/".codex/sessions/no-event-date.jsonl"
+    put(missing, json.dumps({"type":"turn_context","payload":{"model":"gpt-5"}})+"\n"+
+        json.dumps({"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":17,"output_tokens":5}}}})+"\n")
+    os.utime(missing, (1680000000, 1680000000))
+    projected = run([*deny, helpers/("aitm-usage-events"+EXE)]).splitlines()[1:]
+    undated = [v for v in map(json.loads, projected) if v["session"] == "no-event-date"]
+    assert len(undated) == 1 and undated[0]["at"] is None
+    missing.unlink()
     daemon = subprocess.Popen([bins/("aitm-daemon"+EXE)], env=env, stderr=subprocess.DEVNULL)
     try:
         cli = [bins/("aitm"+EXE), "usage", "dashboard"]

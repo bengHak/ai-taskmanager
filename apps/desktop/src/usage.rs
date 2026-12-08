@@ -99,7 +99,11 @@ pub(super) struct View {
 }
 
 impl Board {
-    pub(super) fn usage_search_changed(&mut self) {
+    pub(super) fn usage_search_changed(&mut self, value: String) {
+        if self.usage.location.query.search == value {
+            return;
+        }
+        self.usage.location.query.search = value;
         self.usage.legacy.page = 0;
         self.usage.location.page = 0;
         self.usage.location.selected = None;
@@ -212,11 +216,9 @@ impl Board {
                                 .is_some_and(|(a, b)| (b - a).num_days() > 90)
                                 || (trend.period == Period::All
                                     && main
-                                        .rows
-                                        .iter()
-                                        .filter(|r| matches!(r.key, Bucket::Day(_)))
-                                        .count()
-                                        > 90);
+                                        .first_day
+                                        .zip(main.last_day)
+                                        .is_some_and(|(a, b)| (b - a).num_days() >= 90));
                             if wide {
                                 trend.group = Group::Week;
                             }
@@ -240,7 +242,7 @@ impl Board {
                                         | Bucket::Profile(_)
                                 )
                             });
-                            rows.sort_unstable_by(|a, b| a.key.time_order(&b.key));
+                            rows.sort_unstable_by(|a, b| a.key.display_order(&b.key));
                             rows
                         } else {
                             vec![]
@@ -403,6 +405,13 @@ impl Board {
         w: &mut Window,
         c: &mut Context<Self>,
     ) -> bool {
+        if self.usage.location.screen == Screen::Subscriptions
+            && e.keystroke.key == "escape"
+            && !search
+        {
+            self.back_usage(w, c);
+            return true;
+        }
         if self.usage.show_legacy || self.usage.location.screen == Screen::Subscriptions {
             return false;
         }

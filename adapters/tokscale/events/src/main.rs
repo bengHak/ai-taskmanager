@@ -60,7 +60,7 @@ struct Record<'a> {
     unknown_requests: bool,
 }
 
-fn record(m: &UnifiedMessage) -> Record<'_> {
+fn record<'a>(m: &'a UnifiedMessage, file_times: &std::collections::HashSet<i64>) -> Record<'a> {
     let aggregate = m.client.as_str() == "warp";
     let price = match m.estimate_status {
         EstimateStatus::Authoritative => "reported",
@@ -122,8 +122,13 @@ fn record(m: &UnifiedMessage) -> Record<'_> {
         provider: identifier(&m.provider_id, false).unwrap_or("unknown"),
         session: if aggregate || undated { None } else { session },
         project,
-        at: (!aggregate && !undated && m.timestamp > 0 && !m.date.is_empty())
-            .then_some(m.timestamp),
+        at: (!aggregate
+            && !undated
+            && m.timestamp > 0
+            && !m.date.is_empty()
+            && !(matches!(m.client.as_str(), "codex" | "claude")
+                && file_times.contains(&m.timestamp)))
+        .then_some(m.timestamp),
         input: m.tokens.input,
         output: m.tokens.output,
         cache_read: m.tokens.cache_read,
@@ -136,6 +141,34 @@ fn record(m: &UnifiedMessage) -> Record<'_> {
         aggregate,
         unknown_requests: false,
     }
+}
+
+fn filesystem_timestamps(
+    options: &LocalParseOptions,
+) -> Result<std::collections::HashSet<i64>, String> {
+    let home = tokscale_core::get_home_dir_string(&options.home_dir)?;
+    let clients = vec!["codex".into(), "claude".into()];
+    let scan = tokscale_core::scan_all_clients_with_scanner_settings(
+        &home,
+        &clients,
+        options.use_env_roots,
+        &options.scanner_settings,
+    );
+    Ok(scan
+        .files
+        .iter()
+        .flatten()
+        .filter_map(|file| {
+            let modified = file
+                .metadata()
+                .ok()?
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?;
+            i64::try_from(modified.as_millis()).ok()
+        })
+        .collect())
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -152,6 +185,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         scanner_settings: settings.scanner,
         ..Default::default()
     };
+    // Codex and Claude can substitute a file's modification time when an
+    // observation has no timestamp. Never assign those ambiguous instants to
+    // a local day or hour, even if a genuine event coincides with the mtime.
+    let timestamps = filesystem_timestamps(&options)?;
     let rows = tokio::runtime::Runtime::new()?
         .block_on(tokscale_core::parse_local_unified_messages(options))?;
     let mut output = io::BufWriter::new(io::stdout().lock());
@@ -160,7 +197,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .filter(|row| row.client.as_str() != "warp" && !tokscale_core::recovery::is_daily(row))
     {
-        serde_json::to_writer(&mut output, &record(row))?;
+        serde_json::to_writer(&mut output, &record(row, &timestamps))?;
         writeln!(output)?;
     }
     warp::write(
