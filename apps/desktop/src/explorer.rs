@@ -197,25 +197,31 @@ pub(super) fn outline<'a>(
     )
 }
 
-struct Columns {
-    source: f32,
-    state: f32,
-    activity: f32,
+pub(super) struct Columns {
+    pub(super) dense: bool,
+    pub(super) source: f32,
+    pub(super) state: f32,
+    pub(super) activity: f32,
 }
 
 impl Columns {
-    fn for_width(width: f32) -> Self {
+    pub(super) fn for_width(width: f32) -> Self {
+        let width = width.max(0.);
+        let dense = width < 820.;
         Self {
-            source: (width * 0.25).clamp(158., 352.),
-            state: (width * 0.19).clamp(120., 232.),
-            activity: (width * 0.13).clamp(93., 165.),
+            dense,
+            source: (width * if dense { 0.23 } else { 0.25 }).clamp(124., 352.),
+            state: (width * if dense { 0.18 } else { 0.19 }).clamp(104., 232.),
+            activity: (width * 0.13).clamp(78., 165.),
         }
     }
 
     fn heading(&self) -> Div {
+        let pad = if self.dense { 12. } else { 20. };
+        let gap = if self.dense { 10. } else { 14. };
         table_heading()
-            .px(px(20.))
-            .gap(px(14.))
+            .px(px(pad))
+            .gap(px(gap))
             .child(
                 txt(t("세션", "Session"), 11.5, MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
@@ -392,7 +398,11 @@ impl Board {
             .children(issue_bar)
             .child(columns.heading())
             .child(list)
-            .children(current.map(|r| self.explorer_actions(r, c)))
+            .children(
+                (!self.detail)
+                    .then(|| current.map(|r| self.explorer_actions(r, c)))
+                    .flatten(),
+            )
     }
 
     fn explorer_row(
@@ -553,14 +563,14 @@ impl Board {
             .h_full()
             .flex_1()
             .min_w_0()
-            .gap(px(14.))
+            .gap(px(if columns.dense { 10. } else { 14. }))
             .cursor_pointer()
             .focus_visible(|r| r.border_color(rgb(ACCENT)))
             .border_1()
             .border_color(gpui::transparent_black())
             .on_click(c.listener(move |b, _, w, c| {
                 b.select(click_key.clone());
-                if f32::from(w.viewport_size().width) < 1020. {
+                if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
                     b.root.focus(w, c);
                 } else if let Some(focus) = b.row_focus.get(&click_key) {
                     focus.focus(w, c);
@@ -570,7 +580,7 @@ impl Board {
             .on_a11y_action(AccessibleAction::Click, move |_, w, c| {
                 let _ = entity.update(c, |b, c| {
                     b.select(ax_key.clone());
-                    if f32::from(w.viewport_size().width) < 1020. {
+                    if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
                         b.root.focus(w, c);
                     } else if let Some(focus) = b.row_focus.get(&ax_key) {
                         focus.focus(w, c);
@@ -688,13 +698,15 @@ impl Board {
             ))
             .into_any_element()
         };
+        let pad_x = if columns.dense { 12. } else { 20. };
+        let lead_x = if columns.dense { 10. } else { 18. };
         row()
             .relative()
             .w_full()
             .h(px(row_height))
             .flex_none()
-            .pl(px(18. + indent))
-            .pr(px(20.))
+            .pl(px(lead_x + indent))
+            .pr(px(pad_x))
             .gap(px(8.))
             .border_b_1()
             .border_color(rgb(BORDER_SUBTLE))
@@ -723,7 +735,7 @@ impl Board {
                 r.child(
                     div()
                         .absolute()
-                        .left(px(18. + indent))
+                        .left(px(lead_x + indent))
                         .top_0()
                         .h(relative(if node.last_sibling { 0.5 } else { 1. }))
                         .w(px(1.))
@@ -732,7 +744,7 @@ impl Board {
                 .child(
                     div()
                         .absolute()
-                        .left(px(18. + indent))
+                        .left(px(lead_x + indent))
                         .top(px(connector_top))
                         .w(px(14.))
                         .h(px(1.))
@@ -792,7 +804,7 @@ impl Board {
                 c,
                 move |b, w, c| {
                     b.select(detail.clone());
-                    if f32::from(w.viewport_size().width) < 1020. {
+                    if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
                         b.root.focus(w, c);
                     }
                 },
@@ -1035,5 +1047,30 @@ mod tests {
         assert_eq!(super::explorer_row_height(true, false), (66., 33.));
         assert_eq!(super::explorer_row_height(false, true), (66., 33.));
         assert_eq!(super::explorer_row_height(true, true), (76., 38.));
+    }
+
+    #[test]
+    fn tree_columns_leave_usable_session_column_with_right_sidebar_open() {
+        use super::Columns;
+        use crate::{COMPACT_BREAKPOINT, board_available_width};
+
+        for (viewport, detail_open, expect_dense, min_session_w) in [
+            (1440., false, false, 400.),
+            (1440., true, false, 300.),
+            (1280., true, false, 240.),
+            (1060., true, true, 190.),
+            (COMPACT_BREAKPOINT, true, true, 175.),
+        ] {
+            let board_w = board_available_width(viewport, detail_open);
+            let cols = Columns::for_width(board_w);
+            assert_eq!(cols.dense, expect_dense, "viewport={viewport}");
+            let fixed =
+                cols.source + cols.state + cols.activity + if cols.dense { 105. } else { 130. };
+            let session_w = board_w - fixed;
+            assert!(
+                session_w >= min_session_w,
+                "viewport={viewport} detail={detail_open}: session column {session_w} < {min_session_w}"
+            );
+        }
     }
 }

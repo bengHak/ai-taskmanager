@@ -85,15 +85,41 @@ def main():
         def hotkey(value):
             ui("hotkey", "--key", value, "--no-screenshot")
 
+        def set_field(field, value):
+            wait(field)
+            pat = r"^\s*(\d+) text field [^\n]*" + re.escape(field) + r"[^\n]*$"
+            current = tree()
+            match = re.search(pat, current, re.M)
+            assert match, field
+            try:
+                ui("set-value", "--element-index", match[1], "--value", value, "--no-screenshot")
+            except RuntimeError as err:
+                if not (isinstance(err.args[0], dict) and err.args[0].get("code") == "verification_failed"):
+                    raise
+                # An occluded GPUI window publishes the updated AXValue on the next sample frame.
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    line = re.search(pat, tree(), re.M)
+                    if line:
+                        text = line.group(0)
+                        if (not value and "Value:" not in text) or (value and value in text):
+                            return
+                    time.sleep(0.1)
+                current = tree()
+                match = re.search(pat, current, re.M)
+                assert match, field
+                ui("click", "--element-index", match[1], "--no-screenshot")
+                hotkey("cmd+a")
+                if value:
+                    ui("type-text", "--text", value, "--no-screenshot")
+                else:
+                    key("BackSpace")
+
         def type_text(value):
             # Target the native input directly so insertion also works when the
             # test window is covered by the user's foreground application.
             field = "세션 이름" if "button 이름 저장" in tree() else "세션 검색"
-            wait(field)
-            current = tree()
-            match = re.search(r"^\s*(\d+) text field [^\n]*"+field, current, re.M)
-            assert match, field
-            ui("set-value", "--element-index", match[1], "--value", value, "--no-screenshot")
+            set_field(field, value)
 
         def focus_session():
             hotkey("cmd+k")
@@ -153,10 +179,14 @@ def main():
             assert f"button {codex_label}" not in tree()
             button("대기·유휴·기타   2")
             button(codex_label)
-            for label in ["세션 성능", "로컬 세션 추적", "fixture-model", "84%", "계정 한도", "마지막 활동"]:
+            for label in ["세션 상세", "세션 성능", "로컬 세션 추적", "fixture-model", "84%", "계정 한도", "마지막 활동"]:
                 wait(label)
             wait(f"text {codex_label}")
+            # Right-side sidebar coexists with Tree List and hides the redundant bottom preview bar.
             inspector = tree()
+            assert "도구 / 브랜치" in inspector
+            assert "button 상세 열기" not in inspector
+            assert "button 실행 흐름 열기" not in inspector
             assert inspector.index("세션 성능") < inspector.index("로컬 세션 추적")
             capture("local-inspector")
             button("이름 편집")
@@ -164,13 +194,9 @@ def main():
             edit = next(line for line in tree().splitlines() if "text field " in line and "세션 이름" in line)
             assert "Example Codex" in edit and project.name not in edit, edit
             button("취소")
-            button("실행 흐름 열기")
-            button("세션 성능 보기")
-            wait("세션 출력 증가율")
             assert "자식 프로세스 보기" not in tree()
-            button("‹  모니터")
-            if "button 닫기" in tree():
-                button("닫기")
+            button("닫기")
+            wait("button 상세 열기")
             inventory("Antigravity", [])
             wait("활성 실행 없음")
             button(f"{antigravity_label} · Antigravity · 활성 실행 없음")
@@ -199,8 +225,7 @@ def main():
             button("Hermes 관측 재개")
             wait("관측을 재개했습니다")
             button("모든 소스 보기")
-            field = re.search(r"^\s*(\d+) text field .*소스 검색", tree(), re.M)[1]
-            ui("set-value", "--element-index", field, "--value", "codex", "--no-screenshot")
+            set_field("소스 검색", "codex")
             wait("Codex 진단")
             absent("Hermes 진단")
             # Performance tab Running-only filter + 0-running empty state & reset.
@@ -273,11 +298,9 @@ def main():
             button("Chrome 연결 방법")
             wait("등록 명령 복사")
             assert "button 등록 명령 복사" not in tree()
-            field = re.search(r"^\s*(\d+) text field .*Chrome 확장 ID", tree(), re.M)[1]
-            ui("set-value", "--element-index", field, "--value", "invalid", "--no-screenshot")
+            set_field("Chrome 확장 ID", "invalid")
             wait("소문자 32자")
-            field = re.search(r"^\s*(\d+) text field .*Chrome 확장 ID", tree(), re.M)[1]
-            ui("set-value", "--element-index", field, "--value", "a" * 32, "--no-screenshot")
+            set_field("Chrome 확장 ID", "a" * 32)
             wait("button 등록 명령 복사")
             capture("01-connect")
 
@@ -324,8 +347,13 @@ def main():
             key("Down")
             key("Return")
             wait("이름 편집")
-            assert re.search(r"^\s*\d+ text "+re.escape(rows[1])+r"$", tree(), re.M)
+            tl_sidebar = tree()
+            assert re.search(r"^\s*\d+ text "+re.escape(rows[1])+r"$", tl_sidebar, re.M)
+            # Timeline stays visible on the left alongside the right-side detail sidebar.
+            assert "button 지금" in tl_sidebar
+            assert "button 실행 흐름 열기" not in tl_sidebar
             button("닫기")
+            absent("button 이름 편집")
             focus_session()
             key("Down")
             key("Up")
@@ -333,10 +361,6 @@ def main():
             wait("이름 편집")
             assert re.search(r"^\s*\d+ text "+re.escape(rows[0])+r"$", tree(), re.M)
             button("닫기")
-            focus_session()
-            hotkey("shift+return")
-            wait("관측된 실행 흐름")
-            button("‹  모니터")
             # Opening a result leaves the queue intact, and acknowledgement is reversible.
             button("결과 보기")
             wait("관측된 결과")
@@ -392,11 +416,14 @@ def main():
             key("Return")
             wait("결과 확인함")
             wait("최근 단계")
+            assert "도구 / 브랜치" in tree()
             assert "세션 성능" not in tree()
             button("전체 이벤트 보기")
             wait("text 전체 이벤트")
+            wait("button 최근만 보기")
             wait("결과 준비")
-            button("‹  모니터")
+            button("최근만 보기")
+            wait("최근 단계")
             wait("결과 확인함")
             capture("04-result")
             hotkey("cmd+k")
@@ -414,15 +441,9 @@ def main():
             button("성능")
             button("Codex · 예시 펼치기")
             button("테스트 보강")
-            button("실행 흐름 열기")
-            wait("기존 테스트 조회")
-            button("기존 테스트 조회")
-            capture("05-flow")
-            key("Escape")
-            wait("관측된 실행 흐름")
-            button("‹  성능")
-            wait("소스와 세션 성능")
-            wait("실행 흐름 열기")
+            wait("세션 상세")
+            wait("button 이름 편집")
+            assert "button 실행 흐름 열기" not in tree()
             button("닫기")
             capture("06-performance")
             # Performance tab Running-only filter: filters strictly to Running, persists across tab switch, and resets cleanly.
@@ -465,9 +486,8 @@ def main():
             capture("10-no-results")
             button("전체 기록 보기")
             button("Draft E2E")
-            button("실행 흐름 열기")
-            button("‹  기록")
-            wait("실행 흐름 열기")
+            wait("세션 상세")
+            wait("button 이름 편집")
             button("닫기")
 
             button("모니터")

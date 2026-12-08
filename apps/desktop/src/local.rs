@@ -5,11 +5,14 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
         return p;
     };
     let live = s.observers.get("local-discovery") == Some(&true);
-    p = p.child(section(if live {
-        t("로컬 세션 추적", "Local session tracking")
-    } else {
-        t("마지막 로컬 관측", "Last local observation")
-    }));
+    p = p.child(
+        section(if live {
+            t("로컬 세션 추적", "Local session tracking")
+        } else {
+            t("마지막 로컬 관측", "Last local observation")
+        })
+        .mt(px(2.)),
+    );
     if d.project.is_none()
         && d.model.is_none()
         && d.last_operation.is_none()
@@ -228,70 +231,4 @@ pub fn quota_rows(s: &Session) -> Vec<Div> {
         ));
     }
     rows
-}
-
-pub fn usage(s: &Session) -> Option<Div> {
-    let mut p = col().gap(px(4.));
-    let d = s.local.as_ref();
-    let counters = token_counters(s);
-    let mut measured = !counters.is_empty();
-    if measured {
-        p = p.child(section(t("누적 토큰", "Cumulative tokens")));
-        for (label, n) in counters {
-            p = p.child(
-                pair(label, tokens(n))
-                    .id(format!("tokens-{label}"))
-                    .tooltip(tip(exact_tokens(n))),
-            );
-        }
-    }
-    let (used, limit) = context_tokens(s);
-    if let Some(n) = used {
-        measured = true;
-        p = p.child(pair(
-            t("최근 컨텍스트", "Recent context"),
-            limit.map_or_else(
-                || format!("{} tok · {}", tokens(n), t("한도 미제공", "limit N/A")),
-                |limit| {
-                    format!(
-                        "{} / {} · {}",
-                        tokens(n),
-                        tokens(limit),
-                        monitor::context(s)
-                    )
-                },
-            ),
-        ));
-        if let Some(pct) = monitor::percent(s) {
-            p = p.child(
-                div()
-                    .w_full()
-                    .h(px(7.))
-                    .bg(rgb(TRACK))
-                    .rounded(px(4.))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .rounded(px(4.))
-                            .w(relative((pct / 100.).clamp(0., 1.) as f32))
-                            .bg(rgb(if pct >= 80. { AMBER } else { ACCENT })),
-                    ),
-            );
-        }
-    } else if d.is_some() && measured {
-        p = p.child(txt(
-            t(
-                "이 소스는 컨텍스트 한도 미제공",
-                "Context limit unavailable for this source",
-            ),
-            12.,
-            MUTED,
-        ));
-    }
-    for row in quota_rows(s) {
-        measured = true;
-        p = p.child(row);
-    }
-    measured.then_some(p)
 }

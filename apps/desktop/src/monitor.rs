@@ -29,15 +29,6 @@ pub fn local_rate(s: &Session, now: i64) -> Option<(f64, i64)> {
     let d = s.local.as_ref()?;
     Some((d.output_rate?, d.interval_ms?))
 }
-pub fn speed(s: &Session) -> String {
-    if !s.connected() {
-        return s
-            .speeds
-            .last()
-            .map_or("—".into(), |(_, v)| format!("{v:.1}"));
-    }
-    live_speed(s, now()).map_or("—".into(), format_speed)
-}
 pub fn live_speed(s: &Session, at: i64) -> Option<(f64, bool)> {
     s.tps(at)
         .or_else(|| local_rate(s, at).map(|(rate, _)| (rate, true)))
@@ -305,13 +296,47 @@ pub(super) fn segment_label_text(
         None
     }
 }
-fn action_width(compact: bool) -> f32 {
+fn action_width_for(compact: bool, loc: Locale) -> f32 {
     if compact {
-        if locale().is_en() { 96. } else { 84. }
-    } else if locale().is_en() {
+        if loc.is_en() { 96. } else { 84. }
+    } else if loc.is_en() {
         112.
     } else {
         94.
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct TimelineLayout {
+    pub dense: bool,
+    pub list_pad: f32,
+    pub left_w: f32,
+    pub status_w: f32,
+    pub action_w: f32,
+    pub track_w: f32,
+}
+
+impl TimelineLayout {
+    pub(super) fn compute(board_width: f32, compact: bool, loc: Locale) -> Self {
+        let board_width = board_width.max(0.);
+        let dense = compact || board_width < 880.;
+        let list_pad = if dense { 8. } else { 16. };
+        let action_w = action_width_for(dense, loc);
+        let left_w = if dense {
+            (board_width * 0.43).clamp(256., 344.)
+        } else {
+            (board_width * 0.40).clamp(352., 480.)
+        };
+        let status_w = if dense { 112. } else { 148. };
+        let track_w = (board_width - list_pad * 2. - 26. - left_w - action_w).max(0.);
+        Self {
+            dense,
+            list_pad,
+            left_w,
+            status_w,
+            action_w,
+            track_w,
+        }
     }
 }
 
@@ -679,11 +704,21 @@ impl Board {
         let data = self.data.clone();
         let query = self.query(c);
         let groups = self.groups_for(&data, &query);
+        let viewport_width = f32::from(w.viewport_size().width);
+        let width = board_available_width(viewport_width, self.detail);
+        let narrow_board = compact || width < 880.;
+        let compact_toolbar = narrow_board || (locale().is_en() && width < 1120.);
         let mut top = row()
             .flex_wrap()
             .flex_none()
-            .gap(px(6.))
-            .px(px(if compact { 12. } else { 20. }))
+            .gap(px(if compact_toolbar { 5. } else { 6. }))
+            .px(px(if narrow_board {
+                12.
+            } else if compact_toolbar {
+                14.
+            } else {
+                20.
+            }))
             .py(px(10.))
             .bg(rgb(SURFACE_DIM))
             .border_b_1()
@@ -724,12 +759,12 @@ impl Board {
                     )
                     .aria_selected(active)
                     .h(px(30.))
-                    .px(px(10.))
-                    .gap(px(6.))
+                    .px(px(if compact_toolbar { 8. } else { 10. }))
+                    .gap(px(if compact_toolbar { 5. } else { 6. }))
                     .rounded(px(8.))
                     .bg(chip_bg)
                     .border_color(chip_border)
-                    .text_size(px(12.5))
+                    .text_size(px(if compact_toolbar { 12. } else { 12.5 }))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(chip_color))
                     .hover(move |s| {
@@ -753,7 +788,7 @@ impl Board {
         top = top.child(div().flex_1());
         #[cfg(target_os = "macos")]
         {
-            let entry = attention_entry_copy(compact, attention::registered());
+            let entry = attention_entry_copy(compact_toolbar, attention::registered());
             top = top.child(
                 control(
                     "attention-open",
@@ -846,23 +881,27 @@ impl Board {
             c,
             |b, _, _| b.display = !b.display,
         ));
-        if self.timeline && (!self.detail || compact) {
-            top = top
-                .child(button("zoom-out", "−", false, c, |b, _, _| b.zoom(false)).px(px(9.)))
-                .child(button("zoom-in", "+", false, c, |b, _, _| b.zoom(true)).px(px(9.)))
-                .child(button(
-                    "present",
-                    t("지금", "Now"),
-                    self.end.is_none(),
-                    c,
-                    |b, _, _| b.end = None,
-                ));
+        if self.timeline {
+            top = top.child(
+                row()
+                    .flex_none()
+                    .gap(px(4.))
+                    .child(button("zoom-out", "−", false, c, |b, _, _| b.zoom(false)).px(px(9.)))
+                    .child(button("zoom-in", "+", false, c, |b, _, _| b.zoom(true)).px(px(9.)))
+                    .child(button(
+                        "present",
+                        t("지금", "Now"),
+                        self.end.is_none(),
+                        c,
+                        |b, _, _| b.end = None,
+                    )),
+            );
         }
         let mut board = panel().flex_1().child(top);
         if self.display {
             let mut display = row()
                 .flex_wrap()
-                .px(px(if compact { 12. } else { 20. }))
+                .px(px(if narrow_board { 12. } else { 20. }))
                 .py(px(8.))
                 .bg(rgb(SURFACE_DIM))
                 .border_b_1()
@@ -909,7 +948,7 @@ impl Board {
         board = board.when(!self.detail && !self.notice.is_empty(), |b| {
             b.child(
                 row()
-                    .px(px(if compact { 12. } else { 20. }))
+                    .px(px(if narrow_board { 12. } else { 20. }))
                     .py(px(7.))
                     .bg(rgb(SURFACE_DIM))
                     .border_b_1()
@@ -917,24 +956,6 @@ impl Board {
                     .child(txt(self.notice.clone(), 12., ACCENT).whitespace_normal()),
             )
         });
-        // On wide screens with Detail open, switch to the video's split workspace:
-        // [Left Compact Active Sessions Rail | Right Rich Session Detail Workspace]
-        // while keeping the Monitor filter bar live across the top.
-        if !compact
-            && self.detail
-            && let Some(selected_session) = self.chosen_rc()
-        {
-            return board.child(
-                row()
-                    .flex_1()
-                    .min_h_0()
-                    .items_stretch()
-                    .gap_0()
-                    .child(self.compact_session_rail(&groups, c))
-                    .child(self.detail_workspace(&selected_session, false, c)),
-            );
-        }
-        let width = f32::from(w.viewport_size().width);
         let has_rows = groups
             .iter()
             .enumerate()
@@ -942,15 +963,12 @@ impl Board {
         if !self.timeline && has_rows {
             return self.explorer(board, &data, &groups, &query, width, w, c);
         }
-        let list_pad = if compact { 8. } else { 16. };
-        let action_w = action_width(compact);
-        let left_w = if compact {
-            (width * 0.44).clamp(284., 348.)
-        } else {
-            (width * 0.41).clamp(368., 512.)
-        };
-        let status_w = if compact { 114. } else { 154. };
-        let right = (width - list_pad * 2. - 26. - left_w - action_w).max(0.);
+        let tl = TimelineLayout::compute(width, compact, locale());
+        let list_pad = tl.list_pad;
+        let action_w = tl.action_w;
+        let left_w = tl.left_w;
+        let status_w = tl.status_w;
+        let right = tl.track_w;
         let now = now();
         let (end, span) = if self.timeline {
             let dt = self.frame.elapsed().as_secs_f32();
@@ -1233,7 +1251,7 @@ impl Board {
             }
             for s in ss {
                 list = list.child(self.session_row(
-                    s, compact, left_w, status_w, action_w, right, start, end, now, c,
+                    s, tl.dense, left_w, status_w, action_w, right, start, end, now, c,
                 ));
             }
         }
@@ -1267,176 +1285,6 @@ impl Board {
             );
         }
         board.child(viewport)
-    }
-
-    fn compact_session_rail(&self, groups: &[Vec<&Session>; 5], c: &Context<Self>) -> Div {
-        let visible: Vec<&Session> = GROUP_ORDER
-            .into_iter()
-            .filter(|&i| self.enabled(i))
-            .flat_map(|i| groups[i].iter().copied())
-            .collect();
-        let at = now();
-        let mut list = col()
-            .id("detail-rail-rows")
-            .flex_1()
-            .min_h_0()
-            .px(px(12.))
-            .pb(px(12.))
-            .gap(px(6.))
-            .overflow_y_scroll()
-            .track_scroll(&self.board_scroll);
-        for s in &visible {
-            let key = (s.source.clone(), s.id.clone());
-            let picked = self.selected.as_ref() == Some(&key);
-            let lost = self.observation_lost(s);
-            let acked_issue = !self.collector_lost(s) && s.issue_acknowledged();
-            let paused = self.data.is_paused(&s.source);
-            let phase = s.phase();
-            let color = if acked_issue {
-                SUB
-            } else if self.status.is_none() && paused && lost {
-                AMBER
-            } else if lost {
-                RED
-            } else if s.unread() && category(s) == 2 {
-                BLUE
-            } else {
-                tone(phase)
-            };
-            let tps = RowTps::read(s, at, self.status.is_none() && !paused);
-            let badge_text = if lost {
-                t("끊김", "Gap").to_owned()
-            } else if matches!(phase, Phase::Waiting | Phase::Blocked) {
-                t("대기", "Approval").to_owned()
-            } else if s.unread() && category(s) == 2 {
-                t("미확인", "Unread").to_owned()
-            } else if let Some(tps_val) = tps
-                && matches!(tps_val, RowTps::Live(..))
-            {
-                tps_val.compact_text().0
-            } else if phase == Phase::Tool {
-                t("도구", "Tool").to_owned()
-            } else {
-                phase.label().to_owned()
-            };
-            let prompt = row_prompt_text(self.session_prompt(s));
-            let source = s.browser_site().unwrap_or(&s.source);
-            let pct_suffix = percent(s).map(|pct| format!("{pct:.0}%"));
-            let click_key = key.clone();
-            let ax_key = key.clone();
-            let entity = c.weak_entity();
-            let focus_handle = self.row_focus.get(&key).cloned();
-            let mut card = col()
-                .id(format!("rail-{}-{}", s.source, s.id))
-                .role(Role::Button)
-                .aria_label(format!("{} · {source} · {badge_text}", session_label(s)))
-                .aria_selected(picked)
-                .w_full()
-                .flex_none()
-                .px(px(12.))
-                .py(px(8.))
-                .gap(px(3.))
-                .rounded(px(10.))
-                .border_1()
-                .border_color(if picked {
-                    tint(ACCENT, 0.58)
-                } else {
-                    rgb(BORDER_SUBTLE)
-                })
-                .bg(rgb(if picked { SELECTED } else { SURFACE }))
-                .cursor_pointer()
-                .hover(move |r| {
-                    if picked {
-                        r.bg(rgb(SELECTED))
-                    } else {
-                        r.bg(rgb(HOVER)).border_color(rgb(BORDER_NODE))
-                    }
-                })
-                .on_click(c.listener(move |b, _, w, c| {
-                    b.select(click_key.clone());
-                    if let Some(focus) = b.row_focus.get(&click_key) {
-                        focus.focus(w, c);
-                    }
-                    c.notify();
-                }))
-                .on_a11y_action(AccessibleAction::Click, move |_, w, c| {
-                    let _ = entity.update(c, |b, c| {
-                        b.select(ax_key.clone());
-                        if let Some(focus) = b.row_focus.get(&ax_key) {
-                            focus.focus(w, c);
-                        }
-                        c.notify();
-                    });
-                })
-                .child(
-                    row()
-                        .w_full()
-                        .gap(px(8.))
-                        .justify_between()
-                        .child(
-                            txt(
-                                session_label(s),
-                                13.5,
-                                if picked { TEXT } else { TEXT_SOFT },
-                            )
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex_1()
-                            .min_w_0()
-                            .truncate(),
-                        )
-                        .child(mono(badge_text, 11.5, color).font_weight(FontWeight::SEMIBOLD)),
-                )
-                .when_some(prompt, |card, text| {
-                    card.child(
-                        txt(text, 11.5, if picked { SUB } else { PROMPT })
-                            .min_w_0()
-                            .w_full()
-                            .truncate(),
-                    )
-                })
-                .child(provider_icon::session_meta_row(
-                    s,
-                    12.,
-                    11.,
-                    if picked { ACCENT } else { DIM },
-                    true,
-                    true,
-                    pct_suffix.as_deref(),
-                ));
-            if let Some(focus) = focus_handle {
-                card = card.track_focus(&focus).tab_stop(true);
-            }
-            list = list.child(card);
-        }
-        col()
-            .w(px(316.))
-            .flex_none()
-            .min_h_0()
-            .bg(rgb(SURFACE_DIM))
-            .border_r_1()
-            .border_color(rgb(BORDER_SUBTLE))
-            .child(
-                row().px(px(16.)).pt(px(14.)).pb(px(10.)).flex_none().child(
-                    txt(
-                        format!("{} · {}", t("활성 세션", "ACTIVE SESSIONS"), visible.len()),
-                        11.5,
-                        MUTED,
-                    )
-                    .font_weight(FontWeight::SEMIBOLD),
-                ),
-            )
-            .child(list)
-            .child(
-                row()
-                    .h(px(34.))
-                    .px(px(16.))
-                    .flex_none()
-                    .border_t_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .child(mono(t("로컬 SQLite", "Local SQLite"), 11., DIM))
-                    .child(div().flex_1())
-                    .child(mono(t("관측 모델 호출 0", "0 model calls"), 11., DIM)),
-            )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1528,7 +1376,7 @@ impl Board {
             .on_a11y_action(AccessibleAction::Click, move |_, w, c| {
                 let _ = entity.update(c, |b, c| {
                     b.select(ax_key.clone());
-                    if f32::from(w.viewport_size().width) < 1020. {
+                    if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
                         b.root.focus(w, c);
                     } else if let Some(focus) = b.row_focus.get(&ax_key) {
                         focus.focus(w, c);
@@ -1574,7 +1422,7 @@ impl Board {
             .focus_visible(|s| s.border_1().border_color(rgb(ACCENT)))
             .on_click(c.listener(move |b, _, w, c| {
                 b.select(k.clone());
-                if f32::from(w.viewport_size().width) < 1020. {
+                if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
                     b.root.focus(w, c);
                 } else if let Some(focus) = b.row_focus.get(&k) {
                     focus.focus(w, c);
@@ -1816,12 +1664,14 @@ impl Board {
                             display_evidence(&m.evidence)
                         )
                     }))
-                    .on_click(c.listener(move |b, _, _, c| {
+                    .on_click(c.listener(move |b, _, w, c| {
                         c.stop_propagation();
-                        let restore = b.detail;
                         b.select(k.clone());
-                        b.detail = restore;
-                        b.flow();
+                        if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
+                            b.root.focus(w, c);
+                        } else if let Some(focus) = b.row_focus.get(&k) {
+                            focus.focus(w, c);
+                        }
                         c.notify();
                     }));
                 if geom.ended {
@@ -1930,7 +1780,7 @@ impl Board {
                         match cause {
                             Some(IssueCause::CollectorOffline) => {
                                 b.select(key.clone());
-                                if f32::from(w.viewport_size().width) < 1020. {
+                                if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
                                     b.root.focus(w, c);
                                 }
                                 b.restart_collector(c);
@@ -1947,7 +1797,7 @@ impl Board {
                         b.ack_issue(&key, true, c);
                     } else {
                         b.select(key.clone());
-                        if f32::from(w.viewport_size().width) < 1020. {
+                        if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
                             b.root.focus(w, c);
                         }
                         if browser && matches!(kind, 0 | 1 | 4) {
@@ -2647,5 +2497,40 @@ mod tests {
             segment_label_text("Observation gap", 182_000, 190.0, Locale::En).as_deref(),
             Some("Observation gap · 3m 2s")
         );
+    }
+
+    #[test]
+    fn timeline_layout_coexists_cleanly_with_right_detail_sidebar_across_viewports() {
+        use super::{Locale, TimelineLayout};
+        use crate::{COMPACT_BREAKPOINT, board_available_width};
+
+        for loc in [Locale::Ko, Locale::En] {
+            for (viewport, detail_open, min_track) in [
+                (1440., false, 760.),
+                (1440., true, 430.),
+                (1280., true, 360.),
+                (1060., true, 250.),
+                (COMPACT_BREAKPOINT, true, 230.),
+                (820., false, 320.),
+            ] {
+                let compact = viewport < COMPACT_BREAKPOINT;
+                let board_w = board_available_width(viewport, detail_open);
+                let tl = TimelineLayout::compute(board_w, compact, loc);
+                assert!(
+                    tl.track_w >= min_track,
+                    "viewport={viewport} detail={detail_open} loc={loc:?}: track_w {} < {min_track}",
+                    tl.track_w
+                );
+                let used = tl.list_pad * 2. + 26. + tl.left_w + tl.action_w + tl.track_w;
+                assert!(
+                    (used - board_w).abs() < 1e-3,
+                    "columns must partition board width without overflow (used={used}, board={board_w})"
+                );
+                assert!(
+                    tl.status_w < tl.left_w * 0.55,
+                    "identity column must keep room beside status column"
+                );
+            }
+        }
     }
 }
