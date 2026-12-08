@@ -994,6 +994,7 @@ impl Board {
                 .bg(gpui::transparent_black())
                 .px(px(6.))
                 .flex_1()
+                .children(provider_icon::source_icon_opt(&src, 13.))
                 .child(txt(row_title, 13., TEXT).truncate())
                 .when(usage.is_some(), |r| {
                     r.child(glyph("chart-no-axes-combined", MUTED, 13.))
@@ -1067,7 +1068,7 @@ impl Board {
                         .border_b_1()
                         .h(px(46.))
                         .px(px(8.))
-                        .child(txt(name, 13., TEXT).pl(px(23.)).flex_1().truncate())
+                        .child(provider_icon::performance_session_cell(s, name))
                         .children(resource_cells(u, [cpu, ram], column, at))
                         .child(metric_cell(
                             column,

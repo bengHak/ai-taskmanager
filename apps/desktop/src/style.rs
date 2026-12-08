@@ -500,19 +500,6 @@ pub fn status_pill(label: impl Into<SharedString>, color: u32, with_dot: bool) -
         .when(with_dot, |pill| pill.child(dot(color)))
         .child(txt(label, 12., color).font_weight(FontWeight::SEMIBOLD))
 }
-pub fn source_badge(text: impl Into<SharedString>) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .px(px(10.))
-        .py(px(4.))
-        .rounded(px(7.))
-        .bg(rgb(HEADER_ELEVATED))
-        .border_1()
-        .border_color(rgb(CONTROL_BORDER))
-        .child(mono(text, 12., SUB).font_weight(FontWeight::SEMIBOLD))
-}
 pub fn origin_pill(icon: &'static str, icon_color: u32, text: impl Into<SharedString>) -> Div {
     row()
         .flex_none()

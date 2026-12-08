@@ -1041,10 +1041,11 @@ impl Render for Attention {
                                         .min_w_0()
                                         .truncate(),
                                 )
-                                .child(
-                                    mono(source_display, 12., if active { ACCENT } else { MUTED })
-                                        .flex_shrink_0(),
-                                ),
+                                .child(provider_icon::attention_source_caption(
+                                    s,
+                                    source_display,
+                                    active,
+                                )),
                         )
                         .child(
                             row()

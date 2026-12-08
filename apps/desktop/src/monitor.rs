@@ -890,13 +890,19 @@ impl Board {
                 .collect::<BTreeSet<_>>()
             {
                 let v = src.clone();
-                display = display.child(button(
-                    format!("src-{src}"),
-                    src.clone(),
-                    self.source.as_ref() == Some(&src),
-                    c,
-                    move |b, _, _| b.source = Some(v.clone()),
-                ));
+                display = display.child(
+                    control(
+                        format!("src-{src}"),
+                        src.clone(),
+                        self.source.as_ref() == Some(&src),
+                        c,
+                        move |b, _, _| b.source = Some(v.clone()),
+                    )
+                    .px(px(10.))
+                    .gap(px(5.))
+                    .children(provider_icon::source_icon_opt(&src, 12.))
+                    .child(src),
+                );
             }
             board = board.child(display);
         }
@@ -1315,11 +1321,7 @@ impl Board {
             };
             let prompt = row_prompt_text(self.session_prompt(s));
             let source = s.browser_site().unwrap_or(&s.source);
-            let mut meta = branch_label(s)
-                .map_or_else(|| source.to_owned(), |b| format!("{} · {b}", s.source));
-            if let Some(pct) = percent(s) {
-                meta.push_str(&format!(" · {pct:.0}%"));
-            }
+            let pct_suffix = percent(s).map(|pct| format!("{pct:.0}%"));
             let click_key = key.clone();
             let ax_key = key.clone();
             let entity = c.weak_entity();
@@ -1392,12 +1394,15 @@ impl Board {
                             .truncate(),
                     )
                 })
-                .child(
-                    mono(meta, 11., if picked { ACCENT } else { DIM })
-                        .min_w_0()
-                        .w_full()
-                        .truncate(),
-                );
+                .child(provider_icon::session_meta_row(
+                    s,
+                    12.,
+                    11.,
+                    if picked { ACCENT } else { DIM },
+                    true,
+                    true,
+                    pct_suffix.as_deref(),
+                ));
             if let Some(focus) = focus_handle {
                 card = card.track_focus(&focus).tab_stop(true);
             }
@@ -1579,12 +1584,6 @@ impl Board {
         let prompt = row_prompt_text(self.session_prompt(s));
         let layout = RowLayout::for_lines(prompt.is_some(), parent.is_some());
         let compact_gap = prompt.is_some() || parent.is_some();
-        let metadata = s
-            .local
-            .as_ref()
-            .and_then(|d| d.branch.as_deref())
-            .map(|b| format!("{} · {b}", s.source))
-            .unwrap_or_else(|| source.to_owned());
         let identity = col()
             .flex_1()
             .min_w_0()
@@ -1618,7 +1617,9 @@ impl Board {
                 )
             })
             .children(parent.map(|p| txt(p, 10.5, MUTED).min_w_0().truncate()))
-            .child(mono(metadata, 11., DIM).min_w_0().truncate());
+            .child(provider_icon::session_meta_row(
+                s, 12., 11., DIM, true, true, None,
+            ));
         let warning = percent(s).is_some_and(|n| n >= 80.);
         let (status, secondary, secondary_color) = if let Some(issue) = issue {
             (

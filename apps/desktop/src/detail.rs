@@ -1242,7 +1242,7 @@ impl Board {
                     row()
                         .flex_wrap()
                         .gap(px(8.))
-                        .child(source_badge(source_text))
+                        .children(provider_icon::detail_header_chips(s, source_text, 13.5))
                         .child(status_pill(status_label, status_color, true)),
                 )
                 .child(
@@ -1529,6 +1529,10 @@ impl Board {
                         .min_w_0()
                         .px(px(10.))
                         .child(glyph("git-branch", ACCENT, 13.))
+                        .child(provider_icon::icon_svg(
+                            provider_icon::for_session(child),
+                            12.,
+                        ))
                         .child(txt(name, 12., TEXT).flex_1().truncate())
                         .child(txt(
                             child.phase().label(),
@@ -1722,8 +1726,10 @@ impl Board {
                         }
                     },
                 ))
-                .child(source_badge(
+                .children(provider_icon::detail_header_chips(
+                    s,
                     display_service_name(source_label(s)).into_owned(),
+                    13.5,
                 ))
                 .child(div().flex_1())
                 .children(self.parent_link(s, c))
@@ -1931,7 +1937,7 @@ impl Board {
             .collect();
         marks.sort_by_key(|(_, _, m)| std::cmp::Reverse(m.at));
         let status_col = if locale().is_en() { 114. } else { 86. };
-        let source_col = if locale().is_en() { 134. } else { 120. };
+        let source_col = if locale().is_en() { 200. } else { 188. };
         let mut body = scroll_content().gap_0();
         if marks.is_empty() {
             body = body.child(
@@ -2033,11 +2039,7 @@ impl Board {
                         .truncate(),
                 )
                 .child(txt(n.clone(), 13., TEXT).flex_1().truncate())
-                .child(
-                    txt(display_service_name(&s.source).into_owned(), 12., SUB)
-                        .w(px(source_col))
-                        .truncate(),
-                )
+                .child(provider_icon::history_source_cell(s, source_col))
                 .child(
                     txt(format!("{ev_text} {}", m.call), 12., MUTED)
                         .flex_1()

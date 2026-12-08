@@ -584,7 +584,9 @@ impl Board {
                     .gap(px(3.))
                     .w(px(columns.source))
                     .flex_none()
-                    .child(txt(source.to_owned(), 12.5, TEXT_SOFT).truncate())
+                    .child(provider_icon::session_meta_row(
+                        s, 13., 12.5, TEXT_SOFT, false, false, None,
+                    ))
                     .children(branch),
             )
             .child(
@@ -782,7 +784,7 @@ impl Board {
                     .min_w_0()
                     .truncate(),
             )
-            .child(source_badge(metadata))
+            .child(provider_icon::session_source_badge(s, metadata, 13.))
             .child(button(
                 "explorer-details",
                 t("상세 열기", "Open detail"),

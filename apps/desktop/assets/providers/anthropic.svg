@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+  <line x1="8" y1="8" x2="8.00" y2="1.80"/>
+  <line x1="8" y1="8" x2="11.89" y2="4.11"/>
+  <line x1="8" y1="8" x2="14.20" y2="8.00"/>
+  <line x1="8" y1="8" x2="11.89" y2="11.89"/>
+  <line x1="8" y1="8" x2="8.00" y2="14.20"/>
+  <line x1="8" y1="8" x2="4.11" y2="11.89"/>
+  <line x1="8" y1="8" x2="1.80" y2="8.00"/>
+  <line x1="8" y1="8" x2="4.11" y2="4.11"/>
+  <circle cx="8" cy="8" r="1.65" fill="currentColor" stroke="none"/>
+</svg>
