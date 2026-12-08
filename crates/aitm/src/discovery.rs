@@ -1146,18 +1146,19 @@ pub fn reconcile_session(db: &Mutex<Store>, source: &str, id: &str) -> Result<()
     }
     // Query the Orca CLI only for a session known to belong to it.
     let still_pending = db.lock().unwrap().session(source, id)?;
-    if crate::store::pending_orca_recovery(&still_pending)
-        && (source == "Orca"
-            || domain.as_ref().is_some_and(|d| {
-                d.get_by_orca(source, id).is_some() || d.get_by_native(source, id).is_some()
-            })
-            || !db
-                .lock()
-                .unwrap()
-                .alias_hosts_for_native(source, id)?
-                .is_empty())
-        && let Some(cli) = orca_executable()
-    {
+    if !crate::store::pending_orca_recovery(&still_pending) {
+        return Ok(());
+    }
+    let known_host = source == "Orca"
+        || domain.as_ref().is_some_and(|d| {
+            d.get_by_orca(source, id).is_some() || d.get_by_native(source, id).is_some()
+        })
+        || !db
+            .lock()
+            .unwrap()
+            .alias_hosts_for_native(source, id)?
+            .is_empty();
+    if known_host && let Some(cli) = orca_executable() {
         let listed = orca_list(&cli)?;
         reconcile_orca_rows(db, &listed, domain.as_deref(), vec![still_pending])?;
     }
@@ -2143,17 +2144,12 @@ mod tests {
                     .unwrap()
                     .observation_lost()
             );
-            // killed=1 recovers as Interrupted while preserving prior Gap mark.
-            let killed = store.session("Antigravity", id_killed).unwrap();
-            assert!(!killed.observation_lost());
-            assert!(!killed.connected());
-            assert_eq!(killed.phase(), Phase::Interrupted);
-            assert_eq!(
-                killed
-                    .activity_marks()
-                    .map(|(_, m)| m.phase)
-                    .collect::<Vec<_>>(),
-                [Phase::Active, Phase::Gap, Phase::Interrupted]
+            // Legacy undated kill flags cannot be attributed to the current turn.
+            assert!(
+                store
+                    .session("Antigravity", id_killed)
+                    .unwrap()
+                    .has_unacknowledged_issue()
             );
         }
 
@@ -2167,11 +2163,32 @@ mod tests {
                 ],
             )
             .unwrap();
+        native
+            .execute(
+                "UPDATE conversation_summaries SET last_modified_time=?2 WHERE conversation_id=?1",
+                rusqlite::params![
+                    id_killed,
+                    finished.format("%Y-%m-%d %H:%M:%S%.6f+00:00").to_string()
+                ],
+            )
+            .unwrap();
         cache.clear();
         recover_antigravity(&db, &mut cache, &homes).unwrap();
         recover_antigravity(&db, &mut cache, &homes).unwrap();
         {
             let store = db.lock().unwrap();
+            // A dated kill record proves interruption while preserving the gap.
+            let killed = store.session("Antigravity", id_killed).unwrap();
+            assert!(!killed.observation_lost());
+            assert!(!killed.connected());
+            assert_eq!(killed.phase(), Phase::Interrupted);
+            assert_eq!(
+                killed
+                    .activity_marks()
+                    .map(|(_, m)| m.phase)
+                    .collect::<Vec<_>>(),
+                [Phase::Active, Phase::Gap, Phase::Interrupted]
+            );
             let recovered = store.session("Antigravity", id_idle).unwrap();
             assert!(!recovered.observation_lost());
             assert!(!recovered.connected());

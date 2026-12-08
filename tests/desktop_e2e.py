@@ -280,6 +280,7 @@ def main():
             start("aitm-daemon")
             desktop = start("aitm-desktop")
             if args.doctor_only:
+                wait("Local connected")
                 sid = "1567b53e-591b-43bd-9949-46e42b549867"
                 when = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=1)
                 for seq, kind in enumerate(["agent.state", "observer.lost"], 1):
@@ -290,8 +291,8 @@ def main():
                         event["payload"] = {"state":"working"}
                     subprocess.run([binaries/"aitm","replay"], env=env, text=True,
                                    input=json.dumps(event)+"\n", check=True)
-                wait("Observation Issues")
-                click(r"button .*Observation Issues")
+                wait("Observation Issues   1")
+                click(r"button .*Observation Issues   1")
                 click(r"button .*" + sid[:8])
                 wait("Check connection")
                 button("Check connection")
@@ -305,7 +306,9 @@ def main():
                 saved = json.loads(cli("snapshot"))["sessions"][0]
                 assert saved["agent_state"]=="done" and saved["marks"][-1]["phase"]=="Inactive"
                 assert any(m["phase"]=="Gap" for m in saved["marks"]) and not saved.get("acknowledged_issue")
-                print("Passed desktop Doctor entry and scoped idle repair.")
+                button("‹  Explorer")
+                wait("Observation Issues   0")
+                print("Passed desktop Doctor entry, scoped idle repair, and issue-list refresh.")
                 return
             wait("로컬 연결 정상")
             if args.local_only:

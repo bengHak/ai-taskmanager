@@ -46,6 +46,7 @@ labels!(Finding {
     Unresponsive => ("수집기 응답 미확인", "Collector response unavailable"),
     Compatible => ("버전 및 빌드 일치", "Version and build match"),
     Mismatch => ("버전 또는 빌드 불일치", "Version or build differs"),
+    OpenFilesUnsupported => ("Windows에서는 열린 세션 파일 탐색을 지원하지 않음", "Open session file discovery is unavailable on Windows"),
     Unsupported => ("이 버전에서는 확인할 수 없음", "Unsupported by this version"),
     Permission => ("읽기 권한 필요", "Read permission required"),
     Missing => ("기록 없음", "No evidence found"),
@@ -466,6 +467,7 @@ struct Inspection {
     cursor: Option<crate::Cursor>,
 }
 fn inspect(mut target: Target) -> Result<Inspection> {
+    let response = live();
     let at = now();
     let mut r = Report {
         checked_at: at,
@@ -478,7 +480,6 @@ fn inspect(mut target: Target) -> Result<Inspection> {
         guidance: vec![],
         repair: None,
     };
-    let response = live();
     let online = response.is_ok();
     let mut compatible = false;
     let snap = match response {
@@ -579,6 +580,7 @@ fn inspect(mut target: Target) -> Result<Inspection> {
         .as_deref()
         .is_none_or(|s| s == "Chrome" || is_web(s));
     let mut matching_tab = false;
+    let mut can_resync = false;
     if browser {
         let manifest = chrome_manifest();
         r.check("Chrome host", manifest, None);
@@ -607,6 +609,7 @@ fn inspect(mut target: Target) -> Result<Inspection> {
             };
             let state = match coverage {
                 BrowserCoverage::Responding { tab } => {
+                    can_resync = tab.is_none() || tab == Some(TabCoverage::Matching);
                     if target.session.is_some() {
                         matching_tab = tab == Some(TabCoverage::Matching);
                         let f = match tab {
@@ -639,6 +642,10 @@ fn inspect(mut target: Target) -> Result<Inspection> {
         let (f, seen) = source_check(src, &snap, online, at);
         let name = public_name(src);
         r.check(name, f, seen);
+        #[cfg(windows)]
+        if matches!(src, "Codex" | "Antigravity") {
+            r.check(name, Finding::OpenFilesUnsupported, None);
+        }
         if let Some(file) = data_file(src, selected) {
             r.check(name, file, None);
             if file != Finding::FileReadable {
@@ -699,7 +706,9 @@ fn inspect(mut target: Target) -> Result<Inspection> {
         }
         if compatible && !paused && s.phase() != Phase::Failed {
             if is_web(&s.source) {
-                r.action(Action::Resync);
+                if can_resync {
+                    r.action(Action::Resync);
+                }
                 if matching_tab && s.observation_lost() {
                     r.action(Action::Fix);
                 }
@@ -933,12 +942,38 @@ fn perform(i: &Inspection, action: Action) -> Result<Finding> {
 }
 pub fn repair(target: Target, action: Action) -> Result<Report> {
     let i = inspect(target)?;
-    let finding = perform(&i, action).unwrap_or(Finding::ActionFailed);
-    let mut report = if finding == Finding::NotApplicable {
-        i.report
-    } else {
-        inspect(i.target)?.report
-    };
+    let started = now();
+    let mut finding = perform(&i, action).unwrap_or(Finding::ActionFailed);
+    if finding == Finding::NotApplicable {
+        let mut report = i.report;
+        report.repair = Some(finding);
+        return Ok(report);
+    }
+    let latest = inspect(i.target.clone())?;
+    if matches!(
+        finding,
+        Finding::NewSignal | Finding::RestoredIdle | Finding::ConfirmedEnd
+    ) {
+        // The UI and JSON must describe the same snapshot as the verdict.
+        // A later failure, pause, restart or new turn wins.
+        finding = match (i.session.as_ref(), latest.session.as_ref()) {
+            (_, Some(s)) if s.phase() == Phase::Failed => Finding::Failed,
+            (Some(before), Some(after))
+                if i.cursor.as_ref().map(|c| &c.instance)
+                    == latest.cursor.as_ref().map(|c| &c.instance)
+                    && !latest
+                        .report
+                        .checks
+                        .iter()
+                        .any(|c| c.finding == Finding::Paused) =>
+            {
+                verify_session(before, after, started, latest.report.checked_at)
+                    .unwrap_or(Finding::NoChange)
+            }
+            _ => Finding::NoChange,
+        };
+    }
+    let mut report = latest.report;
     report.repair = Some(finding);
     Ok(report)
 }

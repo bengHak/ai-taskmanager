@@ -59,6 +59,15 @@ fn pending_antigravity_recovery(s: &Session) -> bool {
     s.source == "Antigravity" && pending_local_recovery(s)
 }
 
+fn fresh_terminal_time(s: &Session, at: i64) -> bool {
+    at > s.agent_state_at.max(s.since).max(s.progress)
+        && at <= chrono::Utc::now().timestamp_millis()
+        && s.local
+            .as_ref()
+            .and_then(|d| d.activity_at)
+            .is_none_or(|active| at >= active)
+}
+
 pub struct Store(Connection, u64);
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -495,13 +504,7 @@ impl Store {
             .optional()?;
         if !pending_codex_recovery(&session)
             || settings.is_some_and(|(enabled, since)| !enabled || end.at < since)
-            || end.at <= session.agent_state_at
-            || end.at > chrono::Utc::now().timestamp_millis()
-            || session
-                .local
-                .as_ref()
-                .and_then(|d| d.activity_at)
-                .is_some_and(|at| end.at < at)
+            || !fresh_terminal_time(&session, end.at)
         {
             return Ok(false);
         }
@@ -542,40 +545,17 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let now = chrono::Utc::now().timestamp_millis();
-        if !pending_antigravity_recovery(&session) || session.recovered_outcome.is_some() {
+        let Some(at) = end.at else {
+            return Ok(false);
+        };
+        if !pending_antigravity_recovery(&session)
+            || session.recovered_outcome.is_some()
+            || settings.is_some_and(|(enabled, since)| !enabled || at < since)
+            || !fresh_terminal_time(&session, at)
+        {
             return Ok(false);
         }
-        let (at, outcome) = if end.killed {
-            let at = end
-                .at
-                .filter(|&ts| ts > session.agent_state_at && ts <= now)
-                .unwrap_or_else(|| now.max(session.last).max(session.agent_state_at));
-            if settings.is_some_and(|(enabled, since)| !enabled || at < since) {
-                return Ok(false);
-            }
-            (at, Some(Outcome::Interrupted))
-        } else {
-            let Some(at) = end.at else {
-                return Ok(false);
-            };
-            if settings.is_some_and(|(enabled, since)| !enabled || at < since)
-                || at
-                    <= session
-                        .agent_state_at
-                        .max(session.progress)
-                        .max(session.since)
-                || at > now
-                || session
-                    .local
-                    .as_ref()
-                    .and_then(|d| d.activity_at)
-                    .is_some_and(|act| at < act)
-            {
-                return Ok(false);
-            }
-            (at, None)
-        };
+        let outcome = end.killed.then_some(Outcome::Interrupted);
         session.agent_state = Some(AgentState::Done);
         session.agent_state_at = at;
         session.recovered_outcome = outcome;
@@ -616,18 +596,8 @@ impl Store {
             .optional()?;
         if !pending_orca_recovery(&session)
             || settings.is_some_and(|(enabled, since)| !enabled || updated_at < since)
-            || updated_at
-                <= session
-                    .agent_state_at
-                    .max(session.progress)
-                    .max(session.since)
             || session.recovered_outcome.is_some()
-            || updated_at > chrono::Utc::now().timestamp_millis()
-            || session
-                .local
-                .as_ref()
-                .and_then(|d| d.activity_at)
-                .is_some_and(|act| updated_at < act)
+            || !fresh_terminal_time(&session, updated_at)
         {
             return Ok(false);
         }
@@ -674,13 +644,7 @@ impl Store {
             .optional()?;
         if !pending_orca_recovery(&session)
             || settings.is_some_and(|(enabled, since)| !enabled || end.at < since)
-            || end.at <= session.agent_state_at
-            || end.at > chrono::Utc::now().timestamp_millis()
-            || session
-                .local
-                .as_ref()
-                .and_then(|d| d.activity_at)
-                .is_some_and(|act| end.at < act)
+            || !fresh_terminal_time(&session, end.at)
         {
             return Ok(false);
         }
@@ -1181,6 +1145,7 @@ impl Store {
                     }
                     if let Some(details) = &row.details {
                         let mut d = details.clone();
+                        d.idle_proof_at = None;
                         d.parent_session_id = d
                             .parent_session_id
                             .filter(|parent| parent != &row.id && discovery::valid_id(parent))
