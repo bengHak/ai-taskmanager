@@ -584,7 +584,7 @@ pub use export::Export;
 
 /// Scriptable consumer of the same immutable observations as the desktop.
 pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
-    use anyhow::{Context, ensure};
+    use anyhow::Context;
     let mut query = Query::default();
     let mut refresh = false;
     while let Some(arg) = args.next() {
@@ -598,20 +598,15 @@ pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()
         }
     }
     let zone = system_zone().context("local time zone unavailable")?;
-    let (page, fallback) =
-        super::events::read_snapshot(None, refresh, &super::events::Collector::default())?;
+    let (page, fallback) = super::events::cli_snapshot(refresh)?;
     let report = page.revision.map(|_| {
         Index::new(page.rows, zone)
             .report(&query, chrono::Utc::now().with_timezone(&zone).date_naive())
     });
-    ensure!(
-        !fallback || page.revision.is_some(),
-        "old daemon: use aitm usage or the desktop local collector"
-    );
     println!(
         "{}",
         serde_json::to_string(
-            &serde_json::json!({"version":1,"status":page.status,"collected_at_ms":page.revision,"timezone":zone.name(),"report":report})
+            &serde_json::json!({"version":1,"status":page.status,"local_fallback":fallback,"collected_at_ms":page.revision,"timezone":zone.name(),"report":report})
         )?
     );
     Ok(())

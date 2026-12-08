@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
@@ -153,6 +154,24 @@ def exercise(bins, root):
         run([*cli, "--refresh", *q])
         failed = wait("failed", *q)
         assert failed["collected_at_ms"] == good["collected_at_ms"] and failed["report"] == good["report"]
+        if os.name == "posix":
+            # A daemon predating UsageEvents rejects the operation. A one-shot
+            # CLI process must finish its own helper scan before it exits.
+            (helpers/"held-helper").rename(helpers/("aitm-usage-events"+EXE))
+            with tempfile.TemporaryDirectory(dir="/tmp") as old, socket.socket(socket.AF_UNIX) as server:
+                shutil.copy2(root/"data/ipc.key", Path(old)/"ipc.key")
+                server.bind(str(Path(old)/"aitm.sock"))
+                server.listen(1)
+                server.settimeout(15)
+                with subprocess.Popen([*cli, *q], env=dict(env, AITM_HOME=old),
+                                      stdout=subprocess.PIPE) as child:
+                    with server.accept()[0] as connection:
+                        request = json.loads(connection.makefile("rb").readline())
+                        assert request["request"]["op"] == "usage_events"
+                        connection.sendall(b'{"error":"unknown variant `usage_events`"}\n')
+                    data = json.loads(safe(child.communicate(timeout=100)[0]))
+                    assert child.returncode == 0 and data["local_fallback"]
+                    assert data["report"] == good["report"]
         print("Passed pinned graph/models/monthly/hourly, native Codex + Claude reconciliation, UTC offsets, Warp, privacy, and retained last-good IPC.")
     finally:
         daemon.terminate()

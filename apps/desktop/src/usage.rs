@@ -578,6 +578,12 @@ impl Board {
                         .track_scroll(&self.usage.scroll)
                         .children(body),
                 );
+            } else if self.usage.calculation.is_some() {
+                panel = panel.child(
+                    txt(t("사용량 계산 중…", "Calculating usage…"), 12., SUB)
+                        .px(px(14.))
+                        .py(px(9.)),
+                );
             }
             layout = layout.child(panel);
         }

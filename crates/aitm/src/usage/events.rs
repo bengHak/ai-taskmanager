@@ -143,19 +143,32 @@ fn scan(path: &std::path::Path) -> Result<Vec<Record>> {
 /// Download one generation on a background thread. A changed generation
 /// between pages discards the unfinished download.
 pub fn read_snapshot(known: Option<i64>, refresh: bool, local: &Collector) -> Result<(Page, bool)> {
-    collect_pages(
-        known,
+    collect_pages(known, refresh, remote_page, |offset, known, force| {
+        local.page(offset, known, force)
+    })
+}
+
+fn remote_page(offset: usize, known_revision: Option<i64>, refresh: bool) -> Result<Option<Page>> {
+    crate::ipc::send(crate::ipc::Request::UsageEvents {
+        offset,
+        known_revision,
         refresh,
-        |offset, known_revision, force| {
-            crate::ipc::send(crate::ipc::Request::UsageEvents {
-                offset,
-                known_revision,
-                refresh: force,
-            })
-            .map(|reply| reply.usage_events)
-        },
-        |offset, known, force| local.page(offset, known, force),
-    )
+    })
+    .map(|reply| reply.usage_events)
+}
+
+/// A single CLI invocation owns its fallback collector. Keep it alive until the
+/// bounded helper scan completes, then read every page from that generation.
+pub(super) fn cli_snapshot(refresh: bool) -> Result<(Page, bool)> {
+    let local = Collector::default();
+    collect_pages(None, refresh, remote_page, |offset, known, force| {
+        let mut page = local.page(offset, known, force);
+        while page.status == Status::Scanning && page.revision.is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            page = local.page(offset, known, false);
+        }
+        page
+    })
 }
 
 fn collect_pages(
