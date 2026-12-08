@@ -90,7 +90,12 @@ impl Board {
         });
     }
 
-    pub(super) fn usage_page(&mut self, compact: bool, c: &mut Context<Self>) -> Div {
+    pub(super) fn usage_page(
+        &mut self,
+        viewport_width: f32,
+        compact: bool,
+        c: &mut Context<Self>,
+    ) -> Div {
         let query = Query {
             client: self.usage.client.clone(),
             page: self.usage.page,
@@ -110,10 +115,22 @@ impl Board {
         let can_refresh = !fetching
             && !scanning
             && report.is_none_or(|r| !matches!(r.status, Status::Disabled | Status::Unavailable));
+        let board_w = board_available_width(viewport_width, self.detail);
+        let show_wide = !compact && board_w >= 1120.;
+        let pad_x = if compact {
+            density::PAGE_PAD_X_COMPACT
+        } else {
+            density::PAGE_PAD_X
+        };
         let detail_label = current
             .and_then(|r| r.client_label.clone())
             .or(query.client.clone());
-        let mut header = row().gap(px(10.)).px(px(18.)).h(px(52.)).flex_none();
+        let mut header = row()
+            .gap(px(8.))
+            .px(px(pad_x))
+            .h(px(density::SUBHEADER_H))
+            .bg(rgb(SURFACE_DIM))
+            .flex_none();
         if let Some(label) = detail_label {
             header = header
                 .child(button(
@@ -123,11 +140,16 @@ impl Board {
                     c,
                     |b, w, c| b.usage_client(None, w, c),
                 ))
-                .child(glyph("chevron-right", MUTED, 14.))
+                .child(glyph("chevron-right", MUTED, 13.))
                 .child(title(label));
         } else {
             header = header
-                .child(glyph("database", VIOLET, 18.))
+                .child(icon_badge(
+                    "database",
+                    VIOLET,
+                    density::ICON_BADGE_ROW,
+                    density::ICON_GLYPH_ROW,
+                ))
                 .child(title(t("토큰 사용량", "Token Usage")));
         }
         let caption = report.map_or_else(
@@ -140,15 +162,33 @@ impl Board {
                     )
                     .into()
                 } else if locale().is_en() {
-                    format!("All time · {} clients shown", r.clients.len())
+                    format!("All time · {} clients", r.clients.len())
                 } else {
-                    format!("전체 기간 · 표시된 클라이언트 {}개", r.clients.len())
+                    format!("전체 기간 · 클라이언트 {}개", r.clients.len())
                 }
             },
         );
+        let collected_meta = current.filter(|r| r.updated_at.is_some()).map(|r| {
+            if locale().is_en() {
+                format!(
+                    "Collected {} · {} supported · est. cost",
+                    clock(r.updated_at.unwrap_or_default()),
+                    r.supported,
+                )
+            } else {
+                format!(
+                    "{} 수집 · {}개 지원 · 추정 비용 포함",
+                    clock(r.updated_at.unwrap_or_default()),
+                    r.supported,
+                )
+            }
+        });
         header = header
-            .child(txt(caption, 12., SUB).truncate())
-            .child(div().flex_1());
+            .child(txt(caption, 11.5, SUB).truncate())
+            .child(div().flex_1())
+            .when(!compact, |h| {
+                h.children(collected_meta.map(|meta| mono(meta, 11., MUTED).truncate()))
+            });
         if can_refresh {
             header = header.child(button(
                 "usage-refresh",
@@ -158,7 +198,7 @@ impl Board {
                 |b, _, _| b.usage.force = true,
             ));
         } else if scanning {
-            header = header.child(txt(t("수집 중", "Collecting…"), 12., SUB));
+            header = header.child(txt(t("수집 중", "Collecting…"), 11.5, SUB));
         }
 
         let mut body = col().flex_1().min_h_0();
@@ -197,10 +237,10 @@ impl Board {
             }
         };
         if let Some((message, color)) = status {
-            body = body.child(txt(message, 12., color).px(px(18.)).py(px(9.)));
+            body = body.child(txt(message, 12., color).px(px(pad_x)).py(px(8.)));
         }
         if let Some(report) = current.filter(|r| r.updated_at.is_some()) {
-            body = body.child(report_body(report, &query, compact, c));
+            body = body.child(report_body(report, &query, compact, show_wide, pad_x, c));
         } else if status.is_none() {
             body = body.child(
                 txt(
@@ -212,11 +252,11 @@ impl Board {
                     } else {
                         t("사용량을 불러오는 중", "Loading usage…")
                     },
-                    13.,
+                    12.5,
                     SUB,
                 )
-                .px(px(18.))
-                .py(px(14.)),
+                .px(px(pad_x))
+                .py(px(12.)),
             );
         }
         panel()
@@ -228,32 +268,85 @@ impl Board {
     }
 }
 
+const SHARE_COL_W: f32 = 156.;
+const MSGS_COL_W: f32 = 64.;
+
 fn columns() -> [(&'static str, f32); 6] {
     [
-        (t("총 토큰", "Total"), 94.),
-        (t("입력", "Input"), 71.),
-        (t("출력", "Output"), 71.),
-        (t("캐시", "Cache"), 78.),
-        (t("추론", "Reasoning"), 78.),
-        (t("비용 (USD)", "Cost (USD)"), 94.),
+        (t("총 토큰", "Total"), 88.),
+        (t("입력", "Input"), 68.),
+        (t("출력", "Output"), 68.),
+        (t("캐시", "Cache"), 74.),
+        (t("추론", "Reasoning"), 74.),
+        (t("비용 (USD)", "Cost (USD)"), 88.),
     ]
 }
 
-fn metric(values: [String; 6], color: u32, compact: bool) -> Div {
-    row().flex_none().children(
+fn metric(values: [String; 6], color: u32, compact: bool, header: bool) -> Div {
+    row().flex_none().gap(px(8.)).children(
         columns()
             .into_iter()
             .zip(values)
             .enumerate()
             .filter(|(i, _)| !compact || !matches!(i, 3 | 4))
             .map(|(_, ((_, width), value))| {
-                txt(value, 12., color)
-                    .w(px(width))
-                    .flex_none()
-                    .text_right()
-                    .truncate()
+                let cell = if header {
+                    txt(value, 11., color).font_weight(FontWeight::SEMIBOLD)
+                } else {
+                    mono(value, 11.5, color)
+                };
+                cell.w(px(width)).flex_none().text_right().truncate()
             }),
     )
+}
+
+fn share_cell(row_total: i64, grand_total: i64, color: u32) -> Div {
+    let pct = if grand_total > 0 && row_total > 0 {
+        (row_total as f64 / grand_total as f64 * 100.).clamp(0., 100.)
+    } else {
+        0.
+    };
+    let ratio = (pct / 100.).clamp(0., 1.) as f32;
+    let label = if grand_total > 0 && row_total > 0 {
+        format!("{pct:.1}%")
+    } else {
+        "—".into()
+    };
+    row()
+        .w(px(SHARE_COL_W))
+        .flex_none()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_1()
+                .h(px(5.))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(rgb(TRACK))
+                .when(ratio > 0., |bar| {
+                    bar.child(
+                        div()
+                            .h_full()
+                            .rounded_full()
+                            .w(relative(ratio.max(0.02)))
+                            .bg(rgb(color)),
+                    )
+                }),
+        )
+        .child(mono(label, 11., SUB).w(px(42.)).text_right())
+}
+
+fn msgs_cell(count: i64, color: u32) -> Div {
+    let text = if count > 0 {
+        exact_tokens(count.unsigned_abs())
+    } else {
+        "—".into()
+    };
+    mono(text, 11., color)
+        .w(px(MSGS_COL_W))
+        .flex_none()
+        .text_right()
+        .truncate()
 }
 
 fn values(amounts: Amounts) -> [String; 6] {
@@ -289,14 +382,20 @@ fn values(amounts: Amounts) -> [String; 6] {
     [total, input, output, cache, reasoning, cost]
 }
 
-fn report_body(report: &ReportPage, query: &Query, compact: bool, c: &Context<Board>) -> Div {
+fn report_body(
+    report: &ReportPage,
+    query: &Query,
+    compact: bool,
+    show_wide: bool,
+    pad_x: f32,
+    c: &Context<Board>,
+) -> Div {
     let detail = query.client.is_some();
-    let header = table_heading()
-        .gap(px(12.))
-        .px(px(18.))
-        .h(px(35.))
+    let grand_total = report.summary.total();
+    let mut header = table_heading()
+        .gap(px(10.))
+        .px(px(pad_x))
         .flex_none()
-        .bg(rgb(RAISED))
         .child(
             txt(
                 if detail {
@@ -304,33 +403,68 @@ fn report_body(report: &ReportPage, query: &Query, compact: bool, c: &Context<Bo
                 } else {
                     t("클라이언트", "Client")
                 },
-                12.,
-                SUB,
+                11.,
+                MUTED,
             )
+            .font_weight(FontWeight::SEMIBOLD)
             .min_w_0()
             .flex_1(),
-        )
+        );
+    if show_wide {
+        header = header
+            .child(
+                txt(t("비중", "Share"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(SHARE_COL_W))
+                    .flex_none()
+                    .text_right(),
+            )
+            .child(
+                txt(t("메시지", "Msgs"), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(MSGS_COL_W))
+                    .flex_none()
+                    .text_right(),
+            );
+    }
+    header = header
         .child(metric(
             columns().map(|(label, _)| label.to_owned()),
-            SUB,
+            MUTED,
             compact,
+            true,
         ))
         .child(div().w(px(14.)).flex_none());
-    let total = row()
-        .gap(px(12.))
-        .px(px(18.))
-        .h(px(35.))
+
+    let mut total = row()
+        .gap(px(10.))
+        .px(px(pad_x))
+        .h(px(density::USAGE_TOTAL_H))
         .flex_none()
+        .bg(rgb(SURFACE))
         .border_b_1()
         .border_color(rgb(LINE))
         .child(
             txt(t("전체 기간 합계", "All-time total"), 12., TEXT)
+                .font_weight(FontWeight::SEMIBOLD)
                 .min_w_0()
                 .flex_1(),
-        )
-        .child(metric(values(report.summary), TEXT, compact))
+        );
+    if show_wide {
+        total = total
+            .child(
+                mono(if grand_total > 0 { "100%" } else { "—" }, 11., TEXT_SOFT)
+                    .w(px(SHARE_COL_W))
+                    .flex_none()
+                    .text_right(),
+            )
+            .child(msgs_cell(report.summary.message_count, TEXT_SOFT));
+    }
+    total = total
+        .child(metric(values(report.summary), TEXT, compact, false))
         .child(div().w(px(14.)).flex_none());
-    let mut list = col().w_full();
+
+    let mut list = col().w_full().gap_0();
     if report.clients.is_empty() && report.entries.is_empty() {
         let message = if !query.search.is_empty() {
             t(
@@ -348,47 +482,60 @@ fn report_body(report: &ReportPage, query: &Query, compact: bool, c: &Context<Bo
                 "No local usage history found. Click Recollect after using supported clients.",
             )
         };
-        list = list.child(txt(message, 13., SUB).px(px(18.)).py(px(20.)));
+        list = list.child(txt(message, 12.5, SUB).px(px(pad_x)).py(px(16.)));
     }
     for client in &report.clients {
         let id = client.id.clone();
+        let mut r = raw_control(
+            format!("usage-client-{id}"),
+            client.label.clone(),
+            false,
+            c,
+            move |b, w, c| b.usage_client(Some(id.clone()), w, c),
+        )
+        .h(px(density::USAGE_CLIENT_H))
+        .rounded_none()
+        .border_0()
+        .border_b_1()
+        .border_color(rgb(BORDER_SUBTLE))
+        .bg(rgb(BG))
+        .hover(|s| s.bg(rgb(HOVER)))
+        .gap(px(10.))
+        .px(px(pad_x))
+        .child(provider_icon::icon_svg(
+            provider_icon::resolve(&client.id, None),
+            13.,
+        ))
+        .child(
+            txt(client.label.clone(), 12.5, TEXT)
+                .font_weight(FontWeight::MEDIUM)
+                .min_w_0()
+                .flex_1()
+                .truncate(),
+        );
+        if show_wide {
+            r = r
+                .child(share_cell(client.amounts.total(), grand_total, ACCENT))
+                .child(msgs_cell(client.amounts.message_count, MUTED));
+        }
         list = list.child(
-            control(
-                format!("usage-client-{id}"),
-                client.label.clone(),
-                false,
-                c,
-                move |b, w, c| b.usage_client(Some(id.clone()), w, c),
-            )
-            .h(px(44.))
-            .rounded_none()
-            .border_0()
-            .border_b_1()
-            .gap(px(12.))
-            .px(px(18.))
-            .child(provider_icon::icon_svg(
-                provider_icon::resolve(&client.id, None),
-                13.5,
-            ))
-            .child(
-                txt(client.label.clone(), 13., TEXT)
-                    .min_w_0()
-                    .flex_1()
-                    .truncate(),
-            )
-            .child(metric(values(client.amounts), SUB, compact))
-            .tooltip(tip(if locale().is_en() {
-                format!(
-                    "Cache read {} · write {}\nReasoning {} tokens",
-                    client.amounts.cache_read, client.amounts.cache_write, client.amounts.reasoning,
-                )
-            } else {
-                format!(
-                    "캐시 읽기 {} · 쓰기 {}\n추론 {} 토큰",
-                    client.amounts.cache_read, client.amounts.cache_write, client.amounts.reasoning,
-                )
-            }))
-            .child(glyph("chevron-right", MUTED, 14.)),
+            r.child(metric(values(client.amounts), SUB, compact, false))
+                .tooltip(tip(if locale().is_en() {
+                    format!(
+                        "Cache read {} · write {}\nReasoning {} tokens",
+                        client.amounts.cache_read,
+                        client.amounts.cache_write,
+                        client.amounts.reasoning,
+                    )
+                } else {
+                    format!(
+                        "캐시 읽기 {} · 쓰기 {}\n추론 {} 토큰",
+                        client.amounts.cache_read,
+                        client.amounts.cache_write,
+                        client.amounts.reasoning,
+                    )
+                }))
+                .child(glyph("chevron-right", MUTED, 13.)),
         );
     }
     for (i, entry) in report.entries.iter().enumerate() {
@@ -418,103 +565,104 @@ fn report_body(report: &ReportPage, query: &Query, compact: bool, c: &Context<Bo
             (!entry.provider.is_empty()).then_some(entry.provider.as_str()),
             (!aggregate).then_some(entry.model.as_str()),
         );
-        list = list.child(
-            row()
-                .id(format!("usage-entry-{i}"))
-                .h(px(47.))
-                .gap(px(12.))
-                .px(px(18.))
-                .flex_none()
-                .border_b_1()
-                .border_color(rgb(LINE))
-                .tooltip(tip(if locale().is_en() {
-                    format!(
-                        "{}\n{}\nInput {} · Output {} · Reasoning {}\nCache read {} · write {}",
-                        model,
-                        detail,
-                        entry.amounts.input,
-                        entry.amounts.output,
-                        entry.amounts.reasoning,
-                        entry.amounts.cache_read,
-                        entry.amounts.cache_write
-                    )
-                } else {
-                    format!(
-                        "{}\n{}\n입력 {} · 출력 {} · 추론 {}\n캐시 읽기 {} · 쓰기 {}",
-                        model,
-                        detail,
-                        entry.amounts.input,
-                        entry.amounts.output,
-                        entry.amounts.reasoning,
-                        entry.amounts.cache_read,
-                        entry.amounts.cache_write
-                    )
-                }))
-                .child(
-                    col()
-                        .min_w_0()
-                        .flex_1()
-                        .gap(px(2.))
-                        .child(
-                            row()
-                                .min_w_0()
-                                .gap(px(6.))
-                                .child(provider_icon::icon_svg(entry_icon, 13.))
-                                .child(txt(model, 13., TEXT).min_w_0().flex_1().truncate()),
-                        )
-                        .child(txt(detail, 11., SUB).truncate()),
-                )
-                .child(metric(values(entry.amounts), SUB, compact))
-                .child(div().w(px(14.)).flex_none()),
-        );
-    }
-    let mut footer = row()
-        .border_t_1()
-        .border_color(rgb(LINE))
-        .h(px(39.))
-        .gap(px(9.))
-        .px(px(18.))
-        .flex_none()
-        .child(txt(
-            if locale().is_en() {
+        let mut r = row()
+            .id(format!("usage-entry-{i}"))
+            .h(px(density::USAGE_ENTRY_H))
+            .gap(px(10.))
+            .px(px(pad_x))
+            .flex_none()
+            .border_b_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .hover(|s| s.bg(rgb(SURFACE)))
+            .tooltip(tip(if locale().is_en() {
                 format!(
-                    "Collected {} · {} clients supported · costs include estimates",
-                    clock(report.updated_at.unwrap_or_default()),
-                    report.supported,
+                    "{}\n{}\nInput {} · Output {} · Reasoning {}\nCache read {} · write {}",
+                    model,
+                    detail,
+                    entry.amounts.input,
+                    entry.amounts.output,
+                    entry.amounts.reasoning,
+                    entry.amounts.cache_read,
+                    entry.amounts.cache_write
                 )
             } else {
                 format!(
-                    "{} 수집 · {}개 클라이언트 지원 · 비용은 추정치 포함",
-                    clock(report.updated_at.unwrap_or_default()),
-                    report.supported,
+                    "{}\n{}\n입력 {} · 출력 {} · 추론 {}\n캐시 읽기 {} · 쓰기 {}",
+                    model,
+                    detail,
+                    entry.amounts.input,
+                    entry.amounts.output,
+                    entry.amounts.reasoning,
+                    entry.amounts.cache_read,
+                    entry.amounts.cache_write
                 )
-            },
-            11.,
-            MUTED,
-        ))
-        .child(div().flex_1());
-    if report.pages > 1 {
-        let page = report.page;
-        if page > 0 {
-            footer = footer.child(button(
-                "usage-prev",
-                t("이전", "Prev"),
-                false,
-                c,
-                move |b, _, _| b.usage.page = page - 1,
-            ));
+            }))
+            .child(
+                col()
+                    .min_w_0()
+                    .flex_1()
+                    .gap(px(1.))
+                    .child(
+                        row()
+                            .min_w_0()
+                            .gap(px(5.))
+                            .child(provider_icon::icon_svg(entry_icon, 12.5))
+                            .child(txt(model, 12.5, TEXT).min_w_0().flex_1().truncate()),
+                    )
+                    .child(txt(detail, 10.5, SUB).truncate()),
+            );
+        if show_wide {
+            r = r
+                .child(share_cell(entry.amounts.total(), grand_total, VIOLET))
+                .child(msgs_cell(entry.amounts.message_count, MUTED));
         }
-        footer = footer.child(txt(format!("{} / {}", page + 1, report.pages), 12., SUB));
-        if page + 1 < report.pages {
-            footer = footer.child(button(
-                "usage-next",
-                t("다음", "Next"),
-                false,
-                c,
-                move |b, _, _| b.usage.page = page + 1,
-            ));
-        }
+        list = list.child(
+            r.child(metric(values(entry.amounts), SUB, compact, false))
+                .child(div().w(px(14.)).flex_none()),
+        );
     }
+    let pagination = (report.pages > 1).then(|| {
+        let page = report.page;
+        let mut footer = row()
+            .border_t_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .bg(rgb(SURFACE_DIM))
+            .h(px(28.))
+            .gap(px(8.))
+            .px(px(pad_x))
+            .flex_none()
+            .child(div().flex_1());
+        if page > 0 {
+            footer = footer.child(
+                button(
+                    "usage-prev",
+                    t("이전", "Prev"),
+                    false,
+                    c,
+                    move |b, _, _| b.usage.page = page - 1,
+                )
+                .h(px(22.))
+                .px(px(8.))
+                .text_size(px(11.)),
+            );
+        }
+        footer = footer.child(mono(format!("{} / {}", page + 1, report.pages), 11., SUB));
+        if page + 1 < report.pages {
+            footer = footer.child(
+                button(
+                    "usage-next",
+                    t("다음", "Next"),
+                    false,
+                    c,
+                    move |b, _, _| b.usage.page = page + 1,
+                )
+                .h(px(22.))
+                .px(px(8.))
+                .text_size(px(11.)),
+            );
+        }
+        footer
+    });
     col()
         .flex_1()
         .min_h_0()
@@ -528,5 +676,5 @@ fn report_body(report: &ReportPage, query: &Query, compact: bool, c: &Context<Bo
             },
             list,
         ))
-        .child(footer)
+        .children(pagination)
 }

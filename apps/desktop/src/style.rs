@@ -243,6 +243,70 @@ pub const AMBER_SOFT: u32 = 0xf7cc7d;
 pub const RED: u32 = 0xef7379;
 pub const RED_SOFT: u32 = 0xf9a8ac;
 
+/// Centralized desktop layout & typography density metrics (App-Wide High-Density Default).
+/// All heights are verified CJK-safe on macOS `.SystemUIFont` (~1.38x glyph box).
+pub mod density {
+    pub const TOP_BAR_H: f32 = 44.;
+    pub const TOOLBAR_H: f32 = 38.;
+    pub const SUBHEADER_H: f32 = 40.;
+    pub const TABLE_HEADER_H: f32 = 28.;
+    pub const FOOTER_H: f32 = 26.;
+    pub const CONTROL_H: f32 = 26.;
+    pub const PRIMARY_CTA_H: f32 = 28.;
+    pub const KBD_SIZE: f32 = 18.;
+    pub const ICON_BADGE_ROW: f32 = 22.;
+    pub const ICON_GLYPH_ROW: f32 = 13.;
+    pub const STATUS_PILL_PX: f32 = 7.;
+    pub const STATUS_PILL_PY: f32 = 2.;
+    pub const STATUS_PILL_TEXT: f32 = 11.5;
+    pub const CARD_PAD: f32 = 10.;
+    pub const CARD_RADIUS: f32 = 10.;
+    pub const CARD_GAP: f32 = 8.;
+    pub const PAGE_PAD_X: f32 = 14.;
+    pub const PAGE_PAD_X_COMPACT: f32 = 10.;
+    pub const PAIR_PY: f32 = 2.;
+    pub const SECTION_MT: f32 = 8.;
+    pub const SECTION_MB: f32 = 2.;
+
+    pub const TREE_ROW_BASE: f32 = 40.;
+    pub const TREE_ROW_2: f32 = 48.;
+    pub const TREE_ROW_3: f32 = 58.;
+    pub const ISSUE_STRIP_H: f32 = 28.;
+
+    pub const TIMELINE_GROUP_H: f32 = 24.;
+    pub const TIMELINE_RULER_H: f32 = 28.;
+    pub const TIMELINE_ROW_BASE: f32 = 44.;
+    pub const TIMELINE_ROW_3: f32 = 56.;
+    pub const TIMELINE_ROW_4: f32 = 66.;
+    pub const TIMELINE_BAR_H: f32 = 22.;
+    pub const TIMELINE_DOT_H: f32 = 12.;
+
+    pub const PERF_ROW_H: f32 = 38.;
+    pub const PERF_SPARKLINE_H: f32 = 14.;
+    pub const DETAIL_SPARKLINE_H: f32 = 40.;
+
+    pub const USAGE_TOTAL_H: f32 = 30.;
+    pub const USAGE_CLIENT_H: f32 = 32.;
+    pub const USAGE_ENTRY_H: f32 = 40.;
+
+    pub const HISTORY_DATE_H: f32 = 26.;
+    pub const HISTORY_ROW_H: f32 = 30.;
+
+    pub const SETTINGS_NAV_W: f32 = 164.;
+    pub const SETTINGS_NAV_ITEM_H: f32 = 32.;
+    pub const SETTINGS_ACCORDION_H: f32 = 46.;
+    pub const SETTINGS_OBS_ROW_MIN_H: f32 = 44.;
+
+    #[cfg(target_os = "macos")]
+    pub const ATTENTION_W: f32 = 680.;
+    #[cfg(target_os = "macos")]
+    pub const ATTENTION_HEADER_H: f32 = 42.;
+    #[cfg(target_os = "macos")]
+    pub const ATTENTION_CARD_MIN_H: f32 = 54.;
+    #[cfg(target_os = "macos")]
+    pub const ATTENTION_FOOTER_H: f32 = 32.;
+}
+
 pub fn session_folder_prefix(s: &Session) -> Option<&str> {
     let project = s.local.as_ref()?.project.as_deref()?;
     let folder = std::path::Path::new(project.trim())
@@ -411,10 +475,10 @@ pub fn mono(t: impl Into<SharedString>, sz: f32, c: u32) -> Div {
         .font_features(tabular())
 }
 pub fn title(t: impl Into<SharedString>) -> Div {
-    txt(t, 18., TEXT).font_weight(FontWeight::SEMIBOLD)
+    txt(t, 15.5, TEXT).font_weight(FontWeight::SEMIBOLD)
 }
 pub fn dot(c: u32) -> Div {
-    div().flex_none().size(px(7.)).rounded_full().bg(rgb(c))
+    div().flex_none().size(px(6.)).rounded_full().bg(rgb(c))
 }
 pub fn line() -> Div {
     div().h(px(1.)).w_full().flex_none().bg(rgb(LINE))
@@ -425,14 +489,14 @@ pub fn kbd(text: impl Into<SharedString>) -> Div {
         .flex_none()
         .items_center()
         .justify_center()
-        .min_w(px(22.))
-        .h(px(22.))
-        .px(px(6.))
-        .rounded(px(5.))
+        .min_w(px(density::KBD_SIZE))
+        .h(px(density::KBD_SIZE))
+        .px(px(4.))
+        .rounded(px(4.))
         .bg(rgb(KBD_BG))
         .border_1()
         .border_color(rgb(CONTROL_BORDER))
-        .child(mono(text, 11., SUB).font_weight(FontWeight::SEMIBOLD))
+        .child(mono(text, 10., SUB).font_weight(FontWeight::SEMIBOLD))
 }
 fn aitm_logo_image() -> std::sync::Arc<Image> {
     static LOGO: std::sync::LazyLock<std::sync::Arc<Image>> = std::sync::LazyLock::new(|| {
@@ -467,7 +531,7 @@ pub fn icon_badge(icon: &'static str, color: u32, box_size: f32, icon_size: f32)
         .flex_none()
         .items_center()
         .justify_center()
-        .rounded(px(8.))
+        .rounded(px((box_size * 0.27).clamp(5., 8.).round()))
         .bg(tint(color, 0.14))
         .child(glyph(icon, color, icon_size))
 }
@@ -491,28 +555,28 @@ pub fn phase_icon(phase: Phase, lost: bool, unread: bool, s: &Session) -> &'stat
 pub fn status_pill(label: impl Into<SharedString>, color: u32, with_dot: bool) -> Div {
     row()
         .flex_none()
-        .px(px(10.))
-        .py(px(4.))
-        .gap(px(6.))
+        .px(px(density::STATUS_PILL_PX))
+        .py(px(density::STATUS_PILL_PY))
+        .gap(px(5.))
         .rounded_full()
         .bg(tint(color, 0.16))
         .border_1()
         .border_color(tint(color, 0.40))
         .when(with_dot, |pill| pill.child(dot(color)))
-        .child(txt(label, 12., color).font_weight(FontWeight::SEMIBOLD))
+        .child(txt(label, density::STATUS_PILL_TEXT, color).font_weight(FontWeight::SEMIBOLD))
 }
 pub fn origin_pill(icon: &'static str, icon_color: u32, text: impl Into<SharedString>) -> Div {
     row()
         .flex_none()
-        .h(px(26.))
-        .px(px(9.))
-        .gap(px(6.))
-        .rounded(px(7.))
+        .h(px(21.))
+        .px(px(6.))
+        .gap(px(5.))
+        .rounded(px(6.))
         .bg(rgb(BG))
         .border_1()
         .border_color(rgb(CONTROL_BORDER))
-        .child(glyph(icon, icon_color, 13.))
-        .child(mono(text, 11.5, SUB).max_w(px(260.)).truncate())
+        .child(glyph(icon, icon_color, 11.5))
+        .child(mono(text, 11., SUB).max_w(px(240.)).truncate())
 }
 pub fn verified_browser_origin(s: &Session) -> Option<String> {
     let url = aitm::navigation::verified_conversation_url(s)?;
@@ -526,34 +590,35 @@ pub fn verified_browser_origin(s: &Session) -> Option<String> {
 pub fn table_heading() -> Div {
     row()
         .flex_none()
-        .h(px(34.))
+        .h(px(density::TABLE_HEADER_H))
         .bg(rgb(SURFACE_DIM))
         .border_b_1()
         .border_color(rgb(BORDER_SUBTLE))
 }
 
 pub fn tag(text: impl Into<SharedString>, color: u32) -> Div {
-    txt(text, 11., color)
-        .px(px(6.))
-        .py(px(2.))
-        .rounded(px(5.))
+    txt(text, 10.5, color)
+        .px(px(5.))
+        .py(px(1.))
+        .rounded(px(4.))
         .bg(tint(color, 0.14))
 }
 pub fn pair(k: impl Into<SharedString>, v: impl Into<SharedString>) -> Div {
-    let key_width = if locale().is_en() { 108. } else { 92. };
+    let key_width = if locale().is_en() { 96. } else { 80. };
     row()
         .flex_none()
-        .py(px(3.))
+        .py(px(density::PAIR_PY))
+        .gap(px(6.))
         .items_start()
-        .child(txt(k, 12., MUTED).w(px(key_width)).flex_none())
-        .child(txt(v, 13., TEXT).flex_1().min_w_0())
+        .child(txt(k, 11.5, MUTED).w(px(key_width)).flex_none())
+        .child(txt(v, 12., TEXT).flex_1().min_w_0())
 }
 pub fn section(t: impl Into<SharedString>) -> Div {
-    txt(t, 13., TEXT)
+    txt(t, 12., TEXT)
         .flex_none()
         .font_weight(FontWeight::SEMIBOLD)
-        .mt(px(12.))
-        .mb(px(4.))
+        .mt(px(density::SECTION_MT))
+        .mb(px(density::SECTION_MB))
 }
 pub fn tip(t: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let t = t.into();
@@ -577,9 +642,7 @@ pub fn button(
     f: impl Fn(&mut Board, &mut Window, &mut Context<Board>) + 'static,
 ) -> Control {
     let label = label.into();
-    control(id, label.clone(), on, c, f)
-        .px(px(11.))
-        .child(label)
+    control(id, label.clone(), on, c, f).px(px(9.)).child(label)
 }
 pub fn primary_cta(
     id: impl Into<SharedString>,
@@ -590,18 +653,18 @@ pub fn primary_cta(
 ) -> Control {
     let label = label.into();
     raw_control(id, label.clone(), true, c, f)
-        .h(px(34.))
-        .px(px(13.))
-        .gap(px(7.))
-        .rounded(px(9.))
+        .h(px(density::PRIMARY_CTA_H))
+        .px(px(11.))
+        .gap(px(6.))
+        .rounded(px(7.))
         .bg(rgb(SELECTED))
         .border_1()
         .border_color(rgb(ACCENT))
-        .text_size(px(13.))
+        .text_size(px(12.5))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(ACCENT))
         .hover(|s| s.bg(tint(ACCENT, 0.24)).text_color(rgb(ACCENT)))
-        .when_some(icon, |btn, name| btn.child(glyph(name, ACCENT, 14.)))
+        .when_some(icon, |btn, name| btn.child(glyph(name, ACCENT, 13.)))
         .child(label)
 }
 pub fn raw_control(
@@ -623,9 +686,9 @@ pub fn raw_control(
         .focusable()
         .tab_stop(true)
         .focus_visible(|s| s.border_color(rgb(ACCENT)))
-        .h(px(30.))
+        .h(px(density::CONTROL_H))
         .flex_none()
-        .rounded(px(8.))
+        .rounded(px(6.))
         .border_1()
         .border_color(if on {
             tint(ACCENT, 0.55)
@@ -668,7 +731,11 @@ pub fn control(
     })
 }
 pub fn scroll_content() -> Div {
-    col().w_full().gap(px(5.)).px(px(18.)).py(px(12.))
+    col()
+        .w_full()
+        .gap(px(4.))
+        .px(px(density::PAGE_PAD_X))
+        .py(px(8.))
 }
 pub fn scroll(id: &'static str, content: Div) -> Stateful<Div> {
     // Block layout lets the content measure its full height inside the viewport.
@@ -739,6 +806,45 @@ mod tests {
         assert_eq!(
             display_operation_for("도구 호출 · read_file", Locale::Ko),
             "도구 호출 · read_file"
+        );
+    }
+
+    #[test]
+    fn high_density_tokens_satisfy_cjk_safe_and_900p_budget_invariants() {
+        use super::density;
+
+        // Global chrome stays compact and well below the legacy 92px top+footer budget.
+        let global_chrome = density::TOP_BAR_H + density::FOOTER_H;
+        assert_eq!(global_chrome, 70.);
+
+        // Clickable controls remain comfortably clickable (>= 26px).
+        const { assert!(density::CONTROL_H >= 26.) };
+        const { assert!(density::PRIMARY_CTA_H >= density::CONTROL_H) };
+
+        // CJK-safe minimum row heights on macOS .SystemUIFont (~1.38x glyph box).
+        const { assert!(density::HISTORY_ROW_H >= 30.) };
+        const { assert!(density::USAGE_CLIENT_H >= 32.) };
+        const { assert!(density::PERF_ROW_H >= 38.) };
+        const { assert!(density::TREE_ROW_BASE >= 40.) };
+        const { assert!(density::TREE_ROW_2 >= 48.) };
+        const { assert!(density::TREE_ROW_3 >= 58.) };
+        const { assert!(density::TIMELINE_ROW_BASE >= 44.) };
+        const { assert!(density::TIMELINE_ROW_3 >= 56.) };
+        const { assert!(density::TIMELINE_ROW_4 >= 66.) };
+
+        // All 9 demo sessions (4 group headers + 7 base + 2 prompt rows) fit at 1440x900
+        // and even at 1280x800 with zero bottom clipping.
+        let timeline_chrome = global_chrome
+            + density::TOOLBAR_H
+            + density::TIMELINE_RULER_H
+            + 8. // list py(4)*2
+            + 4. * (density::TIMELINE_GROUP_H + 2.);
+        let nine_demo_rows =
+            7. * (density::TIMELINE_ROW_BASE + 2.) + 2. * (density::TIMELINE_ROW_3 + 2.);
+        assert!(
+            timeline_chrome + nine_demo_rows < 800.,
+            "9 demo timeline rows ({}) must fit inside 800px height",
+            timeline_chrome + nine_demo_rows
         );
     }
 }

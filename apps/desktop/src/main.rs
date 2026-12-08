@@ -375,7 +375,7 @@ impl Board {
             );
         }
 
-        let mut actions = row().flex_none().gap(px(6.));
+        let mut actions = row().flex_none().gap(px(5.));
         if let Some(action) = model.primary_action {
             let cta = update::banner_primary_cta(&action);
             actions = actions.child(match action {
@@ -384,7 +384,9 @@ impl Board {
                     button("update-banner-install", cta, true, c, |b, _, c| {
                         b.start_self_update(c)
                     })
-                    .h(px(28.))
+                    .h(px(22.))
+                    .px(px(8.))
+                    .text_size(px(11.5))
                     .border_color(rgb(ACCENT))
                     .bg(wash(ACCENT))
                     .text_color(rgb(TEXT))
@@ -393,7 +395,9 @@ impl Board {
                     button("update-banner-release", cta, true, c, move |b, _, _| {
                         b.open_release_page(url.clone())
                     })
-                    .h(px(28.))
+                    .h(px(22.))
+                    .px(px(8.))
+                    .text_size(px(11.5))
                     .border_color(rgb(ACCENT))
                     .bg(wash(ACCENT))
                     .text_color(rgb(TEXT))
@@ -408,8 +412,9 @@ impl Board {
                 c,
                 |b, _, _| b.open_settings(SettingsSection::General),
             )
-            .h(px(28.))
-            .px(px(9.))
+            .h(px(22.))
+            .px(px(8.))
+            .text_size(px(11.5))
             .child(t("자세히", "Details")),
         );
         if model.can_dismiss {
@@ -422,33 +427,34 @@ impl Board {
                     c,
                     move |b, _, _| b.dismiss_update_banner(dismiss_tag.clone()),
                 )
-                .h(px(28.))
-                .px(px(9.))
+                .h(px(22.))
+                .px(px(8.))
+                .text_size(px(11.5))
                 .child(t("닫기", "Dismiss")),
             );
         }
 
         Some(
             row()
-                .h(px(40.))
+                .h(px(32.))
                 .flex_none()
                 .mx(px(12.))
-                .mb(px(8.))
-                .px(px(12.))
-                .gap(px(8.))
-                .rounded(px(8.))
+                .mb(px(2.))
+                .px(px(10.))
+                .gap(px(7.))
+                .rounded(px(7.))
                 .bg(rgb(RAISED))
                 .border_1()
                 .border_color(rgb(border))
                 .child(
                     div()
                         .w(px(3.))
-                        .h(px(18.))
+                        .h(px(14.))
                         .flex_none()
                         .rounded_full()
                         .bg(rgb(accent)),
                 )
-                .child(glyph(model.icon, accent, 14.))
+                .child(glyph(model.icon, accent, 13.))
                 .child(content)
                 .child(actions),
         )
@@ -1118,18 +1124,22 @@ impl Board {
     }
     fn top(&self, compact: bool, c: &Context<Self>) -> Div {
         let mut bar = row()
-            .h(px(56.))
-            .px(px(if compact { 12. } else { 20. }))
-            .gap(px(if compact { 4. } else { 6. }))
+            .h(px(density::TOP_BAR_H))
+            .px(px(if compact {
+                density::PAGE_PAD_X_COMPACT
+            } else {
+                density::PAGE_PAD_X
+            }))
+            .gap(px(if compact { 3. } else { 5. }))
             .flex_none()
             .bg(rgb(SURFACE))
             .border_b_1()
             .border_color(rgb(LINE))
-            .child(aitm_logo(if compact { 24. } else { 28. }))
+            .child(aitm_logo(if compact { 20. } else { 22. }))
             .child(
-                txt("AITM", if compact { 16. } else { 17.5 }, TEXT)
+                txt("AITM", if compact { 14.5 } else { 15.5 }, TEXT)
                     .font_weight(FontWeight::BOLD)
-                    .mr(px(if compact { 6. } else { 16. })),
+                    .mr(px(if compact { 4. } else { 10. })),
             );
         for (page, name) in [
             (Page::Monitor, "activity"),
@@ -1146,10 +1156,10 @@ impl Board {
                     b.go(page)
                 })
                 .aria_selected(active)
-                .h(px(34.))
-                .rounded(px(9.))
-                .px(px(if compact { 8. } else { 12. }))
-                .gap(px(7.))
+                .h(px(28.))
+                .rounded(px(7.))
+                .px(px(if compact { 7. } else { 10. }))
+                .gap(px(6.))
                 .bg(if active {
                     rgb(SELECTED)
                 } else {
@@ -1160,7 +1170,7 @@ impl Board {
                 } else {
                     gpui::transparent_black().into()
                 })
-                .text_size(px(if compact { 12. } else { 13.5 }))
+                .text_size(px(if compact { 11.5 } else { 12.5 }))
                 .text_color(rgb(if active { ACCENT } else { MUTED }))
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
@@ -1175,7 +1185,7 @@ impl Board {
                     }
                 })
                 .when(!compact || page == Page::Monitor, |tab| {
-                    tab.child(glyph(name, if active { ACCENT } else { MUTED }, 14.5))
+                    tab.child(glyph(name, if active { ACCENT } else { MUTED }, 13.5))
                 })
                 .child(if page == Page::Monitor {
                     t("세션 탐색기", "Explorer")
@@ -1194,9 +1204,9 @@ impl Board {
                 ),
                 |bar| {
                     let search_w = if compact {
-                        if locale().is_en() { 164. } else { 146. }
+                        if locale().is_en() { 154. } else { 138. }
                     } else {
-                        224.
+                        204.
                     };
                     let mut input = Input::new(self.active_search())
                         .small()
@@ -1207,7 +1217,7 @@ impl Board {
                         } else {
                             t("세션 검색", "Search sessions")
                         })
-                        .prefix(glyph("search", MUTED, 14.))
+                        .prefix(glyph("search", MUTED, 13.))
                         .cleanable(true);
                     if !compact && search_empty {
                         input = input.suffix(kbd(if cfg!(target_os = "macos") {
@@ -1218,10 +1228,10 @@ impl Board {
                     }
                     bar.child(
                         row()
-                            .h(px(34.))
+                            .h(px(28.))
                             .w(px(search_w))
-                            .px(px(8.))
-                            .rounded(px(9.))
+                            .px(px(7.))
+                            .rounded(px(7.))
                             .bg(rgb(BG))
                             .border_1()
                             .border_color(rgb(BORDER_NODE))
@@ -1231,12 +1241,12 @@ impl Board {
             )
             .child(
                 row()
-                    .ml(px(if compact { 4. } else { 8. }))
-                    .gap(px(7.))
+                    .ml(px(if compact { 4. } else { 6. }))
+                    .gap(px(6.))
                     .child(
                         div()
                             .flex_none()
-                            .size(px(8.))
+                            .size(px(7.))
                             .rounded_full()
                             .bg(rgb(if self.status.is_none() { GREEN } else { AMBER })),
                     )
@@ -1253,7 +1263,7 @@ impl Board {
                             } else {
                                 t("수집기 연결 대기", "Waiting for collector")
                             },
-                            if compact { 11.5 } else { 12.5 },
+                            if compact { 11. } else { 12. },
                             SUB,
                         )
                         .font_weight(FontWeight::MEDIUM),
@@ -1279,9 +1289,9 @@ impl Render for Board {
             let content = match self.page {
                 Page::Onboarding => self.onboarding_page(compact, c),
                 Page::Monitor => self.monitor(compact, w, c),
-                Page::History => self.history(c),
-                Page::Performance => self.performance(compact, c),
-                Page::Usage => self.usage_page(compact, c),
+                Page::History => self.history(compact, c),
+                Page::Performance => self.performance(viewport_width, compact, c),
+                Page::Usage => self.usage_page(viewport_width, compact, c),
                 Page::Settings => self.settings(compact, c),
             };
             center = center.child(content);
@@ -1304,7 +1314,7 @@ impl Render for Board {
             .size_full()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
-            .text_size(px(14.))
+            .text_size(px(13.))
             .font_family(".SystemUIFont")
             .track_focus(&self.root)
             .capture_key_down(c.listener(|b, e, w, c| b.key(e, w, c)))
@@ -1318,14 +1328,14 @@ impl Render for Board {
         {
             root = root.child(
                 row()
-                    .px(px(18.))
-                    .py(px(6.))
-                    .gap(px(10.))
+                    .px(px(density::PAGE_PAD_X))
+                    .py(px(4.))
+                    .gap(px(8.))
                     .bg(rgb(SURFACE_DIM))
                     .border_b_1()
                     .border_color(rgb(BORDER_SUBTLE))
                     .child(
-                        txt(e.clone(), 12., AMBER)
+                        txt(e.clone(), 11.5, AMBER)
                             .flex_1()
                             .min_w_0()
                             .whitespace_normal(),
@@ -1343,7 +1353,7 @@ impl Render for Board {
             && (!compact || !self.detail)
             && let Some(banner) = self.home_update_banner(compact, c)
         {
-            root = root.child(banner.mt(px(8.)));
+            root = root.child(banner.mt(px(4.)));
         }
         let show_timeline_legend =
             self.page == Page::Monitor && self.timeline && (!self.detail || !compact);
@@ -1360,10 +1370,14 @@ impl Render for Board {
             }
         };
         let mut footer = row()
-            .h(px(36.))
+            .h(px(density::FOOTER_H))
             .flex_none()
-            .px(px(if compact { 12. } else { 20. }))
-            .gap(px(if compact { 10. } else { 16. }))
+            .px(px(if compact {
+                density::PAGE_PAD_X_COMPACT
+            } else {
+                density::PAGE_PAD_X
+            }))
+            .gap(px(if compact { 8. } else { 12. }))
             .bg(rgb(SURFACE_DIM))
             .border_t_1()
             .border_color(rgb(BORDER_SUBTLE));
@@ -1378,9 +1392,9 @@ impl Render for Board {
                 ]
                 .map(|(v, col)| {
                     row()
-                        .gap(px(6.))
-                        .child(div().flex_none().size(px(8.)).rounded_full().bg(rgb(col)))
-                        .child(txt(v, if compact { 11. } else { 12. }, PROMPT))
+                        .gap(px(5.))
+                        .child(div().flex_none().size(px(6.)).rounded_full().bg(rgb(col)))
+                        .child(txt(v, 11., PROMPT))
                 }),
             );
         } else {
@@ -1391,7 +1405,7 @@ impl Render for Board {
                     self.data.memory as f64 / 1073741824.,
                     self.data.total as f64 / 1073741824.
                 ),
-                11.5,
+                11.,
                 DIM,
             ));
         }
@@ -1404,18 +1418,18 @@ impl Render for Board {
                     self.data.memory as f64 / 1073741824.,
                     self.data.total as f64 / 1073741824.
                 ),
-                11.5,
+                11.,
                 DIM,
             ));
         } else {
-            footer = footer.child(mono(session_count, 11.5, SUB));
+            footer = footer.child(mono(session_count, 11., SUB));
         }
         root.child(center).child(footer)
     }
 }
 pub(crate) const COMPACT_BREAKPOINT: f32 = 1020.;
 const SIDEBAR_MIN_WIDTH: f32 = 352.;
-const SIDEBAR_MAX_WIDTH: f32 = 392.;
+const SIDEBAR_MAX_WIDTH: f32 = 380.;
 
 pub(crate) fn detail_sidebar_width(viewport_width: f32) -> f32 {
     if viewport_width < COMPACT_BREAKPOINT {
@@ -1828,14 +1842,14 @@ mod perf_bench {
 
     #[core::prelude::v1::test]
     fn detail_sidebar_and_board_widths_stay_responsive_and_non_overlapping() {
-        // Wide screen (1440px): capped sidebar leaves >= 1040px for Explorer Timeline / Tree.
-        assert_eq!(detail_sidebar_width(1440.), 392.);
-        assert_eq!(board_available_width(1440., true), 1048.);
+        // Wide screen (1440px): capped sidebar leaves >= 1060px for Explorer Timeline / Tree.
+        assert_eq!(detail_sidebar_width(1440.), 380.);
+        assert_eq!(board_available_width(1440., true), 1060.);
         assert_eq!(board_available_width(1440., false), 1440.);
 
-        // Medium screen (1280px): proportional sidebar (28%) within [352, 392].
+        // Medium screen (1280px): proportional sidebar (28%) within [352, 380].
         let side_1280 = detail_sidebar_width(1280.);
-        assert!((352.0..=392.0).contains(&side_1280));
+        assert!((352.0..=380.0).contains(&side_1280));
         assert!((board_available_width(1280., true) + side_1280 - 1280.).abs() < 1e-3);
 
         // Narrow non-compact screens (1060px and exact 1020px threshold): clamped min width 352px,
