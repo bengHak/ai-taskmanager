@@ -895,12 +895,12 @@ impl Board {
         }
         self.ensure_row_focus(c);
         if let Some(key) = self.selected.clone()
-            && let Some(index) = self.visible_row_index(&key, c)
+            && self.visible_row_index(&key, c).is_some()
         {
             if let Some(focus) = self.row_focus.get(&key) {
                 focus.focus(w, c);
             }
-            self.board_scroll.scroll_to_item(index);
+            // Keep the list at its last position. Arrow navigation scrolls on the next move.
             return;
         }
         self.root.focus(w, c);

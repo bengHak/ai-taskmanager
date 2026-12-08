@@ -424,6 +424,13 @@ def main():
             # Timeline stays visible on the left alongside the right-side detail sidebar.
             assert "button 지금" in tl_sidebar
             assert "button 실행 흐름 열기" not in tl_sidebar
+            button("상세 확장")
+            wait("button 상세 축소")
+            wait("실행 타임라인")
+            absent("button 지금")
+            button("상세 축소")
+            wait("button 지금")
+            assert re.search(r"^\s*\d+ text "+re.escape(rows[1])+r"$", tree(), re.M)
             button("닫기")
             absent("button 이름 편집")
             focus_session()
