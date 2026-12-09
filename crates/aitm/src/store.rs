@@ -124,6 +124,15 @@ impl Store {
                 tx.execute(column_sql, [])?;
             }
         }
+        // Heal contradictory rows persisted by earlier indexers where a non-zero exit code
+        // recorded `command_failed=1` while leaving `status='completed'`.
+        tx.execute(
+            "UPDATE tool_calls
+             SET status='failed',
+                 error_summary=coalesce(error_summary, 'command failed')
+             WHERE status='completed' AND command_failed=1",
+            [],
+        )?;
         tx.commit()?;
         let has_tools: bool = db
             .query_row("SELECT EXISTS(SELECT 1 FROM tool_calls LIMIT 1)", [], |r| {
@@ -1587,6 +1596,13 @@ impl Store {
                             ""
                         }
                     });
+                    let status = if rec.command_failed == Some(true)
+                        && rec.status == tool_calls::ToolCallStatus::Completed
+                    {
+                        tool_calls::ToolCallStatus::Failed
+                    } else {
+                        rec.status
+                    };
                     let n = stmt.execute(params![
                         rec.source,
                         rec.session_id,
@@ -1598,7 +1614,7 @@ impl Store {
                         rec.canonical_name,
                         rec.category.as_str(),
                         rec.target_summary,
-                        rec.status.as_str(),
+                        status.as_str(),
                         rec.started_at,
                         rec.ended_at,
                         duration_ms,
@@ -2989,5 +3005,84 @@ mod tests {
         assert_eq!(s2.speeds.len(), 2);
         assert_eq!(s2.local.as_ref().unwrap().output_rate, Some(68.0));
         assert_eq!(store.max_revision().unwrap(), rev_before);
+    }
+
+    #[test]
+    fn tool_calls_store_repairs_and_prevents_completed_command_failed_contradictions() {
+        use crate::tool_calls::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("contradiction.sqlite3");
+        let now = 1_750_000_010_000i64;
+        {
+            let store = Store::open(&db_path).unwrap();
+            // Simulate a contradictory row written by an earlier indexer where exit_code != 0
+            // set command_failed=1 while leaving status='completed'.
+            store
+                .0
+                .execute(
+                    "INSERT INTO tool_calls(source,session_id,call_uid,tool_name,canonical_name,category,
+                     status,started_at,ended_at,origin,updated_at,command_label,command_failed)
+                     VALUES('Hermes','s1','legacy-bad','terminal','shell','shell',
+                            'completed',?1,?2,'sqlite',1,'git diff',1)",
+                    params![now - 2_000, now - 1_000],
+                )
+                .unwrap();
+        }
+
+        // Reopening Store repairs the contradictory row in place.
+        let mut store = Store::open(&db_path).unwrap();
+        let mut incoming = ToolCallRecord::new(
+            "Hermes",
+            "s1",
+            "incoming-bad",
+            "terminal",
+            ToolCallOrigin::Sqlite,
+        )
+        .unwrap();
+        incoming.started_at = Some(now - 500);
+        incoming.ended_at = Some(now - 100);
+        incoming.status = ToolCallStatus::Completed;
+        incoming.command_label = Some("cargo test".into());
+        incoming.command_failed = Some(true);
+        store.upsert_tool_calls(&[incoming]).unwrap();
+
+        let page = store
+            .list_tool_calls(
+                &ListQuery {
+                    source: Some("Hermes".into()),
+                    session_id: Some("s1".into()),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(page.total, 2);
+        for item in &page.items {
+            assert_eq!(item.status, ToolCallStatus::Failed);
+        }
+        let healed = page
+            .items
+            .iter()
+            .find(|r| r.call_uid == "legacy-bad")
+            .unwrap();
+        assert_eq!(healed.error_summary.as_deref(), Some("command failed"));
+
+        let stats = store
+            .tool_call_stats(
+                &StatsQuery {
+                    source: Some("Hermes".into()),
+                    session_id: Some("s1".into()),
+                    window: TimeWindow::All,
+                    include_commands: true,
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(stats.summary.failed_count, 2);
+        let cmds = stats.commands.unwrap();
+        let total_cmd_failed: u64 = cmds.rows.iter().map(|r| r.current.failed).sum();
+        assert_eq!(total_cmd_failed, 2);
     }
 }

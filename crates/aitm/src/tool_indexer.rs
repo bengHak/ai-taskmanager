@@ -569,13 +569,76 @@ impl ToolIndexer {
             return;
         }
         let artifact = db_path.to_string_lossy().into_owned();
-        let prev = {
+        let backfill_key = hermes_outcome_backfill_key(&artifact);
+        let (prev, backfill) = {
             let store = db.lock().unwrap();
-            store
+            let prev = store
                 .get_tool_call_index_state(&session.source, &session.id, &artifact)
                 .ok()
-                .flatten()
+                .flatten();
+            let backfill = store
+                .get_tool_call_index_state(&session.source, &session.id, &backfill_key)
+                .ok()
+                .flatten();
+            (prev, backfill)
         };
+        let model = session.local.as_ref().and_then(|d| d.model.as_deref());
+
+        // One-time bounded backfill for Hermes sessions indexed prior to exit-code / status
+        // and command_failed outcome classification so existing rows recover true failures.
+        if let Some(prev_state) = prev.as_ref()
+            && prev_state.watermark_int > 0
+            && backfill.as_ref().is_none_or(|st| st.watermark_int >= 0)
+        {
+            let start_id = backfill.as_ref().map_or(0, |st| st.byte_offset);
+            let end_id = backfill
+                .as_ref()
+                .map(|st| st.watermark_int)
+                .unwrap_or(prev_state.watermark_int);
+            if start_id < end_id
+                && let Ok((records, last_id, reached_end)) = read_hermes_tool_calls_range(
+                    db_path,
+                    &session.id,
+                    start_id,
+                    Some(end_id),
+                    Some(HERMES_BACKFILL_BATCH_ROWS),
+                    project,
+                    model,
+                    subagent,
+                )
+            {
+                let done = reached_end || last_id >= end_id || last_id <= start_id;
+                let backfill_state = IndexState {
+                    source: session.source.clone(),
+                    session_id: session.id.clone(),
+                    artifact_path: backfill_key.clone(),
+                    inode: None,
+                    byte_offset: last_id.max(start_id),
+                    file_len: 0,
+                    mtime_ns: 0,
+                    watermark_int: if done { -1 } else { end_id },
+                };
+                let mut store = db.lock().unwrap();
+                let upsert_ok = records.is_empty() || store.upsert_tool_calls(&records).is_ok();
+                if upsert_ok {
+                    let _ = store.set_tool_call_index_state(&backfill_state);
+                }
+            } else if start_id >= end_id {
+                let backfill_state = IndexState {
+                    source: session.source.clone(),
+                    session_id: session.id.clone(),
+                    artifact_path: backfill_key.clone(),
+                    inode: None,
+                    byte_offset: end_id,
+                    file_len: 0,
+                    mtime_ns: 0,
+                    watermark_int: -1,
+                };
+                let mut store = db.lock().unwrap();
+                let _ = store.set_tool_call_index_state(&backfill_state);
+            }
+        }
+
         let stamp_key = (
             session.source.clone(),
             session.id.clone(),
@@ -585,7 +648,6 @@ impl ToolIndexer {
             return;
         }
         let watermark = prev.as_ref().map_or(0, |s| s.watermark_int);
-        let model = session.local.as_ref().and_then(|d| d.model.as_deref());
         let Ok((records, next_wm)) =
             read_hermes_tool_calls(db_path, &session.id, watermark, project, model, subagent)
         else {
@@ -603,10 +665,21 @@ impl ToolIndexer {
             watermark_int: next_wm.max(watermark),
         };
         let mut store = db.lock().unwrap();
-        if !records.is_empty() {
-            let _ = store.upsert_tool_calls(&records);
+        let upsert_ok = records.is_empty() || store.upsert_tool_calls(&records).is_ok();
+        if upsert_ok && store.set_tool_call_index_state(&next_state).is_ok() && prev.is_none() {
+            // New sessions index with full outcome classification from message ID 0.
+            let done_backfill = IndexState {
+                source: session.source.clone(),
+                session_id: session.id.clone(),
+                artifact_path: backfill_key,
+                inode: None,
+                byte_offset: next_state.watermark_int,
+                file_len: 0,
+                mtime_ns: 0,
+                watermark_int: -1,
+            };
+            let _ = store.set_tool_call_index_state(&done_backfill);
         }
-        let _ = store.set_tool_call_index_state(&next_state);
     }
 
     fn index_sqlite_antigravity(
@@ -681,10 +754,18 @@ pub enum JsonlFormat {
     GenericTranscript,
 }
 
+const HERMES_BACKFILL_BATCH_ROWS: usize = 500;
+
 fn codex_history_key(artifact_path: &str) -> String {
     // Real rollout paths are absolute. The prefix identifies a separate cursor
     // on the same artifact in the existing index-state table.
     format!("codex-command-history:{artifact_path}")
+}
+
+fn hermes_outcome_backfill_key(artifact_path: &str) -> String {
+    // Independent one-time backfill cursor for Hermes sessions indexed before
+    // exit-code / approval outcome classification.
+    format!("hermes-outcome-backfill:{artifact_path}")
 }
 
 fn file_meta_stamp(path: &Path) -> Option<(Option<i64>, i64, i64)> {
@@ -1329,15 +1410,20 @@ fn codex_command_event(
     call.subagent = subagent;
     call.started_at = payload["started_at_ms"].as_i64().filter(|&at| at > 0);
     call.ended_at = payload["completed_at_ms"].as_i64().filter(|&at| at > 0);
-    call.command_failed = Some(
-        status == ToolCallStatus::Failed
-            || item["exit_code"].as_i64().is_some_and(|code| code != 0),
-    );
+    let exit_code = item["exit_code"].as_i64();
+    call.command_failed =
+        Some(status == ToolCallStatus::Failed || exit_code.is_some_and(|code| code != 0));
     call.status = if call.command_failed == Some(true) {
         ToolCallStatus::Failed
     } else {
         status
     };
+    if call.status == ToolCallStatus::Failed {
+        call.error_summary = exit_code
+            .filter(|&code| code != 0)
+            .map(|code| format!("exit code {code}"))
+            .or_else(|| Some("command failed".into()));
+    }
     call.capture_command(&item["command"]);
     call.compute_duration();
     Some(call)
@@ -1689,10 +1775,25 @@ pub fn read_opencode_tool_calls_conn(
         rec.subagent = subagent || rec.category == tool_calls::ToolCategory::Agent;
 
         let state = &data["state"];
-        rec.status = state["status"]
+        let mut status = state["status"]
             .as_str()
             .and_then(ToolCallStatus::parse)
             .unwrap_or(ToolCallStatus::Unknown);
+        let exit_code = state["metadata"]["exit"]
+            .as_i64()
+            .or_else(|| state["metadata"]["exit_code"].as_i64());
+        if rec.category == ToolCategory::Shell
+            && status == ToolCallStatus::Completed
+            && exit_code.is_some_and(|code| code != 0)
+        {
+            status = ToolCallStatus::Failed;
+        }
+        rec.status = status;
+        rec.command_failed = match rec.status {
+            ToolCallStatus::Failed => Some(true),
+            ToolCallStatus::Completed => Some(false),
+            _ => None,
+        };
         let time = &state["time"];
         rec.started_at = parse_timestamp_ms(&time["start"]).or(created);
         rec.ended_at = parse_timestamp_ms(&time["end"]);
@@ -1706,7 +1807,11 @@ pub fn read_opencode_tool_calls_conn(
                 extract_target_summary(&rec.tool_name, rec.category, &state["input"], project)
             });
         if rec.status == ToolCallStatus::Failed {
-            rec.error_summary = extract_error_from_value(&state["error"]);
+            rec.error_summary = extract_error_from_value(&state["error"]).or_else(|| {
+                exit_code
+                    .filter(|&code| code != 0)
+                    .map(|code| format!("exit code {code}"))
+            });
         }
         out.push(rec);
     }
@@ -1726,6 +1831,23 @@ pub fn read_hermes_tool_calls(
     read_hermes_tool_calls_conn(&db, session_id, watermark, project, model, subagent)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn read_hermes_tool_calls_range(
+    db_path: &Path,
+    session_id: &str,
+    after_id: i64,
+    max_id: Option<i64>,
+    limit: Option<usize>,
+    project: Option<&str>,
+    model: Option<&str>,
+    subagent: bool,
+) -> Result<(Vec<ToolCallRecord>, i64, bool)> {
+    let db = read_db(db_path)?;
+    read_hermes_tool_calls_conn_range(
+        &db, session_id, after_id, max_id, limit, project, model, subagent,
+    )
+}
+
 pub fn read_hermes_tool_calls_conn(
     db: &Connection,
     session_id: &str,
@@ -1734,6 +1856,23 @@ pub fn read_hermes_tool_calls_conn(
     model: Option<&str>,
     subagent: bool,
 ) -> Result<(Vec<ToolCallRecord>, i64)> {
+    let (records, next_wm, _) = read_hermes_tool_calls_conn_range(
+        db, session_id, watermark, None, None, project, model, subagent,
+    )?;
+    Ok((records, next_wm))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_hermes_tool_calls_conn_range(
+    db: &Connection,
+    session_id: &str,
+    watermark: i64,
+    upper_id: Option<i64>,
+    limit: Option<usize>,
+    project: Option<&str>,
+    model: Option<&str>,
+    subagent: bool,
+) -> Result<(Vec<ToolCallRecord>, i64, bool)> {
     // Probe available columns in `messages` defensively so older/newer Hermes schemas work cleanly.
     let mut cols = BTreeSet::new();
     if let Ok(mut info) = db.prepare("PRAGMA table_info(messages)")
@@ -1746,7 +1885,7 @@ pub fn read_hermes_tool_calls_conn(
         }
     }
     if !cols.contains("id") || !cols.contains("role") {
-        return Ok((Vec::new(), watermark));
+        return Ok((Vec::new(), watermark, true));
     }
     let tool_calls_expr = if cols.contains("tool_calls") {
         "tool_calls"
@@ -1770,18 +1909,33 @@ pub fn read_hermes_tool_calls_conn(
     } else {
         "NULL"
     };
+    let upper_clause = if upper_id.is_some() {
+        " AND id <= ?3"
+    } else {
+        ""
+    };
+    let limit_clause = match limit {
+        Some(n) => format!(" LIMIT {n}"),
+        None => String::new(),
+    };
     let sql = format!(
         "SELECT id, role, {tool_calls_expr}, {tool_call_id_expr}, {tool_name_expr}, content, {ts_expr}
          FROM messages
-         WHERE session_id = ?1 AND id > ?2
-         ORDER BY id ASC"
+         WHERE session_id = ?1 AND id > ?2{upper_clause}
+         ORDER BY id ASC{limit_clause}"
     );
     let mut stmt = db.prepare(&sql)?;
-    let mut rows = stmt.query(rusqlite::params![session_id, watermark])?;
+    let mut rows = if let Some(max_allowed) = upper_id {
+        stmt.query(rusqlite::params![session_id, watermark, max_allowed])?
+    } else {
+        stmt.query(rusqlite::params![session_id, watermark])?
+    };
     let mut out = Vec::new();
     let mut max_id = watermark;
+    let mut row_count = 0usize;
 
     while let Some(r) = rows.next()? {
+        row_count += 1;
         let msg_id: i64 = r.get(0)?;
         max_id = max_id.max(msg_id);
         let role: Option<String> = r.get(1)?;
@@ -1859,48 +2013,92 @@ pub fn read_hermes_tool_calls_conn(
             {
                 rec.provider_call_id = call_id.map(str::to_owned);
                 rec.seq = msg_id * 100;
-                rec.ended_at = ts_ms;
                 rec.model = model.map(str::to_owned);
                 rec.subagent = subagent;
-                let (failed, err, command_failed) = classify_hermes_tool_result(content.as_deref());
+                let (status, err, command_failed) = classify_hermes_tool_result(content.as_deref());
+                if status.is_terminal() {
+                    rec.ended_at = ts_ms;
+                }
                 rec.command_failed = command_failed;
-                rec.status = if failed {
-                    ToolCallStatus::Failed
-                } else {
-                    ToolCallStatus::Completed
-                };
+                rec.status = status;
                 rec.error_summary = err;
                 out.push(rec);
             }
         }
     }
-    Ok((out, max_id))
+    let reached_end = limit.is_none_or(|n| row_count < n);
+    Ok((out, max_id, reached_end))
 }
 
-fn classify_hermes_tool_result(content: Option<&str>) -> (bool, Option<String>, Option<bool>) {
+fn classify_hermes_tool_result(
+    content: Option<&str>,
+) -> (ToolCallStatus, Option<String>, Option<bool>) {
     let Some(raw) = content.map(str::trim).filter(|s| s.starts_with('{')) else {
-        return (false, None, None);
+        return (ToolCallStatus::Completed, None, None);
     };
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
-        return (false, None, None);
+        return (ToolCallStatus::Completed, None, None);
     };
-    let error = val["error"].as_str().filter(|s| !s.is_empty());
+    let error = val["error"].as_str().filter(|s| !s.trim().is_empty());
     let success = val["success"].as_bool();
     let ok = val["ok"].as_bool();
-    if error.is_some() || success == Some(false) || ok == Some(false) {
+    let exit_code = val["exit_code"].as_i64();
+    let status = val["status"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let approval_pending = val["approval_pending"].as_bool() == Some(true)
+        || matches!(
+            status.as_deref(),
+            Some("pending_approval" | "waiting_approval")
+        );
+
+    if approval_pending && error.is_none() && success != Some(false) && ok != Some(false) {
+        return (ToolCallStatus::WaitingApproval, None, None);
+    }
+
+    if matches!(
+        status.as_deref(),
+        Some("interrupted" | "cancelled" | "canceled" | "aborted")
+    ) {
+        return (ToolCallStatus::Interrupted, None, None);
+    }
+
+    let failed_status = matches!(
+        status.as_deref(),
+        Some("error" | "failed" | "blocked" | "timeout" | "timed_out")
+    );
+    if error.is_some() || success == Some(false) || ok == Some(false) || failed_status {
+        let summary = error
+            .and_then(redact_error_summary)
+            .or_else(|| {
+                exit_code
+                    .filter(|&code| code != 0)
+                    .map(|code| format!("exit code {code}"))
+            })
+            .or_else(|| {
+                matches!(status.as_deref(), Some("timeout" | "timed_out"))
+                    .then(|| "timeout".to_owned())
+            })
+            .or_else(|| Some("tool error".into()));
+        return (ToolCallStatus::Failed, summary, Some(true));
+    }
+
+    if let Some(code) = exit_code
+        && code != 0
+    {
         return (
-            true,
-            error
-                .and_then(redact_error_summary)
-                .or_else(|| Some("tool error".into())),
+            ToolCallStatus::Failed,
+            Some(format!("exit code {code}")),
             Some(true),
         );
     }
-    let command_failed = val["exit_code"]
-        .as_i64()
+
+    let command_failed = exit_code
         .map(|code| code != 0)
-        .or_else(|| success.or(ok).map(|ok| !ok));
-    (false, None, command_failed)
+        .or_else(|| success.or(ok).map(|v| !v));
+    (ToolCallStatus::Completed, None, command_failed)
 }
 
 const MAX_AGY_STEP_BYTES: usize = 32 * 1024 * 1024;
@@ -3690,5 +3888,284 @@ mod tests {
         drop(oc_db);
         drop(h_db);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hermes_exit_codes_approvals_and_historical_backfill_preserve_outcome_integrity() {
+        use crate::tool_calls::{ListQuery, SortOrder, StatsQuery, TimeWindow};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let h_db = Connection::open(&db_path).unwrap();
+        h_db.execute_batch(
+            "CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, tool_calls TEXT, tool_call_id TEXT, tool_name TEXT, content TEXT, timestamp REAL);
+             INSERT INTO messages(session_id, role, tool_calls, timestamp) VALUES
+               ('h-out','assistant','[{\"id\":\"c-nz\",\"function\":{\"name\":\"terminal\",\"arguments\":\"{\\\"command\\\":\\\"git diff --exit-code\\\"}\"}}]',1750000000.0),
+               ('h-out','tool',NULL,1750000001.0),
+               ('h-out','assistant','[{\"id\":\"c-ok\",\"function\":{\"name\":\"terminal\",\"arguments\":\"{\\\"command\\\":\\\"git status\\\"}\"}}]',1750000002.0),
+               ('h-out','tool',NULL,1750000003.0),
+               ('h-out','assistant','[{\"id\":\"c-wait\",\"function\":{\"name\":\"terminal\",\"arguments\":\"{\\\"command\\\":\\\"rm -rf /fixture\\\"}\"}}]',1750000004.0),
+               ('h-out','tool',NULL,1750000005.0),
+               ('h-out','assistant','[{\"id\":\"c-blocked\",\"function\":{\"name\":\"terminal\",\"arguments\":\"{\\\"command\\\":\\\"curl https://example.test\\\"}\"}}]',1750000006.0),
+               ('h-out','tool',NULL,1750000007.0),
+               ('h-out','assistant','[{\"id\":\"c-exec-err\",\"function\":{\"name\":\"execute_code\",\"arguments\":\"{}\"}}]',1750000008.0),
+               ('h-out','tool',NULL,1750000009.0),
+               ('h-out','assistant','[{\"id\":\"c-timeout\",\"function\":{\"name\":\"process_manage\",\"arguments\":\"{}\"}}]',1750000010.0),
+               ('h-out','tool',NULL,1750000011.0),
+               ('h-out','assistant','[{\"id\":\"c-cancel\",\"function\":{\"name\":\"terminal\",\"arguments\":\"{\\\"command\\\":\\\"cargo test\\\"}\"}}]',1750000012.0),
+               ('h-out','tool',NULL,1750000013.0);
+             UPDATE messages SET tool_call_id='c-nz', tool_name='terminal', content='{\"exit_code\":1,\"output\":\"diff\",\"error\":null}' WHERE id=2;
+             UPDATE messages SET tool_call_id='c-ok', tool_name='terminal', content='{\"exit_code\":0,\"output\":\"clean\",\"error\":null}' WHERE id=4;
+             UPDATE messages SET tool_call_id='c-wait', tool_name='terminal', content='{\"status\":\"pending_approval\",\"approval_pending\":true,\"exit_code\":-1,\"error\":null}' WHERE id=6;
+             UPDATE messages SET tool_call_id='c-blocked', tool_name='terminal', content='{\"status\":\"blocked\",\"exit_code\":-1,\"error\":\"Blocked dangerous command\"}' WHERE id=8;
+             UPDATE messages SET tool_call_id='c-exec-err', tool_name='execute_code', content='{\"status\":\"error\",\"output\":\"traceback\"}' WHERE id=10;
+             UPDATE messages SET tool_call_id='c-timeout', tool_name='process_manage', content='{\"status\":\"timeout\"}' WHERE id=12;
+             UPDATE messages SET tool_call_id='c-cancel', tool_name='terminal', content='{\"status\":\"cancelled\"}' WHERE id=14;",
+        )
+        .unwrap();
+
+        // 1. Fresh indexing classifies every outcome accurately without contradictions.
+        let store = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
+        let session = Session {
+            source: "Hermes".into(),
+            id: "h-out".into(),
+            ..Default::default()
+        };
+        let mut indexer = ToolIndexer::default();
+        let mut stamps = BTreeMap::new();
+        indexer.index_sqlite_hermes(&store, &db_path, &session, None, false, &mut stamps);
+
+        {
+            let guard = store.lock().unwrap();
+            let page = guard
+                .list_tool_calls(
+                    &ListQuery {
+                        source: Some("Hermes".into()),
+                        session_id: Some("h-out".into()),
+                        order: SortOrder::OldestFirst,
+                        ..Default::default()
+                    },
+                    1_750_000_020_000,
+                )
+                .unwrap();
+            assert_eq!(page.total, 7);
+            let by_id = |id: &str| {
+                page.items
+                    .iter()
+                    .find(|r| r.call_uid == id)
+                    .unwrap()
+                    .clone()
+            };
+
+            let nz = by_id("c-nz");
+            assert_eq!(nz.status, ToolCallStatus::Failed);
+            assert_eq!(nz.error_summary.as_deref(), Some("exit code 1"));
+            assert_eq!(nz.duration_ms, Some(1000));
+
+            let ok = by_id("c-ok");
+            assert_eq!(ok.status, ToolCallStatus::Completed);
+            assert_eq!(ok.error_summary, None);
+
+            // Pending approval uses sentinel exit_code=-1; must be WaitingApproval, not Failed/Completed.
+            let wait = by_id("c-wait");
+            assert_eq!(wait.status, ToolCallStatus::WaitingApproval);
+            assert_eq!(wait.ended_at, None);
+            assert_eq!(wait.duration_ms, None);
+            assert_eq!(wait.error_summary, None);
+
+            let blocked = by_id("c-blocked");
+            assert_eq!(blocked.status, ToolCallStatus::Failed);
+            assert_eq!(
+                blocked.error_summary.as_deref(),
+                Some("Blocked dangerous command")
+            );
+
+            let exec_err = by_id("c-exec-err");
+            assert_eq!(exec_err.status, ToolCallStatus::Failed);
+            assert_eq!(exec_err.error_summary.as_deref(), Some("tool error"));
+
+            let timeout = by_id("c-timeout");
+            assert_eq!(timeout.status, ToolCallStatus::Failed);
+            assert_eq!(timeout.error_summary.as_deref(), Some("timeout"));
+
+            let cancel = by_id("c-cancel");
+            assert_eq!(cancel.status, ToolCallStatus::Interrupted);
+            assert_eq!(cancel.error_summary, None);
+
+            // Verify By Tool and By Command agree on shell failures.
+            let stats = guard
+                .tool_call_stats(
+                    &StatsQuery {
+                        source: Some("Hermes".into()),
+                        session_id: Some("h-out".into()),
+                        window: TimeWindow::All,
+                        include_commands: true,
+                        ..Default::default()
+                    },
+                    1_750_000_020_000,
+                )
+                .unwrap();
+            assert_eq!(stats.summary.failed_count, 4);
+            assert_eq!(stats.summary.waiting_count, 1);
+            let cmds = stats.commands.unwrap();
+            let find_cmd = |name: &str| cmds.rows.iter().find(|r| r.name == name).unwrap();
+            assert_eq!(find_cmd("git diff").current.failed, 1);
+            assert_eq!(find_cmd("git diff").current.known_outcomes, 1);
+            assert_eq!(find_cmd("git status").current.failed, 0);
+            assert_eq!(find_cmd("git status").current.known_outcomes, 1);
+            assert_eq!(find_cmd("rm").current.failed, 0);
+            assert_eq!(find_cmd("rm").current.known_outcomes, 0);
+            assert_eq!(find_cmd("curl").current.failed, 1);
+            assert_eq!(find_cmd("curl").current.known_outcomes, 1);
+        }
+
+        // 2. Legacy Hermes database (pre-indexed up to id=4 with misclassified Completed row and
+        // missing command_failed) recovers true failure & error_summary via one-time backfill.
+        let legacy_store = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
+        let artifact = db_path.to_string_lossy().into_owned();
+        {
+            let mut st = legacy_store.lock().unwrap();
+            let mut old_row = ToolCallRecord::new(
+                "Hermes",
+                "h-out",
+                "c-nz",
+                "terminal",
+                ToolCallOrigin::Sqlite,
+            )
+            .unwrap();
+            old_row.started_at = Some(1_750_000_000_000);
+            old_row.ended_at = Some(1_750_000_001_000);
+            old_row.status = ToolCallStatus::Completed;
+            st.upsert_tool_calls(&[old_row]).unwrap();
+            st.set_tool_call_index_state(&IndexState {
+                source: "Hermes".into(),
+                session_id: "h-out".into(),
+                artifact_path: artifact.clone(),
+                inode: None,
+                byte_offset: 0,
+                file_len: 0,
+                mtime_ns: 0,
+                watermark_int: 4,
+            })
+            .unwrap();
+        }
+        let mut legacy_indexer = ToolIndexer::default();
+        let mut legacy_stamps = BTreeMap::new();
+        legacy_indexer.index_sqlite_hermes(
+            &legacy_store,
+            &db_path,
+            &session,
+            None,
+            false,
+            &mut legacy_stamps,
+        );
+        {
+            let guard = legacy_store.lock().unwrap();
+            let backfill_cursor = guard
+                .get_tool_call_index_state(
+                    "Hermes",
+                    "h-out",
+                    &hermes_outcome_backfill_key(&artifact),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(backfill_cursor.watermark_int, -1);
+
+            let page = guard
+                .list_tool_calls(
+                    &ListQuery {
+                        source: Some("Hermes".into()),
+                        session_id: Some("h-out".into()),
+                        ..Default::default()
+                    },
+                    1_750_000_020_000,
+                )
+                .unwrap();
+            let nz = page.items.iter().find(|r| r.call_uid == "c-nz").unwrap();
+            assert_eq!(nz.status, ToolCallStatus::Failed);
+            assert_eq!(nz.error_summary.as_deref(), Some("exit code 1"));
+        }
+    }
+
+    #[test]
+    fn codex_command_events_and_opencode_shell_exit_codes_record_failure_summaries() {
+        use serde_json::json;
+
+        // Codex structured CommandExecution failure populates privacy-safe exit code summary.
+        let codex_failed = json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "started_at_ms": 1_750_000_000_000i64,
+                "completed_at_ms": 1_750_000_000_420i64,
+                "item": {
+                    "type": "CommandExecution",
+                    "id": "cmd-fail-1",
+                    "source": "unified_exec_startup",
+                    "status": "failed",
+                    "command": ["/bin/zsh", "-lc", "cargo test --nocapture"],
+                    "exit_code": 101,
+                    "aggregated_output": "PRIVATE_STDOUT_PAYLOAD",
+                    "cwd": "/private/workspace"
+                }
+            }
+        })
+        .to_string();
+        let rec = codex_command_event(&codex_failed, "Codex", "s-codex", None, false).unwrap();
+        assert_eq!(rec.status, ToolCallStatus::Failed);
+        assert_eq!(rec.command_failed, Some(true));
+        assert_eq!(rec.error_summary.as_deref(), Some("exit code 101"));
+        assert_eq!(rec.command_label.as_deref(), Some("cargo test"));
+        let serialized = serde_json::to_string(&rec).unwrap();
+        assert!(!serialized.contains("PRIVATE_STDOUT_PAYLOAD"));
+        assert!(!serialized.contains("/private/workspace"));
+        assert!(!serialized.contains("--nocapture"));
+
+        // Failed status without exit_code falls back to a static summary.
+        let codex_no_code = json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "started_at_ms": 1_750_000_001_000i64,
+                "completed_at_ms": 1_750_000_001_200i64,
+                "item": {
+                    "type": "CommandExecution",
+                    "id": "cmd-fail-2",
+                    "source": "agent",
+                    "status": "failed",
+                    "command": ["git", "push"]
+                }
+            }
+        })
+        .to_string();
+        let rec2 = codex_command_event(&codex_no_code, "Codex", "s-codex", None, false).unwrap();
+        assert_eq!(rec2.status, ToolCallStatus::Failed);
+        assert_eq!(rec2.command_failed, Some(true));
+        assert_eq!(rec2.error_summary.as_deref(), Some("command failed"));
+
+        // OpenCode shell part with non-zero metadata.exit promotes Completed -> Failed and sets command_failed.
+        let dir = tempfile::tempdir().unwrap();
+        let oc_path = dir.path().join("opencode.db");
+        let oc_db = Connection::open(&oc_path).unwrap();
+        oc_db
+            .execute_batch(
+                "CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+                 CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+                 INSERT INTO message VALUES('m1','oc-s',1750000001000,'{\"modelID\":\"claude-opus-4\"}');
+                 INSERT INTO part VALUES
+                   ('p1','m1','oc-s',1750000001000,1750000001500,'{\"type\":\"tool\",\"tool\":\"bash\",\"callID\":\"oc-fail\",\"state\":{\"status\":\"completed\",\"input\":{\"command\":\"git diff --exit-code\"},\"metadata\":{\"exit\":2},\"time\":{\"start\":1750000001000,\"end\":1750000001450}}}'),
+                   ('p2','m1','oc-s',1750000002000,1750000002500,'{\"type\":\"tool\",\"tool\":\"bash\",\"callID\":\"oc-ok\",\"state\":{\"status\":\"completed\",\"input\":{\"command\":\"git status\"},\"metadata\":{\"exit\":0},\"time\":{\"start\":1750000002000,\"end\":1750000002300}}}');",
+            )
+            .unwrap();
+        let (recs, _) = read_opencode_tool_calls(&oc_path, "oc-s", 0, None, false).unwrap();
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].call_uid, "oc-fail");
+        assert_eq!(recs[0].status, ToolCallStatus::Failed);
+        assert_eq!(recs[0].command_failed, Some(true));
+        assert_eq!(recs[0].error_summary.as_deref(), Some("exit code 2"));
+        assert_eq!(recs[1].call_uid, "oc-ok");
+        assert_eq!(recs[1].status, ToolCallStatus::Completed);
+        assert_eq!(recs[1].command_failed, Some(false));
+        assert_eq!(recs[1].error_summary, None);
     }
 }
