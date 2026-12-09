@@ -34,6 +34,14 @@ pub(super) fn fetch_with(
     account: &mut Option<String>,
 ) -> Result<Sample, Failure> {
     let mut rpc = process::Rpc::open(cmd)?;
+    fetch_rpc(&mut rpc, budget, account)
+}
+
+pub(super) fn fetch_rpc(
+    rpc: &mut process::Rpc,
+    budget: &Budget,
+    account: &mut Option<String>,
+) -> Result<Sample, Failure> {
     rpc.send(json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"aitm","version":env!("CARGO_PKG_VERSION")},"capabilities":{}}}))?;
     rpc.response(1, budget)?;
     rpc.send(json!({"method":"initialized"}))?;

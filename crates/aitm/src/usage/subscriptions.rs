@@ -255,6 +255,11 @@ def read(method):
     return v
 def respond(id,value):
     print(json.dumps({'id':id,'result':value}),flush=True)
+if mode=='startup-stall':
+    time.sleep(20)
+    sys.exit(0)
+json.loads('{}')
+print(json.dumps({'ready':True}),flush=True)
 read('initialize'); respond(1,{})
 read('initialized')
 assert read('account/read')['params']=={'refreshToken':False}
@@ -272,33 +277,111 @@ else:
         if mode=='switch':info['account']['email']='different@example.test'
         respond(4,info)
 "#;
+    const STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(60);
+
+    fn fake_codex_command(mode: &str) -> Command {
+        let mut cmd = Command::new(if cfg!(windows) { "python" } else { "python3" });
+        cmd.args(["-S", "-B", "-u", "-c", FAKE, mode]);
+        cmd
+    }
+
+    fn open_ready_fake_codex(mode: &str) -> process::Rpc {
+        let rpc = process::Rpc::open(fake_codex_command(mode)).expect("spawn fake codex stdio");
+        rpc.wait_ready(STARTUP_READY_TIMEOUT).unwrap_or_else(|err| {
+            panic!("fake codex stdio failed to become ready ({mode}): {err:?}")
+        });
+        rpc
+    }
+
     #[test]
-    fn real_stdio_handshake_sends_only_read_methods_and_bounds_waits() {
+    fn real_stdio_handshake_sends_only_read_methods() {
         for (mode, expected) in [
             ("ok", None),
             ("none", Some(Failure::NoAccount)),
             ("apikey", Some(Failure::NoSubscription)),
             ("old", Some(Failure::Unsupported)),
             ("switch", Some(Failure::AccountChanged)),
-            ("timeout", Some(Failure::Timeout)),
         ] {
-            let mut cmd = Command::new(if cfg!(windows) { "python" } else { "python3" });
-            cmd.args(["-u", "-c", FAKE, mode]);
+            let mut rpc = open_ready_fake_codex(mode);
             let budget = Budget {
                 cancel: Cancel::default(),
-                deadline: Instant::now()
-                    + Duration::from_secs(if mode == "timeout" { 1 } else { 8 }),
+                deadline: Instant::now() + Duration::from_secs(8),
             };
-            let out = codex::fetch_with(cmd, &budget, &mut None);
+            let mut account = None;
+            let out = codex::fetch_rpc(&mut rpc, &budget, &mut account);
             assert!(!format!("{out:?}").contains("example.test"));
-            assert_eq!(out.err(), expected, "{mode}");
+            assert!(!format!("{account:?}").contains("example.test"));
+            if mode == "ok" {
+                let sample = out.expect("ok handshake should return a sample");
+                assert!(account.is_some());
+                assert_eq!(sample.account, account);
+                assert_eq!(sample.plan.as_deref(), Some("plus"));
+                assert_eq!(sample.windows.len(), 1);
+                assert_eq!(sample.windows[0].used_percent, Some(12.0));
+                assert_eq!(sample.windows[0].duration_minutes, Some(300));
+                assert_eq!(sample.banked, Some(0));
+            } else {
+                assert_eq!(out.err(), expected, "{mode}");
+            }
         }
+    }
+
+    #[test]
+    fn real_stdio_handshake_bounds_stalled_waits_and_cancellation() {
+        let mut rpc = open_ready_fake_codex("timeout");
+        let started = Instant::now();
+        let budget = Budget {
+            cancel: Cancel::default(),
+            deadline: started + Duration::from_secs(1),
+        };
+        let mut account = None;
+        let out = codex::fetch_rpc(&mut rpc, &budget, &mut account);
+        drop(rpc);
+        let elapsed = started.elapsed();
+        assert!(!format!("{out:?}").contains("example.test"));
+        assert!(!format!("{account:?}").contains("example.test"));
+        assert_eq!(out.err(), Some(Failure::Timeout));
+        assert!(
+            account.is_some(),
+            "timeout should happen during account/rateLimits/read after account/read succeeds"
+        );
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "timeout returned before budget elapsed: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "stalled wait and child teardown were not bounded: {elapsed:?}"
+        );
+
+        let startup_budget = Budget {
+            cancel: Cancel::default(),
+            deadline: Instant::now() + Duration::from_millis(250),
+        };
+        let mut startup_account = None;
+        let startup_out = codex::fetch_with(
+            fake_codex_command("startup-stall"),
+            &startup_budget,
+            &mut startup_account,
+        );
+        assert_eq!(startup_out.err(), Some(Failure::Timeout));
+        assert!(startup_account.is_none());
+
+        let mut cancelled_rpc = open_ready_fake_codex("timeout");
         let cancel = Cancel::default();
         cancel.cancel();
-        let budget = Budget {
+        let cancelled_budget = Budget {
             cancel,
             deadline: Instant::now() + Duration::from_secs(5),
         };
-        assert_eq!(budget.check(), Err(Failure::Cancelled));
+        assert_eq!(cancelled_budget.check(), Err(Failure::Cancelled));
+        let mut cancelled_account = None;
+        let cancelled_out = codex::fetch_rpc(
+            &mut cancelled_rpc,
+            &cancelled_budget,
+            &mut cancelled_account,
+        );
+        assert_eq!(cancelled_out.err(), Some(Failure::Cancelled));
+        assert!(cancelled_account.is_none());
     }
 }
