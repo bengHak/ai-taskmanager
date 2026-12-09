@@ -65,14 +65,14 @@ Each eligible shell call contributes its leading recognized executable and, when
 | Source | Command evidence | Outcome evidence |
 | --- | --- | --- |
 | Claude Code | Tool input from hooks and JSONL tool uses, or older saved command previews | Hook and transcript tool results |
-| Codex | Stream command items, rollout argument objects and local shell argv. Older stream and rollout command previews can contribute, except flattened local shell argv. | Newly observed explicit stream exit/error and rollout exit metadata or exit headers |
+| Codex | Stream command items, rollout argument objects and local shell argv, and structured rollout `CommandExecution` items for AI-launched commands. Older command previews can contribute when unambiguous. | Structured execution outcomes, explicit stream exit/error, and newly indexed rollout exit metadata or exit headers |
 | OpenCode | SQLite tool input, independent of the display title | Explicit persisted tool state |
 | Hermes | SQLite assistant tool-call arguments or older saved command previews | Newly indexed structured result flags, errors, or exit codes |
 | Copilot CLI | Execution-start arguments or older saved command previews | Newly indexed explicit execution success/failure |
 | Cursor IDE and OpenClaw | Local JSONL tool arguments in supported Anthropic/OpenAI-shaped records, or older saved command previews | Newly indexed explicit result error/success flags when present |
 | Antigravity CLI and IDE extension | SQLite step arguments and fallback JSONL tool arguments, or older saved command previews | Newly indexed SQLite tool step outcomes. Fallback transcript status can cover the whole step. |
 
-Browser chat observations and other sources that only report session activity or tool names contribute no command inputs. Existing indexed records are reused automatically. The collector deduplicates updates by source, session, and call ID. Sources that expose the same invocation with different IDs can contribute separate observations.
+Browser chat observations and other sources that only report session activity or tool names contribute no command inputs. Existing indexed records are reused automatically. Codex history with structured command events is filled in through a bounded rollout pass. Code-mode wrapper records stay under **By Tool**. Their JavaScript and tool output are excluded from command analytics. The collector deduplicates updates by source, session, and call ID. Sources that expose the same invocation with different IDs can contribute separate observations.
 
 **Timed** shows how many calls have a usable observed start/result span. Total elapsed sums those samples and mean elapsed uses the same sample set. Observed elapsed can include queueing, approval, or response delivery and parallel spans can overlap. **Failed** displays failures among known outcomes, with **—** when there are no outcome samples. The **Coverage** control explains gaps for the selected scope.
 

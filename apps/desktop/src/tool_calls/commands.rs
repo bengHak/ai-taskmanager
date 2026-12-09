@@ -173,8 +173,8 @@ impl Board {
                         "Each shell call contributes its leading command when the executable can be identified. See By Tool for other tool names.",
                     )))
                     .child(detail(loc.pick(
-                        "명령어를 제공하는 기록은 Claude Code 훅·로그, Codex 스트림·로그, OpenCode·Hermes DB, Copilot CLI·Cursor IDE·OpenClaw 로그, Antigravity CLI·IDE DB·로그입니다. 이전 기록의 요약에 명령어가 남아 있으면 함께 집계합니다.",
-                        "Command inputs can come from Claude Code hooks and logs, Codex streams and logs, OpenCode and Hermes databases, Copilot CLI, Cursor IDE and OpenClaw logs, and Antigravity CLI and IDE databases and logs. Earlier records contribute when their saved command previews are usable.",
+                        "명령어를 제공하는 기록은 Claude Code 훅·로그, Codex 스트림·로그, OpenCode·Hermes DB, Copilot CLI·Cursor IDE·OpenClaw 로그, Antigravity CLI·IDE DB·로그입니다. Codex의 과거 명령 실행 이벤트는 순차적으로 반영됩니다. 다른 이전 기록은 저장된 요약에 명령어가 있을 때 집계합니다.",
+                        "Command inputs can come from Claude Code hooks and logs, Codex streams and logs, OpenCode and Hermes databases, Copilot CLI, Cursor IDE and OpenClaw logs, and Antigravity CLI and IDE databases and logs. Codex command events from earlier logs are indexed in batches. Other earlier calls contribute when their saved command previews are usable.",
                     )))
                     .child(detail(loc.pick(
                         "경과 시간은 툴콜 시작부터 결과까지 관측한 시간입니다. 대기 시간이 포함될 수 있습니다. 측정은 전체 호출 중 시간 표본 수, 실패는 결과를 아는 표본 중 실패 수를 표시합니다.",

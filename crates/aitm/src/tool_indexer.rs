@@ -155,6 +155,18 @@ impl ToolIndexer {
                             JsonlFormat::Codex,
                             forced,
                         );
+                        if forced
+                            || (pass_start.elapsed() < MAX_PASS_DURATION
+                                && pass_bytes < MAX_PASS_BYTES)
+                        {
+                            pass_bytes += self.index_codex_command_history(
+                                db,
+                                &session.id,
+                                &path,
+                                mdl,
+                                subagent,
+                            );
+                        }
                     }
                 }
                 "OpenCode" => {
@@ -375,10 +387,75 @@ impl ToolIndexer {
             self.last_models.insert(key, model);
         }
         let mut store = db.lock().unwrap();
-        if !records.is_empty() {
-            let _ = store.upsert_tool_calls(&records);
+        if store.upsert_tool_calls(&records).is_ok()
+            && store.set_tool_call_index_state(&next_state).is_ok()
+            && format == JsonlFormat::Codex
+            && prev.is_none()
+        {
+            // New artifacts index structured commands in the live pass from byte zero.
+            let mut history = next_state;
+            history.artifact_path = codex_history_key(&artifact);
+            history.watermark_int = -1;
+            let _ = store.set_tool_call_index_state(&history);
         }
-        let _ = store.set_tool_call_index_state(&next_state);
+        read_bytes
+    }
+
+    fn index_codex_command_history(
+        &self,
+        db: &Mutex<Store>,
+        session_id: &str,
+        path: &Path,
+        model: Option<&str>,
+        subagent: bool,
+    ) -> usize {
+        let artifact = path.to_string_lossy();
+        let history_key = codex_history_key(&artifact);
+        let (previous, end) = {
+            let store = db.lock().unwrap();
+            let previous = store
+                .get_tool_call_index_state("Codex", session_id, &history_key)
+                .ok()
+                .flatten();
+            let end = match &previous {
+                Some(state) if state.watermark_int < 0 => return 0,
+                Some(state) => state.watermark_int,
+                None => store
+                    .get_tool_call_index_state("Codex", session_id, &artifact)
+                    .ok()
+                    .flatten()
+                    .map_or(0, |state| state.byte_offset),
+            };
+            (previous, end)
+        };
+        let offset = previous.as_ref().map_or(0, |state| state.byte_offset);
+        if offset >= end {
+            return 0;
+        }
+
+        // The independent cursor stops at the old indexed prefix. Existing tool rows
+        // and the live cursor remain in place while structured events are filled in.
+        let remaining = usize::try_from(end - offset).unwrap_or(usize::MAX);
+        let mut model = model.map(str::to_owned);
+        let Ok(Some((records, mut state, read_bytes))) = scan_jsonl_incremental(
+            "Codex",
+            session_id,
+            path,
+            previous.as_ref(),
+            remaining.min(MAX_BYTES_PER_FILE_PER_TICK),
+            None,
+            &mut model,
+            subagent,
+            JsonlFormat::CodexCommandHistory,
+        ) else {
+            return 0;
+        };
+        state.artifact_path = history_key;
+        state.watermark_int = if state.byte_offset >= end { -1 } else { end };
+        let mut store = db.lock().unwrap();
+        if store.upsert_tool_calls(&records).is_ok() {
+            let _ = store.set_tool_call_index_state(&state);
+        }
         read_bytes
     }
 
@@ -539,9 +616,16 @@ impl ToolIndexer {
 pub enum JsonlFormat {
     ClaudeCode,
     Codex,
+    CodexCommandHistory,
     CopilotCli,
     AntigravityTranscript,
     GenericTranscript,
+}
+
+fn codex_history_key(artifact_path: &str) -> String {
+    // Real rollout paths are absolute. The prefix identifies a separate cursor
+    // on the same artifact in the existing index-state table.
+    format!("codex-command-history:{artifact_path}")
 }
 
 fn file_meta_stamp(path: &Path) -> Option<(Option<i64>, i64, i64)> {
@@ -736,6 +820,13 @@ fn parse_jsonl_line(
             seq,
             out,
         ),
+        JsonlFormat::CodexCommandHistory => {
+            if let Some(record) =
+                codex_command_event(text, source, session_id, active_model.as_deref(), subagent)
+            {
+                out.push(record);
+            }
+        }
         JsonlFormat::CopilotCli => parse_copilot_jsonl_line(
             text,
             source,
@@ -900,6 +991,14 @@ fn parse_codex_jsonl_line(
     seq: &mut i64,
     out: &mut Vec<ToolCallRecord>,
 ) {
+    if text.contains("\"item_completed\"") && text.contains("\"CommandExecution\"") {
+        if let Some(record) =
+            codex_command_event(text, source, session_id, active_model.as_deref(), subagent)
+        {
+            out.push(record);
+            return;
+        }
+    }
     if !text.contains("\"turn_context\"")
         && !text.contains("\"function_call\"")
         && !text.contains("\"function_call_output\"")
@@ -1096,6 +1195,64 @@ fn parse_codex_jsonl_line(
         }
         _ => {}
     }
+}
+
+fn codex_command_event(
+    text: &str,
+    source: &str,
+    session_id: &str,
+    model: Option<&str>,
+    subagent: bool,
+) -> Option<ToolCallRecord> {
+    if !text.contains("\"item_completed\"") || !text.contains("\"CommandExecution\"") {
+        return None;
+    }
+    let record: Value = serde_json::from_str(text).ok()?;
+    let payload = &record["payload"];
+    let item = &payload["item"];
+    if record["type"].as_str() != Some("event_msg")
+        || payload["type"].as_str() != Some("item_completed")
+        || item["type"].as_str() != Some("CommandExecution")
+        || !matches!(
+            item["source"].as_str(),
+            Some("agent" | "unified_exec_startup")
+        )
+    {
+        return None;
+    }
+    let status = match item["status"].as_str()? {
+        "completed" => ToolCallStatus::Completed,
+        "failed" => ToolCallStatus::Failed,
+        _ => return None,
+    };
+    let id = item["id"].as_str()?.trim();
+    if id.is_empty() || id.len() > 160 {
+        return None;
+    }
+    let mut call = ToolCallRecord::new(
+        source,
+        session_id,
+        id,
+        "command_execution",
+        ToolCallOrigin::Transcript,
+    )?;
+    call.provider_call_id = Some(id.to_owned());
+    call.model = model.map(str::to_owned);
+    call.subagent = subagent;
+    call.started_at = payload["started_at_ms"].as_i64().filter(|&at| at > 0);
+    call.ended_at = payload["completed_at_ms"].as_i64().filter(|&at| at > 0);
+    call.command_failed = Some(
+        status == ToolCallStatus::Failed
+            || item["exit_code"].as_i64().is_some_and(|code| code != 0),
+    );
+    call.status = if call.command_failed == Some(true) {
+        ToolCallStatus::Failed
+    } else {
+        status
+    };
+    call.capture_command(&item["command"]);
+    call.compute_duration();
+    Some(call)
 }
 
 fn classify_codex_output(output: &Value) -> (bool, Option<String>, Option<bool>) {
@@ -2127,6 +2284,186 @@ fn resolve_openclaw_transcript(home: &Path, id: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn codex_structured_history_backfills_without_rewriting_existing_index() {
+        use crate::tool_calls::{StatsQuery, TimeWindow};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let artifact = path.to_string_lossy();
+        let db = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
+        let now = 1_750_000_000_000i64;
+        let make_event = |id: &str, source: &str, status: &str, argv: Value, code: i64| {
+            json!({
+                "type": "event_msg", "payload": {
+                    "type": "item_completed", "started_at_ms": now - 500, "completed_at_ms": now - 100,
+                    "item": {
+                        "type": "CommandExecution", "id": id, "source": source, "status": status,
+                        "command": argv, "exit_code": code,
+                        "aggregated_output": "PRIVATE_OUTPUT", "cwd": "/fixture/private",
+                    }
+                }
+            })
+        };
+        let status = make_event(
+            "status",
+            "unified_exec_startup",
+            "completed",
+            json!(["/bin/zsh", "-lc", "git status --short"]),
+            0,
+        );
+        let diff = make_event(
+            "diff",
+            "agent",
+            "failed",
+            json!(["git", "diff", "/fixture/private"]),
+            3,
+        );
+        let user = make_event(
+            "user",
+            "user_shell",
+            "completed",
+            json!(["git", "status"]),
+            0,
+        );
+        let poll = make_event(
+            "poll",
+            "unified_exec_interaction",
+            "completed",
+            json!(["git", "status"]),
+            0,
+        );
+        let decline = make_event(
+            "decline",
+            "unified_exec_startup",
+            "declined",
+            json!(["git", "status"]),
+            0,
+        );
+        let wrapper = json!({"type":"response_item", "payload":{
+            "type":"custom_tool_call", "name":"exec","call_id":"wrapper",
+            "input":"const private = await tools.exec_command({cmd:'git status'})"
+        }});
+        let content = [wrapper.clone(), status.clone(), diff, user, poll, decline]
+            .iter()
+            .map(|v| format!("{v}\n"))
+            .collect::<String>();
+        std::fs::write(&path, &content).unwrap();
+
+        let baseline =
+            ToolCallRecord::new("Codex", "s", "wrapper", "exec", ToolCallOrigin::Transcript)
+                .unwrap();
+        let (inode, len, mtime) = file_meta_stamp(&path).unwrap();
+        let legacy_cursor = IndexState {
+            source: "Codex".into(),
+            session_id: "s".into(),
+            artifact_path: artifact.to_string(),
+            inode,
+            byte_offset: len,
+            file_len: len,
+            mtime_ns: mtime,
+            watermark_int: 1,
+        };
+        {
+            let mut store = db.lock().unwrap();
+            store.upsert_tool_calls(&[baseline]).unwrap();
+            store.set_tool_call_index_state(&legacy_cursor).unwrap();
+        }
+        let mut indexer = ToolIndexer::default();
+        assert!(indexer.index_codex_command_history(&db, "s", &path, None, false) > 0);
+        assert_eq!(
+            indexer.index_codex_command_history(&db, "s", &path, None, false),
+            0
+        );
+        {
+            let store = db.lock().unwrap();
+            assert_eq!(
+                store
+                    .get_tool_call_index_state("Codex", "s", &artifact)
+                    .unwrap(),
+                Some(legacy_cursor)
+            );
+            let stats = store
+                .tool_call_stats(
+                    &StatsQuery {
+                        include_commands: true,
+                        window: TimeWindow::All,
+                        ..Default::default()
+                    },
+                    now,
+                )
+                .unwrap();
+            assert_eq!(stats.summary.total_calls, 3);
+            let commands = stats.commands.unwrap();
+            assert_eq!(commands.current.shell_calls, 2);
+            assert_eq!(commands.current.identified_calls, 2);
+            assert_eq!(commands.rows[0].name, "git diff");
+            assert_eq!(commands.rows[0].current.failed, 1);
+            assert_eq!(commands.rows[0].current.total_elapsed_ms, Some(400));
+            assert_eq!(commands.rows[1].name, "git status");
+            assert_eq!(commands.rows[1].current.known_outcomes, 1);
+            assert_eq!(commands.rows[1].current.calls, 1);
+        }
+
+        use std::io::Write;
+        // Replay the same terminal record and add a distinct live item with the normal scanner.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(f, "{status}").unwrap();
+        writeln!(
+            f,
+            "{}",
+            make_event(
+                "live",
+                "unified_exec_startup",
+                "completed",
+                json!(["git", "diff"]),
+                0
+            )
+        )
+        .unwrap();
+        assert!(
+            indexer.index_jsonl_session(
+                &db,
+                "Codex",
+                "s",
+                &path,
+                None,
+                None,
+                false,
+                JsonlFormat::Codex,
+                false
+            ) > 0
+        );
+        assert_eq!(
+            indexer.index_codex_command_history(&db, "s", &path, None, false),
+            0
+        );
+        let store = db.lock().unwrap();
+        let report = store
+            .tool_call_stats(
+                &StatsQuery {
+                    include_commands: true,
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(report.summary.total_calls, 4);
+        let serialized = serde_json::to_string(&report).unwrap();
+        for private_text in [
+            "PRIVATE_OUTPUT",
+            "/fixture/private",
+            "--short",
+            "const private",
+        ] {
+            assert!(!serialized.contains(private_text));
+        }
+    }
 
     #[test]
     fn codex_incremental_jsonl_backfills_beyond_2mib_and_handles_truncation_and_partial_lines() {
