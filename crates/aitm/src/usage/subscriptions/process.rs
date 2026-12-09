@@ -70,6 +70,21 @@ impl Rpc {
         });
         Ok(Self { child, lines })
     }
+    #[cfg(test)]
+    pub fn wait_ready(&self, timeout: Duration) -> Result<(), Failure> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(Failure::Timeout);
+            };
+            match self.lines.recv_timeout(remaining) {
+                Ok(v) if v["ready"] == true => return Ok(()),
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => return Err(Failure::Timeout),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Failure::Request),
+            }
+        }
+    }
     pub fn send(&mut self, msg: Value) -> Result<(), Failure> {
         let pipe = self.child.0.stdin.as_mut().ok_or(Failure::Request)?;
         writeln!(pipe, "{msg}")
