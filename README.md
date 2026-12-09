@@ -14,7 +14,21 @@ By default, Explorer displays a status-grouped session list. Enable **Settings �
 
 ## Running
 
-On Apple Silicon Macs, unzip `AITM-macos-arm64.zip`, drag **AITM.app** into **Applications** (or `~/Applications`), and open it from there so macOS does not run it under App Translocation. The app starts the user collector automatically, and in-app updates can also install directly into **Applications** if launched from another folder. Open **AITM Demo.command** to explore the session list and right-side session detail sidebar with 9 sample sessions. Standard runs and demos from a release bundle do not require Rust or Python. This macOS build uses local ad-hoc signing and is not notarized by Apple.
+On Apple Silicon Macs, download `AITM-macos-arm64.zip` and find its published **SHA-256** value on the release page for the same version. [Official AITM releases](https://github.com/bengHak/ai-taskmanager/releases)
+
+In Terminal, from the folder containing the ZIP, run this command before unzipping it.
+
+```sh
+shasum -a 256 AITM-macos-arm64.zip
+```
+
+Compare the first value printed with the published SHA-256. If they differ, stop.
+
+Once the checksum matches, unzip the archive, drag **AITM.app** into **Applications** (or `~/Applications`), and open it from there to avoid App Translocation.
+
+The current GitHub build uses an ad hoc signature and ships without Apple notarization. If macOS blocks the first launch because it cannot verify the developer or cannot check AITM for malicious software, dismiss the alert. In **System Settings → Privacy & Security**, scroll down to **Security**, click **Open Anyway** for AITM, then confirm **Open**. This adds an exception for AITM only. If macOS says AITM is damaged, contains malware, or will damage your computer, stop. [Apple Support: Safely open apps on your Mac](https://support.apple.com/en-us/102445)
+
+The app starts the user collector automatically, and in-app updates can also install directly into **Applications** if launched from another folder. Open **AITM Demo.command** to explore the session list and right-side session detail sidebar with 9 sample sessions. Standard runs and demos from a release bundle do not require Rust or Python.
 
 On macOS, enable **Settings → General → Top-bar Task Status** to display task status alongside the notch or in the menu bar. Select a status card to filter sessions, and keep tracking status even after closing the Monitor window. Demo mode starts with `Auto` enabled. To end a demo session, right-click the AITM icon in the menu bar and choose **Quit AITM**. [Top-bar Task Status Design](docs/macos-top-bar.md)
 
