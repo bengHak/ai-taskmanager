@@ -33,7 +33,9 @@ const MAX_PASS_DURATION: Duration = Duration::from_millis(60);
 
 #[derive(Default)]
 pub struct ToolIndexer {
-    db_stamps: BTreeMap<PathBuf, DbStamp>,
+    /// Keyed by `(source, session_id, db_path)` so sessions sharing a single SQLite database
+    /// (such as OpenCode's `opencode.db` or Hermes's `state.db`) track DB updates independently.
+    db_stamps: BTreeMap<(String, String, PathBuf), DbStamp>,
     file_paths: BTreeMap<(String, String), Option<PathBuf>>,
     last_models: BTreeMap<(String, String), String>,
 }
@@ -93,6 +95,7 @@ impl ToolIndexer {
 
         let pass_start = Instant::now();
         let mut pass_bytes = 0usize;
+        let mut pass_db_stamps = BTreeMap::<PathBuf, DbStamp>::new();
 
         for session in ordered {
             if !forced
@@ -161,13 +164,27 @@ impl ToolIndexer {
                 "OpenCode" => {
                     if let Some(home) = opencode_home.as_deref() {
                         let db_path = home.join("opencode.db");
-                        self.index_sqlite_opencode(db, &db_path, session, project, subagent);
+                        self.index_sqlite_opencode(
+                            db,
+                            &db_path,
+                            session,
+                            project,
+                            subagent,
+                            &mut pass_db_stamps,
+                        );
                     }
                 }
                 "Hermes" => {
                     if let Some(home) = hermes_home.as_deref() {
                         let db_path = home.join("state.db");
-                        self.index_sqlite_hermes(db, &db_path, session, project, subagent);
+                        self.index_sqlite_hermes(
+                            db,
+                            &db_path,
+                            session,
+                            project,
+                            subagent,
+                            &mut pass_db_stamps,
+                        );
                     }
                 }
                 "Antigravity" => {
@@ -181,7 +198,14 @@ impl ToolIndexer {
                         .map(|h| h.join("conversations").join(format!("{}.db", session.id)))
                         .find(|p| p.is_file());
                     if let Some(db_path) = db_path {
-                        self.index_sqlite_antigravity(db, &db_path, session, project, subagent);
+                        self.index_sqlite_antigravity(
+                            db,
+                            &db_path,
+                            session,
+                            project,
+                            subagent,
+                            &mut pass_db_stamps,
+                        );
                     } else if let Some(transcript) = recorded
                         .into_iter()
                         .chain(agy_homes.iter())
@@ -219,7 +243,14 @@ impl ToolIndexer {
                         .map(|h| h.join("conversations").join(format!("{}.db", session.id)))
                         .find(|p| p.is_file());
                     if let Some(db_path) = db_path {
-                        self.index_sqlite_antigravity(db, &db_path, session, project, subagent);
+                        self.index_sqlite_antigravity(
+                            db,
+                            &db_path,
+                            session,
+                            project,
+                            subagent,
+                            &mut pass_db_stamps,
+                        );
                     } else if let Some(transcript) = recorded
                         .into_iter()
                         .chain(agy_ext_home.iter())
@@ -383,6 +414,15 @@ impl ToolIndexer {
         read_bytes
     }
 
+    fn pass_db_stamp(pass_db_stamps: &mut BTreeMap<PathBuf, DbStamp>, db_path: &Path) -> DbStamp {
+        if let Some(&ver) = pass_db_stamps.get(db_path) {
+            return ver;
+        }
+        let ver = db_stamp(db_path);
+        pass_db_stamps.insert(db_path.to_path_buf(), ver);
+        ver
+    }
+
     fn index_sqlite_opencode(
         &mut self,
         db: &Mutex<Store>,
@@ -390,10 +430,11 @@ impl ToolIndexer {
         session: &Session,
         project: Option<&str>,
         subagent: bool,
+        pass_db_stamps: &mut BTreeMap<PathBuf, DbStamp>,
     ) {
-        let ver = db_stamp(db_path);
+        let ver = Self::pass_db_stamp(pass_db_stamps, db_path);
         if !ver.exists() {
-            self.db_stamps.remove(db_path);
+            self.db_stamps.retain(|(_, _, p), _| p != db_path);
             return;
         }
         let artifact = db_path.to_string_lossy().into_owned();
@@ -404,7 +445,12 @@ impl ToolIndexer {
                 .ok()
                 .flatten()
         };
-        if prev.is_some() && self.db_stamps.get(db_path) == Some(&ver) {
+        let stamp_key = (
+            session.source.clone(),
+            session.id.clone(),
+            db_path.to_path_buf(),
+        );
+        if prev.is_some() && self.db_stamps.get(&stamp_key) == Some(&ver) {
             return;
         }
         let watermark = prev.as_ref().map_or(0, |s| s.watermark_int);
@@ -413,7 +459,7 @@ impl ToolIndexer {
         else {
             return;
         };
-        self.db_stamps.insert(db_path.to_path_buf(), ver);
+        self.db_stamps.insert(stamp_key, ver);
         let next_state = IndexState {
             source: session.source.clone(),
             session_id: session.id.clone(),
@@ -438,10 +484,11 @@ impl ToolIndexer {
         session: &Session,
         project: Option<&str>,
         subagent: bool,
+        pass_db_stamps: &mut BTreeMap<PathBuf, DbStamp>,
     ) {
-        let ver = db_stamp(db_path);
+        let ver = Self::pass_db_stamp(pass_db_stamps, db_path);
         if !ver.exists() {
-            self.db_stamps.remove(db_path);
+            self.db_stamps.retain(|(_, _, p), _| p != db_path);
             return;
         }
         let artifact = db_path.to_string_lossy().into_owned();
@@ -452,7 +499,12 @@ impl ToolIndexer {
                 .ok()
                 .flatten()
         };
-        if prev.is_some() && self.db_stamps.get(db_path) == Some(&ver) {
+        let stamp_key = (
+            session.source.clone(),
+            session.id.clone(),
+            db_path.to_path_buf(),
+        );
+        if prev.is_some() && self.db_stamps.get(&stamp_key) == Some(&ver) {
             return;
         }
         let watermark = prev.as_ref().map_or(0, |s| s.watermark_int);
@@ -462,7 +514,7 @@ impl ToolIndexer {
         else {
             return;
         };
-        self.db_stamps.insert(db_path.to_path_buf(), ver);
+        self.db_stamps.insert(stamp_key, ver);
         let next_state = IndexState {
             source: session.source.clone(),
             session_id: session.id.clone(),
@@ -487,10 +539,11 @@ impl ToolIndexer {
         session: &Session,
         project: Option<&str>,
         subagent: bool,
+        pass_db_stamps: &mut BTreeMap<PathBuf, DbStamp>,
     ) {
-        let ver = db_stamp(db_path);
+        let ver = Self::pass_db_stamp(pass_db_stamps, db_path);
         if !ver.exists() {
-            self.db_stamps.remove(db_path);
+            self.db_stamps.retain(|(_, _, p), _| p != db_path);
             return;
         }
         let artifact = db_path.to_string_lossy().into_owned();
@@ -501,7 +554,12 @@ impl ToolIndexer {
                 .ok()
                 .flatten()
         };
-        if prev.is_some() && self.db_stamps.get(db_path) == Some(&ver) {
+        let stamp_key = (
+            session.source.clone(),
+            session.id.clone(),
+            db_path.to_path_buf(),
+        );
+        if prev.is_some() && self.db_stamps.get(&stamp_key) == Some(&ver) {
             return;
         }
         let watermark = prev.as_ref().map_or(-1, |s| s.watermark_int);
@@ -517,7 +575,7 @@ impl ToolIndexer {
         ) else {
             return;
         };
-        self.db_stamps.insert(db_path.to_path_buf(), ver);
+        self.db_stamps.insert(stamp_key, ver);
         let next_state = IndexState {
             source: session.source.clone(),
             session_id: session.id.clone(),
@@ -581,7 +639,8 @@ pub fn scan_jsonl_incremental(
     let artifact_path = path.to_string_lossy().into_owned();
     let (mut offset, mut seq) = match prev {
         Some(st) => {
-            let rotated = file_len < st.byte_offset
+            let rotated = st.byte_offset < 0
+                || file_len < st.byte_offset
                 || (inode.is_some() && st.inode.is_some() && inode != st.inode);
             if !rotated
                 && st.file_len == file_len
@@ -614,12 +673,31 @@ pub fn scan_jsonl_incremental(
     }
 
     let mut file = File::open(path)?;
-    file.seek(SeekFrom::Start(offset as u64))?;
+    let mut discard_line = false;
+    if offset > 0 {
+        file.seek(SeekFrom::Start((offset - 1) as u64))?;
+        let mut prev_byte = [0u8; 1];
+        match file.read_exact(&mut prev_byte) {
+            Ok(()) => {
+                // If offset does not immediately follow '\n' (continuing past an oversized
+                // line across ticks or healing a previously misaligned offset), discard
+                // bytes until the next '\n' instead of attempting to parse a mid-line fragment.
+                discard_line = prev_byte[0] != b'\n';
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                // File shrank concurrently between stat and open; retry on the next tick.
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
 
-    let to_read_total = ((file_len - offset) as usize).min(byte_budget.max(JSONL_CHUNK_BYTES));
+    let effective_budget = byte_budget.max(MAX_TOOL_LINE_BYTES).max(JSONL_CHUNK_BYTES);
+    let to_read_total = ((file_len - offset) as usize).min(effective_budget);
     let mut records = Vec::new();
     let mut read_so_far = 0usize;
     let mut carry = Vec::<u8>::new();
+    let mut line_len = 0i64;
     let mut chunk_buf = Vec::new();
 
     while read_so_far < to_read_total {
@@ -636,23 +714,23 @@ pub fn scan_jsonl_incremental(
         for (idx, &b) in chunk_buf.iter().enumerate() {
             if b == b'\n' {
                 let slice = &chunk_buf[start..=idx];
-                if carry.is_empty() {
-                    offset += slice.len() as i64;
-                    parse_jsonl_line(
-                        format,
-                        slice,
-                        source,
-                        session_id,
-                        project,
-                        active_model,
-                        subagent,
-                        &mut seq,
-                        &mut records,
-                    );
-                } else {
-                    if carry.len() + slice.len() <= MAX_TOOL_LINE_BYTES {
+                let total_len = line_len + slice.len() as i64;
+                offset += total_len;
+                if !discard_line && total_len <= MAX_TOOL_LINE_BYTES as i64 {
+                    if carry.is_empty() {
+                        parse_jsonl_line(
+                            format,
+                            slice,
+                            source,
+                            session_id,
+                            project,
+                            active_model,
+                            subagent,
+                            &mut seq,
+                            &mut records,
+                        );
+                    } else {
                         carry.extend_from_slice(slice);
-                        offset += carry.len() as i64;
                         parse_jsonl_line(
                             format,
                             &carry,
@@ -664,25 +742,36 @@ pub fn scan_jsonl_incremental(
                             &mut seq,
                             &mut records,
                         );
-                    } else {
-                        // Oversized line: advance offset past it without decoding.
-                        offset += (carry.len() + slice.len()) as i64;
                     }
-                    carry.clear();
                 }
+                carry.clear();
+                line_len = 0;
+                discard_line = false;
                 start = idx + 1;
             }
         }
         if start < chunk_buf.len() {
             let rem = &chunk_buf[start..];
-            if carry.len() + rem.len() <= MAX_TOOL_LINE_BYTES {
-                carry.extend_from_slice(rem);
-            } else {
-                // Keep tracking oversized line length without buffering megabytes of base64.
-                // We only advance offset once '\n' is reached; skip buffering beyond limit.
-                carry.truncate(MAX_TOOL_LINE_BYTES);
+            line_len += rem.len() as i64;
+            if !discard_line {
+                // Any line with >= MAX_TOOL_LINE_BYTES non-newline bytes will exceed
+                // MAX_TOOL_LINE_BYTES once '\n' arrives, so stop buffering and discard it.
+                if line_len >= MAX_TOOL_LINE_BYTES as i64 {
+                    discard_line = true;
+                    carry.clear();
+                } else {
+                    carry.extend_from_slice(rem);
+                }
             }
         }
+    }
+
+    // When already discarding an oversized or misaligned line without hitting '\n' in this
+    // tick's budget, advance offset across the discarded bytes. The byte at `offset - 1` is
+    // guaranteed not to be '\n', so the next tick resumes in discard mode and skips until '\n'
+    // without deadlocking or corrupting byte_offset.
+    if discard_line && line_len > 0 {
+        offset += line_len;
     }
 
     let state = IndexState {
@@ -2879,6 +2968,394 @@ mod tests {
         );
 
         drop(guard);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn oversized_jsonl_lines_advance_cleanly_across_normal_and_forced_ticks() {
+        let dir = std::env::temp_dir().join(format!("aitm-oversized-idx-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let call_before = concat!(
+            r#"{"timestamp":"2026-12-09T10:00:00Z","type":"response_item","payload":{"type":"function_call","call_id":"call-before","name":"read_file","arguments":"{\"path\":\"/repo/a.rs\"}"}}"#,
+            "\n"
+        );
+        let call_between = concat!(
+            r#"{"timestamp":"2026-12-09T10:00:05Z","type":"response_item","payload":{"type":"function_call","call_id":"call-between","name":"edit_file","arguments":"{\"path\":\"/repo/b.rs\"}"}}"#,
+            "\n"
+        );
+        let call_after = concat!(
+            r#"{"timestamp":"2026-12-09T10:00:10Z","type":"response_item","payload":{"type":"function_call","call_id":"call-after","name":"exec_command","arguments":"{\"cmd\":\"cargo check\"}"}}"#,
+            "\n"
+        );
+
+        let huge_6m = format!(
+            "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"img1\",\"output\":\"{}\"}}}}\n",
+            "A".repeat(6_500_000)
+        );
+        let huge_9m = format!(
+            "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"img2\",\"output\":\"{}\"}}}}\n",
+            "B".repeat(9_200_000)
+        );
+
+        // 1. Multi-tick normal budget (4 MiB == MAX_TOOL_LINE_BYTES): must never deadlock.
+        let rollout = dir.join("rollout-normal.jsonl");
+        {
+            let mut f = File::create(&rollout).unwrap();
+            f.write_all(call_before.as_bytes()).unwrap();
+            f.write_all(huge_6m.as_bytes()).unwrap();
+            f.write_all(call_between.as_bytes()).unwrap();
+            f.write_all(huge_9m.as_bytes()).unwrap();
+            f.write_all(call_after.as_bytes()).unwrap();
+        }
+        let expected_len = std::fs::metadata(&rollout).unwrap().len() as i64;
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let mut model = None;
+        let mut state: Option<IndexState> = None;
+        let mut ticks = 0usize;
+        loop {
+            ticks += 1;
+            assert!(
+                ticks <= 10,
+                "scan_jsonl_incremental deadlocked on oversized lines"
+            );
+            let prev_offset = state.as_ref().map_or(-1, |s| s.byte_offset);
+            let res = scan_jsonl_incremental(
+                "Codex",
+                "s-normal",
+                &rollout,
+                state.as_ref(),
+                MAX_BYTES_PER_FILE_PER_TICK,
+                Some("/repo"),
+                &mut model,
+                false,
+                JsonlFormat::Codex,
+            )
+            .unwrap();
+            let Some((recs, next, _)) = res else {
+                break;
+            };
+            assert!(
+                next.byte_offset > prev_offset,
+                "byte_offset failed to advance: prev={prev_offset}, next={}",
+                next.byte_offset
+            );
+            store.upsert_tool_calls(&recs).unwrap();
+            let done = next.byte_offset == expected_len;
+            state = Some(next);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(state.as_ref().unwrap().byte_offset, expected_len);
+        // Once caught up, an unchanged file returns Ok(None) with zero re-reads.
+        assert!(
+            scan_jsonl_incremental(
+                "Codex",
+                "s-normal",
+                &rollout,
+                state.as_ref(),
+                MAX_BYTES_PER_FILE_PER_TICK,
+                Some("/repo"),
+                &mut model,
+                false,
+                JsonlFormat::Codex,
+            )
+            .unwrap()
+            .is_none()
+        );
+        let page = store
+            .list_tool_calls(
+                &tool_calls::ListQuery {
+                    source: Some("Codex".into()),
+                    session_id: Some("s-normal".into()),
+                    order: tool_calls::SortOrder::OldestFirst,
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        let ids: Vec<&str> = page.items.iter().map(|r| r.call_uid.as_str()).collect();
+        assert_eq!(ids, vec!["call-before", "call-between", "call-after"]);
+
+        // 2. Single forced tick (16 MiB budget) across a 6.5 MiB line must keep byte_offset exact.
+        let rollout_forced = dir.join("rollout-forced.jsonl");
+        {
+            let mut f = File::create(&rollout_forced).unwrap();
+            f.write_all(call_before.as_bytes()).unwrap();
+            f.write_all(huge_6m.as_bytes()).unwrap();
+            f.write_all(call_after.as_bytes()).unwrap();
+        }
+        let forced_len = std::fs::metadata(&rollout_forced).unwrap().len() as i64;
+        let (forced_recs, forced_state, _) = scan_jsonl_incremental(
+            "Codex",
+            "s-forced",
+            &rollout_forced,
+            None,
+            MAX_BYTES_PER_FILE_PER_TICK * 4,
+            Some("/repo"),
+            &mut model,
+            false,
+            JsonlFormat::Codex,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(forced_state.byte_offset, forced_len);
+        store.upsert_tool_calls(&forced_recs).unwrap();
+        let forced_page = store
+            .list_tool_calls(
+                &tool_calls::ListQuery {
+                    source: Some("Codex".into()),
+                    session_id: Some("s-forced".into()),
+                    order: tool_calls::SortOrder::OldestFirst,
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        let forced_ids: Vec<&str> = forced_page
+            .items
+            .iter()
+            .map(|r| r.call_uid.as_str())
+            .collect();
+        assert_eq!(forced_ids, vec!["call-before", "call-after"]);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn misaligned_offset_and_unterminated_oversized_line_recover_cleanly() {
+        let dir = std::env::temp_dir().join(format!("aitm-misalign-idx-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Pre-existing corrupted mid-line offset self-heals without parsing mid-line fragments.
+        let rollout = dir.join("misaligned.jsonl");
+        let embedded = r#"{"timestamp":"2026-12-09T10:00:01Z","type":"response_item","payload":{"type":"function_call","call_id":"call-corrupt-frag","name":"read_file","arguments":"{}"}}"#;
+        let line1 = format!(
+            "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"note\",\"data\":\"{}{}\"}}}}\n",
+            "X".repeat(128),
+            embedded
+        );
+        let line2 = concat!(
+            r#"{"timestamp":"2026-12-09T10:00:05Z","type":"response_item","payload":{"type":"function_call","call_id":"call-recovered","name":"read_file","arguments":"{\"path\":\"/repo/ok.rs\"}"}}"#,
+            "\n"
+        );
+        std::fs::write(&rollout, format!("{line1}{line2}")).unwrap();
+        let (inode, file_len, mtime_ns) = file_meta_stamp(&rollout).unwrap();
+        // Point prev.byte_offset directly at the start of the embedded fragment inside line 1.
+        let mid_offset = line1.find(embedded).unwrap() as i64;
+        let corrupted = IndexState {
+            source: "Codex".into(),
+            session_id: "s-heal".into(),
+            artifact_path: rollout.to_string_lossy().into_owned(),
+            inode,
+            byte_offset: mid_offset,
+            file_len,
+            mtime_ns,
+            watermark_int: 0,
+        };
+        let mut model = None;
+        let (recs, healed, _) = scan_jsonl_incremental(
+            "Codex",
+            "s-heal",
+            &rollout,
+            Some(&corrupted),
+            MAX_BYTES_PER_FILE_PER_TICK,
+            Some("/repo"),
+            &mut model,
+            false,
+            JsonlFormat::Codex,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(healed.byte_offset, file_len);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].call_uid, "call-recovered");
+
+        // 2. Oversized line without '\n' yet advances to EOF without spinning, then resumes after '\n'.
+        let growing = dir.join("growing.jsonl");
+        let prefix_4_5m = format!(
+            "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"output\",\"data\":\"{}",
+            "Z".repeat(4_600_000)
+        );
+        std::fs::write(&growing, &prefix_4_5m).unwrap();
+        let len_partial = prefix_4_5m.len() as i64;
+        let (_, st1, _) = scan_jsonl_incremental(
+            "Codex",
+            "s-grow",
+            &growing,
+            None,
+            MAX_BYTES_PER_FILE_PER_TICK,
+            Some("/repo"),
+            &mut model,
+            false,
+            JsonlFormat::Codex,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(st1.byte_offset, MAX_TOOL_LINE_BYTES as i64);
+        let (_, st2, _) = scan_jsonl_incremental(
+            "Codex",
+            "s-grow",
+            &growing,
+            Some(&st1),
+            MAX_BYTES_PER_FILE_PER_TICK,
+            Some("/repo"),
+            &mut model,
+            false,
+            JsonlFormat::Codex,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(st2.byte_offset, len_partial);
+        assert!(
+            scan_jsonl_incremental(
+                "Codex",
+                "s-grow",
+                &growing,
+                Some(&st2),
+                MAX_BYTES_PER_FILE_PER_TICK,
+                Some("/repo"),
+                &mut model,
+                false,
+                JsonlFormat::Codex,
+            )
+            .unwrap()
+            .is_none()
+        );
+        // Finish the oversized line and append a real tool call.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&growing)
+            .unwrap()
+            .write_all(format!("\"}}}}\n{line2}").as_bytes())
+            .unwrap();
+        let (recs_after, st3, _) = scan_jsonl_incremental(
+            "Codex",
+            "s-grow",
+            &growing,
+            Some(&st2),
+            MAX_BYTES_PER_FILE_PER_TICK,
+            Some("/repo"),
+            &mut model,
+            false,
+            JsonlFormat::Codex,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            st3.byte_offset,
+            std::fs::metadata(&growing).unwrap().len() as i64
+        );
+        assert_eq!(recs_after.len(), 1);
+        assert_eq!(recs_after[0].call_uid, "call-recovered");
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shared_sqlite_db_indexes_all_opencode_and_hermes_sessions_across_updates() {
+        let dir = std::env::temp_dir().join(format!("aitm-shared-db-idx-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
+
+        // Set up shared OpenCode DB with 2 sessions.
+        let oc_db_path = dir.join("opencode.db");
+        let oc_db = Connection::open(&oc_db_path).unwrap();
+        oc_db
+            .execute_batch(
+                "CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+                 CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+                 INSERT INTO message VALUES('m1','oc-1',1750000001000,'{\"modelID\":\"claude-opus-4\"}');
+                 INSERT INTO message VALUES('m2','oc-2',1750000001000,'{\"modelID\":\"claude-opus-4\"}');
+                 INSERT INTO part VALUES('p1','m1','oc-1',1750000001000,1750000001500,'{\"type\":\"tool\",\"tool\":\"read\",\"callID\":\"oc-1-call-1\",\"state\":{\"status\":\"completed\",\"title\":\"a.rs\",\"time\":{\"start\":1750000001000,\"end\":1750000001400}}}');
+                 INSERT INTO part VALUES('p2','m2','oc-2',1750000001000,1750000001500,'{\"type\":\"tool\",\"tool\":\"read\",\"callID\":\"oc-2-call-1\",\"state\":{\"status\":\"completed\",\"title\":\"b.rs\",\"time\":{\"start\":1750000001000,\"end\":1750000001400}}}');",
+            )
+            .unwrap();
+
+        // Set up shared Hermes DB with 2 sessions.
+        let h_db_path = dir.join("state.db");
+        let h_db = Connection::open(&h_db_path).unwrap();
+        h_db.execute_batch(
+            "CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, tool_calls TEXT, tool_call_id TEXT, tool_name TEXT, content TEXT, timestamp REAL);
+             INSERT INTO messages(session_id, role, tool_calls, timestamp) VALUES('h-1','assistant','[{\"id\":\"h-1-call-1\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"one\\\"}\"}}]',1700000000.0);
+             INSERT INTO messages(session_id, role, tool_calls, timestamp) VALUES('h-2','assistant','[{\"id\":\"h-2-call-1\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"two\\\"}\"}}]',1700000000.0);",
+        )
+        .unwrap();
+
+        let mk_session = |source: &str, id: &str| Session {
+            source: source.into(),
+            id: id.into(),
+            ..Default::default()
+        };
+        let oc1 = mk_session("OpenCode", "oc-1");
+        let oc2 = mk_session("OpenCode", "oc-2");
+        let h1 = mk_session("Hermes", "h-1");
+        let h2 = mk_session("Hermes", "h-2");
+
+        let mut indexer = ToolIndexer::default();
+
+        // Pass 1: index all 4 sessions initially.
+        let mut pass1 = BTreeMap::new();
+        indexer.index_sqlite_opencode(&store, &oc_db_path, &oc1, None, false, &mut pass1);
+        indexer.index_sqlite_opencode(&store, &oc_db_path, &oc2, None, false, &mut pass1);
+        indexer.index_sqlite_hermes(&store, &h_db_path, &h1, None, false, &mut pass1);
+        indexer.index_sqlite_hermes(&store, &h_db_path, &h2, None, false, &mut pass1);
+
+        // Now add new tool calls ONLY to the 2nd session in each shared DB (oc-2 and h-2).
+        // Previously, running oc-1/h-1 first updated db_stamps[db_path] and caused oc-2/h-2
+        // to return early without ever reading the updated database.
+        oc_db
+            .execute(
+                "INSERT INTO part VALUES('p3','m2','oc-2',1750000002000,1750000002500,'{\"type\":\"tool\",\"tool\":\"edit\",\"callID\":\"oc-2-call-2\",\"state\":{\"status\":\"completed\",\"title\":\"c.rs\",\"time\":{\"start\":1750000002000,\"end\":1750000002400}}}')",
+                [],
+            )
+            .unwrap();
+        h_db.execute(
+            "INSERT INTO messages(session_id, role, tool_calls, timestamp) VALUES('h-2','assistant','[{\"id\":\"h-2-call-2\",\"function\":{\"name\":\"terminal\",\"arguments\":\"{\\\"command\\\":\\\"cargo test\\\"}\"}}]',1700000005.0)",
+            [],
+        )
+        .unwrap();
+
+        // Pass 2: run 1st session then 2nd session with the same ToolIndexer.
+        let mut pass2 = BTreeMap::new();
+        indexer.index_sqlite_opencode(&store, &oc_db_path, &oc1, None, false, &mut pass2);
+        indexer.index_sqlite_opencode(&store, &oc_db_path, &oc2, None, false, &mut pass2);
+        indexer.index_sqlite_hermes(&store, &h_db_path, &h1, None, false, &mut pass2);
+        indexer.index_sqlite_hermes(&store, &h_db_path, &h2, None, false, &mut pass2);
+
+        let guard = store.lock().unwrap();
+        let oc2_page = guard
+            .list_tool_calls(
+                &tool_calls::ListQuery {
+                    source: Some("OpenCode".into()),
+                    session_id: Some("oc-2".into()),
+                    order: tool_calls::SortOrder::OldestFirst,
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        let oc2_ids: Vec<&str> = oc2_page.items.iter().map(|r| r.call_uid.as_str()).collect();
+        assert_eq!(oc2_ids, vec!["oc-2-call-1", "oc-2-call-2"]);
+
+        let h2_page = guard
+            .list_tool_calls(
+                &tool_calls::ListQuery {
+                    source: Some("Hermes".into()),
+                    session_id: Some("h-2".into()),
+                    order: tool_calls::SortOrder::OldestFirst,
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        let h2_ids: Vec<&str> = h2_page.items.iter().map(|r| r.call_uid.as_str()).collect();
+        assert_eq!(h2_ids, vec!["h-2-call-1", "h-2-call-2"]);
+
+        drop(guard);
+        drop(oc_db);
+        drop(h_db);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
