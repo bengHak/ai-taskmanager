@@ -369,6 +369,24 @@ def exercise(home):
                 })
                 + "\n"
             )
+            rf.write(json.dumps({
+                "timestamp": (started + dt.timedelta(seconds=5)).isoformat(),
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "started_at_ms": int((started + dt.timedelta(seconds=4)).timestamp() * 1000),
+                    "completed_at_ms": int((started + dt.timedelta(seconds=5)).timestamp() * 1000),
+                    "item": {
+                        "type": "CommandExecution",
+                        "id": "structured-command-1",
+                        "source": "unified_exec_startup",
+                        "status": "completed",
+                        "command": ["git", "diff", "--", "PRIVATE_FIXTURE_PATH"],
+                        "aggregated_output": "PRIVATE_COMMAND_OUTPUT",
+                        "exit_code": 0,
+                    },
+                },
+            }) + "\n")
         cli("rescan")
 
         tc_list = json.loads(
@@ -387,6 +405,15 @@ def exercise(home):
         raw_sqlite = (Path(home) / "events.sqlite3").read_bytes()
         assert fake_secret.encode() not in raw_sqlite
 
+        with closing(sqlite3.connect(Path(home) / "events.sqlite3")) as db:
+            command_rows = db.execute(
+                "SELECT source, command_label, command_failed FROM tool_calls "
+                "WHERE call_uid IN ('toolu_int_1', 'cmd-1', 'structured-command-1') ORDER BY source, call_uid"
+            ).fetchall()
+        assert command_rows == [
+            ("Claude Code", "curl", 1), ("Codex", "cargo test", 0), ("Codex", "git diff", 0)
+        ]
+
         # Verify stats & canonical grouping across Claude Code + Codex stream + Codex rollout
         tc_stats_raw = json.loads(cli("tool-calls", "--stats", "--json").stdout)
         assert tc_stats_raw["summary"]["total_calls"] >= 4
@@ -402,10 +429,12 @@ def exercise(home):
         rollout_calls = json.loads(
             cli("tool-calls", "--source", "Codex", "--session", codex_id, "--json").stdout
         )
-        assert rollout_calls["total"] == 1
-        assert rollout_calls["items"][0]["tool_name"] == "read_file"
-        assert rollout_calls["items"][0]["target_summary"] == "src/main.rs"
-        assert rollout_calls["items"][0]["duration_ms"] == 1000
+        assert rollout_calls["total"] == 2
+        structured, read = rollout_calls["items"]
+        assert structured["tool_name"] == "command_execution"
+        assert structured.get("target_summary") is None and structured["duration_ms"] == 1000
+        assert read["tool_name"] == "read_file"
+        assert read["target_summary"] == "src/main.rs" and read["duration_ms"] == 1000
 
         # Verify `aitm update --check --json` and dev-path guard offline against a local mock HTTP server.
         payload = json.dumps({

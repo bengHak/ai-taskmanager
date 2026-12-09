@@ -5,6 +5,8 @@ use aitm::tool_calls::{
 };
 use std::collections::HashSet;
 
+mod commands;
+
 const FALLBACK_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,16 +50,18 @@ impl LayoutMode {
 pub(super) enum StatsTab {
     #[default]
     Tool,
+    Command,
     Source,
     Model,
 }
 
 impl StatsTab {
-    const ALL: [Self; 3] = [Self::Tool, Self::Source, Self::Model];
+    const ALL: [Self; 4] = [Self::Tool, Self::Command, Self::Source, Self::Model];
 
     fn id(self) -> &'static str {
         match self {
             Self::Tool => "tc-stats-tab-tool",
+            Self::Command => "tc-stats-tab-command",
             Self::Source => "tc-stats-tab-source",
             Self::Model => "tc-stats-tab-model",
         }
@@ -66,6 +70,7 @@ impl StatsTab {
     fn label_for(self, loc: Locale) -> &'static str {
         match self {
             Self::Tool => loc.pick("도구별", "By Tool"),
+            Self::Command => loc.pick("명령어별", "By Command"),
             Self::Source => loc.pick("소스별", "By Source"),
             Self::Model => loc.pick("모델별", "By Model"),
         }
@@ -232,6 +237,10 @@ pub(super) struct GlobalState {
     pub group_by_canonical: bool,
     pub layout: LayoutMode,
     pub stats_tab: StatsTab,
+    command_sort: commands::Sort,
+    show_command_coverage: bool,
+    loaded_command_query: Option<StatsQuery>,
+    command_refresh_task: Option<Task<()>>,
     pub selected_tool: Option<String>,
     pub selected_canonical: Option<String>,
     pub selected_source_cross: Option<String>,
@@ -357,6 +366,7 @@ impl GlobalState {
             window: self.window,
             group_by_canonical: self.group_by_canonical,
             search: search.trim().to_owned(),
+            include_commands: self.stats_tab == StatsTab::Command && self.layout != LayoutMode::Log,
         }
     }
 
@@ -425,6 +435,7 @@ impl SessionState {
             window: TimeWindow::All,
             group_by_canonical: false,
             search: String::new(),
+            include_commands: false,
         }
     }
 
@@ -970,6 +981,28 @@ impl Board {
         self.fetch_session_tool_calls_page(key, scope, offset, true, rev, c);
     }
 
+    fn refresh_command_window(&mut self, c: &mut Context<Self>) {
+        let state = &mut self.tool_calls.global;
+        if state.stats_tab != StatsTab::Command
+            || state.layout == LayoutMode::Log
+            || state.window == TimeWindow::All
+        {
+            state.command_refresh_task = None;
+        } else if state.command_refresh_task.is_none() {
+            state.command_refresh_task = Some(c.spawn(async move |this, c| {
+                c.background_executor().timer(Duration::from_secs(30)).await;
+                let _ = this.update(c, |b, c| {
+                    let state = &mut b.tool_calls.global;
+                    state.command_refresh_task = None;
+                    if b.page == Page::ToolCalls {
+                        state.last_stats_key = None;
+                        c.notify();
+                    }
+                });
+            }));
+        }
+    }
+
     fn sync_global_tool_calls(&mut self, c: &mut Context<Self>) {
         if self.status.is_some() {
             return;
@@ -1008,6 +1041,8 @@ impl Board {
                     b.tool_calls.global.stats_task = None;
                     match result {
                         Ok(stats) => {
+                            b.tool_calls.global.loaded_command_query =
+                                stats_query.include_commands.then_some(stats_query);
                             b.tool_calls.global.stats = Some(stats);
                             b.tool_calls.global.error = None;
                         }
@@ -1535,7 +1570,7 @@ impl Board {
         )
     }
 
-    /// Unified top-level Tool Calls page (Option 3): KPI strip + clickable Tool/Source/Model
+    /// Top-level Tool Calls page with a KPI strip and tool/command/source/model
     /// stats table + synchronized cross-filtered full log; collapses to Stats | Log below 1020px.
     pub(super) fn tool_calls_page(
         &mut self,
@@ -1545,6 +1580,7 @@ impl Board {
         c: &mut Context<Self>,
     ) -> Div {
         self.sync_global_tool_calls(c);
+        self.refresh_command_window(c);
         let loc = locale();
         let pad_x = if compact {
             density::PAGE_PAD_X_COMPACT
@@ -1554,6 +1590,8 @@ impl Board {
         let board_w = board_available_width(viewport_width, self.detail);
         let narrow_pane = compact || board_w < COMPACT_BREAKPOINT;
         let effective_layout = self.tool_calls.global.layout.effective(narrow_pane);
+        let showing_commands = effective_layout != LayoutMode::Log
+            && self.tool_calls.global.stats_tab == StatsTab::Command;
         let search_val = self.tool_calls_search.read(c).value().to_string();
 
         // 1. Subheader (38px)
@@ -1633,21 +1671,23 @@ impl Board {
             .text_size(px(11.5)),
         );
 
-        // Canonical groups toggle
-        let canonical_on = self.tool_calls.global.group_by_canonical;
-        subheader = subheader.child(
-            button(
-                "tc-canonical-toggle",
-                loc.pick("표준 그룹", "Canonical groups"),
-                canonical_on,
-                c,
-                |b, _, _| b.tool_calls.global.toggle_canonical(),
-            )
-            .aria_selected(canonical_on)
-            .h(px(24.))
-            .px(px(if narrow_pane { 6. } else { 8. }))
-            .text_size(px(11.5)),
-        );
+        if !showing_commands {
+            // Canonical groups toggle
+            let canonical_on = self.tool_calls.global.group_by_canonical;
+            subheader = subheader.child(
+                button(
+                    "tc-canonical-toggle",
+                    loc.pick("표준 그룹", "Canonical groups"),
+                    canonical_on,
+                    c,
+                    |b, _, _| b.tool_calls.global.toggle_canonical(),
+                )
+                .aria_selected(canonical_on)
+                .h(px(24.))
+                .px(px(if narrow_pane { 6. } else { 8. }))
+                .text_size(px(11.5)),
+            );
+        }
 
         subheader = subheader.child(div().flex_1());
 
@@ -1791,9 +1831,9 @@ impl Board {
             );
         }
 
-        // 2. KPI strip (34px)
-        let kpi_strip = self.tool_calls_kpi_strip(pad_x, narrow_pane, loc);
-        page = page.child(kpi_strip);
+        if !showing_commands {
+            page = page.child(self.tool_calls_kpi_strip(pad_x, narrow_pane, loc));
+        }
 
         // 3. Main panes according to effective_layout
         match effective_layout {
@@ -2053,12 +2093,14 @@ impl Board {
             .border_color(rgb(BORDER_SUBTLE));
         for tab in StatsTab::ALL {
             let count = match tab {
-                StatsTab::Tool => tool_count,
-                StatsTab::Source => source_count,
-                StatsTab::Model => model_count,
+                StatsTab::Tool => Some(tool_count),
+                StatsTab::Command => None,
+                StatsTab::Source => Some(source_count),
+                StatsTab::Model => Some(model_count),
             };
             let active = self.tool_calls.global.stats_tab == tab;
-            let label = format!("{} ({count})", tab.label_for(loc));
+            let name = tab.label_for(loc);
+            let label = count.map_or_else(|| name.to_owned(), |count| format!("{name} ({count})"));
             tab_bar = tab_bar.child(
                 button(tab.id(), label, active, c, move |b, _, _| {
                     b.tool_calls.global.stats_tab = tab;
@@ -2074,6 +2116,13 @@ impl Board {
             for pill in self.active_filter_pills("stats", loc, c) {
                 tab_bar = tab_bar.child(pill);
             }
+        }
+
+        if self.tool_calls.global.stats_tab == StatsTab::Command {
+            return col()
+                .min_w_0()
+                .child(tab_bar)
+                .child(self.command_stats_pane(pad_x, loc, c));
         }
 
         let Some(stats) = stats else {
@@ -2100,6 +2149,7 @@ impl Board {
                 loc,
                 c,
             ),
+            StatsTab::Command => unreachable!("handled by the command statistics pane"),
             StatsTab::Source => self.stats_by_source_table(
                 &stats.by_source,
                 pad_x,
@@ -3100,6 +3150,7 @@ mod tests {
             LayoutMode::Stats.label_for(Locale::En).to_owned(),
             LayoutMode::Log.label_for(Locale::En).to_owned(),
             StatsTab::Tool.label_for(Locale::En).to_owned(),
+            StatsTab::Command.label_for(Locale::En).to_owned(),
             StatsTab::Source.label_for(Locale::En).to_owned(),
             StatsTab::Model.label_for(Locale::En).to_owned(),
             StatusFilter::All.label_for(Locale::En).to_owned(),

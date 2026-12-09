@@ -29,6 +29,8 @@ pub struct Hook {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_target_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_command_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_interrupt: Option<bool>,
@@ -40,14 +42,19 @@ impl Hook {
     /// Pre-extract redacted 1-line tool target & error summaries and drop raw `tool_input`
     /// so large payloads (e.g. file writes) never cross the IPC socket.
     pub fn sanitize_for_ipc(&mut self) {
+        self.tool_command_label = None;
         let project = self.cwd.as_deref();
-        if self.tool_target_summary.is_none()
-            && let (Some(raw_name), Some(input)) = (&self.tool_name, &self.tool_input)
+        if let (Some(raw_name), Some(input)) = (&self.tool_name, &self.tool_input)
             && let Some(clean_name) = tool_calls::sanitize_tool_name(raw_name)
         {
             let (_, category) = tool_calls::classify(&clean_name);
-            self.tool_target_summary =
-                tool_calls::extract_target_summary(&clean_name, category, input, project);
+            if tool_calls::commands::captures_command("Claude Code", &clean_name, category) {
+                self.tool_command_label = Some(tool_calls::commands::from_input(input));
+            }
+            if self.tool_target_summary.is_none() {
+                self.tool_target_summary =
+                    tool_calls::extract_target_summary(&clean_name, category, input, project);
+            }
         }
         self.tool_input = None;
         if let Some(raw_err) = self.error.take() {
@@ -120,6 +127,12 @@ pub fn extract_tool_call(h: &Hook, s: &Session, now_ms: i64) -> Option<tool_call
             })
         });
 
+    if let Some(input) = &h.tool_input {
+        rec.capture_command_input(input);
+    } else {
+        rec.command_label = h.tool_command_label.clone();
+    }
+
     match event {
         "PreToolUse" => {
             rec.status = tool_calls::ToolCallStatus::Running;
@@ -146,6 +159,11 @@ pub fn extract_tool_call(h: &Hook, s: &Session, now_ms: i64) -> Option<tool_call
         }
         _ => return None,
     }
+    rec.command_failed = match rec.status {
+        tool_calls::ToolCallStatus::Failed => Some(true),
+        tool_calls::ToolCallStatus::Completed => Some(false),
+        _ => None,
+    };
     Some(rec)
 }
 

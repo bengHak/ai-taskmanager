@@ -6,8 +6,7 @@ use crate::{
     telemetry::{self, Cache, DbStamp, db_stamp, read_db},
     tool_calls::{
         self, IndexState, ToolCallOrigin, ToolCallRecord, ToolCallStatus, ToolCategory, classify,
-        extract_target_from_json_str, extract_target_summary, redact_error_summary, redact_summary,
-        sanitize_tool_name,
+        extract_target_summary, redact_error_summary, redact_summary, sanitize_tool_name,
     },
 };
 use anyhow::Result;
@@ -159,6 +158,18 @@ impl ToolIndexer {
                             JsonlFormat::Codex,
                             forced,
                         );
+                        if forced
+                            || (pass_start.elapsed() < MAX_PASS_DURATION
+                                && pass_bytes < MAX_PASS_BYTES)
+                        {
+                            pass_bytes += self.index_codex_command_history(
+                                db,
+                                &session.id,
+                                &path,
+                                mdl,
+                                subagent,
+                            );
+                        }
                     }
                 }
                 "OpenCode" => {
@@ -407,10 +418,76 @@ impl ToolIndexer {
             self.last_models.insert(key, model);
         }
         let mut store = db.lock().unwrap();
-        if !records.is_empty() {
-            let _ = store.upsert_tool_calls(&records);
+        if store.upsert_tool_calls(&records).is_ok()
+            && store.set_tool_call_index_state(&next_state).is_ok()
+            && format == JsonlFormat::Codex
+            && prev.is_none()
+        {
+            // New artifacts index structured commands in the live pass from byte zero.
+            let mut history = next_state;
+            history.artifact_path = codex_history_key(&artifact);
+            history.watermark_int = -1;
+            let _ = store.set_tool_call_index_state(&history);
         }
-        let _ = store.set_tool_call_index_state(&next_state);
+        read_bytes
+    }
+
+    fn index_codex_command_history(
+        &self,
+        db: &Mutex<Store>,
+        session_id: &str,
+        path: &Path,
+        model: Option<&str>,
+        subagent: bool,
+    ) -> usize {
+        let artifact = path.to_string_lossy();
+        let history_key = codex_history_key(&artifact);
+        let (previous, end) = {
+            let store = db.lock().unwrap();
+            let previous = store
+                .get_tool_call_index_state("Codex", session_id, &history_key)
+                .ok()
+                .flatten();
+            let end = match &previous {
+                Some(state) if state.watermark_int < 0 => return 0,
+                Some(state) => state.watermark_int,
+                None => store
+                    .get_tool_call_index_state("Codex", session_id, &artifact)
+                    .ok()
+                    .flatten()
+                    .map_or(0, |state| state.byte_offset),
+            };
+            (previous, end)
+        };
+        let offset = previous.as_ref().map_or(0, |state| state.byte_offset);
+        if offset >= end {
+            return 0;
+        }
+
+        // The independent cursor stops at the old indexed prefix. Existing tool rows
+        // and the live cursor remain in place while structured events are filled in.
+        let remaining = usize::try_from(end - offset).unwrap_or(usize::MAX);
+        let mut model = model.map(str::to_owned);
+        let Ok(Some((records, mut state, read_bytes))) = scan_jsonl_incremental(
+            "Codex",
+            session_id,
+            path,
+            previous.as_ref(),
+            remaining.min(MAX_BYTES_PER_FILE_PER_TICK),
+            None,
+            &mut model,
+            subagent,
+            JsonlFormat::CodexCommandHistory,
+        ) else {
+            return 0;
+        };
+        state.artifact_path = history_key;
+        let end = end.min(state.file_len);
+        state.watermark_int = if state.byte_offset >= end { -1 } else { end };
+        let mut store = db.lock().unwrap();
+        if store.upsert_tool_calls(&records).is_ok() {
+            let _ = store.set_tool_call_index_state(&state);
+        }
         read_bytes
     }
 
@@ -598,9 +675,16 @@ impl ToolIndexer {
 pub enum JsonlFormat {
     ClaudeCode,
     Codex,
+    CodexCommandHistory,
     CopilotCli,
     AntigravityTranscript,
     GenericTranscript,
+}
+
+fn codex_history_key(artifact_path: &str) -> String {
+    // Real rollout paths are absolute. The prefix identifies a separate cursor
+    // on the same artifact in the existing index-state table.
+    format!("codex-command-history:{artifact_path}")
 }
 
 fn file_meta_stamp(path: &Path) -> Option<(Option<i64>, i64, i64)> {
@@ -826,6 +910,13 @@ fn parse_jsonl_line(
             seq,
             out,
         ),
+        JsonlFormat::CodexCommandHistory => {
+            if let Some(record) =
+                codex_command_event(text, source, session_id, active_model.as_deref(), subagent)
+            {
+                out.push(record);
+            }
+        }
         JsonlFormat::CopilotCli => parse_copilot_jsonl_line(
             text,
             source,
@@ -939,8 +1030,7 @@ fn parse_claude_jsonl_line(
                 rec.status = ToolCallStatus::Running;
                 rec.model = active_model.clone();
                 rec.subagent = is_sidechain || rec.category == tool_calls::ToolCategory::Agent;
-                rec.target_summary =
-                    extract_target_summary(&rec.tool_name, rec.category, &block["input"], project);
+                rec.capture_input(&block["input"], project);
                 out.push(rec);
             }
             Some("tool_result") => {
@@ -951,7 +1041,8 @@ fn parse_claude_jsonl_line(
                 else {
                     continue;
                 };
-                let is_err = block["is_error"].as_bool().unwrap_or(false);
+                let result = block["is_error"].as_bool();
+                let is_err = result.unwrap_or(false);
                 let Some(mut rec) = ToolCallRecord::new(
                     source,
                     session_id,
@@ -962,6 +1053,7 @@ fn parse_claude_jsonl_line(
                     continue;
                 };
                 rec.provider_call_id = Some(call_id.to_owned());
+                rec.command_failed = result;
                 rec.ended_at = ts;
                 rec.status = if is_err {
                     ToolCallStatus::Failed
@@ -989,6 +1081,12 @@ fn parse_codex_jsonl_line(
     seq: &mut i64,
     out: &mut Vec<ToolCallRecord>,
 ) {
+    if let Some(record) =
+        codex_command_event(text, source, session_id, active_model.as_deref(), subagent)
+    {
+        out.push(record);
+        return;
+    }
     if !text.contains("\"turn_context\"")
         && !text.contains("\"function_call\"")
         && !text.contains("\"function_call_output\"")
@@ -1043,13 +1141,7 @@ fn parse_codex_jsonl_line(
             rec.status = ToolCallStatus::Running;
             rec.model = active_model.clone();
             rec.subagent = subagent || rec.category == tool_calls::ToolCategory::Agent;
-            rec.target_summary = if let Some(args_str) = payload["arguments"].as_str() {
-                extract_target_from_json_str(&rec.tool_name, rec.category, args_str, project)
-            } else if payload["arguments"].is_object() {
-                extract_target_summary(&rec.tool_name, rec.category, &payload["arguments"], project)
-            } else {
-                None
-            };
+            rec.capture_value_input(&payload["arguments"], project);
             out.push(rec);
         }
         Some("custom_tool_call") => {
@@ -1082,13 +1174,7 @@ fn parse_codex_jsonl_line(
                 .unwrap_or(ToolCallStatus::Running);
             rec.model = active_model.clone();
             rec.subagent = subagent;
-            rec.target_summary = if let Some(input_str) = payload["input"].as_str() {
-                extract_target_from_json_str(&rec.tool_name, rec.category, input_str, project)
-            } else if payload["input"].is_object() {
-                extract_target_summary(&rec.tool_name, rec.category, &payload["input"], project)
-            } else {
-                None
-            };
+            rec.capture_value_input(&payload["input"], project);
             out.push(rec);
         }
         Some("function_call_output" | "custom_tool_call_output") => {
@@ -1110,7 +1196,8 @@ fn parse_codex_jsonl_line(
             };
             rec.provider_call_id = Some(call_id.to_owned());
             rec.ended_at = ts;
-            let (failed, err_summary) = classify_codex_output(&payload["output"]);
+            let (failed, err_summary, command_failed) = classify_codex_output(&payload["output"]);
+            rec.command_failed = command_failed;
             rec.status = if failed {
                 ToolCallStatus::Failed
             } else {
@@ -1147,6 +1234,7 @@ fn parse_codex_jsonl_line(
                 .unwrap_or(ToolCallStatus::Completed);
             rec.model = active_model.clone();
             rec.subagent = subagent;
+            rec.capture_command(&payload["action"]["command"]);
             if let Some(cmd_arr) = payload["action"]["command"].as_array() {
                 let joined: String = cmd_arr
                     .iter()
@@ -1197,17 +1285,80 @@ fn parse_codex_jsonl_line(
     }
 }
 
-fn classify_codex_output(output: &Value) -> (bool, Option<String>) {
+fn codex_command_event(
+    text: &str,
+    source: &str,
+    session_id: &str,
+    model: Option<&str>,
+    subagent: bool,
+) -> Option<ToolCallRecord> {
+    if !text.contains("\"item_completed\"") || !text.contains("\"CommandExecution\"") {
+        return None;
+    }
+    let record: Value = serde_json::from_str(text).ok()?;
+    let payload = &record["payload"];
+    let item = &payload["item"];
+    if record["type"].as_str() != Some("event_msg")
+        || payload["type"].as_str() != Some("item_completed")
+        || item["type"].as_str() != Some("CommandExecution")
+        || !matches!(
+            item["source"].as_str(),
+            Some("agent" | "unified_exec_startup")
+        )
+    {
+        return None;
+    }
+    let status = match item["status"].as_str()? {
+        "completed" => ToolCallStatus::Completed,
+        "failed" => ToolCallStatus::Failed,
+        _ => return None,
+    };
+    let id = item["id"].as_str()?.trim();
+    if id.is_empty() || id.len() > 160 {
+        return None;
+    }
+    let mut call = ToolCallRecord::new(
+        source,
+        session_id,
+        id,
+        "command_execution",
+        ToolCallOrigin::Transcript,
+    )?;
+    call.provider_call_id = Some(id.to_owned());
+    call.model = model.map(str::to_owned);
+    call.subagent = subagent;
+    call.started_at = payload["started_at_ms"].as_i64().filter(|&at| at > 0);
+    call.ended_at = payload["completed_at_ms"].as_i64().filter(|&at| at > 0);
+    call.command_failed = Some(
+        status == ToolCallStatus::Failed
+            || item["exit_code"].as_i64().is_some_and(|code| code != 0),
+    );
+    call.status = if call.command_failed == Some(true) {
+        ToolCallStatus::Failed
+    } else {
+        status
+    };
+    call.capture_command(&item["command"]);
+    call.compute_duration();
+    Some(call)
+}
+
+fn classify_codex_output(output: &Value) -> (bool, Option<String>, Option<bool>) {
+    let exit_status = |code| {
+        let failed = code != 0;
+        (
+            failed,
+            failed.then(|| format!("exit code {code}")),
+            Some(failed),
+        )
+    };
     let Some(raw) = output.as_str() else {
-        if let Some(code) = output["metadata"]["exit_code"].as_i64()
-            && code != 0
-        {
-            return (true, Some(format!("exit code {code}")));
+        if let Some(code) = output["metadata"]["exit_code"].as_i64() {
+            return exit_status(code);
         }
-        return (false, None);
+        return (false, None, None);
     };
     let trimmed = raw.trim();
-    // JSON-encoded output object like `{"output":"...","metadata":{"exit_code":1}}`
     if trimmed.starts_with('{')
         && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
     {
@@ -1215,31 +1366,31 @@ fn classify_codex_output(output: &Value) -> (bool, Option<String>) {
             .as_i64()
             .or_else(|| parsed["exit_code"].as_i64())
         {
-            if code != 0 {
-                return (true, Some(format!("exit code {code}")));
-            }
-            return (false, None);
+            return exit_status(code);
         }
         if let Some(err) = parsed["error"].as_str().filter(|s| !s.is_empty()) {
-            return (true, redact_error_summary(err));
+            return (true, redact_error_summary(err), None);
         }
     }
-    // Plain-text shell header like `Process exited with code 1` or `Exit code: 1`
+    // In older text envelopes the exit line precedes the stdout marker.
+    // Keep the existing log classification for older outputs without an envelope.
+    let mut in_header = trimmed.starts_with("Chunk ID: ");
     for line in trimmed.lines().take(6) {
         let l = line.trim();
+        if l.starts_with("Output:") || l.starts_with("Final output:") {
+            in_header = false;
+        }
         for prefix in ["Process exited with code ", "Exit code: ", "exit code: "] {
             if let Some(rest) = l.strip_prefix(prefix)
                 && let Some(code_str) = rest.split_whitespace().next()
                 && let Ok(code) = code_str.trim_end_matches(['.', ',', ';']).parse::<i64>()
             {
-                if code != 0 {
-                    return (true, Some(format!("exit code {code}")));
-                }
-                return (false, None);
+                let (failed, error, explicit) = exit_status(code);
+                return (failed, error, explicit.filter(|_| in_header));
             }
         }
     }
-    (false, None)
+    (false, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1296,11 +1447,7 @@ fn parse_copilot_jsonl_line(
             rec.status = ToolCallStatus::Running;
             rec.model = active_model.clone();
             rec.subagent = subagent;
-            rec.target_summary = if let Some(s) = data["arguments"].as_str() {
-                extract_target_from_json_str(&rec.tool_name, rec.category, s, project)
-            } else {
-                extract_target_summary(&rec.tool_name, rec.category, &data["arguments"], project)
-            };
+            rec.capture_value_input(&data["arguments"], project);
             out.push(rec);
         }
         "tool.execution_complete" => {
@@ -1316,7 +1463,9 @@ fn parse_copilot_jsonl_line(
             };
             rec.provider_call_id = Some(id.to_owned());
             rec.ended_at = ts;
-            let ok = data["success"].as_bool().unwrap_or(true);
+            let success = data["success"].as_bool();
+            rec.command_failed = success.map(|ok| !ok);
+            let ok = success.unwrap_or(true);
             rec.status = if ok {
                 ToolCallStatus::Completed
             } else {
@@ -1404,11 +1553,7 @@ fn parse_generic_jsonl_line(
             } else {
                 &call["arguments"]
             };
-            rec.target_summary = if let Some(s) = args.as_str() {
-                extract_target_from_json_str(&rec.tool_name, rec.category, s, project)
-            } else {
-                extract_target_summary(&rec.tool_name, rec.category, args, project)
-            };
+            rec.capture_value_input(args, project);
             out.push(rec);
         }
     }
@@ -1428,7 +1573,8 @@ fn parse_generic_jsonl_line(
         ) {
             rec.provider_call_id = Some(call_id.to_owned());
             rec.ended_at = ts;
-            let is_err = msg["is_error"].as_bool().unwrap_or(false);
+            rec.command_failed = msg["is_error"].as_bool();
+            let is_err = rec.command_failed.unwrap_or(false);
             rec.status = if is_err {
                 ToolCallStatus::Failed
             } else {
@@ -1552,6 +1698,7 @@ pub fn read_opencode_tool_calls_conn(
         rec.ended_at = parse_timestamp_ms(&time["end"]);
         rec.compute_duration();
 
+        rec.capture_command_input(&state["input"]);
         rec.target_summary = state["title"]
             .as_str()
             .and_then(|t| redact_summary(t, tool_calls::MAX_TARGET_SUMMARY_CHARS))
@@ -1693,11 +1840,7 @@ pub fn read_hermes_tool_calls_conn(
                 } else {
                     &call["arguments"]
                 };
-                rec.target_summary = if let Some(s) = args.as_str() {
-                    extract_target_from_json_str(&rec.tool_name, rec.category, s, project)
-                } else {
-                    extract_target_summary(&rec.tool_name, rec.category, args, project)
-                };
+                rec.capture_value_input(args, project);
                 out.push(rec);
             }
         }
@@ -1719,7 +1862,8 @@ pub fn read_hermes_tool_calls_conn(
                 rec.ended_at = ts_ms;
                 rec.model = model.map(str::to_owned);
                 rec.subagent = subagent;
-                let (failed, err) = classify_hermes_tool_result(content.as_deref());
+                let (failed, err, command_failed) = classify_hermes_tool_result(content.as_deref());
+                rec.command_failed = command_failed;
                 rec.status = if failed {
                     ToolCallStatus::Failed
                 } else {
@@ -1733,25 +1877,30 @@ pub fn read_hermes_tool_calls_conn(
     Ok((out, max_id))
 }
 
-fn classify_hermes_tool_result(content: Option<&str>) -> (bool, Option<String>) {
-    let Some(raw) = content.map(str::trim).filter(|s| !s.is_empty()) else {
-        return (false, None);
+fn classify_hermes_tool_result(content: Option<&str>) -> (bool, Option<String>, Option<bool>) {
+    let Some(raw) = content.map(str::trim).filter(|s| s.starts_with('{')) else {
+        return (false, None, None);
     };
-    if raw.starts_with('{')
-        && let Ok(val) = serde_json::from_str::<Value>(raw)
-        && (val["ok"].as_bool() == Some(false)
-            || val["success"].as_bool() == Some(false)
-            || val["error"].as_str().is_some_and(|e| !e.is_empty()))
-    {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return (false, None, None);
+    };
+    let error = val["error"].as_str().filter(|s| !s.is_empty());
+    let success = val["success"].as_bool();
+    let ok = val["ok"].as_bool();
+    if error.is_some() || success == Some(false) || ok == Some(false) {
         return (
             true,
-            val["error"]
-                .as_str()
+            error
                 .and_then(redact_error_summary)
                 .or_else(|| Some("tool error".into())),
+            Some(true),
         );
     }
-    (false, None)
+    let command_failed = val["exit_code"]
+        .as_i64()
+        .map(|code| code != 0)
+        .or_else(|| success.or(ok).map(|ok| !ok));
+    (false, None, command_failed)
 }
 
 const MAX_AGY_STEP_BYTES: usize = 32 * 1024 * 1024;
@@ -1940,14 +2089,18 @@ fn decode_antigravity_pb_step(
             }
         }
     };
+    rec.command_failed = match (step.status, rec.status) {
+        (Some(3 | 5), ToolCallStatus::Completed) => Some(false),
+        (_, ToolCallStatus::Failed) => Some(true),
+        _ => None,
+    };
     if rec.status == ToolCallStatus::Failed {
         rec.error_summary = step_error
             .or(shell_exit_err)
             .or_else(|| Some("tool error".into()));
     }
     if let Some(args) = tc.arguments_json.as_deref() {
-        rec.target_summary =
-            extract_target_from_json_str(&rec.tool_name, rec.category, args, project);
+        rec.capture_json_input(args, project);
     }
     Some(rec)
 }
@@ -1996,16 +2149,17 @@ fn decode_antigravity_json_step(
             .and_then(redact_error_summary)
             .or_else(|| Some("tool error".into()));
     }
+    rec.command_failed = match rec.status {
+        ToolCallStatus::Completed => Some(false),
+        ToolCallStatus::Failed => Some(true),
+        _ => None,
+    };
     let input = if !val["input"].is_null() {
         &val["input"]
     } else {
         &val["toolCall"]["arguments"]
     };
-    rec.target_summary = if let Some(s) = input.as_str() {
-        extract_target_from_json_str(&rec.tool_name, rec.category, s, project)
-    } else {
-        extract_target_summary(&rec.tool_name, rec.category, input, project)
-    };
+    rec.capture_value_input(input, project);
     let (_, cat) = classify(&rec.tool_name);
     rec.category = cat;
     Some(rec)
@@ -2079,11 +2233,7 @@ fn parse_antigravity_transcript_line(
         rec.status = status;
         rec.error_summary = err_summary.clone();
         let args = &call["args"];
-        rec.target_summary = if let Some(s) = args.as_str() {
-            extract_target_from_json_str(&rec.tool_name, rec.category, s, project)
-        } else {
-            extract_target_summary(&rec.tool_name, rec.category, args, project)
-        };
+        rec.capture_value_input(args, project);
         out.push(rec);
     }
 }
@@ -2222,6 +2372,186 @@ fn resolve_openclaw_transcript(home: &Path, id: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn codex_structured_history_backfills_without_rewriting_existing_index() {
+        use crate::tool_calls::{StatsQuery, TimeWindow};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let artifact = path.to_string_lossy();
+        let db = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
+        let now = 1_750_000_000_000i64;
+        let make_event = |id: &str, source: &str, status: &str, argv: Value, code: i64| {
+            json!({
+                "type": "event_msg", "payload": {
+                    "type": "item_completed", "started_at_ms": now - 500, "completed_at_ms": now - 100,
+                    "item": {
+                        "type": "CommandExecution", "id": id, "source": source, "status": status,
+                        "command": argv, "exit_code": code,
+                        "aggregated_output": "PRIVATE_OUTPUT", "cwd": "/fixture/private",
+                    }
+                }
+            })
+        };
+        let status = make_event(
+            "status",
+            "unified_exec_startup",
+            "completed",
+            json!(["/bin/zsh", "-lc", "git status --short"]),
+            0,
+        );
+        let diff = make_event(
+            "diff",
+            "agent",
+            "failed",
+            json!(["git", "diff", "/fixture/private"]),
+            3,
+        );
+        let user = make_event(
+            "user",
+            "user_shell",
+            "completed",
+            json!(["git", "status"]),
+            0,
+        );
+        let poll = make_event(
+            "poll",
+            "unified_exec_interaction",
+            "completed",
+            json!(["git", "status"]),
+            0,
+        );
+        let decline = make_event(
+            "decline",
+            "unified_exec_startup",
+            "declined",
+            json!(["git", "status"]),
+            0,
+        );
+        let wrapper = json!({"type":"response_item", "payload":{
+            "type":"custom_tool_call", "name":"exec","call_id":"wrapper",
+            "input":"const private = await tools.exec_command({cmd:'git status'})"
+        }});
+        let content = [wrapper.clone(), status.clone(), diff, user, poll, decline]
+            .iter()
+            .map(|v| format!("{v}\n"))
+            .collect::<String>();
+        std::fs::write(&path, &content).unwrap();
+
+        let baseline =
+            ToolCallRecord::new("Codex", "s", "wrapper", "exec", ToolCallOrigin::Transcript)
+                .unwrap();
+        let (inode, len, mtime) = file_meta_stamp(&path).unwrap();
+        let legacy_cursor = IndexState {
+            source: "Codex".into(),
+            session_id: "s".into(),
+            artifact_path: artifact.to_string(),
+            inode,
+            byte_offset: len,
+            file_len: len,
+            mtime_ns: mtime,
+            watermark_int: 1,
+        };
+        {
+            let mut store = db.lock().unwrap();
+            store.upsert_tool_calls(&[baseline]).unwrap();
+            store.set_tool_call_index_state(&legacy_cursor).unwrap();
+        }
+        let mut indexer = ToolIndexer::default();
+        assert!(indexer.index_codex_command_history(&db, "s", &path, None, false) > 0);
+        assert_eq!(
+            indexer.index_codex_command_history(&db, "s", &path, None, false),
+            0
+        );
+        {
+            let store = db.lock().unwrap();
+            assert_eq!(
+                store
+                    .get_tool_call_index_state("Codex", "s", &artifact)
+                    .unwrap(),
+                Some(legacy_cursor)
+            );
+            let stats = store
+                .tool_call_stats(
+                    &StatsQuery {
+                        include_commands: true,
+                        window: TimeWindow::All,
+                        ..Default::default()
+                    },
+                    now,
+                )
+                .unwrap();
+            assert_eq!(stats.summary.total_calls, 3);
+            let commands = stats.commands.unwrap();
+            assert_eq!(commands.current.shell_calls, 2);
+            assert_eq!(commands.current.identified_calls, 2);
+            assert_eq!(commands.rows[0].name, "git diff");
+            assert_eq!(commands.rows[0].current.failed, 1);
+            assert_eq!(commands.rows[0].current.total_elapsed_ms, Some(400));
+            assert_eq!(commands.rows[1].name, "git status");
+            assert_eq!(commands.rows[1].current.known_outcomes, 1);
+            assert_eq!(commands.rows[1].current.calls, 1);
+        }
+
+        use std::io::Write;
+        // Replay the same terminal record and add a distinct live item with the normal scanner.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(f, "{status}").unwrap();
+        writeln!(
+            f,
+            "{}",
+            make_event(
+                "live",
+                "unified_exec_startup",
+                "completed",
+                json!(["git", "diff"]),
+                0
+            )
+        )
+        .unwrap();
+        assert!(
+            indexer.index_jsonl_session(
+                &db,
+                "Codex",
+                "s",
+                &path,
+                None,
+                None,
+                false,
+                JsonlFormat::Codex,
+                false
+            ) > 0
+        );
+        assert_eq!(
+            indexer.index_codex_command_history(&db, "s", &path, None, false),
+            0
+        );
+        let store = db.lock().unwrap();
+        let report = store
+            .tool_call_stats(
+                &StatsQuery {
+                    include_commands: true,
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(report.summary.total_calls, 4);
+        let serialized = serde_json::to_string(&report).unwrap();
+        for private_text in [
+            "PRIVATE_OUTPUT",
+            "/fixture/private",
+            "--short",
+            "const private",
+        ] {
+            assert!(!serialized.contains(private_text));
+        }
+    }
 
     #[test]
     fn codex_incremental_jsonl_backfills_beyond_2mib_and_handles_truncation_and_partial_lines() {
@@ -2711,6 +3041,8 @@ mod tests {
         assert_eq!(ok_rec.status, ToolCallStatus::Completed);
         assert_eq!(ok_rec.duration_ms, Some(1250));
         assert_eq!(ok_rec.category, ToolCategory::Shell);
+        assert_eq!(ok_rec.command_label.as_deref(), Some("cargo test"));
+        assert_eq!(ok_rec.command_failed, Some(false));
         assert!(
             ok_rec
                 .target_summary
@@ -2731,6 +3063,7 @@ mod tests {
             .find(|r| r.call_uid == "call_run_fail")
             .unwrap();
         assert_eq!(fail_shell.status, ToolCallStatus::Failed);
+        assert_eq!(fail_shell.command_failed, Some(true));
         assert_eq!(fail_shell.error_summary.as_deref(), Some("exit code 2"));
 
         let err_read = recs1

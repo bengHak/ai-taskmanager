@@ -1,5 +1,7 @@
 //! Normalized tool-call records, canonical classification, allowlist target extraction,
 //! secret redaction, and query/statistics contracts.
+pub mod commands;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -170,6 +172,11 @@ pub struct ToolCallRecord {
     pub category: ToolCategory,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_summary: Option<String>,
+    /// An empty label records inspected input with no recognized command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_failed: Option<bool>,
     pub status: ToolCallStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<i64>,
@@ -209,6 +216,8 @@ impl ToolCallRecord {
             canonical_name,
             category,
             target_summary: None,
+            command_label: None,
+            command_failed: None,
             status: ToolCallStatus::Unknown,
             started_at: None,
             ended_at: None,
@@ -219,6 +228,49 @@ impl ToolCallRecord {
             error_summary: None,
             session_name: None,
         })
+    }
+
+    pub(crate) fn capture_input(&mut self, input: &Value, project: Option<&str>) {
+        self.capture_command_input(input);
+        self.target_summary =
+            extract_target_summary(&self.tool_name, self.category, input, project);
+    }
+
+    pub(crate) fn capture_command_input(&mut self, input: &Value) {
+        if commands::captures_command(&self.source, &self.tool_name, self.category)
+            && !input.is_null()
+        {
+            self.command_label = Some(commands::from_input(input));
+        }
+    }
+
+    pub(crate) fn capture_command(&mut self, command: &Value) {
+        if commands::captures_command(&self.source, &self.tool_name, self.category)
+            && !command.is_null()
+        {
+            self.command_label = Some(commands::capture(command));
+        }
+    }
+
+    pub(crate) fn capture_json_input(&mut self, input: &str, project: Option<&str>) {
+        if commands::captures_command(&self.source, &self.tool_name, self.category) {
+            if let Ok(value) = serde_json::from_str(input) {
+                self.capture_input(&value, project);
+            } else {
+                self.command_label = Some(String::new());
+            }
+        } else {
+            self.target_summary =
+                extract_target_from_json_str(&self.tool_name, self.category, input, project);
+        }
+    }
+
+    pub(crate) fn capture_value_input(&mut self, input: &Value, project: Option<&str>) {
+        if let Some(json) = input.as_str() {
+            self.capture_json_input(json, project);
+        } else {
+            self.capture_input(input, project);
+        }
     }
 
     pub fn compute_duration(&mut self) {
@@ -330,6 +382,8 @@ pub struct StatsQuery {
     pub window: TimeWindow,
     pub group_by_canonical: bool,
     pub search: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub include_commands: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -396,6 +450,8 @@ pub struct StatsResponse {
     pub by_tool: Vec<ToolBreakdownRow>,
     pub by_source: Vec<SourceToolRow>,
     pub by_model: Vec<ModelToolRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commands: Option<commands::CommandStats>,
     pub revision: u64,
 }
 

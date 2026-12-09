@@ -56,6 +56,26 @@ Use the exact source from the app, including the eight-character profile suffix 
 
 Choose `--repair rescan` to run local discovery and verify the selected session afterward. `--repair restart` uses the bundled collector's platform-specific reconnect/start controls. `--repair resume` explicitly enables the selected paused source. `--repair register-host` reuses an existing extension ID when available. For first-time registration or to open a conversation, use the existing Connections or session controls. A repair exits with status 0 after verification and 2 when the action is unavailable or recovery cannot be verified. The report states what was verified, such as a resumed preference, a responding collector, a fresh observer signal, or a persisted session outcome.
 
+### Command Usage
+
+Open **Tool Calls → By Command** to compare command volume and elapsed time. Select **1h**, **24h**, or **7d** for the rolling period and its equally long predecessor. The top value in each cell is the current period. **All** shows lifetime counts, including calls without a start time. The source selector and the session scope from **Open in Tool Calls** apply to both periods. Sort by **Calls**, **Call change**, or **Total elapsed**. Call change ranks by the size of the increase or decrease.
+
+Each eligible shell call contributes its leading recognized executable and, when available, a fixed subcommand such as `git status` or `git diff`. Input, status, and polling tools that continue an earlier command stay in **By Tool**. Command analytics store fixed labels and observation fields. Across providers, aliases, compound commands, unknown executables, and call inputs retained only as a title can limit coverage.
+
+| Source | Command evidence | Outcome evidence |
+| --- | --- | --- |
+| Claude Code | Tool input from hooks and JSONL tool uses, or older saved command previews | Hook and transcript tool results |
+| Codex | Stream command items, rollout argument objects and local shell argv, and structured rollout `CommandExecution` items for AI-launched commands. Older command previews can contribute when unambiguous. | Structured execution outcomes, explicit stream exit/error, and newly indexed rollout exit metadata or exit headers |
+| OpenCode | SQLite tool input, independent of the display title | Explicit persisted tool state |
+| Hermes | SQLite assistant tool-call arguments or older saved command previews | Newly indexed structured result flags, errors, or exit codes |
+| Copilot CLI | Execution-start arguments or older saved command previews | Newly indexed explicit execution success/failure |
+| Cursor IDE and OpenClaw | Local JSONL tool arguments in supported Anthropic/OpenAI-shaped records, including OpenClaw's `exec` input. Older records contribute if their command previews were saved. | Newly indexed explicit result error/success flags when present |
+| Antigravity CLI and IDE extension | SQLite step arguments and fallback JSONL tool arguments, or older saved command previews | Newly indexed SQLite tool step outcomes. Fallback transcript status can cover the whole step. |
+
+Browser chat observations and other sources that only report session activity or tool names contribute no command inputs. Existing indexed records are reused automatically. Codex history with structured command events is filled in through a bounded rollout pass. Code-mode wrapper records stay under **By Tool**. Their JavaScript and tool output are excluded from command analytics. The collector deduplicates updates by source, session, and call ID. Sources that expose the same invocation with different IDs can contribute separate observations.
+
+**Timed** shows how many calls have a usable observed start/result span. Total elapsed sums those samples and mean elapsed uses the same sample set. Observed elapsed can include queueing, approval, or response delivery and parallel spans can overlap. **Failed** displays failures among known outcomes, with **—** when there are no outcome samples. The **Coverage** control explains gaps for the selected scope.
+
 ### Token Usage
 
 **Usage** opens on the last seven local calendar days. Select a day in Overview to inspect its hours, then choose a model or agent to find the contributing sessions. The 24-hour profile combines the same wall-clock hour across dates. The timeline distinguishes repeated hours by UTC offset. The Activity calendar covers the latest twelve months.
