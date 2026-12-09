@@ -186,20 +186,20 @@ impl Board {
             (
                 stats.undated_calls,
                 if comparing {
-                    loc.pick("시작 시각 없는 호출 제외", "undated calls excluded")
+                    loc.pick("시작 시각 없는 호출 제외", "Undated calls excluded")
                 } else {
-                    loc.pick("시작 시각 없는 호출 포함", "undated calls included")
+                    loc.pick("시작 시각 없는 호출 포함", "Undated calls included")
                 },
             ),
             (
                 stats.future_calls,
-                loc.pick("미래 호출 제외", "future-dated calls excluded"),
+                loc.pick("미래 호출 제외", "Future-dated calls excluded"),
             ),
         ];
         let date_notes = excluded
             .into_iter()
             .filter(|(count, _)| *count > 0)
-            .map(|(count, label)| format!("{} {label}", exact_tokens(count)))
+            .map(|(count, label)| format!("{label} ({})", exact_tokens(count)))
             .collect::<Vec<_>>();
         if !date_notes.is_empty() {
             coverage = coverage.child(

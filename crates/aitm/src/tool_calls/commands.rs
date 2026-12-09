@@ -21,6 +21,7 @@ const EXECUTABLES: &[(&str, &[&str])] = &[
     ("cat", &[]),
     ("cd", &[]),
     ("chmod", &[]),
+    ("cmd", &[]),
     ("cp", &[]),
     ("curl", &[]),
     ("diff", &[]),
@@ -147,14 +148,27 @@ impl Command {
 
 fn executable(value: &str) -> Option<(&'static str, &'static [&'static str])> {
     if value.len() > MAX_COMMAND_BYTES
-        || value.contains(['$', '`', '*', '?', '[', ']', '{', '}', '\'', '"', '~', '\\'])
+        || value.contains(['$', '`', '*', '?', '[', ']', '{', '}', '\'', '"', '~'])
         || value.chars().any(char::is_control)
     {
         return None;
     }
-    let basename = value.rsplit('/').next()?;
-    let name = basename.strip_suffix(".exe").unwrap_or(basename);
-    EXECUTABLES.iter().copied().find(|(exe, _)| *exe == name)
+    let windows_path =
+        matches!(value.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic());
+    let basename = if windows_path {
+        value.rsplit(['/', '\\']).next()?
+    } else if value.contains('\\') {
+        return None;
+    } else {
+        value.rsplit('/').next()?
+    };
+    let windows_exe = basename
+        .rsplit_once('.')
+        .filter(|(_, extension)| extension.eq_ignore_ascii_case("exe"));
+    let name = windows_exe.map_or(basename, |(stem, _)| stem);
+    EXECUTABLES.iter().copied().find(|(exe, _)| {
+        *exe == name || ((windows_path || windows_exe.is_some()) && exe.eq_ignore_ascii_case(name))
+    })
 }
 
 pub(crate) fn parse_label(label: &str) -> Option<Command> {
@@ -233,13 +247,40 @@ fn from_words<'a>(
     };
     let (name, subcommands) = executable(first)?;
     let bare = Command::new(name, None);
-    if unwrap_shell && matches!(name, "bash" | "fish" | "sh" | "zsh") {
-        if matches!(words.next(), Some("-c" | "-lc" | "-ic" | "-lic"))
-            && let Some(script) = words.next()
-        {
-            return from_text(script, false).or(Some(bare));
+    if unwrap_shell {
+        let script = match name {
+            "bash" | "fish" | "sh" | "zsh" => {
+                matches!(words.next(), Some("-c" | "-lc" | "-ic" | "-lic"))
+                    .then(|| words.next())
+                    .flatten()
+            }
+            "powershell" | "pwsh" => {
+                let flag = words.by_ref().find(|flag| {
+                    !["-NoLogo", "-NoProfile", "-NonInteractive"]
+                        .iter()
+                        .any(|option| flag.eq_ignore_ascii_case(option))
+                });
+                flag.is_some_and(|flag| {
+                    flag.eq_ignore_ascii_case("-Command") || flag.eq_ignore_ascii_case("-c")
+                })
+                .then(|| words.next())
+                .flatten()
+            }
+            "cmd" => {
+                let flag = words.by_ref().find(|flag| {
+                    !["/d", "/s", "/q"]
+                        .iter()
+                        .any(|option| flag.eq_ignore_ascii_case(option))
+                });
+                flag.is_some_and(|flag| flag.eq_ignore_ascii_case("/c"))
+                    .then(|| words.next())
+                    .flatten()
+            }
+            _ => None,
+        };
+        if let Some(label) = script.and_then(|value| from_text(value, false)) {
+            return Some(label);
         }
-        return Some(bare);
     }
     while let Some(word) = words.next() {
         if name == "git" {
@@ -520,6 +561,20 @@ mod tests {
             (json!("git -C /private/path secret-action"), "git"),
             (json!("git status…"), "git"),
             (json!({"command": "git diff"}), ""),
+            (
+                json!([r"C:\Program Files\Git\bin\GIT.EXE", "status", "--short"]),
+                "git status",
+            ),
+            (
+                json!([
+                    r"C:\Program Files\PowerShell\7\pwsh.exe",
+                    "-NoProfile",
+                    "-Command",
+                    "git diff --stat"
+                ]),
+                "git diff",
+            ),
+            (json!(["cmd.exe", "/d", "/C", "git status"]), "git status"),
             (json!("x".repeat(MAX_COMMAND_BYTES + 1)), ""),
         ];
         for (input, label) in examples {
