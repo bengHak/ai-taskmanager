@@ -860,7 +860,8 @@ fn parse_claude_jsonl_line(
                 else {
                     continue;
                 };
-                let is_err = block["is_error"].as_bool().unwrap_or(false);
+                let result = block["is_error"].as_bool();
+                let is_err = result.unwrap_or(false);
                 let Some(mut rec) = ToolCallRecord::new(
                     source,
                     session_id,
@@ -871,6 +872,7 @@ fn parse_claude_jsonl_line(
                     continue;
                 };
                 rec.provider_call_id = Some(call_id.to_owned());
+                rec.command_failed = result;
                 rec.ended_at = ts;
                 rec.status = if is_err {
                     ToolCallStatus::Failed
@@ -1127,11 +1129,11 @@ fn classify_codex_output(output: &Value) -> (bool, Option<String>, Option<bool>)
     }
     // In older text envelopes the exit line precedes the stdout marker.
     // Keep the existing log classification for older outputs without an envelope.
-    let has_header = trimmed.starts_with("Chunk ID: ");
+    let mut in_header = trimmed.starts_with("Chunk ID: ");
     for line in trimmed.lines().take(6) {
         let l = line.trim();
-        if matches!(l, "Output:" | "Final output:") {
-            break;
+        if l.starts_with("Output:") || l.starts_with("Final output:") {
+            in_header = false;
         }
         for prefix in ["Process exited with code ", "Exit code: ", "exit code: "] {
             if let Some(rest) = l.strip_prefix(prefix)
@@ -1139,7 +1141,7 @@ fn classify_codex_output(output: &Value) -> (bool, Option<String>, Option<bool>)
                 && let Ok(code) = code_str.trim_end_matches(['.', ',', ';']).parse::<i64>()
             {
                 let (failed, error, explicit) = exit_status(code);
-                return (failed, error, explicit.filter(|_| has_header));
+                return (failed, error, explicit.filter(|_| in_header));
             }
         }
     }
@@ -1615,7 +1617,8 @@ pub fn read_hermes_tool_calls_conn(
                 rec.ended_at = ts_ms;
                 rec.model = model.map(str::to_owned);
                 rec.subagent = subagent;
-                let (failed, err) = classify_hermes_tool_result(content.as_deref());
+                let (failed, err, command_failed) = classify_hermes_tool_result(content.as_deref());
+                rec.command_failed = command_failed;
                 rec.status = if failed {
                     ToolCallStatus::Failed
                 } else {
@@ -1629,25 +1632,30 @@ pub fn read_hermes_tool_calls_conn(
     Ok((out, max_id))
 }
 
-fn classify_hermes_tool_result(content: Option<&str>) -> (bool, Option<String>) {
-    let Some(raw) = content.map(str::trim).filter(|s| !s.is_empty()) else {
-        return (false, None);
+fn classify_hermes_tool_result(content: Option<&str>) -> (bool, Option<String>, Option<bool>) {
+    let Some(raw) = content.map(str::trim).filter(|s| s.starts_with('{')) else {
+        return (false, None, None);
     };
-    if raw.starts_with('{')
-        && let Ok(val) = serde_json::from_str::<Value>(raw)
-        && (val["ok"].as_bool() == Some(false)
-            || val["success"].as_bool() == Some(false)
-            || val["error"].as_str().is_some_and(|e| !e.is_empty()))
-    {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return (false, None, None);
+    };
+    let error = val["error"].as_str().filter(|s| !s.is_empty());
+    let success = val["success"].as_bool();
+    let ok = val["ok"].as_bool();
+    if error.is_some() || success == Some(false) || ok == Some(false) {
         return (
             true,
-            val["error"]
-                .as_str()
+            error
                 .and_then(redact_error_summary)
                 .or_else(|| Some("tool error".into())),
+            Some(true),
         );
     }
-    (false, None)
+    let command_failed = val["exit_code"]
+        .as_i64()
+        .map(|code| code != 0)
+        .or_else(|| success.or(ok).map(|ok| !ok));
+    (false, None, command_failed)
 }
 
 const MAX_AGY_STEP_BYTES: usize = 32 * 1024 * 1024;
@@ -2608,6 +2616,8 @@ mod tests {
         assert_eq!(ok_rec.status, ToolCallStatus::Completed);
         assert_eq!(ok_rec.duration_ms, Some(1250));
         assert_eq!(ok_rec.category, ToolCategory::Shell);
+        assert_eq!(ok_rec.command_label.as_deref(), Some("cargo test"));
+        assert_eq!(ok_rec.command_failed, Some(false));
         assert!(
             ok_rec
                 .target_summary
@@ -2628,6 +2638,7 @@ mod tests {
             .find(|r| r.call_uid == "call_run_fail")
             .unwrap();
         assert_eq!(fail_shell.status, ToolCallStatus::Failed);
+        assert_eq!(fail_shell.command_failed, Some(true));
         assert_eq!(fail_shell.error_summary.as_deref(), Some("exit code 2"));
 
         let err_read = recs1

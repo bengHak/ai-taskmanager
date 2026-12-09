@@ -2541,6 +2541,176 @@ mod tests {
     }
 
     #[test]
+    fn command_stats_respect_history_comparison_and_observation_coverage() {
+        use crate::tool_calls::*;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("commands.sqlite3");
+        let store = Store::open(&db).unwrap();
+        let hour = 3_600_000;
+        let now = 1_700_000_000_000;
+
+        let make = |source: &str, session: &str, uid: &str, tool: &str, start: Option<i64>| {
+            let mut record =
+                ToolCallRecord::new(source, session, uid, tool, ToolCallOrigin::Transcript)
+                    .unwrap();
+            record.started_at = start;
+            record.status = ToolCallStatus::Running;
+            record
+        };
+
+        // Recreate the earlier schema in this temporary database and retain its index cursor.
+        store.0.execute_batch(
+            "ALTER TABLE tool_calls DROP COLUMN command_label;
+             ALTER TABLE tool_calls DROP COLUMN command_failed;
+             INSERT INTO tool_call_index_state(source,session_id,artifact_path,byte_offset,updated_at)
+             VALUES('Codex','s','fixture.jsonl',42,1);"
+        ).unwrap();
+        store.0.execute(
+            "INSERT INTO tool_calls(source,session_id,call_uid,tool_name,canonical_name,category,
+             target_summary,status,started_at,ended_at,origin,updated_at)
+             VALUES('Codex','s','old-diff','exec_command','shell','shell','git diff -- /private/file',
+                    'completed',?1,?2,'transcript',1)",
+            params![now - 2 * hour, now - 2 * hour + 125],
+        ).unwrap();
+        drop(store);
+        let mut store = Store::open(&db).unwrap();
+        let cursor = store
+            .get_tool_call_index_state("Codex", "s", "fixture.jsonl")
+            .unwrap()
+            .unwrap();
+        assert_eq!(cursor.byte_offset, 42);
+
+        let mut status = make("Codex", "s", "status", "exec_command", Some(now - hour));
+        status.capture_input(
+            &serde_json::json!({"cmd": "KEY=secret git status -- /private/file"}),
+            None,
+        );
+        let mut result = make("Codex", "s", "status", "tool", None);
+        result.status = ToolCallStatus::Failed;
+        result.command_failed = Some(true);
+        result.ended_at = Some(now - hour + 380);
+        let mut invalid_clock = make("Codex", "s", "late", "exec_command", Some(now - 200));
+        invalid_clock.command_label = Some("git status".into());
+        invalid_clock.status = ToolCallStatus::Completed;
+        invalid_clock.ended_at = Some(now + 60);
+        invalid_clock.duration_ms = Some(0);
+        let mut spoofed = make("Codex", "s", "spoof", "exec_command", Some(now));
+        spoofed.command_label = Some("git diff --token=fake-secret".into());
+        spoofed.target_summary = Some("git diff -- /private/history".into());
+        let mut undated = make("Codex", "s", "undated", "exec_command", None);
+        undated.command_label = Some("git diff".into());
+        let mut future = make("Codex", "s", "future", "exec_command", Some(now + 1));
+        future.command_label = Some("git diff".into());
+        let mut stale = make(
+            "Codex",
+            "s",
+            "stale",
+            "exec_command",
+            Some(now - 2 * hour - 1),
+        );
+        stale.command_label = Some("git status".into());
+        let mut interactive = make("Codex", "s", "poll", "write_stdin", Some(now));
+        interactive.command_label = Some("git status".into());
+        let mut outsider = make("Codex", "s2", "other", "exec_command", Some(now));
+        outsider.command_label = Some("git status".into());
+        let mut second_source = make("OpenCode", "s", "title", "Bash", Some(now));
+        second_source.origin = ToolCallOrigin::Sqlite;
+        second_source.target_summary = Some("git status".into());
+
+        let records = [
+            status,
+            result,
+            invalid_clock,
+            spoofed,
+            undated,
+            future,
+            stale,
+            interactive,
+            outsider,
+            second_source,
+        ];
+        store.upsert_tool_calls(&records).unwrap();
+        let revision = store.tool_calls_revision();
+        assert_eq!(store.upsert_tool_calls(&records).unwrap(), 0);
+        assert_eq!(store.tool_calls_revision(), revision);
+        let label: String = store
+            .0
+            .query_row(
+                "SELECT command_label FROM tool_calls WHERE call_uid='spoof'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(label, "");
+
+        let mut query = StatsQuery {
+            source: Some("Codex".into()),
+            session_id: Some("s".into()),
+            window: TimeWindow::Hour1,
+            include_commands: true,
+            ..StatsQuery::default()
+        };
+        let commands = store
+            .tool_call_stats(&query, now)
+            .unwrap()
+            .commands
+            .unwrap();
+        let find = |label| commands.rows.iter().find(|row| row.name == label).unwrap();
+        assert_eq!(commands.current.shell_calls, 3);
+        assert_eq!(commands.current.identified_calls, 2);
+        assert_eq!(commands.previous.unwrap().identified_calls, 1);
+        assert_eq!(commands.undated_calls, 1);
+        assert_eq!(commands.future_calls, 1);
+        assert_eq!(find("git status").current.calls, 2);
+        assert_eq!(find("git status").current.timed, 1);
+        assert_eq!(find("git status").current.total_elapsed_ms, Some(380));
+        assert_eq!(find("git status").current.mean_elapsed_ms, Some(380));
+        assert_eq!(find("git status").current.failed, 1);
+        assert_eq!(find("git status").current.known_outcomes, 1);
+        assert_eq!(find("git status").previous.calls, 0);
+        assert_eq!(find("git diff").current.calls, 0);
+        assert_eq!(find("git diff").previous.total_elapsed_ms, Some(125));
+        assert_eq!(find("git diff").previous.known_outcomes, 0);
+        let encoded = serde_json::to_string(&commands.rows).unwrap();
+        for private_value in ["fake-secret", "KEY=", "/private/"] {
+            assert!(!encoded.contains(private_value));
+        }
+
+        query.window = TimeWindow::All;
+        query.search = "git diff".into();
+        let all = store
+            .tool_call_stats(&query, now)
+            .unwrap()
+            .commands
+            .unwrap();
+        assert_eq!(all.rows.len(), 1);
+        assert_eq!(all.rows[0].current.calls, 2);
+        assert_eq!(all.undated_calls, 1);
+        assert_eq!(all.future_calls, 1);
+        assert!(all.previous.is_none());
+        query.search = "/private/".into();
+        assert!(
+            store
+                .tool_call_stats(&query, now)
+                .unwrap()
+                .commands
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+
+        query.source = Some("OpenCode".into());
+        query.search.clear();
+        let opencode = store
+            .tool_call_stats(&query, now)
+            .unwrap()
+            .commands
+            .unwrap();
+        assert_eq!(opencode.current.shell_calls, 1);
+        assert_eq!(opencode.current.identified_calls, 0);
+    }
+
+    #[test]
     fn tool_calls_queries_use_covering_indexes() {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let plan = |sql: &str| -> String {

@@ -2,7 +2,8 @@ use super::*;
 use aitm::tool_calls::commands::{CommandCoverage, CommandMetrics, CommandRow};
 
 const CALLS_W: f32 = 74.;
-const TOTAL_W: f32 = 88.;
+const CHANGE_W: f32 = 87.;
+const TOTAL_W: f32 = 104.;
 const MEAN_W: f32 = 82.;
 const TIMED_W: f32 = 76.;
 const FAILED_W: f32 = 74.;
@@ -11,6 +12,7 @@ const FAILED_W: f32 = 74.;
 pub(super) enum Sort {
     #[default]
     Calls,
+    Change,
     Elapsed,
 }
 
@@ -20,6 +22,12 @@ impl Sort {
             Self::Calls => {
                 (b.current.calls, b.previous.calls).cmp(&(a.current.calls, a.previous.calls))
             }
+            Self::Change => b
+                .current
+                .calls
+                .abs_diff(b.previous.calls)
+                .cmp(&a.current.calls.abs_diff(a.previous.calls))
+                .then_with(|| b.current.calls.cmp(&a.current.calls)),
             Self::Elapsed => (b.current.total_elapsed_ms, b.previous.total_elapsed_ms)
                 .cmp(&(a.current.total_elapsed_ms, a.previous.total_elapsed_ms)),
         }
@@ -29,6 +37,15 @@ impl Sort {
 
 fn fraction(count: u64, total: u64) -> String {
     format!("{}/{}", exact_tokens(count), exact_tokens(total))
+}
+
+fn change_text(cmd: &CommandRow) -> String {
+    let difference = exact_tokens(cmd.current.calls.abs_diff(cmd.previous.calls));
+    match cmd.current.calls.cmp(&cmd.previous.calls) {
+        std::cmp::Ordering::Less => format!("−{difference}"),
+        std::cmp::Ordering::Equal => "0".into(),
+        std::cmp::Ordering::Greater => format!("+{difference}"),
+    }
 }
 
 fn coverage_text(coverage: &CommandCoverage, loc: Locale) -> String {
@@ -165,31 +182,30 @@ impl Board {
                     ))),
             );
         }
-        if stats.undated_calls > 0 || stats.future_calls > 0 {
-            let date_note = if comparing {
-                loc.pick(
-                    "시작일 없음 및 미래 기록 제외",
-                    "Undated and future calls excluded",
-                )
-            } else {
-                loc.pick(
-                    "시작일 없는 호출 포함 · 미래 기록 제외",
-                    "Undated calls included · future calls excluded",
-                )
-            };
+        let excluded = [
+            (
+                stats.undated_calls,
+                if comparing {
+                    loc.pick("시작 시각 없는 호출 제외", "undated calls excluded")
+                } else {
+                    loc.pick("시작 시각 없는 호출 포함", "undated calls included")
+                },
+            ),
+            (
+                stats.future_calls,
+                loc.pick("미래 호출 제외", "future-dated calls excluded"),
+            ),
+        ];
+        let date_notes = excluded
+            .into_iter()
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, label)| format!("{} {label}", exact_tokens(count)))
+            .collect::<Vec<_>>();
+        if !date_notes.is_empty() {
             coverage = coverage.child(
-                txt(
-                    format!(
-                        "{} ({}, {})",
-                        date_note,
-                        exact_tokens(stats.undated_calls),
-                        exact_tokens(stats.future_calls),
-                    ),
-                    11.,
-                    SUB,
-                )
-                .w_full()
-                .whitespace_normal(),
+                txt(date_notes.join(" · "), 11., SUB)
+                    .w_full()
+                    .whitespace_normal(),
             );
         }
         if stats.rows.is_empty() {
@@ -218,7 +234,11 @@ impl Board {
             ));
         }
 
-        let sort = state.command_sort;
+        let sort = if !comparing && state.command_sort == Sort::Change {
+            Sort::Calls
+        } else {
+            state.command_sort
+        };
         let sort_heading = |id: &'static str, label: &str, width, order| {
             let active = sort == order;
             let label = if active {
@@ -252,6 +272,14 @@ impl Board {
                 CALLS_W,
                 Sort::Calls,
             ))
+            .when(comparing, |header| {
+                header.child(sort_heading(
+                    "tc-command-sort-change",
+                    loc.pick("호출 증감", "Call change"),
+                    CHANGE_W,
+                    Sort::Change,
+                ))
+            })
             .child(sort_heading(
                 "tc-command-sort-total",
                 loc.pick("총 경과", "Total elapsed"),
@@ -283,6 +311,14 @@ impl Board {
                     .child(metric_cell(cmd, comparing, CALLS_W, |m| {
                         exact_tokens(m.calls)
                     }))
+                    .when(comparing, |line| {
+                        line.child(
+                            mono(change_text(cmd), 11., TEXT_SOFT)
+                                .w(px(CHANGE_W))
+                                .flex_none()
+                                .truncate(),
+                        )
+                    })
                     .child(metric_cell(cmd, comparing, TOTAL_W, |m| {
                         format_duration_ms(m.total_elapsed_ms)
                     }))

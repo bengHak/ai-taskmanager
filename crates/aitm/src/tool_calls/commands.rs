@@ -2,7 +2,7 @@
 use super::{TimeWindow, ToolCallOrigin, ToolCategory};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 const MAX_COMMAND_BYTES: usize = 8_192;
 const MAX_WORDS: usize = 24;
@@ -109,6 +109,7 @@ const EXECUTABLES: &[(&str, &[&str])] = &[
     ("rm", &[]),
     ("sed", &[]),
     ("sh", &[]),
+    ("sleep", &[]),
     ("sort", &[]),
     ("sqlite3", &[]),
     ("ssh", &[]),
@@ -122,7 +123,7 @@ const EXECUTABLES: &[(&str, &[&str])] = &[
     ("zsh", &[]),
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Command {
     executable: &'static str,
     subcommand: Option<&'static str>,
@@ -299,17 +300,24 @@ pub(crate) fn from_legacy_summary(
     origin: &str,
     summary: &str,
 ) -> Option<Command> {
-    let known_command_preview = match (source, origin) {
+    let known_command_preview = matches!(
+        (source, origin),
         ("Claude Code", "hook" | "transcript")
-        | ("Codex", "stream" | "transcript")
-        | (
-            "Copilot CLI" | "Cursor IDE" | "OpenClaw" | "Antigravity" | "Antigravity IDE Extension",
-            "transcript",
-        )
-        | ("Hermes" | "Antigravity" | "Antigravity IDE Extension", "sqlite") => true,
-        (_, "demo") => true,
-        _ => false,
-    };
+            | ("Codex", "stream" | "transcript")
+            | (
+                "Copilot CLI"
+                    | "Cursor IDE"
+                    | "OpenClaw"
+                    | "Antigravity"
+                    | "Antigravity IDE Extension",
+                "transcript"
+            )
+            | (
+                "Hermes" | "Antigravity" | "Antigravity IDE Extension",
+                "sqlite"
+            )
+            | (_, "demo")
+    );
     // OpenCode saved a freeform title first. Codex local_shell_call flattened argv.
     if !known_command_preview || tool == "local_shell_call" {
         return None;
@@ -393,7 +401,7 @@ impl Observation {
 #[derive(Default)]
 pub(crate) struct CommandAggregation {
     stats: CommandStats,
-    observations: HashMap<Command, [Observation; 2]>,
+    observations: BTreeMap<Command, [Observation; 2]>,
     cutoff: Option<i64>,
     now: i64,
 }
@@ -469,5 +477,56 @@ impl CommandAggregation {
             })
             .collect();
         self.stats
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn labels_use_only_fixed_executable_and_subcommand_names() {
+        let examples = [
+            (json!("git status --porcelain=2"), "git status"),
+            (json!("git diff -- /private/file"), "git diff"),
+            (
+                json!([
+                    "/bin/zsh",
+                    "-lc",
+                    "git -C '/private/path' --no-pager diff --stat"
+                ]),
+                "git diff",
+            ),
+            (
+                json!("/bin/bash -lc 'git status; printf fixture'"),
+                "git status",
+            ),
+            (
+                json!("KEY=fixture /usr/bin/git -c alias.secret=fixture status"),
+                "git status",
+            ),
+            (
+                json!(["git", "--work-tree", "/private/file", "status"]),
+                "git status",
+            ),
+            (json!("git --no-pager show"), "git show"),
+            (json!("npm run secret-script-name"), "npm run"),
+            (json!(r#"python3 -c 'print("private payload")'"#), "python3"),
+            (json!("prog-fixture --token=secret"), ""),
+            (json!("echo fixture && git status"), "echo"),
+            (json!("$(printf git) status"), ""),
+            (json!("git -C /private/path secret-action"), "git"),
+            (json!("git status…"), "git"),
+            (json!({"command": "git diff"}), ""),
+            (json!("x".repeat(MAX_COMMAND_BYTES + 1)), ""),
+        ];
+        for (input, label) in examples {
+            assert_eq!(capture(&input), label);
+        }
+        assert!(parse_label("git status private-argument").is_none());
+        assert!(parse_label("/private/git status").is_none());
+        assert!(parse_label("git secret-action").is_none());
+        assert!(parse_label("git ").is_none());
     }
 }

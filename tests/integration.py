@@ -387,6 +387,13 @@ def exercise(home):
         raw_sqlite = (Path(home) / "events.sqlite3").read_bytes()
         assert fake_secret.encode() not in raw_sqlite
 
+        with closing(sqlite3.connect(Path(home) / "events.sqlite3")) as db:
+            command_rows = db.execute(
+                "SELECT source, command_label, command_failed FROM tool_calls "
+                "WHERE call_uid IN ('toolu_int_1', 'cmd-1') ORDER BY source"
+            ).fetchall()
+        assert command_rows == [("Claude Code", "curl", 1), ("Codex", "cargo test", 0)]
+
         # Verify stats & canonical grouping across Claude Code + Codex stream + Codex rollout
         tc_stats_raw = json.loads(cli("tool-calls", "--stats", "--json").stdout)
         assert tc_stats_raw["summary"]["total_calls"] >= 4

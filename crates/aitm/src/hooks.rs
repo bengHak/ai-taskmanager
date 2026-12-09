@@ -42,6 +42,7 @@ impl Hook {
     /// Pre-extract redacted 1-line tool target & error summaries and drop raw `tool_input`
     /// so large payloads (e.g. file writes) never cross the IPC socket.
     pub fn sanitize_for_ipc(&mut self) {
+        self.tool_command_label = None;
         let project = self.cwd.as_deref();
         if let (Some(raw_name), Some(input)) = (&self.tool_name, &self.tool_input)
             && let Some(clean_name) = tool_calls::sanitize_tool_name(raw_name)
@@ -158,6 +159,11 @@ pub fn extract_tool_call(h: &Hook, s: &Session, now_ms: i64) -> Option<tool_call
         }
         _ => return None,
     }
+    rec.command_failed = match rec.status {
+        tool_calls::ToolCallStatus::Failed => Some(true),
+        tool_calls::ToolCallStatus::Completed => Some(false),
+        _ => None,
+    };
     Some(rec)
 }
 

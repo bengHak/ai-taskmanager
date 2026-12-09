@@ -240,6 +240,7 @@ pub(super) struct GlobalState {
     command_sort: commands::Sort,
     show_command_coverage: bool,
     loaded_command_query: Option<StatsQuery>,
+    command_refresh_task: Option<Task<()>>,
     pub selected_tool: Option<String>,
     pub selected_canonical: Option<String>,
     pub selected_source_cross: Option<String>,
@@ -365,7 +366,7 @@ impl GlobalState {
             window: self.window,
             group_by_canonical: self.group_by_canonical,
             search: search.trim().to_owned(),
-            include_commands: self.stats_tab == StatsTab::Command,
+            include_commands: self.stats_tab == StatsTab::Command && self.layout != LayoutMode::Log,
         }
     }
 
@@ -980,6 +981,28 @@ impl Board {
         self.fetch_session_tool_calls_page(key, scope, offset, true, rev, c);
     }
 
+    fn refresh_command_window(&mut self, c: &mut Context<Self>) {
+        let state = &mut self.tool_calls.global;
+        if state.stats_tab != StatsTab::Command
+            || state.layout == LayoutMode::Log
+            || state.window == TimeWindow::All
+        {
+            state.command_refresh_task = None;
+        } else if state.command_refresh_task.is_none() {
+            state.command_refresh_task = Some(c.spawn(async move |this, c| {
+                c.background_executor().timer(Duration::from_secs(30)).await;
+                let _ = this.update(c, |b, c| {
+                    let state = &mut b.tool_calls.global;
+                    state.command_refresh_task = None;
+                    if b.page == Page::ToolCalls {
+                        state.last_stats_key = None;
+                        c.notify();
+                    }
+                });
+            }));
+        }
+    }
+
     fn sync_global_tool_calls(&mut self, c: &mut Context<Self>) {
         if self.status.is_some() {
             return;
@@ -991,20 +1014,12 @@ impl Board {
         let force = std::mem::take(&mut self.tool_calls.global.force_refresh);
         let had_error = self.tool_calls.global.error.is_some();
 
-        let sliding_window_due = stats_query.include_commands
-            && stats_query.window != TimeWindow::All
-            && self
-                .tool_calls
-                .global
-                .last_stats_key
-                .as_ref()
-                .is_some_and(|(_, _, at)| at.elapsed() >= Duration::from_secs(30));
         if self.tool_calls.global.stats_task.is_none()
             && should_refetch(
                 self.tool_calls.global.last_stats_key.as_ref(),
                 &stats_query,
                 rev,
-                force || sliding_window_due,
+                force,
                 had_error,
             )
         {
@@ -1565,6 +1580,7 @@ impl Board {
         c: &mut Context<Self>,
     ) -> Div {
         self.sync_global_tool_calls(c);
+        self.refresh_command_window(c);
         let loc = locale();
         let pad_x = if compact {
             density::PAGE_PAD_X_COMPACT
@@ -1574,6 +1590,8 @@ impl Board {
         let board_w = board_available_width(viewport_width, self.detail);
         let narrow_pane = compact || board_w < COMPACT_BREAKPOINT;
         let effective_layout = self.tool_calls.global.layout.effective(narrow_pane);
+        let showing_commands = effective_layout != LayoutMode::Log
+            && self.tool_calls.global.stats_tab == StatsTab::Command;
         let search_val = self.tool_calls_search.read(c).value().to_string();
 
         // 1. Subheader (38px)
@@ -1653,21 +1671,23 @@ impl Board {
             .text_size(px(11.5)),
         );
 
-        // Canonical groups toggle
-        let canonical_on = self.tool_calls.global.group_by_canonical;
-        subheader = subheader.child(
-            button(
-                "tc-canonical-toggle",
-                loc.pick("표준 그룹", "Canonical groups"),
-                canonical_on,
-                c,
-                |b, _, _| b.tool_calls.global.toggle_canonical(),
-            )
-            .aria_selected(canonical_on)
-            .h(px(24.))
-            .px(px(if narrow_pane { 6. } else { 8. }))
-            .text_size(px(11.5)),
-        );
+        if !showing_commands {
+            // Canonical groups toggle
+            let canonical_on = self.tool_calls.global.group_by_canonical;
+            subheader = subheader.child(
+                button(
+                    "tc-canonical-toggle",
+                    loc.pick("표준 그룹", "Canonical groups"),
+                    canonical_on,
+                    c,
+                    |b, _, _| b.tool_calls.global.toggle_canonical(),
+                )
+                .aria_selected(canonical_on)
+                .h(px(24.))
+                .px(px(if narrow_pane { 6. } else { 8. }))
+                .text_size(px(11.5)),
+            );
+        }
 
         subheader = subheader.child(div().flex_1());
 
@@ -1811,9 +1831,9 @@ impl Board {
             );
         }
 
-        // 2. KPI strip (34px)
-        let kpi_strip = self.tool_calls_kpi_strip(pad_x, narrow_pane, loc);
-        page = page.child(kpi_strip);
+        if !showing_commands {
+            page = page.child(self.tool_calls_kpi_strip(pad_x, narrow_pane, loc));
+        }
 
         // 3. Main panes according to effective_layout
         match effective_layout {
