@@ -521,6 +521,15 @@ struct ProviderRows {
     failed: bool,
     abtop: bool,
 }
+#[derive(Default)]
+struct ProviderHomes<'a> {
+    codex: &'a [PathBuf],
+    antigravity: &'a [PathBuf],
+    opencode: Option<&'a Path>,
+    claude: Option<&'a Path>,
+    hermes: Option<&'a Path>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect(
     candidates: &[Candidate],
@@ -530,7 +539,7 @@ fn collect(
     ports: Option<&BTreeMap<u32, BTreeSet<u16>>>,
     orca_seen: &mut OrcaSessions,
     orca_domain: Option<&OrcaDomainSnapshot>,
-    agy_homes: &[PathBuf],
+    provider_homes: &ProviderHomes<'_>,
 ) -> BTreeMap<&'static str, ProviderRows> {
     let mut out = BTreeMap::new();
     let mut managed = BTreeSet::<(&'static str, String)>::new();
@@ -612,20 +621,24 @@ fn collect(
             let state = row_meta.and_then(|r| r.state);
             let resolved_agy_home =
                 if matches!(p.source, "Antigravity" | "Antigravity IDE Extension") {
-                    resolve_antigravity_home(&id, p.home.as_deref(), agy_homes)
+                    resolve_antigravity_home(&id, p.home.as_deref(), provider_homes.antigravity)
                         .or_else(|| p.home.clone())
                 } else {
                     None
                 };
-            let mut details = match (p.source, &p.home, &resolved_agy_home) {
-                ("Codex", Some(home), _) => cache.codex(home, &id).ok(),
-                ("Antigravity" | "Antigravity IDE Extension", _, Some(home)) => cache
+            let mut details = match (p.source, &resolved_agy_home) {
+                ("Codex", _) => p
+                    .home
+                    .iter()
+                    .chain(provider_homes.codex.iter())
+                    .find_map(|home| cache.codex(home, &id).ok()),
+                ("Antigravity" | "Antigravity IDE Extension", Some(home)) => cache
                     .antigravity(&home.join("conversations").join(format!("{id}.db")))
                     .ok(),
                 _ => None,
             }
             .unwrap_or_default();
-            if p.source == "Codex" {
+            if p.source == "Codex" && details.codex_home.is_none() {
                 details.codex_home.clone_from(&p.home);
             }
             if matches!(p.source, "Antigravity" | "Antigravity IDE Extension") {
@@ -771,25 +784,70 @@ fn collect(
             let row_id = resolved_native.unwrap_or_else(|| id.clone());
             let title = label(r.workspace.as_deref(), &row_id);
             let mut entry = row(row_id.clone(), r.state, title);
-            if source == "Antigravity"
-                && let Some(home) = resolve_antigravity_home(&row_id, None, agy_homes)
+            let mut details = match source {
+                "Antigravity" => {
+                    resolve_antigravity_home(&row_id, None, provider_homes.antigravity)
+                        .map(|home| {
+                            let mut d = cache
+                                .antigravity(
+                                    &home.join("conversations").join(format!("{row_id}.db")),
+                                )
+                                .unwrap_or_default();
+                            d.antigravity_home = Some(home);
+                            d
+                        })
+                        .unwrap_or_default()
+                }
+                "Codex" => provider_homes
+                    .codex
+                    .iter()
+                    .find_map(|home| cache.codex(home, &row_id).ok())
+                    .unwrap_or_default(),
+                "OpenCode" => {
+                    let mut d = crate::telemetry::LocalDetails::default();
+                    if let Some(home) = provider_homes.opencode {
+                        let (parent, prompt) = cache.opencode(home, &row_id);
+                        d.parent_session_id = parent;
+                        d.last_prompt = prompt;
+                    }
+                    d
+                }
+                "Hermes" => {
+                    let mut d = crate::telemetry::LocalDetails::default();
+                    if let Some(home) = provider_homes.hermes {
+                        d.last_prompt = cache.hermes_prompt(home, &row_id);
+                    }
+                    d
+                }
+                _ => crate::telemetry::LocalDetails::default(),
+            };
+            if details.project.is_none() {
+                details.project.clone_from(&r.workspace);
+            }
+            if source == "Claude Code"
+                && details.last_prompt.is_none()
+                && let Some(home) = provider_homes.claude
             {
-                let mut details = cache
-                    .antigravity(&home.join("conversations").join(format!("{row_id}.db")))
-                    .unwrap_or_default();
-                details.antigravity_home = Some(home);
-                if details.project.is_none() {
-                    details.project.clone_from(&r.workspace);
-                }
-                if r.state == Some(AgentState::Done) {
-                    details.idle_proof_at = r.updated_at;
-                }
+                details.last_prompt =
+                    cache.claude_code_prompt(home, details.project.as_deref(), &row_id);
+            }
+            if details.branch.is_none()
+                && let Some(project) = details.project.as_deref()
+            {
+                details.branch = cache.git_branch(project);
+            }
+            if r.state == Some(AgentState::Done) {
+                details.idle_proof_at = r
+                    .updated_at
+                    .or_else(|| {
+                        (source == "Codex")
+                            .then(|| details.codex_turn_end.map(|end| end.at))
+                            .flatten()
+                    })
+                    .or(details.idle_proof_at);
+            }
+            if details != crate::telemetry::LocalDetails::default() {
                 entry.details = Some(details);
-            } else if r.state == Some(AgentState::Done) {
-                entry.details = Some(crate::telemetry::LocalDetails {
-                    idle_proof_at: r.updated_at,
-                    ..Default::default()
-                });
             }
             entry.orca_id = Some(id);
             group.rows.insert(row_id, entry);
@@ -813,7 +871,7 @@ fn collect(
                     .details
                     .as_ref()
                     .is_none_or(|d| d.model.is_none() && d.input.is_none() && d.output.is_none())
-                && let Some(home) = resolve_antigravity_home(&id, None, agy_homes)
+                && let Some(home) = resolve_antigravity_home(&id, None, provider_homes.antigravity)
                 && let Ok(mut hydrated) =
                     cache.antigravity(&home.join("conversations").join(format!("{id}.db")))
             {
@@ -1234,6 +1292,27 @@ pub(crate) fn default_codex_homes() -> Vec<PathBuf> {
     codex_homes
 }
 
+fn default_hermes_home() -> Option<PathBuf> {
+    std::env::var_os("HERMES_HOME")
+        .map(PathBuf::from)
+        .or_else(|| base_home().map(|h| h.join(".hermes")))
+}
+
+fn default_opencode_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| base_home().map(|home| home.join(".local/share")))
+        .map(|path| path.join("opencode"))
+}
+
+fn default_claude_home() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| base_home().map(|home| home.join(".claude")))
+}
+
 fn default_orca_agy_session_roots() -> Vec<PathBuf> {
     if let Some(dir) = std::env::var_os("ORCA_DATA_DIR")
         && !dir.is_empty()
@@ -1442,20 +1521,12 @@ fn hydrate_stored_prompts(
         .or_else(|| base_home().map(|h| h.join(".gemini")))
         .map(|h| h.join("antigravity-cli"));
     let agy_ext_home = base_home().map(|h| h.join(".gemini/antigravity"));
-    let hermes_home = std::env::var_os("HERMES_HOME")
-        .map(PathBuf::from)
-        .or_else(|| base_home().map(|h| h.join(".hermes")));
-    let opencode_home = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| base_home().map(|home| home.join(".local/share")))
-        .map(|path| path.join("opencode"));
-    let claude_home = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| base_home().map(|home| home.join(".claude")));
+    let hermes_home = default_hermes_home();
+    let opencode_home = default_opencode_home();
+    let claude_home = default_claude_home();
 
     let now_ms = chrono::Utc::now().timestamp_millis();
+    let mut backfilled_any = false;
     for s in sessions {
         if paused.contains(&s.source) {
             continue;
@@ -1465,59 +1536,141 @@ fn hydrate_stored_prompts(
         if state.checked.get(&key).is_some_and(|prev| *prev >= stamp) {
             continue;
         }
-        if prompts.lock().unwrap().get(&s.source, &s.id).is_some() {
+        let needs_prompt = prompts.lock().unwrap().get(&s.source, &s.id).is_none();
+        let needs_local = matches!(
+            s.source.as_str(),
+            "Codex" | "Antigravity" | "Antigravity IDE Extension"
+        ) && s.local.as_ref().is_none_or(|d| {
+            (d.model.is_none() && d.input.is_none() && d.output.is_none())
+                || (d.branch.is_none() && d.project.is_some())
+        });
+        if !needs_prompt && !needs_local {
             state.checked.insert(key, stamp);
             continue;
         }
-        let found = match s.source.as_str() {
-            "Antigravity" if uuid(&s.id).is_some() => {
-                let recorded = s.local.as_ref().and_then(|d| d.antigravity_home.as_ref());
-                recorded
-                    .into_iter()
-                    .chain(agy_homes.iter())
-                    .chain(agy_home.iter())
-                    .find_map(|home| {
-                        cache.antigravity_prompt(
-                            &home.join("conversations").join(format!("{}.db", s.id)),
-                        )
-                    })
-            }
-            "Antigravity IDE Extension" if uuid(&s.id).is_some() => {
-                let recorded = s.local.as_ref().and_then(|d| d.antigravity_home.as_ref());
-                recorded
-                    .into_iter()
-                    .chain(agy_ext_home.iter())
-                    .chain(agy_homes.iter())
-                    .find_map(|home| {
-                        cache.antigravity_prompt(
-                            &home.join("conversations").join(format!("{}.db", s.id)),
-                        )
-                    })
-            }
-            "Codex" => {
-                let recorded = s.local.as_ref().and_then(|d| d.codex_home.as_ref());
-                let homes = recorded.map_or(codex_homes, std::slice::from_ref);
-                homes
-                    .iter()
-                    .find_map(|home| cache.codex_prompt(home, &s.id))
-            }
-            "Hermes" => hermes_home
-                .as_deref()
-                .and_then(|home| cache.hermes_prompt(home, &s.id)),
-            "OpenCode" => opencode_home
-                .as_deref()
-                .and_then(|home| cache.opencode(home, &s.id).1),
-            "Claude Code" => claude_home.as_deref().and_then(|home| {
-                cache.claude_code_prompt(
-                    home,
-                    s.local.as_ref().and_then(|d| d.project.as_deref()),
-                    &s.id,
-                )
-            }),
-            _ => None,
-        };
+        let mut backfilled: Option<crate::telemetry::LocalDetails> = None;
+        let found =
+            match s.source.as_str() {
+                "Antigravity" if uuid(&s.id).is_some() => {
+                    let recorded = s.local.as_ref().and_then(|d| d.antigravity_home.as_ref());
+                    let resolved = recorded
+                        .into_iter()
+                        .chain(agy_homes.iter())
+                        .chain(agy_home.iter())
+                        .find_map(|home| {
+                            let db_path = home.join("conversations").join(format!("{}.db", s.id));
+                            db_path.is_file().then(|| (home.clone(), db_path))
+                        });
+                    if let Some((home, db_path)) = resolved {
+                        if needs_local {
+                            if let Ok(mut details) = cache.antigravity(&db_path) {
+                                details.antigravity_home = Some(home);
+                                let prompt = details.last_prompt.clone();
+                                let project = details.project.as_deref().or_else(|| {
+                                    s.local.as_ref().and_then(|d| d.project.as_deref())
+                                });
+                                if details.branch.is_none()
+                                    && let Some(project) = project
+                                {
+                                    details.branch = cache.git_branch(project);
+                                }
+                                backfilled = Some(details);
+                                prompt
+                            } else {
+                                cache.antigravity_prompt(&db_path)
+                            }
+                        } else {
+                            cache.antigravity_prompt(&db_path)
+                        }
+                    } else {
+                        None
+                    }
+                }
+                "Antigravity IDE Extension" if uuid(&s.id).is_some() => {
+                    let recorded = s.local.as_ref().and_then(|d| d.antigravity_home.as_ref());
+                    let resolved = recorded
+                        .into_iter()
+                        .chain(agy_ext_home.iter())
+                        .chain(agy_homes.iter())
+                        .find_map(|home| {
+                            let db_path = home.join("conversations").join(format!("{}.db", s.id));
+                            db_path.is_file().then(|| (home.clone(), db_path))
+                        });
+                    if let Some((home, db_path)) = resolved {
+                        if needs_local {
+                            if let Ok(mut details) = cache.antigravity(&db_path) {
+                                details.antigravity_home = Some(home);
+                                let prompt = details.last_prompt.clone();
+                                let project = details.project.as_deref().or_else(|| {
+                                    s.local.as_ref().and_then(|d| d.project.as_deref())
+                                });
+                                if details.branch.is_none()
+                                    && let Some(project) = project
+                                {
+                                    details.branch = cache.git_branch(project);
+                                }
+                                backfilled = Some(details);
+                                prompt
+                            } else {
+                                cache.antigravity_prompt(&db_path)
+                            }
+                        } else {
+                            cache.antigravity_prompt(&db_path)
+                        }
+                    } else {
+                        None
+                    }
+                }
+                "Codex" => {
+                    let recorded = s.local.as_ref().and_then(|d| d.codex_home.as_ref());
+                    let homes = recorded.map_or(codex_homes, std::slice::from_ref);
+                    if let Some(mut details) =
+                        homes.iter().find_map(|home| cache.codex(home, &s.id).ok())
+                    {
+                        let prompt = details.last_prompt.clone();
+                        if needs_local {
+                            let project = details
+                                .project
+                                .as_deref()
+                                .or_else(|| s.local.as_ref().and_then(|d| d.project.as_deref()));
+                            if details.branch.is_none()
+                                && let Some(project) = project
+                            {
+                                details.branch = cache.git_branch(project);
+                            }
+                            backfilled = Some(details);
+                        }
+                        prompt
+                    } else {
+                        None
+                    }
+                }
+                "Hermes" if needs_prompt => hermes_home
+                    .as_deref()
+                    .and_then(|home| cache.hermes_prompt(home, &s.id)),
+                "OpenCode" if needs_prompt => opencode_home
+                    .as_deref()
+                    .and_then(|home| cache.opencode(home, &s.id).1),
+                "Claude Code" if needs_prompt => claude_home.as_deref().and_then(|home| {
+                    cache.claude_code_prompt(
+                        home,
+                        s.local.as_ref().and_then(|d| d.project.as_deref()),
+                        &s.id,
+                    )
+                }),
+                _ => None,
+            };
+        if let Some(details) = backfilled.as_ref()
+            && db
+                .lock()
+                .unwrap()
+                .backfill_local_details(&s.source, &s.id, details)
+                .unwrap_or(false)
+        {
+            backfilled_any = true;
+        }
         state.checked.insert(key, stamp);
-        if let Some(preview) = found {
+        if needs_prompt && let Some(preview) = found {
             let paused = db.lock().unwrap().is_paused(&s.source);
             if !paused {
                 prompts
@@ -1526,6 +1679,9 @@ fn hydrate_stored_prompts(
                     .set_preview(s.source, s.id, None, preview, now_ms);
             }
         }
+    }
+    if backfilled_any && let Ok(rev) = db.lock().unwrap().max_revision() {
+        state.last_revision = Some(rev);
     }
 }
 
@@ -1597,6 +1753,9 @@ pub fn start(
         let mut next_recovery = Instant::now();
         let codex_homes = default_codex_homes();
         let mut agy_homes = default_antigravity_homes();
+        let hermes_home = default_hermes_home();
+        let opencode_home = default_opencode_home();
+        let claude_home = default_claude_home();
         let domain_db = default_orca_domain_db();
         let _ = recover_tx.try_send(RecoveryJob {
             codex_homes: codex_homes.clone(),
@@ -1620,6 +1779,16 @@ pub fn start(
             if run_recovery {
                 agy_homes = default_antigravity_homes();
             }
+            let mut active_codex_homes = codex_homes.clone();
+            for home in candidates
+                .iter()
+                .filter(|p| p.source == "Codex")
+                .filter_map(|p| p.home.as_ref())
+            {
+                if !active_codex_homes.contains(home) {
+                    active_codex_homes.push(home.clone());
+                }
+            }
             let mut active_agy_homes = agy_homes.clone();
             for home in candidates
                 .iter()
@@ -1630,6 +1799,13 @@ pub fn start(
                     active_agy_homes.push(home.clone());
                 }
             }
+            let provider_homes = ProviderHomes {
+                codex: &active_codex_homes,
+                antigravity: &active_agy_homes,
+                opencode: opencode_home.as_deref(),
+                claude: claude_home.as_deref(),
+                hermes: hermes_home.as_deref(),
+            };
             let orca = (orca_running || candidates.iter().any(|p| p.managed.is_some()))
                 .then(orca_executable)
                 .flatten()
@@ -1647,7 +1823,7 @@ pub fn start(
                 ports.as_ref(),
                 &mut orca_seen,
                 orca_domain.as_deref(),
-                &active_agy_homes,
+                &provider_homes,
             );
             if let Err(e) = abtop::supplement(&candidates, &mut found, &mut cache) {
                 for name in ["Claude Code", "OpenCode"] {
@@ -1761,16 +1937,7 @@ pub fn start(
             {
                 eprintln!("Orca recovery: {e}");
             }
-            let mut homes = codex_homes.clone();
-            for home in candidates
-                .iter()
-                .filter(|p| p.source == "Codex")
-                .filter_map(|p| p.home.as_ref())
-            {
-                if !homes.contains(home) {
-                    homes.push(home.clone());
-                }
-            }
+            let homes = active_codex_homes;
             let agy = active_agy_homes;
             if force_recovery {
                 let (done_tx, done_rx) = mpsc::sync_channel(1);
@@ -1958,7 +2125,7 @@ mod tests {
             None,
             &mut OrcaSessions::new(),
             None,
-            &[],
+            &ProviderHomes::default(),
         );
         assert!(!groups.contains_key("Hermes"));
         assert!(!hermes_model_probe(
@@ -2001,7 +2168,7 @@ mod tests {
             None,
             &mut OrcaSessions::new(),
             None,
-            &[],
+            &ProviderHomes::default(),
         );
         assert!(groups["Codex"].rows.is_empty());
     }
@@ -2035,7 +2202,7 @@ mod tests {
                 None,
                 &mut tracked,
                 None,
-                &[],
+                &ProviderHomes::default(),
             );
             if state == AgentState::Done && before == 0 {
                 assert!(groups.is_empty());
@@ -2087,7 +2254,7 @@ mod tests {
             None,
             &mut OrcaSessions::new(),
             None,
-            &[],
+            &ProviderHomes::default(),
         );
         let mut rows = groups["Copilot CLI"].rows.values();
         let session = rows.next().unwrap();
@@ -2634,7 +2801,7 @@ mod tests {
             None,
             &mut OrcaSessions::new(),
             Some(domain.as_ref()),
-            &[],
+            &ProviderHomes::default(),
         );
         let agy_rows = &groups["Antigravity"].rows;
         assert_eq!(agy_rows.len(), 2);
@@ -2909,7 +3076,10 @@ mod tests {
             None,
             &mut OrcaSessions::new(),
             Some(domain.as_ref()),
-            std::slice::from_ref(&orca_agy_home),
+            &ProviderHomes {
+                antigravity: std::slice::from_ref(&orca_agy_home),
+                ..Default::default()
+            },
         );
 
         let agy_row = &groups["Antigravity"].rows[&native_id];
@@ -2929,6 +3099,234 @@ mod tests {
         assert_eq!(ext_d.context, Some(10_000));
         assert_eq!(ext_d.limit, Some(512_000));
         assert!((ext_d.output_rate.unwrap() - 50.0).abs() < 1e-6);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn collect_hydrates_orca_only_codex_opencode_and_worktree_branch_and_backfills_stored() {
+        let dir = std::env::temp_dir().join(format!("aitm-orca-hydrate-{}", Uuid::new_v4()));
+        let codex_home = dir.join("codex-home");
+        let sessions_dir = codex_home.join("sessions/2026/12/09");
+        let opencode_home = dir.join("opencode-home");
+        let git_wt_dir = dir.join("repo/.git/worktrees/ws-1");
+        let worktree = dir.join("workspaces/ws-1");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::create_dir_all(&opencode_home).unwrap();
+        std::fs::create_dir_all(&git_wt_dir).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            git_wt_dir.join("HEAD"),
+            "ref: refs/heads/feat/orca-codex-hydration\n",
+        )
+        .unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", git_wt_dir.display()),
+        )
+        .unwrap();
+
+        let orca_codex_id = Uuid::new_v4().to_string();
+        let native_codex_id = Uuid::new_v4().to_string();
+        let orca_oc_id = Uuid::new_v4().to_string();
+        let native_oc_id = "ses_opencode_123";
+
+        let rollout = sessions_dir.join(format!("rollout-{native_codex_id}.jsonl"));
+        std::fs::write(
+            &rollout,
+            concat!(
+                "{\"timestamp\":\"2026-12-09T10:00:01Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.4\"}}\n",
+                "{\"timestamp\":\"2026-12-09T10:00:02Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Fix telemetry hydration\"}}\n",
+                "{\"timestamp\":\"2026-12-09T10:00:03Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"call_id\":\"c1\",\"input\":\"git status\"}}\n",
+                "{\"timestamp\":\"2026-12-09T10:00:04Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":9000,\"output_tokens\":350,\"cached_input_tokens\":6000,\"total_tokens\":9350},\"last_token_usage\":{\"total_tokens\":9000},\"model_context_window\":272000}}}\n",
+            ),
+        )
+        .unwrap();
+        {
+            let db = rusqlite::Connection::open(codex_home.join("state_5.sqlite")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, model TEXT, git_branch TEXT, tokens_used INTEGER);",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO threads VALUES(?1, ?2, ?3, ?4, NULL, ?5)",
+                rusqlite::params![
+                    native_codex_id,
+                    rollout.to_string_lossy().as_ref(),
+                    worktree.to_string_lossy().as_ref(),
+                    "gpt-5.4",
+                    9350i64
+                ],
+            )
+            .unwrap();
+        }
+        {
+            let db = rusqlite::Connection::open(opencode_home.join("opencode.db")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT);
+                 CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+                 CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO session VALUES(?1, ?2)",
+                rusqlite::params![native_oc_id, "ses_parent_001"],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO message VALUES('m1', ?1, 1000, '{\"role\":\"user\"}')",
+                [native_oc_id],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO part VALUES('p1', 'm1', ?1, 1001, '{\"type\":\"text\",\"text\":\"Audit OpenCode\"}')",
+                [native_oc_id],
+            )
+            .unwrap();
+        }
+
+        let domain_path = dir.join("agent-session-domain.db");
+        {
+            let db = rusqlite::Connection::open(&domain_path).unwrap();
+            db.execute(
+                "CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, adopted_native_id TEXT, record_json TEXT NOT NULL)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO agent_session_records VALUES(?1, ?2, ?3)",
+                rusqlite::params![
+                    orca_codex_id,
+                    native_codex_id,
+                    serde_json::json!({"provider": "codex"}).to_string()
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO agent_session_records VALUES(?1, ?2, ?3)",
+                rusqlite::params![
+                    orca_oc_id,
+                    native_oc_id,
+                    serde_json::json!({"provider": "opencode"}).to_string()
+                ],
+            )
+            .unwrap();
+        }
+
+        let mut cache = Cache::default();
+        let domain = cache.orca_domain(&domain_path).unwrap();
+        let listing = Ok(Listing {
+            truncated: false,
+            agents: vec![
+                OrcaRow {
+                    orca_session_id: Some(orca_codex_id.clone()),
+                    agent: Some("codex".into()),
+                    state: Some(AgentState::Working),
+                    workspace: Some(worktree.to_string_lossy().into_owned()),
+                    updated_at: Some(chrono::Utc::now().timestamp_millis()),
+                },
+                OrcaRow {
+                    orca_session_id: Some(orca_oc_id.clone()),
+                    agent: Some("opencode".into()),
+                    state: Some(AgentState::Working),
+                    workspace: Some(worktree.to_string_lossy().into_owned()),
+                    updated_at: Some(chrono::Utc::now().timestamp_millis()),
+                },
+            ],
+        });
+
+        let groups = collect(
+            &[],
+            Some(&listing),
+            &Ok(BTreeMap::new()),
+            &mut cache,
+            None,
+            &mut OrcaSessions::new(),
+            Some(domain.as_ref()),
+            &ProviderHomes {
+                codex: std::slice::from_ref(&codex_home),
+                opencode: Some(opencode_home.as_path()),
+                ..Default::default()
+            },
+        );
+
+        let codex_row = &groups["Codex"].rows[&native_codex_id];
+        let cd = codex_row.details.as_ref().unwrap();
+        assert_eq!(cd.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(cd.input, Some(9000));
+        assert_eq!(cd.output, Some(350));
+        assert_eq!(cd.cached, Some(6000));
+        assert_eq!(cd.context, Some(9000));
+        assert_eq!(cd.limit, Some(272_000));
+        assert_eq!(cd.codex_home.as_deref(), Some(codex_home.as_path()));
+        assert_eq!(cd.branch.as_deref(), Some("feat/orca-codex-hydration"));
+        assert_eq!(cd.last_operation.as_deref(), Some("도구 호출 · exec"));
+        assert_eq!(
+            cd.last_prompt.as_ref().map(|p| p.text.as_str()),
+            Some("Fix telemetry hydration")
+        );
+
+        let oc_row = &groups["OpenCode"].rows[native_oc_id];
+        let od = oc_row.details.as_ref().unwrap();
+        assert_eq!(od.parent_session_id.as_deref(), Some("ses_parent_001"));
+        assert_eq!(od.branch.as_deref(), Some("feat/orca-codex-hydration"));
+        assert_eq!(
+            od.last_prompt.as_ref().map(|p| p.text.as_str()),
+            Some("Audit OpenCode")
+        );
+
+        // Stored wiped Codex session is backfilled by hydrate_stored_prompts.
+        let store = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
+        store
+            .lock()
+            .unwrap()
+            .inventory(&crate::inventory::Inventory {
+                source: "Codex".into(),
+                observer: "local-discovery".into(),
+                service: "Codex · 자동 감지".into(),
+                evidence: "test".into(),
+                epoch: 1,
+                complete: true,
+                rows: Some(vec![InventoryRow {
+                    id: native_codex_id.clone(),
+                    orca_id: None,
+                    state: Some(AgentState::Done),
+                    active_runs: None,
+                    label: Some("codex-wiped".into()),
+                    details: None,
+                }]),
+            })
+            .unwrap();
+        let prompts = Mutex::new(crate::prompt::PromptStore::default());
+        let mut hydration = HydrationState::default();
+        hydrate_stored_prompts(
+            &store,
+            &prompts,
+            &mut Cache::default(),
+            std::slice::from_ref(&codex_home),
+            &[],
+            &mut hydration,
+            false,
+        );
+        let backfilled = store
+            .lock()
+            .unwrap()
+            .session("Codex", &native_codex_id)
+            .unwrap();
+        let bd = backfilled.local.as_ref().unwrap();
+        assert_eq!(bd.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(bd.input, Some(9000));
+        assert_eq!(bd.context, Some(9000));
+        assert_eq!(bd.limit, Some(272_000));
+        assert_eq!(bd.branch.as_deref(), Some("feat/orca-codex-hydration"));
+        assert_eq!(
+            prompts
+                .lock()
+                .unwrap()
+                .get("Codex", &native_codex_id)
+                .map(|p| p.text),
+            Some("Fix telemetry hydration".to_owned())
+        );
 
         std::fs::remove_dir_all(dir).unwrap();
     }

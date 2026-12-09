@@ -332,6 +332,7 @@ fn codex_line(line: &[u8], d: &mut LocalDetails) {
         && !text.contains("\"token_count\"")
         && !text.contains("\"turn_context\"")
         && !text.contains("\"function_call\"")
+        && !text.contains("\"custom_tool_call\"")
         && !text.contains("\"task_started\"")
         && !text.contains("\"task_complete\"")
         && !text.contains("\"turn_aborted\"")
@@ -385,7 +386,7 @@ fn codex_line(line: &[u8], d: &mut LocalDetails) {
             }
             return;
         }
-        ("response_item", Some("function_call")) => p
+        ("response_item", Some("function_call" | "custom_tool_call")) => p
             .name
             .filter(|s| {
                 s.len() <= 100
@@ -571,6 +572,14 @@ struct ClaudePromptCache {
     prompt: Option<crate::prompt::PromptPreview>,
 }
 
+struct GitBranchCache {
+    dot_git_stamp: Option<FileStamp>,
+    dot_git_is_file: bool,
+    head_path: Option<PathBuf>,
+    head_stamp: Option<FileStamp>,
+    branch: Option<String>,
+}
+
 #[derive(Default)]
 pub struct Cache {
     codex: BTreeMap<String, Tail>,
@@ -583,7 +592,7 @@ pub struct Cache {
     hermes_dbs: BTreeMap<PathBuf, HermesDbCache>,
     hermes_routes: BTreeMap<PathBuf, HermesRoutesCache>,
     claude_prompts: BTreeMap<(PathBuf, String), ClaudePromptCache>,
-    git_branches: BTreeMap<PathBuf, (Option<FileStamp>, Option<String>)>,
+    git_branches: BTreeMap<PathBuf, GitBranchCache>,
 }
 
 impl Cache {
@@ -1307,28 +1316,96 @@ impl Cache {
     }
 
     pub fn git_branch(&mut self, project: &str) -> Option<String> {
-        let head = Path::new(project).join(".git/HEAD");
-        let stamp = file_stamp(&head);
-        if let Some((prev, cached)) = self.git_branches.get(&head)
-            && *prev == stamp
-        {
-            return cached.clone();
-        }
-        let branch = if stamp.is_some()
-            && let Ok(file) = File::open(&head)
-        {
-            let mut text = String::new();
-            file.take(256).read_to_string(&mut text).ok().and_then(|_| {
-                text.trim()
-                    .strip_prefix("ref: refs/heads/")
-                    .map(str::to_owned)
+        let project_path = PathBuf::from(project);
+        let dot_git = project_path.join(".git");
+        let dot_git_meta = dot_git.metadata().ok();
+        let dot_git_is_file = dot_git_meta.as_ref().is_some_and(|m| m.is_file());
+        let dot_git_stamp = dot_git_meta.as_ref().and_then(|m| {
+            #[cfg(unix)]
+            let ino = {
+                use std::os::unix::fs::MetadataExt;
+                m.ino()
+            };
+            Some(FileStamp {
+                len: m.len(),
+                modified: m.modified().ok()?,
+                #[cfg(unix)]
+                ino,
             })
-        } else {
-            None
-        };
-        self.git_branches.insert(head, (stamp, branch.clone()));
+        });
+        if let Some(cached) = self.git_branches.get(&project_path)
+            && cached.dot_git_stamp == dot_git_stamp
+            && cached.dot_git_is_file == dot_git_is_file
+        {
+            match &cached.head_path {
+                Some(head) if file_stamp(head) == cached.head_stamp => {
+                    return cached.branch.clone();
+                }
+                None => return cached.branch.clone(),
+                _ => {}
+            }
+        }
+        let head_path = resolve_git_head(&project_path, &dot_git, dot_git_meta.as_ref());
+        let head_stamp = head_path.as_deref().and_then(file_stamp);
+        let branch = head_path
+            .as_deref()
+            .filter(|_| head_stamp.is_some())
+            .and_then(read_git_head_branch);
+        self.git_branches.insert(
+            project_path,
+            GitBranchCache {
+                dot_git_stamp,
+                dot_git_is_file,
+                head_path,
+                head_stamp,
+                branch: branch.clone(),
+            },
+        );
         branch
     }
+}
+
+fn resolve_git_head(
+    project: &Path,
+    dot_git: &Path,
+    meta: Option<&std::fs::Metadata>,
+) -> Option<PathBuf> {
+    let meta = meta?;
+    if meta.is_dir() {
+        return Some(dot_git.join("HEAD"));
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    // Git worktrees and submodules store a `.git` file pointing to `gitdir: <path>`.
+    let mut text = String::new();
+    File::open(dot_git)
+        .ok()?
+        .take(4096)
+        .read_to_string(&mut text)
+        .ok()?;
+    let target = text.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
+    if target.is_empty() || target.chars().any(char::is_control) {
+        return None;
+    }
+    let raw = PathBuf::from(target);
+    let gitdir = if raw.is_absolute() {
+        raw
+    } else {
+        project.join(raw)
+    };
+    Some(gitdir.join("HEAD"))
+}
+
+fn read_git_head_branch(head: &Path) -> Option<String> {
+    let mut text = String::new();
+    File::open(head)
+        .ok()?
+        .take(256)
+        .read_to_string(&mut text)
+        .ok()?;
+    let branch = text.trim().strip_prefix("ref: refs/heads/")?.trim();
+    (!branch.is_empty() && !branch.chars().any(char::is_control)).then(|| branch.to_owned())
 }
 
 fn antigravity_summary_state(status: &str, killed: bool) -> Option<crate::AgentState> {
@@ -2930,5 +3007,93 @@ mod tests {
         );
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn git_branch_resolves_worktree_gitdir_files_and_invalidates() {
+        let dir = std::env::temp_dir().join(format!("aitm-worktree-git-{}", uuid::Uuid::new_v4()));
+        let main_git = dir.join("repo/.git/worktrees/feat-a");
+        let other_git = dir.join("repo/.git/worktrees/feat-b");
+        let wt_abs = dir.join("workspaces/feat-a");
+        let wt_rel = dir.join("workspaces/feat-rel");
+        let wt_bad = dir.join("workspaces/feat-bad");
+        std::fs::create_dir_all(&main_git).unwrap();
+        std::fs::create_dir_all(&other_git).unwrap();
+        std::fs::create_dir_all(&wt_abs).unwrap();
+        std::fs::create_dir_all(&wt_rel).unwrap();
+        std::fs::create_dir_all(&wt_bad).unwrap();
+
+        std::fs::write(main_git.join("HEAD"), "ref: refs/heads/feat/worktree-a\n").unwrap();
+        std::fs::write(other_git.join("HEAD"), "ref: refs/heads/feat/worktree-b\n").unwrap();
+        std::fs::write(
+            wt_abs.join(".git"),
+            format!("gitdir: {}\n", main_git.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            wt_rel.join(".git"),
+            "gitdir: ../../repo/.git/worktrees/feat-a\r\n",
+        )
+        .unwrap();
+        std::fs::write(wt_bad.join(".git"), "not-a-gitdir-line\n").unwrap();
+
+        let mut cache = Cache::default();
+        assert_eq!(
+            cache.git_branch(wt_abs.to_str().unwrap()).as_deref(),
+            Some("feat/worktree-a")
+        );
+        assert_eq!(
+            cache.git_branch(wt_rel.to_str().unwrap()).as_deref(),
+            Some("feat/worktree-a")
+        );
+        assert_eq!(cache.git_branch(wt_bad.to_str().unwrap()), None);
+
+        // Switching branches inside the worktree HEAD must invalidate the cache.
+        std::fs::write(
+            main_git.join("HEAD"),
+            "ref: refs/heads/feat/worktree-switched\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cache.git_branch(wt_abs.to_str().unwrap()).as_deref(),
+            Some("feat/worktree-switched")
+        );
+
+        // Repointing the `.git` file to another worktree dir must also invalidate the cache.
+        std::fs::write(
+            wt_abs.join(".git"),
+            format!("gitdir: {} \n", other_git.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            cache.git_branch(wt_abs.to_str().unwrap()).as_deref(),
+            Some("feat/worktree-b")
+        );
+
+        // Detached HEAD returns None cleanly.
+        std::fs::write(
+            other_git.join("HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        assert_eq!(cache.git_branch(wt_abs.to_str().unwrap()), None);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn codex_line_tracks_custom_tool_call_last_operation() {
+        let mut d = LocalDetails::default();
+        codex_line(
+            br#"{"timestamp":"2026-12-09T10:00:05Z","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"c1","input":"SECRET_COMMAND_PAYLOAD"}}"#,
+            &mut d,
+        );
+        assert_eq!(d.last_operation.as_deref(), Some("도구 호출 · exec"));
+        assert!(d.activity_at.is_some());
+        assert!(
+            !serde_json::to_string(&d)
+                .unwrap()
+                .contains("SECRET_COMMAND_PAYLOAD")
+        );
     }
 }
