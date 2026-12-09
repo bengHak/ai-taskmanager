@@ -275,6 +275,12 @@ fn stream_tool_call(
         let exit_failed = item["exit_code"].as_i64().is_some_and(|code| code != 0);
         let status_failed = matches!(item["status"].as_str(), Some("failed" | "error"));
         let has_error = item.get("error").is_some_and(|v| !v.is_null());
+        if item_type == "command_execution" {
+            rec.command_failed = item["exit_code"].as_i64().map(|code| code != 0);
+            if status_failed || has_error {
+                rec.command_failed = Some(true);
+            }
+        }
         if exit_failed || status_failed || has_error {
             rec.status = tool_calls::ToolCallStatus::Failed;
             rec.error_summary = item["error"]
@@ -286,6 +292,9 @@ fn stream_tool_call(
         }
     }
 
+    if item_type == "command_execution" {
+        rec.capture_command(&item["command"]);
+    }
     rec.target_summary = match item_type {
         "command_execution" => item["command"]
             .as_str()

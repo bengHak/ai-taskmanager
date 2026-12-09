@@ -71,7 +71,7 @@ fn fresh_terminal_time(s: &Session, at: i64) -> bool {
 pub struct Store(Connection, u64);
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        let db = Connection::open(path)?;
+        let mut db = Connection::open(path)?;
         db.execute_batch("PRAGMA journal_mode=WAL;
  PRAGMA synchronous=NORMAL;
  PRAGMA temp_store=MEMORY;
@@ -95,7 +95,7 @@ impl Store {
  CREATE INDEX IF NOT EXISTS idx_sessions_antigravity_recovery ON sessions(source,id) WHERE source='Antigravity' AND json_extract(body,'$.observers.local-discovery')=0 AND json_extract(body,'$.agent_state') IN ('working','blocked');
  CREATE INDEX IF NOT EXISTS idx_sessions_other_local_recovery ON sessions(source,id) WHERE source NOT IN ('Codex','Antigravity') AND json_extract(body,'$.observers.local-discovery')=0 AND json_extract(body,'$.agent_state') IN ('working','blocked');
  CREATE INDEX IF NOT EXISTS idx_discovery_aliases_native ON discovery_aliases(source,native_id);
- CREATE TABLE IF NOT EXISTS tool_calls(source TEXT NOT NULL,session_id TEXT NOT NULL,call_uid TEXT NOT NULL,provider_call_id TEXT,seq INTEGER NOT NULL DEFAULT 0,run_id TEXT,tool_name TEXT NOT NULL,canonical_name TEXT NOT NULL,category TEXT NOT NULL,target_summary TEXT,status TEXT NOT NULL,started_at INTEGER,ended_at INTEGER,duration_ms INTEGER,model TEXT,subagent INTEGER NOT NULL DEFAULT 0,origin TEXT NOT NULL,error_summary TEXT,updated_at INTEGER NOT NULL,PRIMARY KEY(source,session_id,call_uid));
+ CREATE TABLE IF NOT EXISTS tool_calls(source TEXT NOT NULL,session_id TEXT NOT NULL,call_uid TEXT NOT NULL,provider_call_id TEXT,seq INTEGER NOT NULL DEFAULT 0,run_id TEXT,tool_name TEXT NOT NULL,canonical_name TEXT NOT NULL,category TEXT NOT NULL,target_summary TEXT,status TEXT NOT NULL,started_at INTEGER,ended_at INTEGER,duration_ms INTEGER,model TEXT,subagent INTEGER NOT NULL DEFAULT 0,origin TEXT NOT NULL,error_summary TEXT,updated_at INTEGER NOT NULL,command_label TEXT,command_failed INTEGER,PRIMARY KEY(source,session_id,call_uid));
  CREATE INDEX IF NOT EXISTS idx_tool_calls_session_time ON tool_calls(source,session_id,started_at DESC,seq DESC);
  CREATE INDEX IF NOT EXISTS idx_tool_calls_time ON tool_calls(started_at DESC,seq DESC);
  CREATE INDEX IF NOT EXISTS idx_tool_calls_name_time ON tool_calls(tool_name,started_at DESC);
@@ -104,6 +104,27 @@ impl Store {
  CREATE INDEX IF NOT EXISTS idx_tool_calls_status_time ON tool_calls(status,started_at DESC);
  CREATE TABLE IF NOT EXISTS tool_call_index_state(source TEXT NOT NULL,session_id TEXT NOT NULL,artifact_path TEXT NOT NULL,inode INTEGER,byte_offset INTEGER NOT NULL DEFAULT 0,file_len INTEGER NOT NULL DEFAULT 0,mtime_ns INTEGER NOT NULL DEFAULT 0,watermark_int INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL,PRIMARY KEY(source,session_id,artifact_path));
  INSERT INTO session_revisions(source,id) SELECT source,id FROM sessions s WHERE NOT EXISTS(SELECT 1 FROM session_revisions r WHERE r.source=s.source AND r.id=s.id);")?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for (name, column_sql) in [
+            (
+                "command_label",
+                "ALTER TABLE tool_calls ADD COLUMN command_label TEXT",
+            ),
+            (
+                "command_failed",
+                "ALTER TABLE tool_calls ADD COLUMN command_failed INTEGER",
+            ),
+        ] {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tool_calls') WHERE name=?)",
+                [name],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                tx.execute(column_sql, [])?;
+            }
+        }
+        tx.commit()?;
         let has_tools: bool = db
             .query_row("SELECT EXISTS(SELECT 1 FROM tool_calls LIMIT 1)", [], |r| {
                 r.get(0)
@@ -839,8 +860,8 @@ fn migrate_tool_calls_alias(
     native: &str,
 ) -> Result<bool> {
     let moved = tx.execute(
-        "INSERT OR IGNORE INTO tool_calls(source,session_id,call_uid,provider_call_id,seq,run_id,tool_name,canonical_name,category,target_summary,status,started_at,ended_at,duration_ms,model,subagent,origin,error_summary,updated_at)
-         SELECT source,?3,call_uid,provider_call_id,seq,run_id,tool_name,canonical_name,category,target_summary,status,started_at,ended_at,duration_ms,model,subagent,origin,error_summary,updated_at
+        "INSERT OR IGNORE INTO tool_calls(source,session_id,call_uid,provider_call_id,seq,run_id,tool_name,canonical_name,category,target_summary,status,started_at,ended_at,duration_ms,model,subagent,origin,error_summary,updated_at,command_label,command_failed)
+         SELECT source,?3,call_uid,provider_call_id,seq,run_id,tool_name,canonical_name,category,target_summary,status,started_at,ended_at,duration_ms,model,subagent,origin,error_summary,updated_at,command_label,command_failed
          FROM tool_calls WHERE source=?1 AND session_id=?2",
         params![source, host, native],
     )?;
@@ -1475,8 +1496,9 @@ impl Store {
                     "INSERT INTO tool_calls(
                         source,session_id,call_uid,provider_call_id,seq,run_id,
                         tool_name,canonical_name,category,target_summary,status,
-                        started_at,ended_at,duration_ms,model,subagent,origin,error_summary,updated_at
-                    ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+                        started_at,ended_at,duration_ms,model,subagent,origin,error_summary,updated_at,
+                        command_label,command_failed
+                    ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
                     ON CONFLICT(source,session_id,call_uid) DO UPDATE SET
                         provider_call_id = coalesce(excluded.provider_call_id, tool_calls.provider_call_id),
                         seq = CASE WHEN tool_calls.seq > 0 THEN tool_calls.seq ELSE excluded.seq END,
@@ -1485,6 +1507,9 @@ impl Store {
                         canonical_name = CASE WHEN excluded.tool_name != '' AND excluded.tool_name != 'tool' THEN excluded.canonical_name ELSE tool_calls.canonical_name END,
                         category = CASE WHEN excluded.tool_name != '' AND excluded.tool_name != 'tool' THEN excluded.category ELSE tool_calls.category END,
                         target_summary = coalesce(excluded.target_summary, tool_calls.target_summary),
+                        command_label = coalesce(nullif(excluded.command_label, ''), tool_calls.command_label, excluded.command_label),
+                        command_failed = CASE WHEN excluded.command_failed = 1 THEN 1
+                            ELSE coalesce(tool_calls.command_failed, excluded.command_failed) END,
                         status = CASE
                             WHEN (CASE excluded.status WHEN 'failed' THEN 5 WHEN 'interrupted' THEN 4 WHEN 'completed' THEN 3 WHEN 'waiting_approval' THEN 2 WHEN 'running' THEN 1 ELSE 0 END)
                               >= (CASE tool_calls.status WHEN 'failed' THEN 5 WHEN 'interrupted' THEN 4 WHEN 'completed' THEN 3 WHEN 'waiting_approval' THEN 2 WHEN 'running' THEN 1 ELSE 0 END)
@@ -1519,6 +1544,8 @@ impl Store {
                         OR coalesce(excluded.run_id, tool_calls.run_id) IS NOT tool_calls.run_id
                         OR (excluded.tool_name != '' AND excluded.tool_name != 'tool' AND excluded.tool_name != tool_calls.tool_name)
                         OR coalesce(excluded.target_summary, tool_calls.target_summary) IS NOT tool_calls.target_summary
+                        OR coalesce(nullif(excluded.command_label, ''), tool_calls.command_label, excluded.command_label) IS NOT tool_calls.command_label
+                        OR (excluded.command_failed IS NOT NULL AND (tool_calls.command_failed IS NULL OR excluded.command_failed > tool_calls.command_failed))
                         OR (CASE excluded.status WHEN 'failed' THEN 5 WHEN 'interrupted' THEN 4 WHEN 'completed' THEN 3 WHEN 'waiting_approval' THEN 2 WHEN 'running' THEN 1 ELSE 0 END)
                            > (CASE tool_calls.status WHEN 'failed' THEN 5 WHEN 'interrupted' THEN 4 WHEN 'completed' THEN 3 WHEN 'waiting_approval' THEN 2 WHEN 'running' THEN 1 ELSE 0 END)
                         OR (excluded.started_at IS NOT NULL AND (tool_calls.started_at IS NULL OR excluded.started_at < tool_calls.started_at))
@@ -1553,6 +1580,13 @@ impl Store {
                         (Some(s), Some(e)) if e >= s => Some(e - s),
                         _ => rec.duration_ms.filter(|&d| d >= 0),
                     };
+                    let command_label = rec.command_label.as_deref().map(|label| {
+                        if tool_calls::commands::parse_label(label).is_some() {
+                            label
+                        } else {
+                            ""
+                        }
+                    });
                     let n = stmt.execute(params![
                         rec.source,
                         rec.session_id,
@@ -1573,6 +1607,8 @@ impl Store {
                         rec.origin.as_str(),
                         rec.error_summary,
                         now,
+                        command_label,
+                        rec.command_failed,
                     ])?;
                     changed += n;
                 }
@@ -1761,6 +1797,8 @@ impl Store {
                 canonical_name: r.get(7)?,
                 category,
                 target_summary: r.get(9)?,
+                command_label: None,
+                command_failed: None,
                 status,
                 started_at: r.get(11)?,
                 ended_at: r.get(12)?,
@@ -1784,6 +1822,83 @@ impl Store {
         })
     }
 
+    fn tool_command_stats(
+        &self,
+        query: &tool_calls::StatsQuery,
+        now_ms: i64,
+    ) -> Result<tool_calls::commands::CommandStats> {
+        use rusqlite::types::Value as SqlVal;
+        use tool_calls::commands::{self, CommandAggregation};
+
+        let mut filters = vec![
+            "t.category='shell'",
+            "lower(t.tool_name) NOT IN ('write_stdin','command_status','send_command_input')",
+        ];
+        let mut binds = Vec::new();
+        if let Some(source) = query.source.as_deref().filter(|s| !s.is_empty()) {
+            filters.push("t.source=?");
+            binds.push(SqlVal::Text(source.to_owned()));
+        }
+        if let Some(session) = query.session_id.as_deref().filter(|s| !s.is_empty()) {
+            filters.push("t.session_id=?");
+            binds.push(SqlVal::Text(session.to_owned()));
+        }
+        if let Some(cutoff) = query.window.cutoff_ms(now_ms) {
+            let prior_start = cutoff.saturating_sub(now_ms.saturating_sub(cutoff));
+            filters.push("(t.started_at>=? OR t.started_at IS NULL OR t.started_at<=0)");
+            binds.push(SqlVal::Integer(prior_start));
+        }
+        let sql = format!(
+            "SELECT t.source,t.tool_name,t.origin,t.status,t.started_at,t.ended_at,
+                    t.command_label,t.command_failed,
+                    CASE WHEN t.command_label IS NULL THEN t.target_summary END
+             FROM tool_calls t WHERE {}",
+            filters.join(" AND "),
+        );
+        let mut statement = self.0.prepare(&sql)?;
+        let mut rows = statement.query(rusqlite::params_from_iter(binds.iter()))?;
+        let search = query.search.trim().to_lowercase();
+        let mut result = CommandAggregation::new(query.window, now_ms);
+        while let Some(row) = rows.next()? {
+            let source = row.get_ref(0)?.as_str()?;
+            let tool = row.get_ref(1)?.as_str()?;
+            let origin = row.get_ref(2)?.as_str()?;
+            let status = row.get_ref(3)?.as_str()?;
+            let start = row.get::<_, Option<i64>>(4)?.filter(|at| *at > 0);
+            let end: Option<i64> = row.get(5)?;
+            let label = row.get_ref(6)?.as_str_or_null()?;
+            let command = match label {
+                Some(label) => commands::parse_label(label),
+                None => row.get_ref(8)?.as_str_or_null()?.and_then(|summary| {
+                    commands::from_legacy_summary(source, tool, origin, summary)
+                }),
+            };
+            if !search.is_empty()
+                && !command.is_some_and(|c| c.label().contains(&search))
+                && ![source, tool]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&search))
+            {
+                continue;
+            }
+            let elapsed = match (start, end) {
+                (Some(s), Some(e))
+                    if e >= s
+                        && e <= now_ms
+                        && matches!(status, "completed" | "failed" | "interrupted") =>
+                {
+                    Some(e - s)
+                }
+                _ => None,
+            };
+            let failed = row
+                .get::<_, Option<bool>>(7)?
+                .or_else(|| commands::legacy_outcome(source, origin, status));
+            result.observe(command, start, elapsed, failed);
+        }
+        Ok(result.finish())
+    }
+
     pub fn tool_call_stats(
         &self,
         query: &tool_calls::StatsQuery,
@@ -1792,6 +1907,10 @@ impl Store {
         use rusqlite::types::Value as SqlVal;
         use std::collections::{HashMap, HashSet};
 
+        let commands = query
+            .include_commands
+            .then(|| self.tool_command_stats(query, now_ms))
+            .transpose()?;
         let search = query.search.trim().to_lowercase();
         let mut where_parts: Vec<String> = Vec::new();
         let mut binds: Vec<SqlVal> = Vec::new();
@@ -2038,6 +2157,7 @@ impl Store {
                 by_tool: Vec::new(),
                 by_source: Vec::new(),
                 by_model: Vec::new(),
+                commands,
                 revision: self.1,
             });
         }
@@ -2160,6 +2280,7 @@ impl Store {
             by_tool,
             by_source,
             by_model,
+            commands,
             revision: self.1,
         })
     }

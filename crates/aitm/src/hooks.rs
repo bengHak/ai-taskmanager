@@ -29,6 +29,8 @@ pub struct Hook {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_target_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_command_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_interrupt: Option<bool>,
@@ -41,13 +43,17 @@ impl Hook {
     /// so large payloads (e.g. file writes) never cross the IPC socket.
     pub fn sanitize_for_ipc(&mut self) {
         let project = self.cwd.as_deref();
-        if self.tool_target_summary.is_none()
-            && let (Some(raw_name), Some(input)) = (&self.tool_name, &self.tool_input)
+        if let (Some(raw_name), Some(input)) = (&self.tool_name, &self.tool_input)
             && let Some(clean_name) = tool_calls::sanitize_tool_name(raw_name)
         {
             let (_, category) = tool_calls::classify(&clean_name);
-            self.tool_target_summary =
-                tool_calls::extract_target_summary(&clean_name, category, input, project);
+            if tool_calls::commands::captures_command(&clean_name, category) {
+                self.tool_command_label = Some(tool_calls::commands::from_input(input));
+            }
+            if self.tool_target_summary.is_none() {
+                self.tool_target_summary =
+                    tool_calls::extract_target_summary(&clean_name, category, input, project);
+            }
         }
         self.tool_input = None;
         if let Some(raw_err) = self.error.take() {
@@ -119,6 +125,12 @@ pub fn extract_tool_call(h: &Hook, s: &Session, now_ms: i64) -> Option<tool_call
                 tool_calls::extract_target_summary(&rec.tool_name, rec.category, input, project)
             })
         });
+
+    if let Some(input) = &h.tool_input {
+        rec.capture_command_input(input);
+    } else {
+        rec.command_label = h.tool_command_label.clone();
+    }
 
     match event {
         "PreToolUse" => {

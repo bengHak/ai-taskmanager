@@ -1,0 +1,473 @@
+//! Command analytics use a closed vocabulary. Provider arguments are inspected in memory.
+use super::{TimeWindow, ToolCallOrigin, ToolCategory};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+
+const MAX_COMMAND_BYTES: usize = 8_192;
+const MAX_WORDS: usize = 24;
+const EXECUTABLES: &[(&str, &[&str])] = &[
+    ("aitm", &["doctor", "rescan", "tools"]),
+    ("awk", &[]),
+    ("bash", &[]),
+    ("bat", &[]),
+    ("bun", &["add", "build", "install", "run", "test", "x"]),
+    (
+        "cargo",
+        &[
+            "bench", "build", "check", "clippy", "doc", "fmt", "install", "nextest", "run", "test",
+        ],
+    ),
+    ("cat", &[]),
+    ("cd", &[]),
+    ("chmod", &[]),
+    ("cp", &[]),
+    ("curl", &[]),
+    ("diff", &[]),
+    (
+        "docker",
+        &[
+            "build", "compose", "exec", "inspect", "logs", "ps", "pull", "run",
+        ],
+    ),
+    ("du", &[]),
+    ("echo", &[]),
+    ("fd", &[]),
+    ("find", &[]),
+    ("fish", &[]),
+    (
+        "git",
+        &[
+            "add",
+            "branch",
+            "checkout",
+            "clone",
+            "commit",
+            "diff",
+            "fetch",
+            "grep",
+            "log",
+            "ls-files",
+            "merge",
+            "pull",
+            "push",
+            "rebase",
+            "remote",
+            "restore",
+            "rev-parse",
+            "show",
+            "stash",
+            "status",
+            "switch",
+            "tag",
+            "worktree",
+        ],
+    ),
+    (
+        "gh",
+        &[
+            "api", "auth", "issue", "pr", "release", "repo", "run", "workflow",
+        ],
+    ),
+    (
+        "go",
+        &["build", "fmt", "get", "list", "mod", "run", "test", "vet"],
+    ),
+    ("grep", &[]),
+    ("head", &[]),
+    ("jq", &[]),
+    ("ls", &[]),
+    ("make", &[]),
+    ("mkdir", &[]),
+    ("mv", &[]),
+    ("node", &[]),
+    (
+        "npm",
+        &["ci", "exec", "install", "outdated", "run", "test", "view"],
+    ),
+    ("npx", &[]),
+    (
+        "orca",
+        &[
+            "automation",
+            "bot",
+            "computer",
+            "orchestration",
+            "session",
+            "terminal",
+        ],
+    ),
+    ("pip", &["check", "freeze", "install", "list", "show"]),
+    ("pnpm", &["add", "build", "exec", "install", "run", "test"]),
+    ("powershell", &[]),
+    ("pwsh", &[]),
+    ("pwd", &[]),
+    ("python", &[]),
+    ("python3", &[]),
+    ("pytest", &[]),
+    ("rg", &[]),
+    ("rm", &[]),
+    ("sed", &[]),
+    ("sh", &[]),
+    ("sort", &[]),
+    ("sqlite3", &[]),
+    ("ssh", &[]),
+    ("tail", &[]),
+    ("tar", &[]),
+    ("uv", &["add", "pip", "run", "sync"]),
+    ("wc", &[]),
+    ("which", &[]),
+    ("xargs", &[]),
+    ("yarn", &["add", "build", "install", "run", "test"]),
+    ("zsh", &[]),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Command {
+    executable: &'static str,
+    subcommand: Option<&'static str>,
+}
+
+impl Command {
+    fn new(executable: &'static str, subcommand: Option<&'static str>) -> Self {
+        Self {
+            executable,
+            subcommand,
+        }
+    }
+
+    pub(crate) fn label(self) -> String {
+        match self.subcommand {
+            Some(subcommand) => format!("{} {subcommand}", self.executable),
+            None => self.executable.to_owned(),
+        }
+    }
+}
+
+fn executable(value: &str) -> Option<(&'static str, &'static [&'static str])> {
+    if value.len() > MAX_COMMAND_BYTES
+        || value.contains(['$', '`', '*', '?', '[', ']', '{', '}', '\'', '"', '~', '\\'])
+        || value.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let basename = value.rsplit('/').next()?;
+    let name = basename.strip_suffix(".exe").unwrap_or(basename);
+    EXECUTABLES.iter().copied().find(|(exe, _)| *exe == name)
+}
+
+pub(crate) fn parse_label(label: &str) -> Option<Command> {
+    let (name, subcommand) = label.split_once(' ').unwrap_or((label, ""));
+    let (exe, subcommands) = EXECUTABLES.iter().copied().find(|(exe, _)| *exe == name)?;
+    if subcommand.is_empty() && name == label {
+        return Some(Command::new(exe, None));
+    }
+    let sub = subcommands.iter().copied().find(|sub| *sub == subcommand)?;
+    Some(Command::new(exe, Some(sub)))
+}
+
+pub(crate) fn captures_command(tool_name: &str, category: ToolCategory) -> bool {
+    category == ToolCategory::Shell
+        && !["write_stdin", "command_status", "send_command_input"]
+            .iter()
+            .any(|name| tool_name.eq_ignore_ascii_case(name))
+}
+
+/// Consume only the leading shell words. A list separator, comment, redirection,
+/// or unsupported quoting ends the prefix. Quoted literals are borrowed intact.
+fn shell_word<'a>(input: &mut &'a str) -> Option<&'a str> {
+    *input = input.trim_start_matches([' ', '\t']);
+    let first = input.chars().next()?;
+    let separator = |c: char| {
+        matches!(
+            c,
+            ' ' | '\t' | '\n' | '&' | '|' | ';' | '<' | '>' | '(' | ')'
+        )
+    };
+    if separator(first) || first == '#' {
+        return None;
+    }
+    if matches!(first, '\'' | '"') {
+        let rest = &input[1..];
+        let end = rest.find(first)?;
+        let (word, tail) = (&rest[..end], &rest[end + 1..]);
+        if !tail.chars().next().is_none_or(separator)
+            || (first == '"' && word.contains(['$', '`', '\\']))
+        {
+            return None;
+        }
+        *input = tail;
+        return Some(word);
+    }
+    let end = input.find(separator).unwrap_or(input.len());
+    let (word, tail) = input.split_at(end);
+    if word.contains(['\'', '"', '\\']) {
+        return None;
+    }
+    *input = tail;
+    Some(word)
+}
+
+fn assignment(word: &str) -> bool {
+    let Some((name, value)) = word.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        && !value.contains(['$', '`'])
+}
+
+fn from_words<'a>(
+    mut words: impl Iterator<Item = &'a str>,
+    shell: bool,
+    unwrap_shell: bool,
+) -> Option<Command> {
+    let mut words = words.by_ref().take(MAX_WORDS);
+    let first = if shell {
+        words.find(|word| !assignment(word))?
+    } else {
+        words.next()?
+    };
+    let (name, subcommands) = executable(first)?;
+    let bare = Command::new(name, None);
+    if unwrap_shell && matches!(name, "bash" | "fish" | "sh" | "zsh") {
+        if matches!(words.next(), Some("-c" | "-lc" | "-ic" | "-lic"))
+            && let Some(script) = words.next()
+        {
+            return from_text(script, false).or(Some(bare));
+        }
+        return Some(bare);
+    }
+    while let Some(word) = words.next() {
+        if name == "git" {
+            match word {
+                "-C" | "-c" | "--git-dir" | "--work-tree" => {
+                    if words.next().is_none() {
+                        break;
+                    }
+                    continue;
+                }
+                "--no-pager" | "--paginate" | "-p" | "-P" | "--no-optional-locks" => continue,
+                _ if ["--git-dir=", "--work-tree="]
+                    .iter()
+                    .any(|p| word.starts_with(p)) =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let subcommand = subcommands.iter().copied().find(|sub| *sub == word);
+        return Some(Command::new(name, subcommand));
+    }
+    Some(bare)
+}
+
+fn from_text(mut text: &str, unwrap_shell: bool) -> Option<Command> {
+    if text.len() > MAX_COMMAND_BYTES {
+        return None;
+    }
+    text = text.trim_start_matches([' ', '\t', '\n']);
+    from_words(
+        std::iter::from_fn(|| shell_word(&mut text)),
+        true,
+        unwrap_shell,
+    )
+}
+
+pub(super) fn capture(value: &Value) -> String {
+    let command = match value {
+        Value::String(text) => from_text(text, true),
+        Value::Array(argv) => from_words(argv.iter().map_while(Value::as_str), false, true),
+        _ => None,
+    };
+    command.map(Command::label).unwrap_or_default()
+}
+
+pub(crate) fn from_input(input: &Value) -> String {
+    ["command", "cmd", "CommandLine", "script"]
+        .iter()
+        .find_map(|field| input.get(field).filter(|v| v.is_string() || v.is_array()))
+        .map(capture)
+        .unwrap_or_default()
+}
+
+pub(crate) fn from_legacy_summary(
+    source: &str,
+    tool: &str,
+    origin: &str,
+    summary: &str,
+) -> Option<Command> {
+    let known_command_preview = match (source, origin) {
+        ("Claude Code", "hook" | "transcript")
+        | ("Codex", "stream" | "transcript")
+        | (
+            "Copilot CLI" | "Cursor IDE" | "OpenClaw" | "Antigravity" | "Antigravity IDE Extension",
+            "transcript",
+        )
+        | ("Hermes" | "Antigravity" | "Antigravity IDE Extension", "sqlite") => true,
+        (_, "demo") => true,
+        _ => false,
+    };
+    // OpenCode saved a freeform title first. Codex local_shell_call flattened argv.
+    if !known_command_preview || tool == "local_shell_call" {
+        return None;
+    }
+    // A word ending at the clipping marker is incomplete. Earlier full words still count.
+    from_text(summary, true)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CommandMetrics {
+    pub calls: u64,
+    pub timed: u64,
+    pub total_elapsed_ms: Option<i64>,
+    pub mean_elapsed_ms: Option<i64>,
+    pub known_outcomes: u64,
+    pub failed: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandRow {
+    pub name: String,
+    pub current: CommandMetrics,
+    pub previous: CommandMetrics,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CommandCoverage {
+    pub shell_calls: u64,
+    pub identified_calls: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CommandStats {
+    pub rows: Vec<CommandRow>,
+    pub current: CommandCoverage,
+    pub previous: Option<CommandCoverage>,
+    pub undated_calls: u64,
+    pub future_calls: u64,
+}
+
+/// Source/status pairs for already indexed records where the result is explicit.
+pub(crate) fn legacy_outcome(source: &str, origin: &str, status: &str) -> Option<bool> {
+    let trusted = matches!(
+        (source, origin),
+        ("Claude Code", "hook" | "transcript") | ("OpenCode", "sqlite")
+    ) || origin == ToolCallOrigin::Demo.as_str();
+    if !trusted {
+        return None;
+    }
+    match status {
+        "failed" => Some(true),
+        "completed" => Some(false),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct Observation {
+    calls: u64,
+    timed: u64,
+    elapsed_ms: i128,
+    known_outcomes: u64,
+    failed: u64,
+}
+
+impl Observation {
+    fn metrics(self) -> CommandMetrics {
+        CommandMetrics {
+            calls: self.calls,
+            timed: self.timed,
+            total_elapsed_ms: (self.timed > 0)
+                .then(|| i64::try_from(self.elapsed_ms).unwrap_or(i64::MAX)),
+            mean_elapsed_ms: (self.timed > 0)
+                .then(|| (self.elapsed_ms / i128::from(self.timed)) as i64),
+            known_outcomes: self.known_outcomes,
+            failed: self.failed,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CommandAggregation {
+    stats: CommandStats,
+    observations: HashMap<Command, [Observation; 2]>,
+    cutoff: Option<i64>,
+    now: i64,
+}
+
+impl CommandAggregation {
+    pub(crate) fn new(window: TimeWindow, now: i64) -> Self {
+        let cutoff = window.cutoff_ms(now);
+        Self {
+            stats: CommandStats {
+                previous: cutoff.map(|_| CommandCoverage::default()),
+                ..CommandStats::default()
+            },
+            cutoff,
+            now,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        command: Option<Command>,
+        start: Option<i64>,
+        elapsed: Option<i64>,
+        failed: Option<bool>,
+    ) {
+        if start.is_some_and(|at| at > self.now) {
+            self.stats.future_calls += 1;
+            return;
+        }
+        if start.is_none() {
+            self.stats.undated_calls += 1;
+            if self.cutoff.is_some() {
+                return;
+            }
+        }
+        let (coverage, period) = if let (Some(start), Some(cutoff)) = (start, self.cutoff)
+            && start < cutoff
+        {
+            (
+                self.stats
+                    .previous
+                    .as_mut()
+                    .expect("fixed window has comparison"),
+                1,
+            )
+        } else {
+            (&mut self.stats.current, 0)
+        };
+        coverage.shell_calls += 1;
+
+        let Some(command) = command else { return };
+        coverage.identified_calls += 1;
+        let observed = &mut self.observations.entry(command).or_default()[period];
+        observed.calls += 1;
+        if let Some(elapsed) = elapsed {
+            observed.timed += 1;
+            observed.elapsed_ms += i128::from(elapsed);
+        }
+        if let Some(failed) = failed {
+            observed.known_outcomes += 1;
+            observed.failed += u64::from(failed);
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> CommandStats {
+        self.stats.rows = self
+            .observations
+            .into_iter()
+            .map(|(command, [current, previous])| CommandRow {
+                name: command.label(),
+                current: current.metrics(),
+                previous: previous.metrics(),
+            })
+            .collect();
+        self.stats
+    }
+}
