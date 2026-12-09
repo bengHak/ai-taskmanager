@@ -13,9 +13,9 @@ use directories::BaseDirs;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     io::Read,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex, mpsc},
     thread,
@@ -88,6 +88,104 @@ fn base_home() -> Option<PathBuf> {
     BaseDirs::new().map(|b| b.home_dir().to_owned())
 }
 
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+fn cli_flag_value(args: &[OsString], names: &[&str]) -> Option<PathBuf> {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let Some(text) = arg.to_str() else {
+            continue;
+        };
+        if text == "--" {
+            break;
+        }
+        let stripped = text
+            .strip_prefix("--")
+            .or_else(|| text.strip_prefix('-'))
+            .unwrap_or("");
+        if stripped.is_empty() {
+            continue;
+        }
+        if let Some((flag, value)) = stripped.split_once('=') {
+            if names.contains(&flag) && !value.is_empty() {
+                return Some(PathBuf::from(value));
+            }
+        } else if names.contains(&stripped)
+            && let Some(next) = iter.next()
+            && !next.is_empty()
+        {
+            return Some(PathBuf::from(next));
+        }
+    }
+    None
+}
+
+/// Resolve an Antigravity process's data directory from its CLI flags
+/// (`--gemini-dir` / `--app-data-dir`, used by Orca ACP sessions), falling back to
+/// `$GEMINI_CLI_HOME/antigravity-cli` and `<home>/.gemini/antigravity-cli`.
+fn antigravity_home_from_args(
+    args: &[OsString],
+    gemini_env: Option<&Path>,
+    account_home: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    let gemini_dir = cli_flag_value(args, &["gemini-dir", "gemini_dir"])
+        .map(|p| {
+            if p.is_absolute() {
+                normalize_path(&p)
+            } else if let Some(base) = account_home.or(cwd) {
+                normalize_path(&base.join(&p))
+            } else {
+                normalize_path(&p)
+            }
+        })
+        .or_else(|| gemini_env.map(normalize_path))
+        .or_else(|| account_home.map(|h| normalize_path(&h.join(".gemini"))));
+
+    if let Some(app_data) = cli_flag_value(args, &["app-data-dir", "app_data_dir"]) {
+        if app_data.is_absolute() {
+            return Some(normalize_path(&app_data));
+        }
+        if let Some(base) = gemini_dir.as_deref().or(cwd) {
+            return Some(normalize_path(&base.join(&app_data)));
+        }
+        return Some(normalize_path(&app_data));
+    }
+
+    gemini_dir.map(|dir| dir.join("antigravity-cli"))
+}
+
+fn resolve_antigravity_home(
+    id: &str,
+    primary: Option<&Path>,
+    fallback_homes: &[PathBuf],
+) -> Option<PathBuf> {
+    let file = format!("{id}.db");
+    primary
+        .into_iter()
+        .chain(fallback_homes.iter().map(PathBuf::as_path))
+        .find(|home| home.join("conversations").join(&file).is_file())
+        .map(Path::to_path_buf)
+}
+
 pub(crate) fn hermes_model_probe(project: &str) -> bool {
     let path = Path::new(project);
     if !path.is_absolute() {
@@ -131,10 +229,16 @@ impl Candidate {
             "Codex" => env_path(p, "CODEX_HOME=")
                 .map(PathBuf::from)
                 .or_else(|| base_home().map(|h| h.join(".codex"))),
-            "Antigravity" => env_path(p, "GEMINI_CLI_HOME=")
-                .map(PathBuf::from)
-                .or_else(|| base_home().map(|h| h.join(".gemini")))
-                .map(|h| h.join("antigravity-cli")),
+            "Antigravity" => {
+                let gemini_env = env_path(p, "GEMINI_CLI_HOME=").map(PathBuf::from);
+                let fallback_home = account_home.clone().or_else(base_home);
+                antigravity_home_from_args(
+                    p.cmd(),
+                    gemini_env.as_deref(),
+                    fallback_home.as_deref(),
+                    p.cwd(),
+                )
+            }
             "Antigravity IDE Extension" => account_home
                 .as_ref()
                 .map(|home| home.join(".gemini/antigravity")),
@@ -417,6 +521,7 @@ struct ProviderRows {
     failed: bool,
     abtop: bool,
 }
+#[allow(clippy::too_many_arguments)]
 fn collect(
     candidates: &[Candidate],
     orca: Option<&Result<Listing>>,
@@ -425,6 +530,7 @@ fn collect(
     ports: Option<&BTreeMap<u32, BTreeSet<u16>>>,
     orca_seen: &mut OrcaSessions,
     orca_domain: Option<&OrcaDomainSnapshot>,
+    agy_homes: &[PathBuf],
 ) -> BTreeMap<&'static str, ProviderRows> {
     let mut out = BTreeMap::new();
     let mut managed = BTreeSet::<(&'static str, String)>::new();
@@ -504,9 +610,16 @@ fn collect(
                 managed.insert((p.source, oid.clone()));
             }
             let state = row_meta.and_then(|r| r.state);
-            let mut details = match (p.source, &p.home) {
-                ("Codex", Some(home)) => cache.codex(home, &id).ok(),
-                ("Antigravity", Some(home)) => cache
+            let resolved_agy_home =
+                if matches!(p.source, "Antigravity" | "Antigravity IDE Extension") {
+                    resolve_antigravity_home(&id, p.home.as_deref(), agy_homes)
+                        .or_else(|| p.home.clone())
+                } else {
+                    None
+                };
+            let mut details = match (p.source, &p.home, &resolved_agy_home) {
+                ("Codex", Some(home), _) => cache.codex(home, &id).ok(),
+                ("Antigravity" | "Antigravity IDE Extension", _, Some(home)) => cache
                     .antigravity(&home.join("conversations").join(format!("{id}.db")))
                     .ok(),
                 _ => None,
@@ -515,8 +628,8 @@ fn collect(
             if p.source == "Codex" {
                 details.codex_home.clone_from(&p.home);
             }
-            if p.source == "Antigravity" {
-                details.antigravity_home.clone_from(&p.home);
+            if matches!(p.source, "Antigravity" | "Antigravity IDE Extension") {
+                details.antigravity_home.clone_from(&resolved_agy_home);
             }
             if p.source == "OpenCode"
                 && let Some(home) = p.home.as_deref()
@@ -529,7 +642,7 @@ fn collect(
             }
             if p.source == "Antigravity IDE Extension"
                 && details.last_prompt.is_none()
-                && let Some(home) = &p.home
+                && let Some(home) = resolved_agy_home.as_deref()
             {
                 details.last_prompt =
                     cache.antigravity_prompt(&home.join("conversations").join(format!("{id}.db")));
@@ -541,7 +654,7 @@ fn collect(
                 details.last_prompt = cache.hermes_prompt(home, &id);
             }
             if p.source == "Antigravity"
-                && let Some(home) = &p.home
+                && let Some(home) = resolved_agy_home.as_deref()
                 && let Some(summary) = cache.antigravity_summary_entry(home, &id)
             {
                 details.state = summary.state;
@@ -658,7 +771,21 @@ fn collect(
             let row_id = resolved_native.unwrap_or_else(|| id.clone());
             let title = label(r.workspace.as_deref(), &row_id);
             let mut entry = row(row_id.clone(), r.state, title);
-            if r.state == Some(AgentState::Done) {
+            if source == "Antigravity"
+                && let Some(home) = resolve_antigravity_home(&row_id, None, agy_homes)
+            {
+                let mut details = cache
+                    .antigravity(&home.join("conversations").join(format!("{row_id}.db")))
+                    .unwrap_or_default();
+                details.antigravity_home = Some(home);
+                if details.project.is_none() {
+                    details.project.clone_from(&r.workspace);
+                }
+                if r.state == Some(AgentState::Done) {
+                    details.idle_proof_at = r.updated_at;
+                }
+                entry.details = Some(details);
+            } else if r.state == Some(AgentState::Done) {
                 entry.details = Some(crate::telemetry::LocalDetails {
                     idle_proof_at: r.updated_at,
                     ..Default::default()
@@ -681,6 +808,22 @@ fn collect(
                 .rows
                 .entry(id.clone())
                 .or_insert_with(|| row(id.clone(), None, label(None, &id)));
+            if source == "Antigravity IDE Extension"
+                && entry
+                    .details
+                    .as_ref()
+                    .is_none_or(|d| d.model.is_none() && d.input.is_none() && d.output.is_none())
+                && let Some(home) = resolve_antigravity_home(&id, None, agy_homes)
+                && let Ok(mut hydrated) =
+                    cache.antigravity(&home.join("conversations").join(format!("{id}.db")))
+            {
+                hydrated.antigravity_home = Some(home);
+                if let Some(existing) = entry.details.as_ref() {
+                    hydrated.activity_at = existing.activity_at;
+                    hydrated.project = hydrated.project.or_else(|| existing.project.clone());
+                }
+                entry.details = Some(hydrated);
+            }
             let details = entry.details.get_or_insert_with(Default::default);
             details.activity_at = Some(details.activity_at.map_or(at, |prior| prior.max(at)));
         }
@@ -950,8 +1093,8 @@ fn antigravity_end(
 ) -> Option<AntigravityTurnEnd> {
     let home = s.local.as_ref().and_then(|d| d.antigravity_home.as_ref());
     let summary = home
-        .map_or(homes, std::slice::from_ref)
-        .iter()
+        .into_iter()
+        .chain(homes.iter())
         .find_map(|h| cache.antigravity_summary_entry(h, &s.id))?;
     (summary.killed || summary.state == Some(AgentState::Done)).then_some(AntigravityTurnEnd {
         at: summary.modified_at,
@@ -1091,6 +1234,53 @@ pub(crate) fn default_codex_homes() -> Vec<PathBuf> {
     codex_homes
 }
 
+fn default_orca_agy_session_roots() -> Vec<PathBuf> {
+    if let Some(dir) = std::env::var_os("ORCA_DATA_DIR")
+        && !dir.is_empty()
+    {
+        return vec![PathBuf::from(dir).join("agy-sessions")];
+    }
+    let Some(base) = BaseDirs::new() else {
+        return Vec::new();
+    };
+    let mut roots = vec![base.data_dir().join("orca").join("agy-sessions")];
+    let local = base.data_local_dir().join("orca").join("agy-sessions");
+    if !roots.contains(&local) {
+        roots.push(local);
+    }
+    roots
+}
+
+fn discover_orca_agy_session_homes() -> Vec<PathBuf> {
+    const MAX_ORCA_AGY_HOMES: usize = 256;
+    let mut entries = Vec::new();
+    for root in default_orca_agy_session_roots() {
+        let Ok(read) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !kind.is_dir() {
+                continue;
+            }
+            let mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            entries.push((mtime, entry.path()));
+        }
+    }
+    entries.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
+    entries
+        .into_iter()
+        .take(MAX_ORCA_AGY_HOMES)
+        .map(|(_, path)| path)
+        .collect()
+}
+
 pub(crate) fn default_antigravity_homes() -> Vec<PathBuf> {
     let mut homes: Vec<_> = std::env::var_os("GEMINI_CLI_HOME")
         .map(PathBuf::from)
@@ -1101,6 +1291,16 @@ pub(crate) fn default_antigravity_homes() -> Vec<PathBuf> {
         && !homes.contains(&home)
     {
         homes.push(home);
+    }
+    if let Some(home) = base_home().map(|h| h.join(".gemini/antigravity"))
+        && !homes.contains(&home)
+    {
+        homes.push(home);
+    }
+    for home in discover_orca_agy_session_homes() {
+        if !homes.contains(&home) {
+            homes.push(home);
+        }
     }
     homes
 }
@@ -1198,6 +1398,7 @@ fn hydrate_stored_prompts(
     prompts: &Mutex<crate::prompt::PromptStore>,
     cache: &mut Cache,
     codex_homes: &[PathBuf],
+    agy_homes: &[PathBuf],
     state: &mut HydrationState,
     forced: bool,
 ) {
@@ -1269,15 +1470,29 @@ fn hydrate_stored_prompts(
             continue;
         }
         let found = match s.source.as_str() {
-            "Antigravity" if uuid(&s.id).is_some() => agy_home.as_deref().and_then(|home| {
-                cache.antigravity_prompt(&home.join("conversations").join(format!("{}.db", s.id)))
-            }),
+            "Antigravity" if uuid(&s.id).is_some() => {
+                let recorded = s.local.as_ref().and_then(|d| d.antigravity_home.as_ref());
+                recorded
+                    .into_iter()
+                    .chain(agy_homes.iter())
+                    .chain(agy_home.iter())
+                    .find_map(|home| {
+                        cache.antigravity_prompt(
+                            &home.join("conversations").join(format!("{}.db", s.id)),
+                        )
+                    })
+            }
             "Antigravity IDE Extension" if uuid(&s.id).is_some() => {
-                agy_ext_home.as_deref().and_then(|home| {
-                    cache.antigravity_prompt(
-                        &home.join("conversations").join(format!("{}.db", s.id)),
-                    )
-                })
+                let recorded = s.local.as_ref().and_then(|d| d.antigravity_home.as_ref());
+                recorded
+                    .into_iter()
+                    .chain(agy_ext_home.iter())
+                    .chain(agy_homes.iter())
+                    .find_map(|home| {
+                        cache.antigravity_prompt(
+                            &home.join("conversations").join(format!("{}.db", s.id)),
+                        )
+                    })
             }
             "Codex" => {
                 let recorded = s.local.as_ref().and_then(|d| d.codex_home.as_ref());
@@ -1357,6 +1572,7 @@ pub fn start(
                     &hydration_prompts,
                     &mut cache,
                     &job.codex_homes,
+                    &job.agy_homes,
                     &mut hydration,
                     job.forced,
                 );
@@ -1380,7 +1596,7 @@ pub fn start(
         let mut cache = Cache::default();
         let mut next_recovery = Instant::now();
         let codex_homes = default_codex_homes();
-        let agy_homes = default_antigravity_homes();
+        let mut agy_homes = default_antigravity_homes();
         let domain_db = default_orca_domain_db();
         let _ = recover_tx.try_send(RecoveryJob {
             codex_homes: codex_homes.clone(),
@@ -1400,6 +1616,20 @@ pub fn start(
             if force_recovery {
                 cache.clear();
             }
+            let run_recovery = force_recovery || Instant::now() >= next_recovery;
+            if run_recovery {
+                agy_homes = default_antigravity_homes();
+            }
+            let mut active_agy_homes = agy_homes.clone();
+            for home in candidates
+                .iter()
+                .filter(|p| matches!(p.source, "Antigravity" | "Antigravity IDE Extension"))
+                .filter_map(|p| p.home.as_ref())
+            {
+                if !active_agy_homes.contains(home) {
+                    active_agy_homes.push(home.clone());
+                }
+            }
             let orca = (orca_running || candidates.iter().any(|p| p.managed.is_some()))
                 .then(orca_executable)
                 .flatten()
@@ -1417,6 +1647,7 @@ pub fn start(
                 ports.as_ref(),
                 &mut orca_seen,
                 orca_domain.as_deref(),
+                &active_agy_homes,
             );
             if let Err(e) = abtop::supplement(&candidates, &mut found, &mut cache) {
                 for name in ["Claude Code", "OpenCode"] {
@@ -1530,7 +1761,6 @@ pub fn start(
             {
                 eprintln!("Orca recovery: {e}");
             }
-            let run_recovery = force_recovery || Instant::now() >= next_recovery;
             let mut homes = codex_homes.clone();
             for home in candidates
                 .iter()
@@ -1541,16 +1771,7 @@ pub fn start(
                     homes.push(home.clone());
                 }
             }
-            let mut agy = agy_homes.clone();
-            for home in candidates
-                .iter()
-                .filter(|p| p.source == "Antigravity")
-                .filter_map(|p| p.home.as_ref())
-            {
-                if !agy.contains(home) {
-                    agy.push(home.clone());
-                }
-            }
+            let agy = active_agy_homes;
             if force_recovery {
                 let (done_tx, done_rx) = mpsc::sync_channel(1);
                 let job = RecoveryJob {
@@ -1737,6 +1958,7 @@ mod tests {
             None,
             &mut OrcaSessions::new(),
             None,
+            &[],
         );
         assert!(!groups.contains_key("Hermes"));
         assert!(!hermes_model_probe(
@@ -1779,6 +2001,7 @@ mod tests {
             None,
             &mut OrcaSessions::new(),
             None,
+            &[],
         );
         assert!(groups["Codex"].rows.is_empty());
     }
@@ -1812,6 +2035,7 @@ mod tests {
                 None,
                 &mut tracked,
                 None,
+                &[],
             );
             if state == AgentState::Done && before == 0 {
                 assert!(groups.is_empty());
@@ -1863,6 +2087,7 @@ mod tests {
             None,
             &mut OrcaSessions::new(),
             None,
+            &[],
         );
         let mut rows = groups["Copilot CLI"].rows.values();
         let session = rows.next().unwrap();
@@ -2409,6 +2634,7 @@ mod tests {
             None,
             &mut OrcaSessions::new(),
             Some(domain.as_ref()),
+            &[],
         );
         let agy_rows = &groups["Antigravity"].rows;
         assert_eq!(agy_rows.len(), 2);
@@ -2531,6 +2757,178 @@ mod tests {
                 .evidence
                 .contains("Orca 세션 기록")
         );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn antigravity_home_from_args_resolves_orca_app_data_dir_and_normalizes() {
+        let home = std::env::temp_dir().join("aitm-home-user");
+        let gemini_dir = home.join(".gemini");
+        let args: Vec<OsString> = vec![
+            "agy".into(),
+            "acp".into(),
+            "--dangerously-skip-permissions".into(),
+            "--gemini-dir".into(),
+            gemini_dir.clone().into_os_string(),
+            "--app-data-dir".into(),
+            "../Library/Application Support/orca/agy-sessions/0b3bb7c1".into(),
+        ];
+        let resolved = antigravity_home_from_args(&args, None, Some(&home), None).unwrap();
+        assert_eq!(
+            resolved,
+            normalize_path(&home.join("Library/Application Support/orca/agy-sessions/0b3bb7c1"))
+        );
+
+        let abs_dir = home.join("custom-agy");
+        let eq_args: Vec<OsString> = vec![
+            "agy".into(),
+            "acp".into(),
+            format!("--app_data_dir={}", abs_dir.display()).into(),
+        ];
+        assert_eq!(
+            antigravity_home_from_args(&eq_args, None, Some(&home), None),
+            Some(normalize_path(&abs_dir))
+        );
+
+        let default_args: Vec<OsString> = vec!["agy".into()];
+        assert_eq!(
+            antigravity_home_from_args(&default_args, None, Some(&home), None),
+            Some(normalize_path(&gemini_dir.join("antigravity-cli")))
+        );
+    }
+
+    #[test]
+    fn collect_hydrates_orca_only_antigravity_and_ide_extension_telemetry() {
+        let dir = std::env::temp_dir().join(format!("aitm-agy-collect-{}", Uuid::new_v4()));
+        let orca_agy_home = dir.join("orca-agy-home");
+        let ext_home = dir.join("ext-home");
+        std::fs::create_dir_all(orca_agy_home.join("conversations")).unwrap();
+        std::fs::create_dir_all(ext_home.join("conversations")).unwrap();
+
+        let orca_id = Uuid::new_v4().to_string();
+        let native_id = Uuid::new_v4().to_string();
+        let ext_id = Uuid::new_v4().to_string();
+
+        // Build minimal valid Antigravity gen_metadata protobuf with usage, context window (512000),
+        // TTFT (2s), streaming_duration (2s), output (200) -> 50 tok/s, context=10_000/512_000.
+        // Encoded manually via prost::encoding or raw wire bytes matching telemetry::Generation.
+        let write_conv = |db_path: &Path| {
+            let db = rusqlite::Connection::open(db_path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE gen_metadata(idx INTEGER, data BLOB);
+                 CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER, step_payload BLOB);",
+            )
+            .unwrap();
+            // Hand-assembled valid Generation proto:
+            // chat(1) { usage(4){input(2)=4000, output(3)=200, cached(5)=6000, response_id(11)='r1'},
+            //   context_budget(9){window(10){used(1)=10000, max(4)=512000}},
+            //   ttft(11){seconds(1)=2}, streaming(12){seconds(1)=2}, model(19)='gemini-4-neon' }
+            let mut usage = Vec::new();
+            prost::encoding::uint64::encode(2, &4000, &mut usage);
+            prost::encoding::uint64::encode(3, &200, &mut usage);
+            prost::encoding::uint64::encode(5, &6000, &mut usage);
+            prost::encoding::string::encode(11, &"r1".to_owned(), &mut usage);
+
+            let mut win = Vec::new();
+            prost::encoding::uint64::encode(1, &10000, &mut win);
+            prost::encoding::uint64::encode(4, &512_000, &mut win);
+            let mut budget = Vec::new();
+            prost::encoding::bytes::encode(10, &win, &mut budget);
+
+            let mut dur = Vec::new();
+            prost::encoding::int64::encode(1, &2, &mut dur);
+
+            let mut chat = Vec::new();
+            prost::encoding::bytes::encode(4, &usage, &mut chat);
+            prost::encoding::bytes::encode(9, &budget, &mut chat);
+            prost::encoding::bytes::encode(11, &dur, &mut chat);
+            prost::encoding::bytes::encode(12, &dur, &mut chat);
+            prost::encoding::string::encode(19, &"gemini-4-neon".to_owned(), &mut chat);
+
+            let mut gen_blob = Vec::new();
+            prost::encoding::bytes::encode(1, &chat, &mut gen_blob);
+            db.execute("INSERT INTO gen_metadata VALUES(0, ?1)", [&gen_blob])
+                .unwrap();
+        };
+
+        write_conv(
+            &orca_agy_home
+                .join("conversations")
+                .join(format!("{native_id}.db")),
+        );
+        write_conv(&ext_home.join("conversations").join(format!("{ext_id}.db")));
+
+        let domain_path = dir.join("agent-session-domain.db");
+        {
+            let db = rusqlite::Connection::open(&domain_path).unwrap();
+            db.execute(
+                "CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, adopted_native_id TEXT, record_json TEXT NOT NULL)",
+                [],
+            )
+            .unwrap();
+            let rec = serde_json::json!({"provider": "antigravity"}).to_string();
+            db.execute(
+                "INSERT INTO agent_session_records VALUES(?1, ?2, ?3)",
+                rusqlite::params![orca_id, native_id, rec],
+            )
+            .unwrap();
+        }
+        let mut cache = Cache::default();
+        let domain = cache.orca_domain(&domain_path).unwrap();
+
+        let ext_candidate = Candidate {
+            source: "Antigravity IDE Extension",
+            pid: 55,
+            start: 100,
+            managed: None,
+            home: Some(ext_home.clone()),
+            session_roots: vec![],
+            gateway: false,
+            session: None,
+            cwd: Some("/workspace".into()),
+            children: vec![],
+        };
+        let files = Ok(BTreeMap::from([(55u32, BTreeSet::from([ext_id.clone()]))]));
+        let listing = Ok(Listing {
+            truncated: false,
+            agents: vec![OrcaRow {
+                orca_session_id: Some(orca_id.clone()),
+                agent: Some("antigravity".into()),
+                state: Some(AgentState::Working),
+                workspace: Some("/workspace".into()),
+                updated_at: Some(chrono::Utc::now().timestamp_millis()),
+            }],
+        });
+
+        let groups = collect(
+            &[ext_candidate],
+            Some(&listing),
+            &files,
+            &mut cache,
+            None,
+            &mut OrcaSessions::new(),
+            Some(domain.as_ref()),
+            std::slice::from_ref(&orca_agy_home),
+        );
+
+        let agy_row = &groups["Antigravity"].rows[&native_id];
+        let agy_d = agy_row.details.as_ref().unwrap();
+        assert_eq!(
+            agy_d.antigravity_home.as_deref(),
+            Some(orca_agy_home.as_path())
+        );
+        assert_eq!(agy_d.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(agy_d.context, Some(10_000));
+        assert_eq!(agy_d.limit, Some(512_000));
+        assert!((agy_d.output_rate.unwrap() - 50.0).abs() < 1e-6);
+
+        let ext_row = &groups["Antigravity IDE Extension"].rows[&ext_id];
+        let ext_d = ext_row.details.as_ref().unwrap();
+        assert_eq!(ext_d.antigravity_home.as_deref(), Some(ext_home.as_path()));
+        assert_eq!(ext_d.context, Some(10_000));
+        assert_eq!(ext_d.limit, Some(512_000));
+        assert!((ext_d.output_rate.unwrap() - 50.0).abs() < 1e-6);
 
         std::fs::remove_dir_all(dir).unwrap();
     }
