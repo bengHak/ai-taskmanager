@@ -38,6 +38,15 @@ done
 feed=$!
 "$bin/aitm-desktop"
 """
+FIRST_LAUNCH_RECOVERY = (
+    "This build ships without Apple notarization. If macOS blocks the first launch because it cannot\n"
+    "verify the developer or cannot check AITM for malicious software, dismiss the alert.\n"
+    "In System Settings > Privacy & Security, scroll down to Security, click Open Anyway for AITM,\n"
+    "then confirm Open. This adds an exception for AITM only.\n"
+    "If macOS says AITM is damaged, contains malware, or will damage your computer, stop.\n"
+    "Safely open apps on your Mac (Apple Support)\n"
+    "https://support.apple.com/en-us/102445\n\n"
+)
 
 
 def main():
@@ -117,9 +126,19 @@ def main():
         demo = folder / "AITM Demo.command"
         demo.write_text(DEMO, encoding="utf-8")
         demo.chmod(0o755)
+        artifact = f"AITM-macos-{architecture}.zip"
+        first_launch_recovery = "" if args.notary_profile else FIRST_LAUNCH_RECOVERY
         (folder / "README.txt").write_text(
-            "Drag AITM.app into your Applications folder (or ~/Applications) before opening it so macOS does not isolate it with App Translocation.\n"
-            "Open AITM.app to auto-detect local Codex, Antigravity, and Hermes sessions. Collection continues after the window closes.\n"
+            "If you downloaded this ZIP from the official AITM releases, find its published SHA-256\n"
+            "value on the release page for the same version.\n"
+            "https://github.com/bengHak/ai-taskmanager/releases\n"
+            "In Terminal, run this command from the folder containing the ZIP.\n"
+            f"  shasum -a 256 {artifact}\n"
+            "Compare the first value printed with the published SHA-256. If they differ, stop.\n\n"
+            "Drag AITM.app into your Applications folder (or ~/Applications) and open it from there\n"
+            "to avoid App Translocation.\n\n"
+            f"{first_launch_recovery}"
+            "At launch, AITM auto-detects local Codex, Antigravity, and Hermes sessions. Collection continues after the window closes.\n"
             "When a new release is available, in-app updates can replace AITM.app in place or install directly into Applications.\n"
             "View local token usage and estimated costs per client in the Usage tab.\n"
             "Enable the notch panel and menu bar status under Settings -> General -> Top-bar Task Status.\n"
@@ -129,7 +148,6 @@ def main():
             "Chrome extension: load the extension/ folder unpacked at chrome://extensions, then register it (replace EXTENSION_ID):\n"
             "python3 configure.py chrome --register --binary /Applications/AITM.app/Contents/MacOS/aitm --extension-id EXTENSION_ID\n"
             "Remove registration: python3 configure.py chrome --unregister\n", encoding="utf-8")
-        artifact = f"AITM-macos-{architecture}.zip"
         archive = Path(tmp) / artifact
         subprocess.run(["ditto", "-c", "-k", "--keepParent", folder, archive], check=True)
         dest = out / app.name
