@@ -167,8 +167,9 @@ pub(crate) fn parse_label(label: &str) -> Option<Command> {
     Some(Command::new(exe, Some(sub)))
 }
 
-pub(crate) fn captures_command(tool_name: &str, category: ToolCategory) -> bool {
-    category == ToolCategory::Shell
+pub(crate) fn captures_command(source: &str, tool_name: &str, category: ToolCategory) -> bool {
+    (category == ToolCategory::Shell
+        || (source == "OpenClaw" && tool_name.eq_ignore_ascii_case("exec")))
         && !["write_stdin", "command_status", "send_command_input"]
             .iter()
             .any(|name| tool_name.eq_ignore_ascii_case(name))
@@ -524,6 +525,8 @@ mod tests {
         for (input, label) in examples {
             assert_eq!(capture(&input), label);
         }
+        assert!(captures_command("OpenClaw", "exec", ToolCategory::Other));
+        assert!(!captures_command("Codex", "exec", ToolCategory::Other));
         assert!(parse_label("git status private-argument").is_none());
         assert!(parse_label("/private/git status").is_none());
         assert!(parse_label("git secret-action").is_none());

@@ -69,7 +69,7 @@ Each eligible shell call contributes its leading recognized executable and, when
 | OpenCode | SQLite tool input, independent of the display title | Explicit persisted tool state |
 | Hermes | SQLite assistant tool-call arguments or older saved command previews | Newly indexed structured result flags, errors, or exit codes |
 | Copilot CLI | Execution-start arguments or older saved command previews | Newly indexed explicit execution success/failure |
-| Cursor IDE and OpenClaw | Local JSONL tool arguments in supported Anthropic/OpenAI-shaped records, or older saved command previews | Newly indexed explicit result error/success flags when present |
+| Cursor IDE and OpenClaw | Local JSONL tool arguments in supported Anthropic/OpenAI-shaped records, including OpenClaw's `exec` input. Older records contribute if their command previews were saved. | Newly indexed explicit result error/success flags when present |
 | Antigravity CLI and IDE extension | SQLite step arguments and fallback JSONL tool arguments, or older saved command previews | Newly indexed SQLite tool step outcomes. Fallback transcript status can cover the whole step. |
 
 Browser chat observations and other sources that only report session activity or tool names contribute no command inputs. Existing indexed records are reused automatically. Codex history with structured command events is filled in through a bounded rollout pass. Code-mode wrapper records stay under **By Tool**. Their JavaScript and tool output are excluded from command analytics. The collector deduplicates updates by source, session, and call ID. Sources that expose the same invocation with different IDs can contribute separate observations.

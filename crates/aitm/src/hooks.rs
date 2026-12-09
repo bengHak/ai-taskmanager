@@ -48,7 +48,7 @@ impl Hook {
             && let Some(clean_name) = tool_calls::sanitize_tool_name(raw_name)
         {
             let (_, category) = tool_calls::classify(&clean_name);
-            if tool_calls::commands::captures_command(&clean_name, category) {
+            if tool_calls::commands::captures_command("Claude Code", &clean_name, category) {
                 self.tool_command_label = Some(tool_calls::commands::from_input(input));
             }
             if self.tool_target_summary.is_none() {

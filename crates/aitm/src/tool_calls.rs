@@ -237,19 +237,23 @@ impl ToolCallRecord {
     }
 
     pub(crate) fn capture_command_input(&mut self, input: &Value) {
-        if commands::captures_command(&self.tool_name, self.category) && !input.is_null() {
+        if commands::captures_command(&self.source, &self.tool_name, self.category)
+            && !input.is_null()
+        {
             self.command_label = Some(commands::from_input(input));
         }
     }
 
     pub(crate) fn capture_command(&mut self, command: &Value) {
-        if commands::captures_command(&self.tool_name, self.category) && !command.is_null() {
+        if commands::captures_command(&self.source, &self.tool_name, self.category)
+            && !command.is_null()
+        {
             self.command_label = Some(commands::capture(command));
         }
     }
 
     pub(crate) fn capture_json_input(&mut self, input: &str, project: Option<&str>) {
-        if commands::captures_command(&self.tool_name, self.category) {
+        if commands::captures_command(&self.source, &self.tool_name, self.category) {
             if let Ok(value) = serde_json::from_str(input) {
                 self.capture_input(&value, project);
             } else {

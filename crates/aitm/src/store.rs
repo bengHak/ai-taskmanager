@@ -1831,7 +1831,7 @@ impl Store {
         use tool_calls::commands::{self, CommandAggregation};
 
         let mut filters = vec![
-            "t.category='shell'",
+            "(t.category='shell' OR (t.source='OpenClaw' AND lower(t.tool_name)='exec'))",
             "lower(t.tool_name) NOT IN ('write_stdin','command_status','send_command_input')",
         ];
         let mut binds = Vec::new();
@@ -2617,6 +2617,9 @@ mod tests {
         second_source.origin = ToolCallOrigin::Sqlite;
         second_source.target_summary = Some("git status".into());
 
+        let mut openclaw = make("OpenClaw", "s", "openclaw-exec", "exec", Some(now));
+        openclaw.capture_json_input(r#"{"command":"git status --short"}"#, None);
+
         let records = [
             status,
             result,
@@ -2628,6 +2631,7 @@ mod tests {
             interactive,
             outsider,
             second_source,
+            openclaw,
         ];
         store.upsert_tool_calls(&records).unwrap();
         let revision = store.tool_calls_revision();
@@ -2708,6 +2712,15 @@ mod tests {
             .unwrap();
         assert_eq!(opencode.current.shell_calls, 1);
         assert_eq!(opencode.current.identified_calls, 0);
+
+        query.source = Some("OpenClaw".into());
+        let openclaw = store
+            .tool_call_stats(&query, now)
+            .unwrap()
+            .commands
+            .unwrap();
+        assert_eq!(openclaw.current.shell_calls, 1);
+        assert_eq!(openclaw.rows[0].name, "git status");
     }
 
     #[test]

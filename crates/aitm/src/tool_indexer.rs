@@ -451,6 +451,7 @@ impl ToolIndexer {
             return 0;
         };
         state.artifact_path = history_key;
+        let end = end.min(state.file_len);
         state.watermark_int = if state.byte_offset >= end { -1 } else { end };
         let mut store = db.lock().unwrap();
         if store.upsert_tool_calls(&records).is_ok() {
@@ -991,13 +992,11 @@ fn parse_codex_jsonl_line(
     seq: &mut i64,
     out: &mut Vec<ToolCallRecord>,
 ) {
-    if text.contains("\"item_completed\"") && text.contains("\"CommandExecution\"") {
-        if let Some(record) =
-            codex_command_event(text, source, session_id, active_model.as_deref(), subagent)
-        {
-            out.push(record);
-            return;
-        }
+    if let Some(record) =
+        codex_command_event(text, source, session_id, active_model.as_deref(), subagent)
+    {
+        out.push(record);
+        return;
     }
     if !text.contains("\"turn_context\"")
         && !text.contains("\"function_call\"")
