@@ -49,6 +49,10 @@ pub struct LocalDetails {
     pub codex_turn_end: Option<CodexTurnEnd>,
     #[serde(skip)]
     pub last_prompt: Option<crate::prompt::PromptPreview>,
+    // Per-generation (timestamp_ms, tps) samples supplied directly by local providers
+    // such as Antigravity. Consumed by Store::apply_inventory into Session.speeds.
+    #[serde(skip)]
+    pub speed_samples: Vec<(i64, f64)>,
     pub quotas: Vec<Quota>,
     pub children: Vec<Child>,
     pub child_count: usize,
@@ -838,10 +842,12 @@ impl Cache {
             return Ok(d.clone());
         }
         let db = read_db(path)?;
+        let step_times = antigravity_planner_timestamps(&db);
         let mut q = db.prepare("SELECT data FROM gen_metadata ORDER BY idx")?;
         let mut cursor = q.query([])?;
         let mut seen = BTreeSet::new();
         let mut d = LocalDetails::default();
+        let mut speed_by_ts = BTreeMap::<i64, f64>::new();
         while let Some(r) = cursor.next()? {
             let data = r.get_ref(0)?.as_blob()?;
             ensure!(
@@ -851,17 +857,48 @@ impl Cache {
             let Some(chat) = Generation::decode(data)?.chat else {
                 continue;
             };
+            let ctx_window = chat.context_budget.and_then(|b| b.window);
+            if let Some(max_tokens) = ctx_window
+                .as_ref()
+                .and_then(|w| w.max_tokens)
+                .filter(|&n| n > 0)
+            {
+                d.limit = Some(max_tokens);
+            }
+            if let Some(model) = chat
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    chat.display
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+            {
+                d.model = Some(model.to_owned());
+            }
             let Some(u) = chat.usage else {
+                if let Some(used) = ctx_window
+                    .as_ref()
+                    .and_then(|w| w.used_tokens)
+                    .filter(|&n| n > 0)
+                {
+                    d.context = Some(used);
+                }
                 continue;
             };
-            if let Some(id) = u.response_id
-                && !id.is_empty()
-                && !seen.insert(id)
+            let resp_id = u
+                .response_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Some(id) = &resp_id
+                && !seen.insert(id.clone())
             {
                 continue;
-            }
-            if let Some(model) = chat.model.or(chat.display) {
-                d.model = Some(model);
             }
             for (dst, value) in [
                 (&mut d.input, u.input),
@@ -872,6 +909,55 @@ impl Cache {
                     *dst = Some(dst.unwrap_or(0).saturating_add(n));
                 }
             }
+            // Latest turn context occupancy: exact API prompt size (non-cached + cached input),
+            // falling back to Antigravity's prompt-budget estimate when usage input is absent.
+            let turn_context = if u.input.is_some() || u.cached.is_some() {
+                let sum = u.input.unwrap_or(0).saturating_add(u.cached.unwrap_or(0));
+                (sum > 0).then_some(sum)
+            } else {
+                None
+            }
+            .or_else(|| {
+                ctx_window
+                    .as_ref()
+                    .and_then(|w| w.used_tokens)
+                    .filter(|&n| n > 0)
+            });
+            if turn_context.is_some() {
+                d.context = turn_context;
+            }
+            // End-to-end generation TPS using exact TTFT + streaming duration from gen_metadata.
+            let total_ms = antigravity_generation_duration_ms(
+                chat.ttft.as_ref(),
+                chat.streaming_duration.as_ref(),
+            );
+            if let (Some(out), Some(ms)) = (u.output.filter(|&n| n > 0), total_ms)
+                && ms >= 50
+            {
+                let rate = out as f64 * 1000.0 / ms as f64;
+                if rate.is_finite() && rate > 0.0 {
+                    d.output_rate = Some(rate);
+                    d.interval_ms = Some(ms);
+                    if let Some(id) = &resp_id
+                        && let Some(&ts) = step_times.get(id)
+                        && ts > 0
+                    {
+                        speed_by_ts.insert(ts, rate);
+                    }
+                }
+            }
+        }
+        if d.limit.is_none()
+            && let Some(model) = d.model.as_deref()
+        {
+            d.limit = antigravity_model_context_limit(model);
+        }
+        if !speed_by_ts.is_empty() {
+            let mut samples: Vec<(i64, f64)> = speed_by_ts.into_iter().collect();
+            if samples.len() > 240 {
+                samples.drain(..samples.len() - 240);
+            }
+            d.speed_samples = samples;
         }
         d.last_prompt = antigravity_last_prompt(&db);
         self.agy.insert(path.to_owned(), (ver, d.clone()));
@@ -1399,7 +1485,8 @@ fn read_orca_domain(db_path: &Path) -> Option<OrcaDomainSnapshot> {
     }
     Some(snapshot)
 }
-// GeneratorMetadata field numbers documented by Tokscale's Antigravity CLI format notes.
+// GeneratorMetadata field numbers documented by Tokscale's Antigravity CLI format notes
+// and verified against Antigravity conversation SQLite stores.
 #[derive(Message)]
 struct Generation {
     #[prost(message, optional, tag = "1")]
@@ -1409,10 +1496,62 @@ struct Generation {
 struct Chat {
     #[prost(message, optional, tag = "4")]
     usage: Option<Usage>,
+    #[prost(message, optional, tag = "9")]
+    context_budget: Option<ContextBudget>,
+    #[prost(message, optional, tag = "11")]
+    ttft: Option<PbDuration>,
+    #[prost(message, optional, tag = "12")]
+    streaming_duration: Option<PbDuration>,
     #[prost(string, optional, tag = "19")]
     model: Option<String>,
     #[prost(string, optional, tag = "21")]
     display: Option<String>,
+}
+#[derive(Message)]
+struct ContextBudget {
+    #[prost(message, optional, tag = "10")]
+    window: Option<ContextWindowInfo>,
+}
+#[derive(Message)]
+struct ContextWindowInfo {
+    #[prost(uint64, optional, tag = "1")]
+    used_tokens: Option<u64>,
+    #[prost(uint64, optional, tag = "4")]
+    max_tokens: Option<u64>,
+}
+#[derive(Message)]
+struct PbDuration {
+    #[prost(int64, optional, tag = "1")]
+    seconds: Option<i64>,
+    #[prost(int32, optional, tag = "2")]
+    nanos: Option<i32>,
+}
+impl PbDuration {
+    fn as_millis(&self) -> Option<i64> {
+        let secs = self.seconds.unwrap_or(0);
+        let nanos = i64::from(self.nanos.unwrap_or(0));
+        if secs < 0 || nanos < 0 {
+            return None;
+        }
+        secs.checked_mul(1000)?.checked_add(nanos / 1_000_000)
+    }
+}
+#[derive(Message)]
+struct PbTimestamp {
+    #[prost(int64, optional, tag = "1")]
+    seconds: Option<i64>,
+    #[prost(int32, optional, tag = "2")]
+    nanos: Option<i32>,
+}
+impl PbTimestamp {
+    fn as_millis(&self) -> Option<i64> {
+        let secs = self.seconds?;
+        if secs <= 0 {
+            return None;
+        }
+        let nanos = i64::from(self.nanos.unwrap_or(0)).max(0);
+        secs.checked_mul(1000)?.checked_add(nanos / 1_000_000)
+    }
 }
 #[derive(Message)]
 struct Usage {
@@ -1426,11 +1565,23 @@ struct Usage {
     response_id: Option<String>,
 }
 
-// Antigravity conversation step protobuf fields for USER_INPUT (step_type = 14).
+// Antigravity conversation step protobuf fields for USER_INPUT (step_type = 14)
+// and PLANNER_RESPONSE (step_type = 15) completion timestamps.
 #[derive(Message)]
 struct AntigravityStep {
+    #[prost(message, optional, tag = "5")]
+    metadata: Option<AntigravityStepMeta>,
     #[prost(message, optional, tag = "19")]
     user_input: Option<AntigravityUserInput>,
+}
+#[derive(Message)]
+struct AntigravityStepMeta {
+    #[prost(message, optional, tag = "1")]
+    created_at: Option<PbTimestamp>,
+    #[prost(message, optional, tag = "8")]
+    completed_at: Option<PbTimestamp>,
+    #[prost(string, optional, tag = "35")]
+    response_id: Option<String>,
 }
 #[derive(Message)]
 struct AntigravityUserInput {
@@ -1443,6 +1594,153 @@ struct AntigravityUserInput {
 struct AntigravityUserInputItem {
     #[prost(string, optional, tag = "1")]
     text: Option<String>,
+}
+
+fn antigravity_generation_duration_ms(
+    ttft: Option<&PbDuration>,
+    streaming: Option<&PbDuration>,
+) -> Option<i64> {
+    let a = ttft.and_then(PbDuration::as_millis);
+    let b = streaming.and_then(PbDuration::as_millis);
+    match (a, b) {
+        (Some(x), Some(y)) => x.checked_add(y).filter(|&ms| ms > 0),
+        (Some(x), None) | (None, Some(x)) => (x > 0).then_some(x),
+        (None, None) => None,
+    }
+}
+
+fn antigravity_planner_timestamps(db: &Connection) -> BTreeMap<String, i64> {
+    let mut map = BTreeMap::new();
+    let Ok(mut q) = db.prepare(
+        "SELECT step_payload FROM steps WHERE step_type=15 AND step_format=0 ORDER BY idx",
+    ) else {
+        return map;
+    };
+    let Ok(mut rows) = q.query([]) else {
+        return map;
+    };
+    while let Ok(Some(row)) = rows.next() {
+        let Ok(val) = row.get_ref(0) else { continue };
+        let Ok(blob) = val.as_blob() else { continue };
+        if blob.len() > 32 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(step) = AntigravityStep::decode(blob) else {
+            continue;
+        };
+        let Some(meta) = step.metadata else {
+            continue;
+        };
+        let Some(rid) = meta
+            .response_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if let Some(ts) = meta
+            .completed_at
+            .as_ref()
+            .and_then(PbTimestamp::as_millis)
+            .or_else(|| meta.created_at.as_ref().and_then(PbTimestamp::as_millis))
+        {
+            map.insert(rid.to_owned(), ts);
+        }
+    }
+    map
+}
+
+/// Fallback context-window limit lookup by normalized model identifier when a
+/// `gen_metadata` row omits its authoritative `context_budget.window.max_tokens`.
+pub fn antigravity_model_context_limit(raw_model: &str) -> Option<u64> {
+    let lower = raw_model.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let normalized = lower
+        .rsplit('/')
+        .next()
+        .unwrap_or(&lower)
+        .split('(')
+        .next()
+        .unwrap_or(&lower)
+        .trim()
+        .replace([' ', '_'], "-");
+
+    if normalized.starts_with("gemini-4")
+        || normalized.contains("neon")
+        || normalized.contains("hydrogen")
+        || normalized.contains("flash-worker-agy")
+    {
+        return Some(512_000);
+    }
+    if normalized.starts_with("gemini-3.8") || normalized.starts_with("gemini-3-8") {
+        return Some(256_000);
+    }
+    if normalized.starts_with("gemini-3")
+        || normalized.starts_with("gemini-2.5")
+        || normalized.starts_with("gemini-2-5")
+        || normalized.starts_with("gemini-2.0")
+        || normalized.starts_with("gemini-2-0")
+    {
+        return Some(1_048_576);
+    }
+    if normalized.starts_with("claude-") {
+        if lower.contains("[1m]") || normalized.ends_with("-1m") || normalized.contains("-1m-") {
+            return Some(1_000_000);
+        }
+        return Some(200_000);
+    }
+    if normalized.starts_with("gpt-5") {
+        return Some(400_000);
+    }
+    if normalized.starts_with("gpt-4.1") || normalized.starts_with("gpt-4-1") {
+        return Some(1_047_576);
+    }
+    if normalized.starts_with("gpt-4o") {
+        return Some(128_000);
+    }
+    if normalized.starts_with("o3") || normalized.starts_with("o4") {
+        return Some(200_000);
+    }
+    None
+}
+
+/// Lightweight lookup of the latest model string recorded in an Antigravity conversation DB.
+pub fn antigravity_latest_model(db: &Connection) -> Option<String> {
+    let mut q = db
+        .prepare("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 8")
+        .ok()?;
+    let mut rows = q.query([]).ok()?;
+    while let Ok(Some(row)) = rows.next() {
+        let Ok(val) = row.get_ref(0) else { continue };
+        let Ok(blob) = val.as_blob() else { continue };
+        if blob.len() > 32 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(gen_meta) = Generation::decode(blob) else {
+            continue;
+        };
+        let Some(chat) = gen_meta.chat else {
+            continue;
+        };
+        if let Some(model) = chat
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                chat.display
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+        {
+            return Some(model.to_owned());
+        }
+    }
+    None
 }
 
 pub fn antigravity_last_prompt(db: &Connection) -> Option<crate::prompt::PromptPreview> {
@@ -1774,6 +2072,9 @@ mod tests {
         let bytes = Generation {
             chat: Some(Chat {
                 usage: Some(usage),
+                context_budget: None,
+                ttft: None,
+                streaming_duration: None,
                 model: Some("test-model".into()),
                 display: None,
             }),
@@ -1797,6 +2098,177 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_extracts_tps_context_window_and_speed_samples() {
+        let path = std::env::temp_dir().join(format!("agy-telemetry-{}.db", uuid::Uuid::new_v4()));
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE gen_metadata(idx INTEGER, data BLOB);
+             CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER, step_payload BLOB);",
+        )
+        .unwrap();
+
+        // Turn 1: 12,000 prompt tokens, 400 output, 8s total (5s TTFT + 3s streaming) => 50 tok/s
+        let g0 = Generation {
+            chat: Some(Chat {
+                usage: Some(Usage {
+                    input: Some(12_000),
+                    output: Some(400),
+                    cached: Some(0),
+                    response_id: Some("resp-1".into()),
+                }),
+                context_budget: Some(ContextBudget {
+                    window: Some(ContextWindowInfo {
+                        used_tokens: Some(12_500),
+                        max_tokens: Some(512_000),
+                    }),
+                }),
+                ttft: Some(PbDuration {
+                    seconds: Some(5),
+                    nanos: Some(0),
+                }),
+                streaming_duration: Some(PbDuration {
+                    seconds: Some(3),
+                    nanos: Some(0),
+                }),
+                model: Some("gemini-4-neon".into()),
+                display: Some("Gemini 4 Neon (High)".into()),
+            }),
+        }
+        .encode_to_vec();
+
+        // Turn 2: 3,000 non-cached + 15,000 cached = 18,000 latest context (NOT cumulative 30,000),
+        // 1,000 output over 10s (4s TTFT + 6s streaming) => 100 tok/s.
+        let g1 = Generation {
+            chat: Some(Chat {
+                usage: Some(Usage {
+                    input: Some(3_000),
+                    output: Some(1_000),
+                    cached: Some(15_000),
+                    response_id: Some("resp-2".into()),
+                }),
+                context_budget: Some(ContextBudget {
+                    window: Some(ContextWindowInfo {
+                        used_tokens: Some(17_800),
+                        max_tokens: Some(512_000),
+                    }),
+                }),
+                ttft: Some(PbDuration {
+                    seconds: Some(4),
+                    nanos: Some(0),
+                }),
+                streaming_duration: Some(PbDuration {
+                    seconds: Some(6),
+                    nanos: Some(0),
+                }),
+                model: Some("gemini-4-neon".into()),
+                display: Some("Gemini 4 Neon (High)".into()),
+            }),
+        }
+        .encode_to_vec();
+
+        let s1 = AntigravityStep {
+            metadata: Some(AntigravityStepMeta {
+                created_at: Some(PbTimestamp {
+                    seconds: Some(1_796_787_300),
+                    nanos: Some(0),
+                }),
+                completed_at: Some(PbTimestamp {
+                    seconds: Some(1_796_787_308),
+                    nanos: Some(0),
+                }),
+                response_id: Some("resp-1".into()),
+            }),
+            user_input: None,
+        }
+        .encode_to_vec();
+
+        let s2 = AntigravityStep {
+            metadata: Some(AntigravityStepMeta {
+                created_at: Some(1_796_787_310).map(|seconds| PbTimestamp {
+                    seconds: Some(seconds),
+                    nanos: Some(0),
+                }),
+                completed_at: Some(PbTimestamp {
+                    seconds: Some(1_796_787_320),
+                    nanos: Some(500_000_000),
+                }),
+                response_id: Some("resp-2".into()),
+            }),
+            user_input: None,
+        }
+        .encode_to_vec();
+
+        db.execute(
+            "INSERT INTO gen_metadata VALUES(0, ?1), (1, ?2)",
+            rusqlite::params![&g0, &g1],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO steps VALUES(1, 15, 0, ?1), (5, 15, 0, ?2)",
+            rusqlite::params![&s1, &s2],
+        )
+        .unwrap();
+
+        let mut cache = Cache::default();
+        let d = cache.antigravity(&path).unwrap();
+        assert_eq!(d.model.as_deref(), Some("gemini-4-neon"));
+        // Cumulative totals across both turns.
+        assert_eq!(
+            (d.input, d.output, d.cached),
+            (Some(15_000), Some(1_400), Some(15_000))
+        );
+        // Latest turn context occupancy & authoritative window limit.
+        assert_eq!(d.context, Some(18_000));
+        assert_eq!(d.limit, Some(512_000));
+        // Latest turn end-to-end generation TPS.
+        assert!((d.output_rate.unwrap() - 100.0).abs() < 1e-6);
+        assert_eq!(d.interval_ms, Some(10_000));
+        // Per-generation speed history extracted from PLANNER_RESPONSE completion timestamps.
+        assert_eq!(d.speed_samples.len(), 2);
+        assert_eq!(d.speed_samples[0].0, 1_796_787_308_000);
+        assert!((d.speed_samples[0].1 - 50.0).abs() < 1e-6);
+        assert_eq!(d.speed_samples[1].0, 1_796_787_320_500);
+        assert!((d.speed_samples[1].1 - 100.0).abs() < 1e-6);
+        // speed_samples must never serialize into local details JSON.
+        assert!(!serde_json::to_string(&d).unwrap().contains("speed_samples"));
+        assert_eq!(
+            antigravity_latest_model(&db).as_deref(),
+            Some("gemini-4-neon")
+        );
+
+        // Model-name fallback limit lookup when context_budget is omitted.
+        assert_eq!(
+            antigravity_model_context_limit("models/gemini-4-neon (High)"),
+            Some(512_000)
+        );
+        assert_eq!(
+            antigravity_model_context_limit("gemini-3.8-flash"),
+            Some(256_000)
+        );
+        assert_eq!(
+            antigravity_model_context_limit("google/gemini-2.5-pro"),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            antigravity_model_context_limit("anthropic/claude-sonnet-4"),
+            Some(200_000)
+        );
+        assert_eq!(
+            antigravity_model_context_limit("claude-opus-4[1m]"),
+            Some(1_000_000)
+        );
+        assert_eq!(antigravity_model_context_limit("gpt-5.4"), Some(400_000));
+        assert_eq!(antigravity_model_context_limit("gpt-4o"), Some(128_000));
+        assert_eq!(
+            antigravity_model_context_limit("unknown-custom-model"),
+            None
+        );
+
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn antigravity_extracts_latest_user_prompt_with_items_fallback_and_no_serialization() {
         let path = std::env::temp_dir().join(format!("agy-prompt-{}.db", uuid::Uuid::new_v4()));
         let db = Connection::open(&path).unwrap();
@@ -1807,6 +2279,7 @@ mod tests {
         .unwrap();
 
         let step0 = AntigravityStep {
+            metadata: None,
             user_input: Some(AntigravityUserInput {
                 user_response: Some("첫 번째 질문입니다".into()),
                 items: vec![],
@@ -1814,6 +2287,7 @@ mod tests {
         }
         .encode_to_vec();
         let step5 = AntigravityStep {
+            metadata: None,
             user_input: Some(AntigravityUserInput {
                 user_response: Some(
                     "You are working inside Orca, a multi-agent IDE.\n---\n\n=== TASK ===\n각 세션 제목 하단에 마지막 프롬프트 표시"
@@ -1824,6 +2298,7 @@ mod tests {
         }
         .encode_to_vec();
         let step8 = AntigravityStep {
+            metadata: None,
             user_input: Some(AntigravityUserInput {
                 user_response: None,
                 items: vec![
@@ -1839,6 +2314,7 @@ mod tests {
         .encode_to_vec();
         // A later system-only step should be skipped in favor of the last real user input.
         let step9 = AntigravityStep {
+            metadata: None,
             user_input: Some(AntigravityUserInput {
                 user_response: Some("[Orca: status ping only]".into()),
                 items: vec![],
@@ -2061,6 +2537,7 @@ mod tests {
             )
             .unwrap();
         let step1 = AntigravityStep {
+            metadata: None,
             user_input: Some(AntigravityUserInput {
                 user_response: Some("첫 번째 WAL 프롬프트".into()),
                 items: vec![],
@@ -2079,6 +2556,7 @@ mod tests {
         );
         // Immediate update in WAL mode must invalidate cache even within same mtime second.
         let step2 = AntigravityStep {
+            metadata: None,
             user_input: Some(AntigravityUserInput {
                 user_response: Some("두 번째 WAL 프롬프트".into()),
                 items: vec![],

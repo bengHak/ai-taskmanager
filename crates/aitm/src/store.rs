@@ -1146,26 +1146,60 @@ impl Store {
                     if let Some(details) = &row.details {
                         let mut d = details.clone();
                         d.idle_proof_at = None;
+                        let speed_samples = std::mem::take(&mut d.speed_samples);
                         d.parent_session_id = d
                             .parent_session_id
                             .filter(|parent| parent != &row.id && discovery::valid_id(parent))
                             .or(prior_parent);
-                        let interval = now.timestamp_millis() - last;
-                        if connected
-                            && same_epoch
-                            && (1_000..=30_000).contains(&interval)
-                            && let Some(before) = prior_output
-                            && let Some(after) = d.output
-                            && after > before
-                        {
-                            let rate = (after - before) as f64 * 1000. / interval as f64;
-                            d.output_rate = Some(rate);
-                            d.interval_ms = Some(interval);
-                            updated.speeds.push((now.timestamp_millis(), rate));
-                            if updated.speeds.len() > 240 {
-                                updated.speeds.drain(..updated.speeds.len() - 240);
+                        if !speed_samples.is_empty() {
+                            let mut merged: std::collections::BTreeMap<i64, f64> =
+                                updated.speeds.iter().copied().collect();
+                            for (ts, rate) in speed_samples {
+                                if ts > 0 && rate.is_finite() && rate > 0.0 {
+                                    merged.insert(ts, rate);
+                                }
                             }
-                            changed = true;
+                            let mut next_speeds: Vec<(i64, f64)> = merged.into_iter().collect();
+                            if next_speeds.len() > 240 {
+                                next_speeds.drain(..next_speeds.len() - 240);
+                            }
+                            if updated.speeds != next_speeds {
+                                updated.speeds = next_speeds;
+                                changed = true;
+                            }
+                        } else if let Some(rate) =
+                            d.output_rate.filter(|r| r.is_finite() && *r > 0.0)
+                        {
+                            let grew = match (prior_output, d.output) {
+                                (Some(before), Some(after)) => after > before,
+                                (None, Some(after)) => after > 0 && updated.speeds.is_empty(),
+                                _ => false,
+                            };
+                            if grew {
+                                updated.speeds.push((now.timestamp_millis(), rate));
+                                if updated.speeds.len() > 240 {
+                                    updated.speeds.drain(..updated.speeds.len() - 240);
+                                }
+                                changed = true;
+                            }
+                        } else {
+                            let interval = now.timestamp_millis() - last;
+                            if connected
+                                && same_epoch
+                                && (1_000..=30_000).contains(&interval)
+                                && let Some(before) = prior_output
+                                && let Some(after) = d.output
+                                && after > before
+                            {
+                                let rate = (after - before) as f64 * 1000. / interval as f64;
+                                d.output_rate = Some(rate);
+                                d.interval_ms = Some(interval);
+                                updated.speeds.push((now.timestamp_millis(), rate));
+                                if updated.speeds.len() > 240 {
+                                    updated.speeds.drain(..updated.speeds.len() - 240);
+                                }
+                                changed = true;
+                            }
                         }
                         if updated.local.as_ref() != Some(&d) {
                             updated.local = Some(d);
@@ -2588,5 +2622,68 @@ mod tests {
         assert_eq!(hermes_stats.summary.total_duration_ms, None);
         assert_eq!(hermes_stats.summary.error_rate_pct, None);
         assert_eq!(hermes_stats.summary.calls_per_minute, None);
+    }
+
+    #[test]
+    fn apply_inventory_merges_antigravity_speed_samples_and_preserves_provider_rate() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let epoch = 1_796_787_000_000i64;
+        let report =
+            |samples: Vec<(i64, f64)>, rate: f64, output: u64| crate::inventory::Inventory {
+                source: "Antigravity".into(),
+                observer: "local-discovery".into(),
+                service: "Antigravity".into(),
+                evidence: "test".into(),
+                epoch,
+                complete: true,
+                rows: Some(vec![crate::inventory::InventoryRow {
+                    id: "agy-speed-1".into(),
+                    orca_id: None,
+                    state: Some(crate::AgentState::Working),
+                    active_runs: None,
+                    label: Some("agy-speed".into()),
+                    details: Some(crate::telemetry::LocalDetails {
+                        model: Some("gemini-4-neon".into()),
+                        output: Some(output),
+                        context: Some(25_000),
+                        limit: Some(512_000),
+                        output_rate: Some(rate),
+                        interval_ms: Some(10_000),
+                        speed_samples: samples,
+                        ..Default::default()
+                    }),
+                }]),
+            };
+
+        store
+            .inventory(&report(
+                vec![(1_796_787_100_000, 42.5), (1_796_787_200_000, 68.0)],
+                68.0,
+                1_200,
+            ))
+            .unwrap();
+        let s1 = store.session("Antigravity", "agy-speed-1").unwrap();
+        assert_eq!(
+            s1.speeds,
+            vec![(1_796_787_100_000, 42.5), (1_796_787_200_000, 68.0)]
+        );
+        let d1 = s1.local.as_ref().unwrap();
+        assert_eq!(d1.output_rate, Some(68.0));
+        assert_eq!(d1.interval_ms, Some(10_000));
+        assert!(d1.speed_samples.is_empty());
+
+        // Subsequent unchanged tick preserves provider rate without duplicating speeds.
+        let rev_before = store.max_revision().unwrap();
+        store
+            .inventory(&report(
+                vec![(1_796_787_100_000, 42.5), (1_796_787_200_000, 68.0)],
+                68.0,
+                1_200,
+            ))
+            .unwrap();
+        let s2 = store.session("Antigravity", "agy-speed-1").unwrap();
+        assert_eq!(s2.speeds.len(), 2);
+        assert_eq!(s2.local.as_ref().unwrap().output_rate, Some(68.0));
+        assert_eq!(store.max_revision().unwrap(), rev_before);
     }
 }

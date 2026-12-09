@@ -5,7 +5,7 @@ use crate::{
     store::Store,
     telemetry::{self, Cache, DbStamp, db_stamp, read_db},
     tool_calls::{
-        self, IndexState, ToolCallOrigin, ToolCallRecord, ToolCallStatus, classify,
+        self, IndexState, ToolCallOrigin, ToolCallRecord, ToolCallStatus, ToolCategory, classify,
         extract_target_from_json_str, extract_target_summary, redact_error_summary, redact_summary,
         sanitize_tool_name,
     },
@@ -13,6 +13,7 @@ use crate::{
 use anyhow::Result;
 use chrono::DateTime;
 use directories::BaseDirs;
+use prost::Message;
 use rusqlite::Connection;
 use serde_json::Value;
 use std::{
@@ -174,23 +175,75 @@ impl ToolIndexer {
                         .local
                         .as_ref()
                         .and_then(|d| d.antigravity_home.as_ref());
-                    let homes = recorded.map_or(agy_homes, std::slice::from_ref);
-                    if let Some(db_path) = homes
-                        .iter()
+                    let db_path = recorded
+                        .into_iter()
+                        .chain(agy_homes.iter())
                         .map(|h| h.join("conversations").join(format!("{}.db", session.id)))
+                        .find(|p| p.is_file());
+                    if let Some(db_path) = db_path {
+                        self.index_sqlite_antigravity(db, &db_path, session, project, subagent);
+                    } else if let Some(transcript) = recorded
+                        .into_iter()
+                        .chain(agy_homes.iter())
+                        .map(|h| {
+                            h.join("brain")
+                                .join(&session.id)
+                                .join(".system_generated")
+                                .join("logs")
+                                .join("transcript.jsonl")
+                        })
                         .find(|p| p.is_file())
                     {
-                        self.index_sqlite_antigravity(db, &db_path, session, project, subagent);
+                        pass_bytes += self.index_jsonl_session(
+                            db,
+                            &session.source,
+                            &session.id,
+                            &transcript,
+                            project,
+                            session_model,
+                            subagent,
+                            JsonlFormat::AntigravityTranscript,
+                            forced,
+                        );
                     }
                 }
                 "Antigravity IDE Extension" => {
-                    if let Some(home) = agy_ext_home.as_deref() {
-                        let db_path = home
-                            .join("conversations")
-                            .join(format!("{}.db", session.id));
-                        if db_path.is_file() {
-                            self.index_sqlite_antigravity(db, &db_path, session, project, subagent);
-                        }
+                    let recorded = session
+                        .local
+                        .as_ref()
+                        .and_then(|d| d.antigravity_home.as_ref());
+                    let db_path = recorded
+                        .into_iter()
+                        .chain(agy_ext_home.iter())
+                        .chain(agy_homes.iter())
+                        .map(|h| h.join("conversations").join(format!("{}.db", session.id)))
+                        .find(|p| p.is_file());
+                    if let Some(db_path) = db_path {
+                        self.index_sqlite_antigravity(db, &db_path, session, project, subagent);
+                    } else if let Some(transcript) = recorded
+                        .into_iter()
+                        .chain(agy_ext_home.iter())
+                        .chain(agy_homes.iter())
+                        .map(|h| {
+                            h.join("brain")
+                                .join(&session.id)
+                                .join(".system_generated")
+                                .join("logs")
+                                .join("transcript.jsonl")
+                        })
+                        .find(|p| p.is_file())
+                    {
+                        pass_bytes += self.index_jsonl_session(
+                            db,
+                            &session.source,
+                            &session.id,
+                            &transcript,
+                            project,
+                            session_model,
+                            subagent,
+                            JsonlFormat::AntigravityTranscript,
+                            forced,
+                        );
                     }
                 }
                 "Copilot CLI" => {
@@ -488,6 +541,7 @@ pub enum JsonlFormat {
     ClaudeCode,
     Codex,
     CopilotCli,
+    AntigravityTranscript,
     GenericTranscript,
 }
 
@@ -684,6 +738,16 @@ fn parse_jsonl_line(
             out,
         ),
         JsonlFormat::CopilotCli => parse_copilot_jsonl_line(
+            text,
+            source,
+            session_id,
+            project,
+            active_model,
+            subagent,
+            seq,
+            out,
+        ),
+        JsonlFormat::AntigravityTranscript => parse_antigravity_transcript_line(
             text,
             source,
             session_id,
@@ -1601,9 +1665,344 @@ fn classify_hermes_tool_result(content: Option<&str>) -> (bool, Option<String>) 
     (false, None)
 }
 
-/// Defensive Antigravity `steps` extractor: decodes only verified JSON step payloads
-/// (`step_format = 1` with explicit tool fields) and skips unknown binary protobuf step types
-/// silently without ever affecting token/prompt extraction.
+const MAX_AGY_STEP_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Message)]
+struct AgyPbTimestamp {
+    #[prost(int64, optional, tag = "1")]
+    seconds: Option<i64>,
+    #[prost(int32, optional, tag = "2")]
+    nanos: Option<i32>,
+}
+
+impl AgyPbTimestamp {
+    fn as_millis(&self) -> Option<i64> {
+        let secs = self.seconds?;
+        if secs <= 0 {
+            return None;
+        }
+        let nanos = i64::from(self.nanos.unwrap_or(0)).max(0);
+        secs.checked_mul(1000)?.checked_add(nanos / 1_000_000)
+    }
+}
+
+#[derive(Message)]
+struct AgyToolStep {
+    #[prost(int32, optional, tag = "4")]
+    status: Option<i32>,
+    #[prost(message, optional, tag = "5")]
+    metadata: Option<AgyStepMetadata>,
+    #[prost(message, optional, tag = "31")]
+    error: Option<AgyStepError>,
+    #[prost(message, optional, tag = "140")]
+    generic: Option<AgyGenericStep>,
+}
+
+#[derive(Message)]
+struct AgyStepMetadata {
+    #[prost(message, optional, tag = "1")]
+    created_at: Option<AgyPbTimestamp>,
+    #[prost(message, optional, tag = "4")]
+    tool_call: Option<AgyToolCall>,
+    #[prost(message, optional, tag = "6")]
+    viewable_at: Option<AgyPbTimestamp>,
+    #[prost(message, optional, tag = "7")]
+    queued_at: Option<AgyPbTimestamp>,
+    #[prost(message, optional, tag = "8")]
+    completed_at: Option<AgyPbTimestamp>,
+    #[prost(message, optional, tag = "32")]
+    execution_started_at: Option<AgyPbTimestamp>,
+}
+
+#[derive(Message)]
+struct AgyToolCall {
+    #[prost(string, optional, tag = "1")]
+    id: Option<String>,
+    #[prost(string, optional, tag = "2")]
+    name: Option<String>,
+    #[prost(string, optional, tag = "3")]
+    arguments_json: Option<String>,
+}
+
+#[derive(Message)]
+struct AgyStepError {
+    #[prost(string, optional, tag = "2")]
+    short_error: Option<String>,
+    #[prost(string, optional, tag = "3")]
+    full_error: Option<String>,
+}
+
+#[derive(Message)]
+struct AgyGenericStep {
+    #[prost(message, optional, tag = "2")]
+    output: Option<AgyGenericOutput>,
+}
+
+#[derive(Message)]
+struct AgyGenericOutput {
+    #[prost(string, optional, tag = "1")]
+    text: Option<String>,
+}
+
+fn antigravity_shell_exit_error(text: &str) -> Option<String> {
+    for line in text.trim_start().lines().take(4) {
+        let l = line.trim();
+        for prefix in [
+            "Command exited with code ",
+            "Process exited with code ",
+            "Exit code: ",
+            "exit code: ",
+        ] {
+            if let Some(rest) = l.strip_prefix(prefix)
+                && let Some(code_str) = rest.split_whitespace().next()
+                && let Ok(code) = code_str.trim_end_matches(['.', ',', ';']).parse::<i64>()
+            {
+                return (code != 0).then(|| format!("exit code {code}"));
+            }
+        }
+    }
+    None
+}
+
+fn decode_antigravity_pb_step(
+    bytes: &[u8],
+    idx: i64,
+    source: &str,
+    session_id: &str,
+    project: Option<&str>,
+    model: Option<&str>,
+    subagent: bool,
+) -> Option<ToolCallRecord> {
+    let step = AgyToolStep::decode(bytes).ok()?;
+    let meta = step.metadata?;
+    let tc = meta.tool_call?;
+    let raw_name = tc.name.as_deref()?.trim();
+    if raw_name.is_empty() {
+        return None;
+    }
+    let call_id = tc.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let uid = call_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("agy-step:{idx}"));
+    let mut rec = ToolCallRecord::new(source, session_id, uid, raw_name, ToolCallOrigin::Sqlite)?;
+    rec.provider_call_id = call_id.map(str::to_owned);
+    rec.seq = idx;
+    rec.model = model.map(str::to_owned);
+    rec.subagent = subagent;
+    rec.started_at = meta
+        .execution_started_at
+        .as_ref()
+        .and_then(AgyPbTimestamp::as_millis)
+        .or_else(|| meta.queued_at.as_ref().and_then(AgyPbTimestamp::as_millis))
+        .or_else(|| {
+            meta.viewable_at
+                .as_ref()
+                .and_then(AgyPbTimestamp::as_millis)
+        })
+        .or_else(|| meta.created_at.as_ref().and_then(AgyPbTimestamp::as_millis));
+    rec.ended_at = meta
+        .completed_at
+        .as_ref()
+        .and_then(AgyPbTimestamp::as_millis);
+    rec.compute_duration();
+
+    let step_error = step.error.as_ref().and_then(|err| {
+        err.short_error
+            .as_deref()
+            .and_then(redact_error_summary)
+            .or_else(|| err.full_error.as_deref().and_then(redact_error_summary))
+    });
+    let shell_exit_err = if rec.category == ToolCategory::Shell {
+        step.generic
+            .as_ref()
+            .and_then(|g| g.output.as_ref())
+            .and_then(|o| o.text.as_deref())
+            .and_then(antigravity_shell_exit_error)
+    } else {
+        None
+    };
+
+    rec.status = match step.status {
+        Some(1 | 2) => ToolCallStatus::Running,
+        Some(3) => {
+            if step_error.is_some() || shell_exit_err.is_some() {
+                ToolCallStatus::Failed
+            } else {
+                ToolCallStatus::Completed
+            }
+        }
+        Some(4 | 7) => ToolCallStatus::Failed,
+        Some(5) => {
+            if step_error.is_some() || shell_exit_err.is_some() {
+                ToolCallStatus::Failed
+            } else {
+                ToolCallStatus::Completed
+            }
+        }
+        Some(6) => ToolCallStatus::Interrupted,
+        Some(8) => ToolCallStatus::WaitingApproval,
+        _ => {
+            if step_error.is_some() || shell_exit_err.is_some() {
+                ToolCallStatus::Failed
+            } else if rec.ended_at.is_some() {
+                ToolCallStatus::Completed
+            } else {
+                ToolCallStatus::Unknown
+            }
+        }
+    };
+    if rec.status == ToolCallStatus::Failed {
+        rec.error_summary = step_error
+            .or(shell_exit_err)
+            .or_else(|| Some("tool error".into()));
+    }
+    if let Some(args) = tc.arguments_json.as_deref() {
+        rec.target_summary =
+            extract_target_from_json_str(&rec.tool_name, rec.category, args, project);
+    }
+    Some(rec)
+}
+
+fn decode_antigravity_json_step(
+    bytes: &[u8],
+    idx: i64,
+    source: &str,
+    session_id: &str,
+    project: Option<&str>,
+    model: Option<&str>,
+    subagent: bool,
+) -> Option<ToolCallRecord> {
+    if bytes.len() > MAX_TOOL_LINE_BYTES {
+        return None;
+    }
+    let val = serde_json::from_slice::<Value>(bytes).ok()?;
+    let raw_name = val["tool_name"]
+        .as_str()
+        .or_else(|| val["toolCall"]["name"].as_str())?;
+    let call_id = val["call_id"]
+        .as_str()
+        .or_else(|| val["toolCall"]["id"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let uid = call_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("agy-step:{idx}"));
+    let mut rec = ToolCallRecord::new(source, session_id, uid, raw_name, ToolCallOrigin::Sqlite)?;
+    rec.provider_call_id = call_id.map(str::to_owned);
+    rec.seq = idx;
+    rec.model = model.map(str::to_owned);
+    rec.subagent = subagent;
+    rec.started_at = parse_timestamp_ms(&val["started_at"])
+        .or_else(|| parse_timestamp_ms(&val["metadata"]["createdAt"]));
+    rec.ended_at = parse_timestamp_ms(&val["ended_at"])
+        .or_else(|| parse_timestamp_ms(&val["metadata"]["completedAt"]));
+    rec.compute_duration();
+    rec.status = val["status"]
+        .as_str()
+        .and_then(ToolCallStatus::parse)
+        .unwrap_or(ToolCallStatus::Unknown);
+    if rec.status == ToolCallStatus::Failed {
+        rec.error_summary = val["error"]
+            .as_str()
+            .and_then(redact_error_summary)
+            .or_else(|| Some("tool error".into()));
+    }
+    let input = if !val["input"].is_null() {
+        &val["input"]
+    } else {
+        &val["toolCall"]["arguments"]
+    };
+    rec.target_summary = if let Some(s) = input.as_str() {
+        extract_target_from_json_str(&rec.tool_name, rec.category, s, project)
+    } else {
+        extract_target_summary(&rec.tool_name, rec.category, input, project)
+    };
+    let (_, cat) = classify(&rec.tool_name);
+    rec.category = cat;
+    Some(rec)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_antigravity_transcript_line(
+    text: &str,
+    source: &str,
+    session_id: &str,
+    project: Option<&str>,
+    active_model: &mut Option<String>,
+    subagent: bool,
+    seq: &mut i64,
+    out: &mut Vec<ToolCallRecord>,
+) {
+    if !text.contains("\"tool_calls\"") && !text.contains("\"model\"") {
+        return;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(text) else {
+        return;
+    };
+    if let Some(m) = val["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        *active_model = Some(m.to_owned());
+    }
+    let Some(calls) = val["tool_calls"].as_array() else {
+        return;
+    };
+    let step_idx = val["step_index"].as_i64().unwrap_or(*seq);
+    let ts = parse_timestamp_ms(&val["created_at"]);
+    let status = val["status"]
+        .as_str()
+        .and_then(ToolCallStatus::parse)
+        .unwrap_or(ToolCallStatus::Unknown);
+    let err_summary = if status == ToolCallStatus::Failed {
+        val["error"].as_str().and_then(redact_error_summary)
+    } else {
+        None
+    };
+    for (pos, call) in calls.iter().enumerate() {
+        let Some(raw_name) = call["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let call_id = call["id"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let uid = call_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("agy-tr:{step_idx}:{pos}"));
+        let Some(mut rec) = ToolCallRecord::new(
+            source,
+            session_id,
+            uid,
+            raw_name,
+            ToolCallOrigin::Transcript,
+        ) else {
+            continue;
+        };
+        *seq += 1;
+        rec.provider_call_id = call_id.map(str::to_owned);
+        rec.seq = step_idx.saturating_mul(100).saturating_add(pos as i64);
+        rec.model = active_model.clone();
+        rec.subagent = subagent;
+        rec.started_at = ts;
+        rec.status = status;
+        rec.error_summary = err_summary.clone();
+        let args = &call["args"];
+        rec.target_summary = if let Some(s) = args.as_str() {
+            extract_target_from_json_str(&rec.tool_name, rec.category, s, project)
+        } else {
+            extract_target_summary(&rec.tool_name, rec.category, args, project)
+        };
+        out.push(rec);
+    }
+}
+
+/// Antigravity `steps` extractor supporting both native binary protobuf steps
+/// (`step_format = 0`, carrying `metadata.tool_call`) and JSON step payloads (`step_format = 1`).
+/// Holds the watermark back before the earliest in-flight (non-terminal) step so live
+/// tool calls update cleanly once completed or failed.
 pub fn read_antigravity_tool_calls(
     db_path: &Path,
     source: &str,
@@ -1614,83 +2013,74 @@ pub fn read_antigravity_tool_calls(
     subagent: bool,
 ) -> Result<(Vec<ToolCallRecord>, i64)> {
     let db = read_db(db_path)?;
+    let fallback_model = if model.is_none() {
+        telemetry::antigravity_latest_model(&db)
+    } else {
+        None
+    };
+    let resolved_model = model.or(fallback_model.as_deref());
     let Ok(mut stmt) = db.prepare(
-        "SELECT idx, step_format, step_payload FROM steps WHERE idx > ?1 AND step_type != 14 ORDER BY idx ASC",
+        "SELECT idx, step_type, step_format, step_payload FROM steps WHERE idx > ?1 AND step_type != 14 ORDER BY idx ASC",
     ) else {
         return Ok((Vec::new(), watermark));
     };
     let mut rows = stmt.query([watermark])?;
     let mut out = Vec::new();
     let mut max_idx = watermark;
+    let mut first_open_idx: Option<i64> = None;
     while let Some(r) = rows.next()? {
         let idx: i64 = r.get(0)?;
         max_idx = max_idx.max(idx);
-        let fmt: i64 = r.get(1).unwrap_or(0);
-        // Only decode verified JSON step format (step_format == 1); skip opaque protobuf steps safely.
-        if fmt != 1 {
+        let step_type: i64 = r.get(1).unwrap_or(0);
+        let fmt: i64 = r.get(2).unwrap_or(0);
+        // PLANNER_RESPONSE (step_type = 15) in protobuf format declares calls that execute
+        // in their own tool steps (step_type = 132) with authoritative timing and status.
+        if fmt == 0 && step_type == 15 {
             continue;
         }
-        let Ok(raw_ref) = r.get_ref(2) else {
+        let Ok(raw_ref) = r.get_ref(3) else {
             continue;
         };
         let bytes = match raw_ref {
             rusqlite::types::ValueRef::Text(b) | rusqlite::types::ValueRef::Blob(b)
-                if b.len() <= MAX_TOOL_LINE_BYTES =>
+                if b.len() <= MAX_AGY_STEP_BYTES =>
             {
                 b
             }
             _ => continue,
         };
-        let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
-            continue;
+        let rec = match fmt {
+            0 => decode_antigravity_pb_step(
+                bytes,
+                idx,
+                source,
+                session_id,
+                project,
+                resolved_model,
+                subagent,
+            ),
+            1 => decode_antigravity_json_step(
+                bytes,
+                idx,
+                source,
+                session_id,
+                project,
+                resolved_model,
+                subagent,
+            ),
+            _ => None,
         };
-        let Some(raw_name) = val["tool_name"]
-            .as_str()
-            .or_else(|| val["toolCall"]["name"].as_str())
-        else {
-            continue;
-        };
-        let call_id = val["call_id"]
-            .as_str()
-            .or_else(|| val["toolCall"]["id"].as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let uid = call_id
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("agy-step:{idx}"));
-        let Some(mut rec) =
-            ToolCallRecord::new(source, session_id, uid, raw_name, ToolCallOrigin::Sqlite)
-        else {
-            continue;
-        };
-        rec.provider_call_id = call_id.map(str::to_owned);
-        rec.seq = idx;
-        rec.model = model.map(str::to_owned);
-        rec.subagent = subagent;
-        rec.started_at = parse_timestamp_ms(&val["started_at"])
-            .or_else(|| parse_timestamp_ms(&val["metadata"]["createdAt"]));
-        rec.ended_at = parse_timestamp_ms(&val["ended_at"])
-            .or_else(|| parse_timestamp_ms(&val["metadata"]["completedAt"]));
-        rec.compute_duration();
-        rec.status = val["status"]
-            .as_str()
-            .and_then(ToolCallStatus::parse)
-            .unwrap_or(ToolCallStatus::Unknown);
-        let input = if !val["input"].is_null() {
-            &val["input"]
-        } else {
-            &val["toolCall"]["arguments"]
-        };
-        rec.target_summary = if let Some(s) = input.as_str() {
-            extract_target_from_json_str(&rec.tool_name, rec.category, s, project)
-        } else {
-            extract_target_summary(&rec.tool_name, rec.category, input, project)
-        };
-        let (_, cat) = classify(&rec.tool_name);
-        rec.category = cat;
-        out.push(rec);
+        if let Some(rec) = rec {
+            if !rec.status.is_terminal() && first_open_idx.is_none() {
+                first_open_idx = Some(idx);
+            }
+            out.push(rec);
+        }
     }
-    Ok((out, max_idx))
+    let next_wm = first_open_idx
+        .map(|open| open.saturating_sub(1).max(watermark))
+        .unwrap_or(max_idx);
+    Ok((out, next_wm))
 }
 
 fn resolve_cursor_transcript(home: &Path, id: &str) -> Option<PathBuf> {
@@ -2038,6 +2428,457 @@ mod tests {
         assert_eq!(h_page.items[0].duration_ms, Some(2500));
         assert_eq!(h_page.items[0].status, ToolCallStatus::Completed);
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn antigravity_protobuf_steps_extract_tool_calls_timings_errors_and_live_watermark() {
+        let dir = std::env::temp_dir().join(format!("aitm-agy-tools-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("conv-agy.db");
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE gen_metadata(idx INTEGER, data BLOB);
+             CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER, step_payload BLOB);",
+        )
+        .unwrap();
+
+        let fake_tok = format!("{}{}", "sk-", "antigravitytest9876543210");
+        let ts = |s: i64, ns: i32| AgyPbTimestamp {
+            seconds: Some(s),
+            nanos: Some(ns),
+        };
+
+        // Step 0: USER_INPUT (step_type = 14) -> ignored
+        db.execute("INSERT INTO steps VALUES(0, 14, 0, X'080e')", [])
+            .unwrap();
+        // Step 1: PLANNER_RESPONSE (step_type = 15) -> ignored in protobuf mode
+        db.execute("INSERT INTO steps VALUES(1, 15, 0, X'080f')", [])
+            .unwrap();
+        // Step 2: Completed run_command with secret token in CommandLine + distinct queued vs execution start
+        let step2 = AgyToolStep {
+            status: Some(3),
+            metadata: Some(AgyStepMetadata {
+                created_at: Some(ts(1_796_787_310, 0)),
+                tool_call: Some(AgyToolCall {
+                    id: Some("call_run_ok".into()),
+                    name: Some("run_command".into()),
+                    arguments_json: Some(
+                        serde_json::json!({"CommandLine": format!("API_KEY={fake_tok} cargo test")})
+                            .to_string(),
+                    ),
+                }),
+                viewable_at: Some(ts(1_796_787_311, 0)),
+                queued_at: Some(ts(1_796_787_311, 0)),
+                execution_started_at: Some(ts(1_796_787_312, 100_000_000)),
+                completed_at: Some(ts(1_796_787_313, 350_000_000)),
+            }),
+            error: None,
+            generic: Some(AgyGenericStep {
+                output: Some(AgyGenericOutput {
+                    text: Some("Command exited with code 0.\nok".into()),
+                }),
+            }),
+        }
+        .encode_to_vec();
+        // Step 3: Shell command with pb_status=3 but non-zero exit code in output header -> Failed
+        let step3 = AgyToolStep {
+            status: Some(3),
+            metadata: Some(AgyStepMetadata {
+                created_at: Some(ts(1_796_787_314, 0)),
+                tool_call: Some(AgyToolCall {
+                    id: Some("call_run_fail".into()),
+                    name: Some("run_command".into()),
+                    arguments_json: Some(r#"{"CommandLine":"false"}"#.into()),
+                }),
+                viewable_at: None,
+                queued_at: None,
+                execution_started_at: Some(ts(1_796_787_314, 0)),
+                completed_at: Some(ts(1_796_787_314, 200_000_000)),
+            }),
+            error: None,
+            generic: Some(AgyGenericStep {
+                output: Some(AgyGenericOutput {
+                    text: Some("Command exited with code 2.\nfailure".into()),
+                }),
+            }),
+        }
+        .encode_to_vec();
+        // Step 4: Explicit ERROR step (status = 7) with error message
+        let step4 = AgyToolStep {
+            status: Some(7),
+            metadata: Some(AgyStepMetadata {
+                created_at: Some(ts(1_796_787_315, 0)),
+                tool_call: Some(AgyToolCall {
+                    id: Some("call_read_err".into()),
+                    name: Some("read_file".into()),
+                    arguments_json: Some(r#"{"Path":"/repo/src/missing.rs"}"#.into()),
+                }),
+                viewable_at: None,
+                queued_at: None,
+                execution_started_at: Some(ts(1_796_787_315, 0)),
+                completed_at: Some(ts(1_796_787_315, 50_000_000)),
+            }),
+            error: Some(AgyStepError {
+                short_error: Some("file does not exist".into()),
+                full_error: None,
+            }),
+            generic: None,
+        }
+        .encode_to_vec();
+        // Step 5: Interrupted/cancelled step (status = 6)
+        let step5 = AgyToolStep {
+            status: Some(6),
+            metadata: Some(AgyStepMetadata {
+                created_at: Some(ts(1_796_787_316, 0)),
+                tool_call: Some(AgyToolCall {
+                    id: Some("call_cancel".into()),
+                    name: Some("run_command".into()),
+                    arguments_json: Some(r#"{"CommandLine":"sleep 60"}"#.into()),
+                }),
+                viewable_at: None,
+                queued_at: None,
+                execution_started_at: Some(ts(1_796_787_316, 0)),
+                completed_at: Some(ts(1_796_787_317, 0)),
+            }),
+            error: None,
+            generic: None,
+        }
+        .encode_to_vec();
+        // Step 6: Corrupt protobuf bytes -> gracefully skipped
+        // Step 7: In-flight Running edit_file (status = 2, no completed_at yet)
+        let step7_running = AgyToolStep {
+            status: Some(2),
+            metadata: Some(AgyStepMetadata {
+                created_at: Some(ts(1_796_787_318, 0)),
+                tool_call: Some(AgyToolCall {
+                    id: Some("call_edit_live".into()),
+                    name: Some("edit_file".into()),
+                    arguments_json: Some(r#"{"Path":"/repo/src/lib.rs"}"#.into()),
+                }),
+                viewable_at: None,
+                queued_at: None,
+                execution_started_at: Some(ts(1_796_787_318, 0)),
+                completed_at: None,
+            }),
+            error: None,
+            generic: None,
+        }
+        .encode_to_vec();
+        // Step 8: Parallel search_web that finished before step 7
+        let step8 = AgyToolStep {
+            status: Some(3),
+            metadata: Some(AgyStepMetadata {
+                created_at: Some(ts(1_796_787_318, 0)),
+                tool_call: Some(AgyToolCall {
+                    id: Some("call_web_done".into()),
+                    name: Some("search_web".into()),
+                    arguments_json: Some(r#"{"query":"rust prost decode"}"#.into()),
+                }),
+                viewable_at: None,
+                queued_at: None,
+                execution_started_at: Some(ts(1_796_787_318, 100_000_000)),
+                completed_at: Some(ts(1_796_787_318, 600_000_000)),
+            }),
+            error: None,
+            generic: None,
+        }
+        .encode_to_vec();
+
+        for (idx, blob) in [
+            (2i64, step2.as_slice()),
+            (3, step3.as_slice()),
+            (4, step4.as_slice()),
+            (5, step5.as_slice()),
+            (6, &[0xff, 0xff, 0xff][..]),
+            (7, step7_running.as_slice()),
+            (8, step8.as_slice()),
+        ] {
+            db.execute(
+                "INSERT INTO steps VALUES(?1, 132, 0, ?2)",
+                rusqlite::params![idx, blob],
+            )
+            .unwrap();
+        }
+
+        // Pass 1: extracts all 6 valid tool calls, holds watermark at 6 (before in-flight step 7).
+        let (recs1, wm1) = read_antigravity_tool_calls(
+            &db_path,
+            "Antigravity",
+            "agy-s1",
+            -1,
+            Some("/repo"),
+            Some("gemini-4-neon"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(recs1.len(), 6);
+        assert_eq!(wm1, 6);
+
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        store.upsert_tool_calls(&recs1).unwrap();
+
+        let ok_rec = recs1.iter().find(|r| r.call_uid == "call_run_ok").unwrap();
+        assert_eq!(ok_rec.status, ToolCallStatus::Completed);
+        assert_eq!(ok_rec.duration_ms, Some(1250));
+        assert_eq!(ok_rec.category, ToolCategory::Shell);
+        assert!(
+            ok_rec
+                .target_summary
+                .as_deref()
+                .unwrap()
+                .contains("[REDACTED]")
+        );
+        assert!(
+            !ok_rec
+                .target_summary
+                .as_deref()
+                .unwrap()
+                .contains(&fake_tok)
+        );
+
+        let fail_shell = recs1
+            .iter()
+            .find(|r| r.call_uid == "call_run_fail")
+            .unwrap();
+        assert_eq!(fail_shell.status, ToolCallStatus::Failed);
+        assert_eq!(fail_shell.error_summary.as_deref(), Some("exit code 2"));
+
+        let err_read = recs1
+            .iter()
+            .find(|r| r.call_uid == "call_read_err")
+            .unwrap();
+        assert_eq!(err_read.status, ToolCallStatus::Failed);
+        assert_eq!(
+            err_read.error_summary.as_deref(),
+            Some("file does not exist")
+        );
+        assert_eq!(err_read.target_summary.as_deref(), Some("src/missing.rs"));
+
+        let cancelled = recs1.iter().find(|r| r.call_uid == "call_cancel").unwrap();
+        assert_eq!(cancelled.status, ToolCallStatus::Interrupted);
+
+        let live_edit = recs1
+            .iter()
+            .find(|r| r.call_uid == "call_edit_live")
+            .unwrap();
+        assert_eq!(live_edit.status, ToolCallStatus::Running);
+        assert_eq!(live_edit.duration_ms, None);
+
+        // Step 7 completes in place -> rescan from held watermark updates step 7 without duplicates.
+        let step7_done = AgyToolStep {
+            status: Some(3),
+            metadata: Some(AgyStepMetadata {
+                created_at: Some(ts(1_796_787_318, 0)),
+                tool_call: Some(AgyToolCall {
+                    id: Some("call_edit_live".into()),
+                    name: Some("edit_file".into()),
+                    arguments_json: Some(r#"{"Path":"/repo/src/lib.rs"}"#.into()),
+                }),
+                viewable_at: None,
+                queued_at: None,
+                execution_started_at: Some(ts(1_796_787_318, 0)),
+                completed_at: Some(ts(1_796_787_318, 900_000_000)),
+            }),
+            error: None,
+            generic: None,
+        }
+        .encode_to_vec();
+        db.execute(
+            "UPDATE steps SET step_payload = ?1 WHERE idx = 7",
+            rusqlite::params![&step7_done],
+        )
+        .unwrap();
+
+        let (recs2, wm2) = read_antigravity_tool_calls(
+            &db_path,
+            "Antigravity",
+            "agy-s1",
+            wm1,
+            Some("/repo"),
+            Some("gemini-4-neon"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(wm2, 8);
+        store.upsert_tool_calls(&recs2).unwrap();
+
+        let page = store
+            .list_tool_calls(
+                &tool_calls::ListQuery {
+                    source: Some("Antigravity".into()),
+                    session_id: Some("agy-s1".into()),
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(page.total, 6);
+        let updated_edit = page
+            .items
+            .iter()
+            .find(|r| r.call_uid == "call_edit_live")
+            .unwrap();
+        assert_eq!(updated_edit.status, ToolCallStatus::Completed);
+        assert_eq!(updated_edit.duration_ms, Some(900));
+        assert_eq!(updated_edit.target_summary.as_deref(), Some("src/lib.rs"));
+
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn antigravity_indexer_falls_back_from_stale_home_and_reads_transcript_jsonl() {
+        let dir = std::env::temp_dir().join(format!("aitm-agy-fallback-{}", uuid::Uuid::new_v4()));
+        let stale_home = dir.join("stale-cli-home");
+        let orca_home = dir.join("orca-session-home");
+        let tr_home = dir.join("transcript-only-home");
+        std::fs::create_dir_all(stale_home.join("conversations")).unwrap();
+        std::fs::create_dir_all(orca_home.join("conversations")).unwrap();
+        let sid_db = uuid::Uuid::new_v4().to_string();
+        let sid_tr = uuid::Uuid::new_v4().to_string();
+
+        // DB lives in orca_home even though session.local.antigravity_home points to stale_home.
+        let db_path = orca_home.join("conversations").join(format!("{sid_db}.db"));
+        let conv = Connection::open(&db_path).unwrap();
+        conv.execute_batch(
+            "CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER, step_payload BLOB);",
+        )
+        .unwrap();
+        let step = AgyToolStep {
+            status: Some(3),
+            metadata: Some(AgyStepMetadata {
+                created_at: None,
+                tool_call: Some(AgyToolCall {
+                    id: Some("call_orca_1".into()),
+                    name: Some("read_file".into()),
+                    arguments_json: Some(r#"{"Path":"/proj/Cargo.toml"}"#.into()),
+                }),
+                viewable_at: None,
+                queued_at: None,
+                execution_started_at: Some(AgyPbTimestamp {
+                    seconds: Some(1_796_787_400),
+                    nanos: Some(0),
+                }),
+                completed_at: Some(AgyPbTimestamp {
+                    seconds: Some(1_796_787_400),
+                    nanos: Some(120_000_000),
+                }),
+            }),
+            error: None,
+            generic: None,
+        }
+        .encode_to_vec();
+        conv.execute(
+            "INSERT INTO steps VALUES(2, 132, 0, ?1)",
+            rusqlite::params![&step],
+        )
+        .unwrap();
+        drop(conv);
+
+        // Transcript-only session with no SQLite DB.
+        let tr_path = tr_home
+            .join("brain")
+            .join(&sid_tr)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        std::fs::create_dir_all(tr_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &tr_path,
+            concat!(
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-09T03:35:01Z","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"git status"}}]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let store = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
+        {
+            let mut s = store.lock().unwrap();
+            let now = chrono::Utc::now();
+            s.inventory(&crate::inventory::Inventory {
+                source: "Antigravity".into(),
+                observer: "local-discovery".into(),
+                service: "Antigravity".into(),
+                evidence: "test".into(),
+                epoch: now.timestamp_millis(),
+                complete: true,
+                rows: Some(vec![
+                    crate::inventory::InventoryRow {
+                        id: sid_db.clone(),
+                        orca_id: None,
+                        state: Some(crate::AgentState::Done),
+                        active_runs: None,
+                        label: Some("orca-session".into()),
+                        details: Some(telemetry::LocalDetails {
+                            antigravity_home: Some(stale_home.clone()),
+                            project: Some("/proj".into()),
+                            model: Some("gemini-4-neon".into()),
+                            ..Default::default()
+                        }),
+                    },
+                    crate::inventory::InventoryRow {
+                        id: sid_tr.clone(),
+                        orca_id: None,
+                        state: Some(crate::AgentState::Done),
+                        active_runs: None,
+                        label: Some("tr-session".into()),
+                        details: Some(telemetry::LocalDetails {
+                            antigravity_home: Some(tr_home.clone()),
+                            ..Default::default()
+                        }),
+                    },
+                ]),
+            })
+            .unwrap();
+        }
+
+        let mut indexer = ToolIndexer::default();
+        let mut cache = Cache::default();
+        indexer.index_sessions(&store, &mut cache, &[], &[orca_home, tr_home], true);
+
+        let guard = store.lock().unwrap();
+        let db_page = guard
+            .list_tool_calls(
+                &tool_calls::ListQuery {
+                    source: Some("Antigravity".into()),
+                    session_id: Some(sid_db),
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(db_page.total, 1);
+        assert_eq!(db_page.items[0].tool_name, "read_file");
+        assert_eq!(db_page.items[0].duration_ms, Some(120));
+        assert_eq!(
+            db_page.items[0].target_summary.as_deref(),
+            Some("Cargo.toml")
+        );
+
+        let tr_page = guard
+            .list_tool_calls(
+                &tool_calls::ListQuery {
+                    source: Some("Antigravity".into()),
+                    session_id: Some(sid_tr),
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(tr_page.total, 1);
+        assert_eq!(tr_page.items[0].tool_name, "run_command");
+        assert_eq!(
+            tr_page.items[0].model.as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(
+            tr_page.items[0].target_summary.as_deref(),
+            Some("git status")
+        );
+
+        drop(guard);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

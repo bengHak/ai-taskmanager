@@ -45,7 +45,7 @@ pub(super) enum RowTps {
 
 impl RowTps {
     pub(super) fn read(s: &Session, at: i64, online: bool) -> Option<Self> {
-        if online && s.connected() {
+        if online && s.connected() && !s.phase().ended() {
             live_speed(s, at).map(|(rate, estimated)| Self::Live(rate, estimated))
         } else {
             s.speeds.last().map(|(_, rate)| Self::Previous(*rate))
@@ -2174,6 +2174,9 @@ mod tests {
         assert_eq!(RowTps::read(&s, 6000, true), Some(RowTps::Live(42., false)));
         assert_eq!(RowTps::read(&s, 10_000, true), None);
         assert_eq!(RowTps::read(&s, 6000, false), Some(RowTps::Previous(32.)));
+        s.runs.get_mut("turn").unwrap().phase = Phase::Completed;
+        assert_eq!(RowTps::read(&s, 10_000, true), Some(RowTps::Previous(32.)));
+        s.runs.get_mut("turn").unwrap().phase = Phase::Generating;
         s.observers.insert("stream".into(), false);
         assert_eq!(RowTps::read(&s, 6000, true), Some(RowTps::Previous(32.)));
     }
