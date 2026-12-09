@@ -1885,6 +1885,28 @@ impl Store {
         Ok(())
     }
 
+    pub fn running_tool_call_ids(
+        &self,
+        source: &str,
+        session_id: &str,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        let mut q = self.0.prepare_cached(
+            "SELECT provider_call_id
+             FROM tool_calls
+             WHERE status='running'
+               AND source=?1
+               AND session_id=?2
+               AND provider_call_id IS NOT NULL
+               AND provider_call_id != ''",
+        )?;
+        let rows = q.query_map(params![source, session_id], |r| r.get::<_, String>(0))?;
+        let mut ids = std::collections::BTreeSet::new();
+        for id in rows {
+            ids.insert(id?);
+        }
+        Ok(ids)
+    }
+
     pub fn list_tool_calls(
         &self,
         query: &tool_calls::ListQuery,
@@ -2983,6 +3005,16 @@ mod tests {
         assert!(
             by_status.contains("idx_tool_calls_status_time"),
             "status query did not use idx_tool_calls_status_time: {by_status}"
+        );
+
+        let running_ids = plan(
+            "SELECT provider_call_id FROM tool_calls WHERE status='running' AND source='Codex' AND session_id='s1' AND provider_call_id IS NOT NULL AND provider_call_id != ''",
+        );
+        assert!(
+            running_ids.contains("idx_tool_calls_status_time")
+                || running_ids.contains("idx_tool_calls_session_time")
+                || running_ids.contains("sqlite_autoindex_tool_calls_1"),
+            "running_tool_call_ids did not use an index: {running_ids}"
         );
     }
 

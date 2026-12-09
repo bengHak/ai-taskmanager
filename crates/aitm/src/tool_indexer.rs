@@ -1,5 +1,10 @@
 //! Incremental, non-blocking local file and SQLite tool-call indexers.
 //! All external file/DB I/O and parsing execute strictly outside `Store`'s writer lock.
+mod codex_oversized;
+
+use self::codex_oversized::{
+    CodexOversizedScanner, MAX_OVERSIZED_CODEX_LINE_BYTES, classify_codex_output,
+};
 use crate::{
     Session,
     store::Store,
@@ -158,6 +163,13 @@ impl ToolIndexer {
                             JsonlFormat::Codex,
                             forced,
                         );
+                        if forced
+                            || (pass_start.elapsed() < MAX_PASS_DURATION
+                                && pass_bytes < MAX_PASS_BYTES)
+                        {
+                            pass_bytes +=
+                                self.repair_codex_running_outputs(db, &session.id, &path, forced);
+                        }
                         if forced
                             || (pass_start.elapsed() < MAX_PASS_DURATION
                                 && pass_bytes < MAX_PASS_BYTES)
@@ -421,13 +433,136 @@ impl ToolIndexer {
         if store.upsert_tool_calls(&records).is_ok()
             && store.set_tool_call_index_state(&next_state).is_ok()
             && format == JsonlFormat::Codex
-            && prev.is_none()
         {
-            // New artifacts index structured commands in the live pass from byte zero.
-            let mut history = next_state;
-            history.artifact_path = codex_history_key(&artifact);
-            history.watermark_int = -1;
-            let _ = store.set_tool_call_index_state(&history);
+            if prev.is_none() {
+                // New artifacts index structured commands in the live pass from byte zero.
+                let mut history = next_state.clone();
+                history.artifact_path = codex_history_key(&artifact);
+                history.watermark_int = -1;
+                let _ = store.set_tool_call_index_state(&history);
+            }
+            let reset_from_start = prev.as_ref().is_none_or(|st| {
+                st.byte_offset < 0
+                    || next_state.file_len < st.byte_offset
+                    || (next_state.inode.is_some()
+                        && st.inode.is_some()
+                        && next_state.inode != st.inode)
+            });
+            if reset_from_start {
+                // Fresh or rotated artifacts scan oversized tool outputs in the live pass.
+                let mut repair = next_state;
+                repair.artifact_path = codex_output_repair_key(&artifact);
+                repair.watermark_int = -1;
+                let _ = store.set_tool_call_index_state(&repair);
+            }
+        }
+        read_bytes
+    }
+
+    fn repair_codex_running_outputs(
+        &self,
+        db: &Mutex<Store>,
+        session_id: &str,
+        path: &Path,
+        forced: bool,
+    ) -> usize {
+        let artifact = path.to_string_lossy();
+        let repair_key = codex_output_repair_key(&artifact);
+        let (previous, live, running_ids) = {
+            let store = db.lock().unwrap();
+            let previous = store
+                .get_tool_call_index_state("Codex", session_id, &repair_key)
+                .ok()
+                .flatten();
+            if previous.as_ref().is_some_and(|st| st.watermark_int < 0) {
+                return 0;
+            }
+            let live = store
+                .get_tool_call_index_state("Codex", session_id, &artifact)
+                .ok()
+                .flatten();
+            let running_ids = store
+                .running_tool_call_ids("Codex", session_id)
+                .unwrap_or_default();
+            (previous, live, running_ids)
+        };
+
+        let Some(live_state) = live.filter(|st| st.byte_offset > 0) else {
+            return 0;
+        };
+
+        if running_ids.is_empty() {
+            let mut done = previous.unwrap_or(live_state);
+            done.artifact_path = repair_key;
+            done.watermark_int = -1;
+            let mut store = db.lock().unwrap();
+            let _ = store.set_tool_call_index_state(&done);
+            return 0;
+        }
+
+        let end = previous
+            .as_ref()
+            .map_or(live_state.byte_offset, |st| st.watermark_int);
+        let offset = previous.as_ref().map_or(0, |st| st.byte_offset);
+        let Some((inode, file_len, mtime_ns)) = file_meta_stamp(path) else {
+            return 0;
+        };
+        let rotated = previous.as_ref().is_some_and(|st| {
+            st.byte_offset < 0
+                || file_len < st.byte_offset
+                || (inode.is_some() && st.inode.is_some() && inode != st.inode)
+        });
+        if rotated || offset >= end {
+            let done = IndexState {
+                source: "Codex".into(),
+                session_id: session_id.to_owned(),
+                artifact_path: repair_key,
+                inode,
+                byte_offset: end.min(file_len),
+                file_len,
+                mtime_ns,
+                watermark_int: -1,
+            };
+            let mut store = db.lock().unwrap();
+            let _ = store.set_tool_call_index_state(&done);
+            return 0;
+        }
+
+        let budget = if forced {
+            MAX_BYTES_PER_FILE_PER_TICK * 4
+        } else {
+            MAX_BYTES_PER_FILE_PER_TICK
+        };
+        let remaining = usize::try_from(end - offset).unwrap_or(usize::MAX);
+        let mut remaining_ids = running_ids;
+        let mut model = None;
+        let Ok(Some((records, mut state, read_bytes))) = scan_jsonl_incremental_inner(
+            "Codex",
+            session_id,
+            path,
+            previous.as_ref(),
+            remaining.min(budget),
+            None,
+            &mut model,
+            false,
+            JsonlFormat::CodexOutputRepair,
+            Some(&mut remaining_ids),
+        ) else {
+            return 0;
+        };
+        state.artifact_path = repair_key;
+        let clamped_end = end.min(state.file_len);
+        let stalled_at_unchanged = state.byte_offset <= offset
+            && previous
+                .as_ref()
+                .is_some_and(|st| st.file_len == state.file_len && st.mtime_ns == state.mtime_ns);
+        let done =
+            remaining_ids.is_empty() || state.byte_offset >= clamped_end || stalled_at_unchanged;
+        state.watermark_int = if done { -1 } else { clamped_end };
+        let mut store = db.lock().unwrap();
+        let upsert_ok = records.is_empty() || store.upsert_tool_calls(&records).is_ok();
+        if upsert_ok {
+            let _ = store.set_tool_call_index_state(&state);
         }
         read_bytes
     }
@@ -749,9 +884,16 @@ pub enum JsonlFormat {
     ClaudeCode,
     Codex,
     CodexCommandHistory,
+    CodexOutputRepair,
     CopilotCli,
     AntigravityTranscript,
     GenericTranscript,
+}
+
+impl JsonlFormat {
+    const fn supports_oversized_codex_output(self) -> bool {
+        matches!(self, Self::Codex | Self::CodexOutputRepair)
+    }
 }
 
 const HERMES_BACKFILL_BATCH_ROWS: usize = 500;
@@ -760,6 +902,12 @@ fn codex_history_key(artifact_path: &str) -> String {
     // Real rollout paths are absolute. The prefix identifies a separate cursor
     // on the same artifact in the existing index-state table.
     format!("codex-command-history:{artifact_path}")
+}
+
+fn codex_output_repair_key(artifact_path: &str) -> String {
+    // Independent one-time bounded repair cursor for pre-indexed Codex rollouts
+    // that still have Running rows whose matching oversized outputs were dropped.
+    format!("codex-output-repair:{artifact_path}")
 }
 
 fn hermes_outcome_backfill_key(artifact_path: &str) -> String {
@@ -797,6 +945,33 @@ pub fn scan_jsonl_incremental(
     active_model: &mut Option<String>,
     subagent: bool,
     format: JsonlFormat,
+) -> Result<Option<(Vec<ToolCallRecord>, IndexState, usize)>> {
+    scan_jsonl_incremental_inner(
+        source,
+        session_id,
+        path,
+        prev,
+        byte_budget,
+        project,
+        active_model,
+        subagent,
+        format,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_jsonl_incremental_inner(
+    source: &str,
+    session_id: &str,
+    path: &Path,
+    prev: Option<&IndexState>,
+    byte_budget: usize,
+    project: Option<&str>,
+    active_model: &mut Option<String>,
+    subagent: bool,
+    format: JsonlFormat,
+    mut filter_call_ids: Option<&mut BTreeSet<String>>,
 ) -> Result<Option<(Vec<ToolCallRecord>, IndexState, usize)>> {
     let Some((inode, file_len, mtime_ns)) = file_meta_stamp(path) else {
         return Ok(None);
@@ -859,13 +1034,28 @@ pub fn scan_jsonl_incremental(
 
     let effective_budget = byte_budget.max(MAX_TOOL_LINE_BYTES).max(JSONL_CHUNK_BYTES);
     let to_read_total = ((file_len - offset) as usize).min(effective_budget);
+    let supports_oversized = format.supports_oversized_codex_output();
     let mut records = Vec::new();
     let mut read_so_far = 0usize;
     let mut carry = Vec::<u8>::new();
     let mut line_len = 0i64;
     let mut chunk_buf = Vec::new();
+    let mut oversized: Option<CodexOversizedScanner> = None;
+    let mut early_done = false;
 
-    while read_so_far < to_read_total {
+    let push_filtered = |rec: ToolCallRecord,
+                         records: &mut Vec<ToolCallRecord>,
+                         filter_ids: &mut Option<&mut BTreeSet<String>>| {
+        if let Some(ids) = filter_ids.as_deref_mut() {
+            if ids.remove(&rec.call_uid) {
+                records.push(rec);
+            }
+        } else {
+            records.push(rec);
+        }
+    };
+
+    while read_so_far < to_read_total && !early_done {
         let want = (to_read_total - read_so_far).min(JSONL_CHUNK_BYTES);
         chunk_buf.resize(want, 0);
         let n = file.read(&mut chunk_buf)?;
@@ -881,7 +1071,13 @@ pub fn scan_jsonl_incremental(
                 let slice = &chunk_buf[start..=idx];
                 let total_len = line_len + slice.len() as i64;
                 offset += total_len;
-                if !discard_line && total_len <= MAX_TOOL_LINE_BYTES as i64 {
+                if let Some(mut sc) = oversized.take() {
+                    sc.feed(slice);
+                    if let Some(rec) = sc.finish(source, session_id) {
+                        push_filtered(rec, &mut records, &mut filter_call_ids);
+                    }
+                } else if !discard_line && total_len <= MAX_TOOL_LINE_BYTES as i64 {
+                    let before_len = records.len();
                     if carry.is_empty() {
                         parse_jsonl_line(
                             format,
@@ -908,25 +1104,110 @@ pub fn scan_jsonl_incremental(
                             &mut records,
                         );
                     }
+                    if let Some(ids) = filter_call_ids.as_deref_mut()
+                        && records.len() > before_len
+                    {
+                        let mut write = before_len;
+                        for read in before_len..records.len() {
+                            if ids.remove(&records[read].call_uid) {
+                                if write != read {
+                                    records.swap(write, read);
+                                }
+                                write += 1;
+                            }
+                        }
+                        records.truncate(write);
+                    }
+                } else if !discard_line && supports_oversized {
+                    // Line crossed MAX_TOOL_LINE_BYTES and terminated in the same chunk.
+                    let mut sc = CodexOversizedScanner::new();
+                    sc.feed(&carry);
+                    sc.feed(slice);
+                    if let Some(rec) = sc.finish(source, session_id) {
+                        push_filtered(rec, &mut records, &mut filter_call_ids);
+                    }
                 }
                 carry.clear();
                 line_len = 0;
                 discard_line = false;
                 start = idx + 1;
+                if filter_call_ids.as_ref().is_some_and(|ids| ids.is_empty()) {
+                    early_done = true;
+                    break;
+                }
             }
         }
-        if start < chunk_buf.len() {
+        if !early_done && start < chunk_buf.len() {
             let rem = &chunk_buf[start..];
             line_len += rem.len() as i64;
-            if !discard_line {
-                // Any line with >= MAX_TOOL_LINE_BYTES non-newline bytes will exceed
-                // MAX_TOOL_LINE_BYTES once '\n' arrives, so stop buffering and discard it.
-                if line_len >= MAX_TOOL_LINE_BYTES as i64 {
+            if let Some(sc) = oversized.as_mut() {
+                sc.feed(rem);
+                if sc.should_discard() || line_len > MAX_OVERSIZED_CODEX_LINE_BYTES as i64 {
+                    oversized = None;
                     discard_line = true;
-                    carry.clear();
+                }
+            } else if !discard_line {
+                // Any line with >= MAX_TOOL_LINE_BYTES non-newline bytes will exceed
+                // MAX_TOOL_LINE_BYTES once '\n' arrives. For Codex tool outputs, switch to
+                // the O(1)-memory streaming extractor; otherwise discard without buffering.
+                if line_len >= MAX_TOOL_LINE_BYTES as i64 {
+                    if supports_oversized {
+                        let mut sc = CodexOversizedScanner::new();
+                        sc.feed(&carry);
+                        sc.feed(rem);
+                        carry.clear();
+                        carry.shrink_to(0);
+                        if sc.should_discard() || line_len > MAX_OVERSIZED_CODEX_LINE_BYTES as i64 {
+                            discard_line = true;
+                        } else {
+                            oversized = Some(sc);
+                        }
+                    } else {
+                        discard_line = true;
+                        carry.clear();
+                    }
                 } else {
                     carry.extend_from_slice(rem);
                 }
+            }
+        }
+    }
+
+    if let Some(mut sc) = oversized.take() {
+        // Finish streaming an active, relevant oversized Codex tool-output line to '\n'
+        // with O(1) memory, capped at MAX_OVERSIZED_CODEX_LINE_BYTES.
+        loop {
+            chunk_buf.resize(JSONL_CHUNK_BYTES, 0);
+            let n = file.read(&mut chunk_buf)?;
+            if n == 0 {
+                // Reached EOF without '\n'. Wait one tick if the file just changed (active
+                // write); if unchanged since the previous tick, advance past the truncated tail.
+                let unchanged_eof = prev.is_some_and(|st| {
+                    st.file_len == file_len && st.mtime_ns == mtime_ns && st.byte_offset == offset
+                });
+                if unchanged_eof {
+                    offset += line_len;
+                }
+                break;
+            }
+            chunk_buf.truncate(n);
+            read_so_far += n;
+            if let Some(idx) = chunk_buf.iter().position(|&b| b == b'\n') {
+                let slice = &chunk_buf[..=idx];
+                let total_len = line_len + slice.len() as i64;
+                offset += total_len;
+                sc.feed(slice);
+                if let Some(rec) = sc.finish(source, session_id) {
+                    push_filtered(rec, &mut records, &mut filter_call_ids);
+                }
+                line_len = 0;
+                break;
+            }
+            line_len += n as i64;
+            sc.feed(&chunk_buf);
+            if sc.should_discard() || line_len > MAX_OVERSIZED_CODEX_LINE_BYTES as i64 {
+                discard_line = true;
+                break;
             }
         }
     }
@@ -945,7 +1226,7 @@ pub fn scan_jsonl_incremental(
         artifact_path,
         inode,
         byte_offset: offset,
-        file_len,
+        file_len: file_len.max(offset),
         mtime_ns,
         watermark_int: seq,
     };
@@ -995,6 +1276,11 @@ fn parse_jsonl_line(
             if let Some(record) =
                 codex_command_event(text, source, session_id, active_model.as_deref(), subagent)
             {
+                out.push(record);
+            }
+        }
+        JsonlFormat::CodexOutputRepair => {
+            if let Some(record) = parse_codex_output_jsonl_line(text, source, session_id) {
                 out.push(record);
             }
         }
@@ -1429,54 +1715,47 @@ fn codex_command_event(
     Some(call)
 }
 
-fn classify_codex_output(output: &Value) -> (bool, Option<String>, Option<bool>) {
-    let exit_status = |code| {
-        let failed = code != 0;
-        (
-            failed,
-            failed.then(|| format!("exit code {code}")),
-            Some(failed),
-        )
-    };
-    let Some(raw) = output.as_str() else {
-        if let Some(code) = output["metadata"]["exit_code"].as_i64() {
-            return exit_status(code);
-        }
-        return (false, None, None);
-    };
-    let trimmed = raw.trim();
-    if trimmed.starts_with('{')
-        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
-    {
-        if let Some(code) = parsed["metadata"]["exit_code"]
-            .as_i64()
-            .or_else(|| parsed["exit_code"].as_i64())
-        {
-            return exit_status(code);
-        }
-        if let Some(err) = parsed["error"].as_str().filter(|s| !s.is_empty()) {
-            return (true, redact_error_summary(err), None);
-        }
+fn parse_codex_output_jsonl_line(
+    text: &str,
+    source: &str,
+    session_id: &str,
+) -> Option<ToolCallRecord> {
+    if !text.contains("\"function_call_output\"") && !text.contains("\"custom_tool_call_output\"") {
+        return None;
     }
-    // In older text envelopes the exit line precedes the stdout marker.
-    // Keep the existing log classification for older outputs without an envelope.
-    let mut in_header = trimmed.starts_with("Chunk ID: ");
-    for line in trimmed.lines().take(6) {
-        let l = line.trim();
-        if l.starts_with("Output:") || l.starts_with("Final output:") {
-            in_header = false;
-        }
-        for prefix in ["Process exited with code ", "Exit code: ", "exit code: "] {
-            if let Some(rest) = l.strip_prefix(prefix)
-                && let Some(code_str) = rest.split_whitespace().next()
-                && let Ok(code) = code_str.trim_end_matches(['.', ',', ';']).parse::<i64>()
-            {
-                let (failed, error, explicit) = exit_status(code);
-                return (failed, error, explicit.filter(|_| in_header));
-            }
-        }
+    let val = serde_json::from_str::<Value>(text).ok()?;
+    if val["type"].as_str() != Some("response_item") {
+        return None;
     }
-    (false, None, None)
+    let payload = &val["payload"];
+    if !matches!(
+        payload["type"].as_str(),
+        Some("function_call_output" | "custom_tool_call_output")
+    ) {
+        return None;
+    }
+    let call_id = payload["call_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let mut rec = ToolCallRecord::new(
+        source,
+        session_id,
+        call_id,
+        "tool",
+        ToolCallOrigin::Transcript,
+    )?;
+    rec.provider_call_id = Some(call_id.to_owned());
+    rec.ended_at = parse_timestamp_ms(&val["timestamp"]);
+    let (failed, err_summary, command_failed) = classify_codex_output(&payload["output"]);
+    rec.command_failed = command_failed;
+    rec.status = if failed {
+        ToolCallStatus::Failed
+    } else {
+        ToolCallStatus::Completed
+    };
+    rec.error_summary = err_summary;
+    Some(rec)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3520,23 +3799,24 @@ mod tests {
             "\n"
         );
 
-        let huge_6m = format!(
-            "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"img1\",\"output\":\"{}\"}}}}\n",
+        let huge_6m_output = format!(
+            "{{\"timestamp\":\"2026-12-09T10:00:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"call-before\",\"output\":\"{}\"}}}}\n",
             "A".repeat(6_500_000)
         );
-        let huge_9m = format!(
-            "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"img2\",\"output\":\"{}\"}}}}\n",
+        let huge_9m_nontool = format!(
+            "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"content\":\"{}\"}}}}\n",
             "B".repeat(9_200_000)
         );
 
-        // 1. Multi-tick normal budget (4 MiB == MAX_TOOL_LINE_BYTES): must never deadlock.
+        // 1. Multi-tick normal budget (4 MiB == MAX_TOOL_LINE_BYTES): must never deadlock,
+        //    must still resolve oversized tool outputs, and must skip oversized non-tool lines.
         let rollout = dir.join("rollout-normal.jsonl");
         {
             let mut f = File::create(&rollout).unwrap();
             f.write_all(call_before.as_bytes()).unwrap();
-            f.write_all(huge_6m.as_bytes()).unwrap();
+            f.write_all(huge_6m_output.as_bytes()).unwrap();
             f.write_all(call_between.as_bytes()).unwrap();
-            f.write_all(huge_9m.as_bytes()).unwrap();
+            f.write_all(huge_9m_nontool.as_bytes()).unwrap();
             f.write_all(call_after.as_bytes()).unwrap();
         }
         let expected_len = std::fs::metadata(&rollout).unwrap().len() as i64;
@@ -3608,13 +3888,17 @@ mod tests {
             .unwrap();
         let ids: Vec<&str> = page.items.iter().map(|r| r.call_uid.as_str()).collect();
         assert_eq!(ids, vec!["call-before", "call-between", "call-after"]);
+        assert_eq!(page.items[0].status, ToolCallStatus::Completed);
+        assert_eq!(page.items[0].duration_ms, Some(1000));
 
-        // 2. Single forced tick (16 MiB budget) across a 6.5 MiB line must keep byte_offset exact.
+        // 2. Single forced tick (16 MiB budget) across an oversized tool output and an oversized
+        //    non-tool line must keep byte_offset exact.
         let rollout_forced = dir.join("rollout-forced.jsonl");
         {
             let mut f = File::create(&rollout_forced).unwrap();
             f.write_all(call_before.as_bytes()).unwrap();
-            f.write_all(huge_6m.as_bytes()).unwrap();
+            f.write_all(huge_6m_output.as_bytes()).unwrap();
+            f.write_all(huge_9m_nontool.as_bytes()).unwrap();
             f.write_all(call_after.as_bytes()).unwrap();
         }
         let forced_len = std::fs::metadata(&rollout_forced).unwrap().len() as i64;
@@ -3650,6 +3934,8 @@ mod tests {
             .map(|r| r.call_uid.as_str())
             .collect();
         assert_eq!(forced_ids, vec!["call-before", "call-after"]);
+        assert_eq!(forced_page.items[0].status, ToolCallStatus::Completed);
+        assert_eq!(forced_page.items[0].duration_ms, Some(1000));
 
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -4167,5 +4453,697 @@ mod tests {
         assert_eq!(recs[1].status, ToolCallStatus::Completed);
         assert_eq!(recs[1].command_failed, Some(false));
         assert_eq!(recs[1].error_summary, None);
+    }
+
+    #[test]
+    fn codex_oversized_function_call_output_resolves_running_calls_and_repairs_stale_rows() {
+        use crate::tool_calls::{ListQuery, SortOrder};
+
+        let dir = tempfile::tempdir().unwrap();
+        let codex_home = dir.path().join("codex-home");
+        let sessions_dir = codex_home.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let rollout = sessions_dir.join("rollout-oversized-wait.jsonl");
+
+        let img_payload = "A".repeat(4_600_000);
+        let big_stdout = "S".repeat(4_600_000);
+        let call_wait = concat!(
+            r#"{"timestamp":"2026-12-09T10:00:00.000Z","type":"response_item","payload":{"type":"function_call","call_id":"call-wait-img","name":"wait","status":"completed","arguments":"{\"timeout_ms\":30000}"}}"#,
+            "\n"
+        );
+        let out_wait = format!(
+            "{{\"timestamp\":\"2026-12-09T10:00:00.250Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"call-wait-img\",\"output\":[{{\"type\":\"input_text\",\"text\":\"agent finished\"}},{{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,{img_payload}\"}},{{\"type\":\"input_text\",\"text\":\"done\"}}]}}}}\n"
+        );
+        let call_fail = concat!(
+            r#"{"timestamp":"2026-12-09T10:00:01.000Z","type":"response_item","payload":{"type":"function_call","call_id":"call-fail-img","name":"exec_command","status":"completed","arguments":"{\"cmd\":\"cargo test\"}"}}"#,
+            "\n"
+        );
+        let out_fail = format!(
+            "{{\"timestamp\":\"2026-12-09T10:00:01.400Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"call-fail-img\",\"output\":[{{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,{img_payload}\"}},{{\"type\":\"input_text\",\"text\":\"{{\\\"exit_code\\\":2,\\\"output\\\":\\\"failed\\\"}}\"}}]}}}}\n"
+        );
+        let call_str_fail = concat!(
+            r#"{"timestamp":"2026-12-09T10:00:02.000Z","type":"response_item","payload":{"type":"function_call","call_id":"call-str-fail","name":"exec_command","arguments":"{\"cmd\":\"git diff --exit-code\"}"}}"#,
+            "\n"
+        );
+        let out_str_fail = format!(
+            "{{\"timestamp\":\"2026-12-09T10:00:02.300Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"call-str-fail\",\"output\":\"{{\\\"output\\\":\\\"{big_stdout}\\\",\\\"metadata\\\":{{\\\"exit_code\\\":1}}}}\"}}}}\n"
+        );
+        let call_env_fail = concat!(
+            r#"{"timestamp":"2026-12-09T10:00:03.000Z","type":"response_item","payload":{"type":"function_call","call_id":"call-env-fail","name":"exec_command","arguments":"{\"cmd\":\"cargo clippy\"}"}}"#,
+            "\n"
+        );
+        let out_env_fail = format!(
+            "{{\"timestamp\":\"2026-12-09T10:00:03.150Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"call-env-fail\",\"output\":\"Chunk ID: c1\\nProcess exited with code 3\\nOutput:\\n{big_stdout}\"}}}}\n"
+        );
+        let call_reordered = concat!(
+            r#"{"timestamp":"2026-12-09T10:00:04.000Z","type":"response_item","payload":{"type":"function_call","call_id":"call-reordered","name":"wait","arguments":"{}"}}"#,
+            "\n"
+        );
+        // 2026-12-09T10:00:04.500Z == 1796810404500 ms
+        let out_reordered = format!(
+            "{{\"payload\":{{\"output\":[{{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,{img_payload}\"}}],\"call_id\":\"call-reordered\",\"type\":\"function_call_output\"}},\"type\":\"response_item\",\"timestamp\":1796810404500}}\n"
+        );
+        let call_custom = concat!(
+            r#"{"timestamp":"2026-12-09T10:00:05.000Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"call-custom-img","name":"exec","status":"in_progress","input":"{\"cmd\":\"echo ok\"}"}}"#,
+            "\n"
+        );
+        let out_custom = format!(
+            "{{\"timestamp\":\"2026-12-09T10:00:05.200Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"custom_tool_call_output\",\"call_id\":\"call-custom-img\",\"output\":[{{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,{img_payload}\"}},{{\"type\":\"input_text\",\"text\":\"{{\\\"exit_code\\\":0}}\"}}]}}}}\n"
+        );
+        let call_ongoing = concat!(
+            r#"{"timestamp":"2026-12-09T10:00:06.000Z","type":"response_item","payload":{"type":"function_call","call_id":"call-ongoing","name":"wait","arguments":"{}"}}"#,
+            "\n"
+        );
+        let task_done = concat!(
+            r#"{"timestamp":"2026-12-09T10:00:07.000Z","type":"event_msg","payload":{"type":"task_complete"}}"#,
+            "\n"
+        );
+
+        {
+            let mut f = File::create(&rollout).unwrap();
+            for line in [
+                call_wait,
+                &out_wait,
+                call_fail,
+                &out_fail,
+                call_str_fail,
+                &out_str_fail,
+                call_env_fail,
+                &out_env_fail,
+                call_reordered,
+                &out_reordered,
+                call_custom,
+                &out_custom,
+                call_ongoing,
+                task_done,
+            ] {
+                f.write_all(line.as_bytes()).unwrap();
+            }
+        }
+
+        // 1. Fresh multi-tick indexing resolves every oversized output with exact timing and
+        //    explicit provider status, while leaving ongoing and pending-approval calls intact.
+        let expected_len = std::fs::metadata(&rollout).unwrap().len() as i64;
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let mut approval_rec = ToolCallRecord::new(
+            "Codex",
+            "s-oversized",
+            "call-approval",
+            "exec_command",
+            ToolCallOrigin::Transcript,
+        )
+        .unwrap();
+        approval_rec.provider_call_id = Some("call-approval".into());
+        approval_rec.started_at = Some(1_796_810_406_500);
+        approval_rec.status = ToolCallStatus::WaitingApproval;
+        store.upsert_tool_calls(&[approval_rec]).unwrap();
+
+        let mut model = None;
+        let mut state: Option<IndexState> = None;
+        for _ in 0..20 {
+            let Some((recs, next, _)) = scan_jsonl_incremental(
+                "Codex",
+                "s-oversized",
+                &rollout,
+                state.as_ref(),
+                MAX_BYTES_PER_FILE_PER_TICK,
+                Some("/repo"),
+                &mut model,
+                false,
+                JsonlFormat::Codex,
+            )
+            .unwrap() else {
+                break;
+            };
+            store.upsert_tool_calls(&recs).unwrap();
+            let done = next.byte_offset == expected_len;
+            state = Some(next);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(state.as_ref().unwrap().byte_offset, expected_len);
+        let fetch_map = |st: &Store, sid: &str| {
+            st.list_tool_calls(
+                &ListQuery {
+                    source: Some("Codex".into()),
+                    session_id: Some(sid.into()),
+                    order: SortOrder::OldestFirst,
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|r| (r.call_uid.clone(), r))
+            .collect::<BTreeMap<_, _>>()
+        };
+        let items = fetch_map(&store, "s-oversized");
+        assert_eq!(items.len(), 8);
+        assert_eq!(items["call-wait-img"].status, ToolCallStatus::Completed);
+        assert_eq!(items["call-wait-img"].canonical_name, "agent");
+        assert_eq!(items["call-wait-img"].duration_ms, Some(250));
+        assert_eq!(items["call-fail-img"].status, ToolCallStatus::Failed);
+        assert_eq!(
+            items["call-fail-img"].error_summary.as_deref(),
+            Some("exit code 2")
+        );
+        assert_eq!(items["call-fail-img"].duration_ms, Some(400));
+        assert_eq!(items["call-str-fail"].status, ToolCallStatus::Failed);
+        assert_eq!(
+            items["call-str-fail"].error_summary.as_deref(),
+            Some("exit code 1")
+        );
+        assert_eq!(items["call-str-fail"].duration_ms, Some(300));
+        assert_eq!(items["call-env-fail"].status, ToolCallStatus::Failed);
+        assert_eq!(
+            items["call-env-fail"].error_summary.as_deref(),
+            Some("exit code 3")
+        );
+        assert_eq!(items["call-env-fail"].duration_ms, Some(150));
+        assert_eq!(items["call-reordered"].status, ToolCallStatus::Completed);
+        assert_eq!(items["call-reordered"].duration_ms, Some(500));
+        assert_eq!(items["call-custom-img"].status, ToolCallStatus::Completed);
+        assert_eq!(items["call-custom-img"].duration_ms, Some(200));
+        // Ongoing call without matching provider output stays Running with no invented timing.
+        assert_eq!(items["call-ongoing"].status, ToolCallStatus::Running);
+        assert_eq!(items["call-ongoing"].ended_at, None);
+        assert_eq!(items["call-ongoing"].duration_ms, None);
+        // Pending approval call remains WaitingApproval.
+        assert_eq!(
+            items["call-approval"].status,
+            ToolCallStatus::WaitingApproval
+        );
+
+        let stats = store
+            .tool_call_stats(
+                &tool_calls::StatsQuery {
+                    source: Some("Codex".into()),
+                    session_id: Some("s-oversized".into()),
+                    window: tool_calls::TimeWindow::All,
+                    include_commands: true,
+                    ..Default::default()
+                },
+                1_796_810_420_000,
+            )
+            .unwrap();
+        assert_eq!(stats.summary.failed_count, 3);
+        assert_eq!(stats.summary.running_count, 1);
+        assert_eq!(stats.summary.waiting_count, 1);
+        let cmds = stats.commands.unwrap();
+        let find_cmd = |name: &str| cmds.rows.iter().find(|r| r.name == name).unwrap();
+        assert_eq!(find_cmd("cargo test").current.failed, 1);
+        assert_eq!(find_cmd("git diff").current.failed, 1);
+        assert_eq!(find_cmd("cargo clippy").current.failed, 1);
+
+        // 2. Delayed provider output after turn resumption resolves the previously ongoing call.
+        let resumed_out = format!(
+            "{{\"timestamp\":\"2026-12-09T10:00:11.000Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"call-ongoing\",\"output\":[{{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,{img_payload}\"}}]}}}}"
+        );
+        let resumed_turn = format!(
+            "{}\n{resumed_out}\n{}\n",
+            r#"{"timestamp":"2026-12-09T10:00:10.000Z","type":"event_msg","payload":{"type":"task_started"}}"#,
+            r#"{"timestamp":"2026-12-09T10:00:12.000Z","type":"event_msg","payload":{"type":"task_complete"}}"#,
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&rollout)
+            .unwrap()
+            .write_all(resumed_turn.as_bytes())
+            .unwrap();
+        let resumed_len = std::fs::metadata(&rollout).unwrap().len() as i64;
+        let mut st_after_resume = state;
+        for _ in 0..5 {
+            let Some((delayed_recs, next, _)) = scan_jsonl_incremental(
+                "Codex",
+                "s-oversized",
+                &rollout,
+                st_after_resume.as_ref(),
+                MAX_BYTES_PER_FILE_PER_TICK,
+                Some("/repo"),
+                &mut model,
+                false,
+                JsonlFormat::Codex,
+            )
+            .unwrap() else {
+                break;
+            };
+            store.upsert_tool_calls(&delayed_recs).unwrap();
+            let done = next.byte_offset == resumed_len;
+            st_after_resume = Some(next);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(st_after_resume.as_ref().unwrap().byte_offset, resumed_len);
+        let items_resumed = fetch_map(&store, "s-oversized");
+        assert_eq!(
+            items_resumed["call-ongoing"].status,
+            ToolCallStatus::Completed
+        );
+        assert_eq!(items_resumed["call-ongoing"].duration_ms, Some(5_000));
+        assert_eq!(
+            items_resumed["call-approval"].status,
+            ToolCallStatus::WaitingApproval
+        );
+
+        // Replaying the rollout from byte 0 is idempotent and never downgrades explicit failures.
+        let rev_before_replay = store.tool_calls_revision();
+        let mut replay_state: Option<IndexState> = None;
+        for _ in 0..20 {
+            let Some((recs, next, _)) = scan_jsonl_incremental(
+                "Codex",
+                "s-oversized",
+                &rollout,
+                replay_state.as_ref(),
+                MAX_BYTES_PER_FILE_PER_TICK,
+                Some("/repo"),
+                &mut model,
+                false,
+                JsonlFormat::Codex,
+            )
+            .unwrap() else {
+                break;
+            };
+            assert_eq!(store.upsert_tool_calls(&recs).unwrap(), 0);
+            let done = next.byte_offset == resumed_len;
+            replay_state = Some(next);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(store.tool_calls_revision(), rev_before_replay);
+        assert_eq!(
+            fetch_map(&store, "s-oversized")["call-fail-img"].status,
+            ToolCallStatus::Failed
+        );
+
+        // 3. Safe, bounded repair of pre-existing stale Running rows in an already-indexed
+        //    finished Codex session via ToolIndexer::index_sessions.
+        let clean_rollout = sessions_dir.join("rollout-clean.jsonl");
+        std::fs::write(
+            &clean_rollout,
+            concat!(
+                r#"{"timestamp":"2026-12-09T10:00:00.000Z","type":"response_item","payload":{"type":"function_call","call_id":"clean-1","name":"read_file","arguments":"{\"path\":\"/repo/lib.rs\"}"}}"#,
+                "\n",
+                r#"{"timestamp":"2026-12-09T10:00:00.100Z","type":"response_item","payload":{"type":"function_call_output","call_id":"clean-1","output":"ok"}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let codex_db = Connection::open(codex_home.join("state_5.sqlite")).unwrap();
+        codex_db
+            .execute_batch(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, model TEXT, git_branch TEXT, tokens_used INTEGER);",
+            )
+            .unwrap();
+        codex_db
+            .execute(
+                "INSERT INTO threads VALUES(?1,?2,'/repo','gpt-5-codex','main',100)",
+                rusqlite::params!["s-legacy-stale", rollout.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        codex_db
+            .execute(
+                "INSERT INTO threads VALUES(?1,?2,'/repo','gpt-5-codex','main',50)",
+                rusqlite::params!["s-legacy-clean", clean_rollout.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        drop(codex_db);
+
+        let legacy_store = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
+        let (stale_inode, stale_len, stale_mtime) = file_meta_stamp(&rollout).unwrap();
+        let (clean_inode, clean_len, clean_mtime) = file_meta_stamp(&clean_rollout).unwrap();
+        {
+            let mut st = legacy_store.lock().unwrap();
+            let now = chrono::Utc::now().timestamp_millis();
+            st.inventory(&crate::inventory::Inventory {
+                source: "Codex".into(),
+                observer: "local-discovery".into(),
+                service: "Codex".into(),
+                evidence: "test".into(),
+                epoch: now,
+                complete: true,
+                rows: Some(vec![
+                    crate::inventory::InventoryRow {
+                        id: "s-legacy-stale".into(),
+                        orca_id: None,
+                        state: Some(crate::AgentState::Done),
+                        active_runs: None,
+                        label: Some("stale".into()),
+                        details: Some(telemetry::LocalDetails {
+                            codex_home: Some(codex_home.clone()),
+                            project: Some("/repo".into()),
+                            ..Default::default()
+                        }),
+                    },
+                    crate::inventory::InventoryRow {
+                        id: "s-legacy-clean".into(),
+                        orca_id: None,
+                        state: Some(crate::AgentState::Done),
+                        active_runs: None,
+                        label: Some("clean".into()),
+                        details: Some(telemetry::LocalDetails {
+                            codex_home: Some(codex_home.clone()),
+                            project: Some("/repo".into()),
+                            ..Default::default()
+                        }),
+                    },
+                ]),
+            })
+            .unwrap();
+
+            let mk_row = |sid: &str, uid: &str, tool: &str, status: ToolCallStatus, start: i64| {
+                let mut r =
+                    ToolCallRecord::new("Codex", sid, uid, tool, ToolCallOrigin::Transcript)
+                        .unwrap();
+                r.provider_call_id = Some(uid.into());
+                r.started_at = Some(start);
+                r.status = status;
+                r
+            };
+            st.upsert_tool_calls(&[
+                mk_row(
+                    "s-legacy-stale",
+                    "call-wait-img",
+                    "wait",
+                    ToolCallStatus::Running,
+                    1_796_810_400_000,
+                ),
+                mk_row(
+                    "s-legacy-stale",
+                    "call-fail-img",
+                    "exec_command",
+                    ToolCallStatus::Running,
+                    1_796_810_401_000,
+                ),
+                mk_row(
+                    "s-legacy-stale",
+                    "call-still-live",
+                    "wait",
+                    ToolCallStatus::Running,
+                    1_796_810_406_000,
+                ),
+                mk_row(
+                    "s-legacy-stale",
+                    "call-pending",
+                    "exec_command",
+                    ToolCallStatus::WaitingApproval,
+                    1_796_810_406_500,
+                ),
+                mk_row(
+                    "s-legacy-clean",
+                    "clean-1",
+                    "read_file",
+                    ToolCallStatus::Completed,
+                    1_796_810_400_000,
+                ),
+            ])
+            .unwrap();
+
+            // Simulate v0.1.18 having already scanned both rollouts to EOF.
+            for (sid, art, inode, len, mtime) in [
+                (
+                    "s-legacy-stale",
+                    rollout.to_string_lossy().into_owned(),
+                    stale_inode,
+                    stale_len,
+                    stale_mtime,
+                ),
+                (
+                    "s-legacy-clean",
+                    clean_rollout.to_string_lossy().into_owned(),
+                    clean_inode,
+                    clean_len,
+                    clean_mtime,
+                ),
+            ] {
+                st.set_tool_call_index_state(&IndexState {
+                    source: "Codex".into(),
+                    session_id: sid.into(),
+                    artifact_path: art.clone(),
+                    inode,
+                    byte_offset: len,
+                    file_len: len,
+                    mtime_ns: mtime,
+                    watermark_int: 10,
+                })
+                .unwrap();
+                st.set_tool_call_index_state(&IndexState {
+                    source: "Codex".into(),
+                    session_id: sid.into(),
+                    artifact_path: codex_history_key(&art),
+                    inode,
+                    byte_offset: len,
+                    file_len: len,
+                    mtime_ns: mtime,
+                    watermark_int: -1,
+                })
+                .unwrap();
+            }
+        }
+
+        let mut indexer = ToolIndexer::default();
+        let mut cache = Cache::default();
+        // Run bounded normal ticks until both legacy repair cursors complete.
+        for _ in 0..25 {
+            indexer.index_sessions(
+                &legacy_store,
+                &mut cache,
+                std::slice::from_ref(&codex_home),
+                &[],
+                false,
+            );
+            let done = {
+                let guard = legacy_store.lock().unwrap();
+                let stale_done = guard
+                    .get_tool_call_index_state(
+                        "Codex",
+                        "s-legacy-stale",
+                        &codex_output_repair_key(&rollout.to_string_lossy()),
+                    )
+                    .unwrap()
+                    .is_some_and(|st| st.watermark_int < 0);
+                let clean_done = guard
+                    .get_tool_call_index_state(
+                        "Codex",
+                        "s-legacy-clean",
+                        &codex_output_repair_key(&clean_rollout.to_string_lossy()),
+                    )
+                    .unwrap()
+                    .is_some_and(|st| st.watermark_int < 0);
+                stale_done && clean_done
+            };
+            if done {
+                break;
+            }
+        }
+        {
+            let guard = legacy_store.lock().unwrap();
+            let clean_cursor = guard
+                .get_tool_call_index_state(
+                    "Codex",
+                    "s-legacy-clean",
+                    &codex_output_repair_key(&clean_rollout.to_string_lossy()),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(clean_cursor.watermark_int, -1);
+
+            let stale_cursor = guard
+                .get_tool_call_index_state(
+                    "Codex",
+                    "s-legacy-stale",
+                    &codex_output_repair_key(&rollout.to_string_lossy()),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(stale_cursor.watermark_int, -1);
+
+            let repaired = fetch_map(&guard, "s-legacy-stale");
+            assert_eq!(repaired.len(), 4);
+            assert_eq!(repaired["call-wait-img"].status, ToolCallStatus::Completed);
+            assert_eq!(repaired["call-wait-img"].duration_ms, Some(250));
+            assert_eq!(repaired["call-fail-img"].status, ToolCallStatus::Failed);
+            assert_eq!(
+                repaired["call-fail-img"].error_summary.as_deref(),
+                Some("exit code 2")
+            );
+            assert_eq!(repaired["call-fail-img"].duration_ms, Some(400));
+            // Unmatched running call stays Running (no invented timing or fake completion).
+            assert_eq!(repaired["call-still-live"].status, ToolCallStatus::Running);
+            assert_eq!(repaired["call-still-live"].ended_at, None);
+            assert_eq!(repaired["call-still-live"].duration_ms, None);
+            // WaitingApproval stays WaitingApproval.
+            assert_eq!(
+                repaired["call-pending"].status,
+                ToolCallStatus::WaitingApproval
+            );
+        }
+
+        // Resuming the previously clean session with a new oversized output resolves via the live pass.
+        let clean2_out = format!(
+            "{{\"timestamp\":\"2026-12-09T10:05:00.350Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"clean-2\",\"output\":[{{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,{img_payload}\"}}]}}}}"
+        );
+        let resumed_clean = format!(
+            "{}\n{clean2_out}\n",
+            r#"{"timestamp":"2026-12-09T10:05:00.000Z","type":"response_item","payload":{"type":"function_call","call_id":"clean-2","name":"wait","arguments":"{}"}}"#,
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&clean_rollout)
+            .unwrap()
+            .write_all(resumed_clean.as_bytes())
+            .unwrap();
+        for _ in 0..4 {
+            indexer.index_sessions(
+                &legacy_store,
+                &mut cache,
+                std::slice::from_ref(&codex_home),
+                &[],
+                false,
+            );
+        }
+        {
+            let guard = legacy_store.lock().unwrap();
+            let clean_items = fetch_map(&guard, "s-legacy-clean");
+            assert_eq!(clean_items["clean-2"].status, ToolCallStatus::Completed);
+            assert_eq!(clean_items["clean-2"].duration_ms, Some(350));
+        }
+
+        // 4. Unterminated oversized function_call_output waits during active write, resolves once
+        //    terminated, and never spins if permanently truncated.
+        let growing = dir.path().join("growing-codex-output.jsonl");
+        let start_call = concat!(
+            r#"{"timestamp":"2026-12-09T10:10:00.000Z","type":"response_item","payload":{"type":"function_call","call_id":"call-grow","name":"wait","arguments":"{}"}}"#,
+            "\n"
+        );
+        let partial_out = format!(
+            "{{\"timestamp\":\"2026-12-09T10:10:00.500Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"call-grow\",\"output\":\"{img_payload}"
+        );
+        std::fs::write(&growing, format!("{start_call}{partial_out}")).unwrap();
+        let mut grow_store = Store::open(Path::new(":memory:")).unwrap();
+        // Tick 1 indexes `start_call` and parks at the start of `partial_out`.
+        let (r1, g1, _) = scan_jsonl_incremental(
+            "Codex",
+            "s-grow-out",
+            &growing,
+            None,
+            MAX_BYTES_PER_FILE_PER_TICK,
+            None,
+            &mut model,
+            false,
+            JsonlFormat::Codex,
+        )
+        .unwrap()
+        .unwrap();
+        grow_store.upsert_tool_calls(&r1).unwrap();
+        assert_eq!(g1.byte_offset, start_call.len() as i64);
+        // Simulate active write still flushing more bytes without '\n' yet -> Tick 2 waits.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&growing)
+            .unwrap()
+            .write_all(&vec![b'A'; 4096])
+            .unwrap();
+        let (r1b, g1b, _) = scan_jsonl_incremental(
+            "Codex",
+            "s-grow-out",
+            &growing,
+            Some(&g1),
+            MAX_BYTES_PER_FILE_PER_TICK,
+            None,
+            &mut model,
+            false,
+            JsonlFormat::Codex,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(r1b.is_empty());
+        assert_eq!(g1b.byte_offset, start_call.len() as i64);
+        assert_eq!(
+            fetch_map(&grow_store, "s-grow-out")["call-grow"].status,
+            ToolCallStatus::Running
+        );
+
+        // Finish writing the oversized output line -> resolves cleanly on the next tick.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&growing)
+            .unwrap()
+            .write_all(b"\"}}\n")
+            .unwrap();
+        let (r2, g2, _) = scan_jsonl_incremental(
+            "Codex",
+            "s-grow-out",
+            &growing,
+            Some(&g1b),
+            MAX_BYTES_PER_FILE_PER_TICK,
+            None,
+            &mut model,
+            false,
+            JsonlFormat::Codex,
+        )
+        .unwrap()
+        .unwrap();
+        grow_store.upsert_tool_calls(&r2).unwrap();
+        assert_eq!(
+            g2.byte_offset,
+            std::fs::metadata(&growing).unwrap().len() as i64
+        );
+        let grown = fetch_map(&grow_store, "s-grow-out");
+        assert_eq!(grown["call-grow"].status, ToolCallStatus::Completed);
+        assert_eq!(grown["call-grow"].duration_ms, Some(500));
+
+        // Permanently truncated oversized output advances past the tail once unchanged across
+        // ticks without spinning and without emitting a bogus completion.
+        let truncated = dir.path().join("truncated-codex-output.jsonl");
+        std::fs::write(&truncated, format!("{start_call}{partial_out}")).unwrap();
+        let trunc_len = std::fs::metadata(&truncated).unwrap().len() as i64;
+        let (_, t1, _) = scan_jsonl_incremental(
+            "Codex",
+            "s-trunc-out",
+            &truncated,
+            None,
+            MAX_BYTES_PER_FILE_PER_TICK,
+            None,
+            &mut model,
+            false,
+            JsonlFormat::Codex,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(t1.byte_offset, start_call.len() as i64);
+        let (tr2, t2, _) = scan_jsonl_incremental(
+            "Codex",
+            "s-trunc-out",
+            &truncated,
+            Some(&t1),
+            MAX_BYTES_PER_FILE_PER_TICK,
+            None,
+            &mut model,
+            false,
+            JsonlFormat::Codex,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(tr2.is_empty());
+        assert_eq!(t2.byte_offset, trunc_len);
+        assert!(
+            scan_jsonl_incremental(
+                "Codex",
+                "s-trunc-out",
+                &truncated,
+                Some(&t2),
+                MAX_BYTES_PER_FILE_PER_TICK,
+                None,
+                &mut model,
+                false,
+                JsonlFormat::Codex,
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 }
