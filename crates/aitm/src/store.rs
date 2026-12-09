@@ -68,6 +68,96 @@ fn fresh_terminal_time(s: &Session, at: i64) -> bool {
             .is_none_or(|active| at >= active)
 }
 
+fn preserve_sticky_local_details(
+    prior: &crate::telemetry::LocalDetails,
+    incoming: &mut crate::telemetry::LocalDetails,
+) {
+    if incoming.model.is_none() {
+        incoming.model.clone_from(&prior.model);
+    }
+    if incoming.project.is_none() {
+        incoming.project.clone_from(&prior.project);
+    }
+    if incoming.branch.is_none() {
+        incoming.branch.clone_from(&prior.branch);
+    }
+    if incoming.codex_home.is_none() {
+        incoming.codex_home.clone_from(&prior.codex_home);
+    }
+    if incoming.antigravity_home.is_none() {
+        incoming
+            .antigravity_home
+            .clone_from(&prior.antigravity_home);
+    }
+    if incoming.parent_session_id.is_none() {
+        incoming
+            .parent_session_id
+            .clone_from(&prior.parent_session_id);
+    }
+    if incoming.input.is_none() {
+        incoming.input = prior.input;
+    }
+    if incoming.output.is_none() {
+        incoming.output = prior.output;
+    }
+    if incoming.cached.is_none() {
+        incoming.cached = prior.cached;
+    }
+    if incoming.total.is_none() {
+        incoming.total = prior.total;
+    }
+    if incoming.context.is_none() {
+        incoming.context = prior.context;
+    }
+    if incoming.limit.is_none() {
+        incoming.limit = prior.limit;
+    }
+    if incoming.turns.is_none() {
+        incoming.turns = prior.turns;
+    }
+    if incoming.last_operation.is_none() {
+        incoming.last_operation.clone_from(&prior.last_operation);
+    }
+    incoming.activity_at = match (prior.activity_at, incoming.activity_at) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    if incoming.quotas.is_empty() && !prior.quotas.is_empty() {
+        incoming.quotas.clone_from(&prior.quotas);
+    }
+}
+
+fn retain_sticky_local_details(
+    prior: &crate::telemetry::LocalDetails,
+    prior_parent: Option<String>,
+) -> Option<crate::telemetry::LocalDetails> {
+    let mut retained = crate::telemetry::LocalDetails {
+        parent_session_id: prior_parent,
+        ..Default::default()
+    };
+    preserve_sticky_local_details(prior, &mut retained);
+    (retained != crate::telemetry::LocalDetails::default()).then_some(retained)
+}
+
+fn merge_speed_samples(speeds: &mut Vec<(i64, f64)>, samples: Vec<(i64, f64)>) -> bool {
+    let mut merged: std::collections::BTreeMap<i64, f64> = speeds.iter().copied().collect();
+    for (ts, rate) in samples {
+        if ts > 0 && rate.is_finite() && rate > 0.0 {
+            merged.insert(ts, rate);
+        }
+    }
+    let mut next_speeds: Vec<(i64, f64)> = merged.into_iter().collect();
+    if next_speeds.len() > 240 {
+        next_speeds.drain(..next_speeds.len() - 240);
+    }
+    if *speeds != next_speeds {
+        *speeds = next_speeds;
+        true
+    } else {
+        false
+    }
+}
+
 pub struct Store(Connection, u64);
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -1156,7 +1246,8 @@ impl Store {
                 };
                 if will_update {
                     let prior_parent = existing.parent_id().map(str::to_owned);
-                    let prior_output = existing.local.as_ref().and_then(|l| l.output);
+                    let prior_local = existing.local.clone();
+                    let prior_output = prior_local.as_ref().and_then(|l| l.output);
                     let updated = if unchanged {
                         &mut existing
                     } else if let Some(session) = emitted.as_mut() {
@@ -1176,25 +1267,18 @@ impl Store {
                     if let Some(details) = &row.details {
                         let mut d = details.clone();
                         d.idle_proof_at = None;
+                        d.codex_turn_end = None;
+                        d.last_prompt = None;
                         let speed_samples = std::mem::take(&mut d.speed_samples);
                         d.parent_session_id = d
                             .parent_session_id
                             .filter(|parent| parent != &row.id && discovery::valid_id(parent))
                             .or(prior_parent);
+                        if let Some(prior) = prior_local.as_ref() {
+                            preserve_sticky_local_details(prior, &mut d);
+                        }
                         if !speed_samples.is_empty() {
-                            let mut merged: std::collections::BTreeMap<i64, f64> =
-                                updated.speeds.iter().copied().collect();
-                            for (ts, rate) in speed_samples {
-                                if ts > 0 && rate.is_finite() && rate > 0.0 {
-                                    merged.insert(ts, rate);
-                                }
-                            }
-                            let mut next_speeds: Vec<(i64, f64)> = merged.into_iter().collect();
-                            if next_speeds.len() > 240 {
-                                next_speeds.drain(..next_speeds.len() - 240);
-                            }
-                            if updated.speeds != next_speeds {
-                                updated.speeds = next_speeds;
+                            if merge_speed_samples(&mut updated.speeds, speed_samples) {
                                 changed = true;
                             }
                         } else if let Some(rate) =
@@ -1236,11 +1320,13 @@ impl Store {
                             changed = true;
                         }
                     } else if automatic {
-                        let next_local =
-                            prior_parent.map(|parent| crate::telemetry::LocalDetails {
+                        let next_local = match prior_local.as_ref() {
+                            Some(prior) => retain_sticky_local_details(prior, prior_parent),
+                            None => prior_parent.map(|parent| crate::telemetry::LocalDetails {
                                 parent_session_id: Some(parent),
                                 ..Default::default()
-                            });
+                            }),
+                        };
                         if updated.local != next_local {
                             updated.local = next_local;
                             changed = true;
@@ -1340,6 +1426,112 @@ impl Store {
         }
         Ok(())
     }
+    pub fn backfill_local_details(
+        &mut self,
+        source: &str,
+        id: &str,
+        details: &crate::telemetry::LocalDetails,
+    ) -> Result<bool> {
+        let tx = self.0.transaction()?;
+        let enabled = tx
+            .query_row(
+                "SELECT enabled FROM observation_settings WHERE source=?",
+                [source],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(true);
+        if !enabled {
+            return Ok(false);
+        }
+        let Some(body) = tx
+            .query_row(
+                "SELECT body FROM sessions WHERE source=? AND id=?",
+                params![source, id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let mut session: Session = serde_json::from_str(&body)?;
+        let mut merged = session.local.clone().unwrap_or_default();
+        if merged.model.is_none() {
+            merged.model.clone_from(&details.model);
+        }
+        if merged.project.is_none() {
+            merged.project.clone_from(&details.project);
+        }
+        if merged.branch.is_none() {
+            merged.branch.clone_from(&details.branch);
+        }
+        if merged.codex_home.is_none() {
+            merged.codex_home.clone_from(&details.codex_home);
+        }
+        if merged.antigravity_home.is_none() {
+            merged
+                .antigravity_home
+                .clone_from(&details.antigravity_home);
+        }
+        if merged.parent_session_id.is_none() {
+            merged.parent_session_id = details
+                .parent_session_id
+                .clone()
+                .filter(|parent| parent != id && discovery::valid_id(parent));
+        }
+        if merged.input.is_none() {
+            merged.input = details.input;
+        }
+        if merged.output.is_none() {
+            merged.output = details.output;
+        }
+        if merged.cached.is_none() {
+            merged.cached = details.cached;
+        }
+        if merged.total.is_none() {
+            merged.total = details.total;
+        }
+        if merged.context.is_none() {
+            merged.context = details.context;
+        }
+        if merged.limit.is_none() {
+            merged.limit = details.limit;
+        }
+        if merged.turns.is_none() {
+            merged.turns = details.turns;
+        }
+        if merged.last_operation.is_none() {
+            merged.last_operation.clone_from(&details.last_operation);
+        }
+        if merged.activity_at.is_none() {
+            merged.activity_at = details.activity_at;
+        }
+        if merged.quotas.is_empty() && !details.quotas.is_empty() {
+            merged.quotas.clone_from(&details.quotas);
+        }
+        merged.idle_proof_at = None;
+        merged.codex_turn_end = None;
+        merged.last_prompt = None;
+        merged.speed_samples.clear();
+
+        let mut changed = false;
+        if !details.speed_samples.is_empty()
+            && merge_speed_samples(&mut session.speeds, details.speed_samples.clone())
+        {
+            changed = true;
+        }
+        let next_local = (merged != crate::telemetry::LocalDetails::default()).then_some(merged);
+        if session.local != next_local {
+            session.local = next_local;
+            changed = true;
+        }
+        if changed {
+            save(&tx, &session)?;
+            tx.commit()?;
+        }
+        Ok(changed)
+    }
+
     pub fn expire_inventories(&mut self, now: i64) -> Result<()> {
         let mut q = self.0.prepare_cached("SELECT w.service,w.source,w.observer,w.epoch FROM inventory_watches w JOIN services s ON s.name=w.service WHERE json_extract(s.body,'$.connected')=1 AND json_extract(s.body,'$.at')<?")?;
         let expired = q
@@ -3084,5 +3276,243 @@ mod tests {
         let cmds = stats.commands.unwrap();
         let total_cmd_failed: u64 = cmds.rows.iter().map(|r| r.current.failed).sum();
         assert_eq!(total_cmd_failed, 2);
+    }
+
+    #[test]
+    fn inventory_preserves_sticky_telemetry_across_sparse_done_and_none_details() {
+        use crate::inventory::{Inventory, InventoryRow};
+        use crate::telemetry::{Child, LocalDetails, Quota};
+
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let inv = |state: Option<AgentState>, details: Option<LocalDetails>| Inventory {
+            source: "Codex".into(),
+            observer: "local-discovery".into(),
+            service: "Codex · 자동 감지".into(),
+            evidence: "test".into(),
+            epoch: 1,
+            complete: true,
+            rows: Some(vec![InventoryRow {
+                id: "codex-1".into(),
+                orca_id: None,
+                state,
+                active_runs: None,
+                label: Some("repo · codex-1".into()),
+                details,
+            }]),
+        };
+
+        // 1. Initial hydrated working tick with full telemetry + ephemeral process info.
+        store
+            .inventory(&inv(
+                Some(AgentState::Working),
+                Some(LocalDetails {
+                    state: Some(AgentState::Working),
+                    model: Some("gpt-5.4".into()),
+                    project: Some("/repo/worktree".into()),
+                    branch: Some("feat/alpha".into()),
+                    input: Some(12_000),
+                    output: Some(450),
+                    cached: Some(8_000),
+                    total: Some(12_450),
+                    context: Some(12_000),
+                    limit: Some(272_000),
+                    turns: Some(3),
+                    codex_home: Some(std::path::PathBuf::from("/tmp/codex-home")),
+                    parent_session_id: Some("parent-1".into()),
+                    last_operation: Some("도구 호출 · exec".into()),
+                    activity_at: Some(1_700_000_000_000),
+                    quotas: vec![Quota {
+                        minutes: 300,
+                        used: 24.0,
+                        resets_at: Some(1_700_010_000),
+                    }],
+                    process: Some(ProcessKey {
+                        pid: 4242,
+                        start: 99,
+                    }),
+                    children: vec![Child {
+                        pid: 4243,
+                        executable: "sh".into(),
+                    }],
+                    child_count: 1,
+                    ports: Some(vec![3000]),
+                    output_rate: Some(45.0),
+                    interval_ms: Some(2_000),
+                    ..Default::default()
+                }),
+            ))
+            .unwrap();
+
+        // 2. Sparse Done tick (e.g. Orca exit after process disappears) must NOT wipe sticky fields,
+        //    while still clearing ephemeral live-process fields.
+        store
+            .inventory(&inv(
+                Some(AgentState::Done),
+                Some(LocalDetails {
+                    idle_proof_at: Some(1_700_000_010_000),
+                    ..Default::default()
+                }),
+            ))
+            .unwrap();
+        let after_sparse = store.session("Codex", "codex-1").unwrap();
+        let d = after_sparse.local.as_ref().unwrap();
+        assert_eq!(d.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(d.project.as_deref(), Some("/repo/worktree"));
+        assert_eq!(d.branch.as_deref(), Some("feat/alpha"));
+        assert_eq!(
+            (d.input, d.output, d.cached, d.total),
+            (Some(12_000), Some(450), Some(8_000), Some(12_450))
+        );
+        assert_eq!((d.context, d.limit), (Some(12_000), Some(272_000)));
+        assert_eq!(d.turns, Some(3));
+        assert_eq!(d.codex_home.as_deref(), Some(Path::new("/tmp/codex-home")));
+        assert_eq!(d.parent_session_id.as_deref(), Some("parent-1"));
+        assert_eq!(d.quotas.len(), 1);
+        assert_eq!(d.last_operation.as_deref(), Some("도구 호출 · exec"));
+        assert_eq!(d.activity_at, Some(1_700_000_000_000));
+        assert_eq!(d.process, None);
+        assert!(d.children.is_empty());
+        assert_eq!(d.child_count, 0);
+        assert_eq!(d.ports, None);
+        assert_eq!(d.output_rate, None);
+
+        // 3. `details: None` tick must also preserve sticky telemetry instead of wiping `local`.
+        store.inventory(&inv(Some(AgentState::Done), None)).unwrap();
+        let after_none = store.session("Codex", "codex-1").unwrap();
+        let d2 = after_none.local.as_ref().unwrap();
+        assert_eq!(d2.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(d2.input, Some(12_000));
+        assert_eq!(d2.branch.as_deref(), Some("feat/alpha"));
+        assert_eq!(d2.process, None);
+
+        // 4. Subsequent hydrated tick with updated values overrides sticky fields immediately.
+        store
+            .inventory(&inv(
+                Some(AgentState::Working),
+                Some(LocalDetails {
+                    branch: Some("feat/beta".into()),
+                    output: Some(900),
+                    activity_at: Some(1_700_000_020_000),
+                    ..Default::default()
+                }),
+            ))
+            .unwrap();
+        let after_update = store.session("Codex", "codex-1").unwrap();
+        let d3 = after_update.local.as_ref().unwrap();
+        assert_eq!(d3.branch.as_deref(), Some("feat/beta"));
+        assert_eq!(d3.output, Some(900));
+        assert_eq!(d3.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(d3.activity_at, Some(1_700_000_020_000));
+    }
+
+    #[test]
+    fn backfill_local_details_repairs_missing_fields_without_overwriting_existing_or_paused() {
+        use crate::inventory::{Inventory, InventoryRow};
+        use crate::telemetry::LocalDetails;
+
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        store
+            .inventory(&Inventory {
+                source: "Codex".into(),
+                observer: "local-discovery".into(),
+                service: "Codex · 자동 감지".into(),
+                evidence: "test".into(),
+                epoch: 1,
+                complete: true,
+                rows: Some(vec![InventoryRow {
+                    id: "codex-empty".into(),
+                    orca_id: None,
+                    state: Some(AgentState::Done),
+                    active_runs: None,
+                    label: Some("codex-empty".into()),
+                    details: None,
+                }]),
+            })
+            .unwrap();
+        assert!(
+            store
+                .session("Codex", "codex-empty")
+                .unwrap()
+                .local
+                .is_none()
+        );
+
+        // Missing session must not be fabricated.
+        assert!(
+            !store
+                .backfill_local_details(
+                    "Codex",
+                    "does-not-exist",
+                    &LocalDetails {
+                        model: Some("gpt-5.4".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        );
+
+        // Backfill fills empty telemetry and merges speed samples.
+        let changed = store
+            .backfill_local_details(
+                "Codex",
+                "codex-empty",
+                &LocalDetails {
+                    model: Some("gpt-5.4".into()),
+                    project: Some("/ws".into()),
+                    branch: Some("main".into()),
+                    input: Some(4_000),
+                    output: Some(200),
+                    context: Some(4_000),
+                    limit: Some(272_000),
+                    speed_samples: vec![(1_700_000_001_000, 62.5)],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(changed);
+        let repaired = store.session("Codex", "codex-empty").unwrap();
+        let d = repaired.local.as_ref().unwrap();
+        assert_eq!(d.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(d.branch.as_deref(), Some("main"));
+        assert_eq!(d.input, Some(4_000));
+        assert_eq!(repaired.speeds, vec![(1_700_000_001_000, 62.5)]);
+
+        // Re-running with different model does NOT overwrite existing non-empty fields.
+        assert!(
+            !store
+                .backfill_local_details(
+                    "Codex",
+                    "codex-empty",
+                    &LocalDetails {
+                        model: Some("other-model".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .session("Codex", "codex-empty")
+                .unwrap()
+                .local
+                .as_ref()
+                .and_then(|l| l.model.as_deref()),
+            Some("gpt-5.4")
+        );
+
+        // Paused source is skipped cleanly.
+        store.observe("Codex", false).unwrap();
+        assert!(
+            !store
+                .backfill_local_details(
+                    "Codex",
+                    "codex-empty",
+                    &LocalDetails {
+                        turns: Some(7),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        );
     }
 }
