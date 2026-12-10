@@ -3051,13 +3051,21 @@ impl Board {
                 )
                 .w(px(if compact { 120. } else { 156. }))
                 .flex_none()
+                .overflow_hidden()
                 .h(px(22.))
                 .px(px(4.))
                 .rounded(px(4.))
                 .border_0()
                 .bg(gpui::transparent_black())
                 .hover(|s| s.bg(rgb(RAISED)))
-                .child(txt(sess_label, 11.5, TEXT_SOFT).truncate()),
+                .tooltip(tip(sess_label.clone()))
+                .child(
+                    txt(sess_label, 11.5, TEXT_SOFT)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_ellipsis_middle(),
+                ),
             )
             .when(!compact, |r| {
                 r.child(
