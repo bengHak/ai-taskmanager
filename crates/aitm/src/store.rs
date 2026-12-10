@@ -1834,7 +1834,7 @@ impl Store {
         session_id: &str,
         duplicates: &[(String, String)],
     ) -> Result<()> {
-        if duplicates.is_empty() {
+        if duplicates.is_empty() || self.is_paused("Codex") {
             return Ok(());
         }
         let tx = self.0.transaction()?;
