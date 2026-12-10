@@ -331,6 +331,12 @@ impl GlobalState {
         }
     }
 
+    fn select_source_filter(&mut self, source: Option<String>) {
+        self.source_filter = source;
+        self.selected_source_cross = None;
+        self.source_picker_open = false;
+    }
+
     pub(super) fn click_model_row(&mut self, model: &str, compact: bool) {
         let switched_on = if self.selected_model.as_deref() == Some(model) {
             self.selected_model = None;
@@ -1761,10 +1767,7 @@ impl Board {
                         loc.pick("모든 소스", "All sources"),
                         self.tool_calls.global.source_filter.is_none(),
                         c,
-                        |b, _, _| {
-                            b.tool_calls.global.source_filter = None;
-                            b.tool_calls.global.source_picker_open = false;
-                        },
+                        |b, _, _| b.tool_calls.global.select_source_filter(None),
                     )
                     .h(px(22.))
                     .px(px(7.))
@@ -1781,8 +1784,9 @@ impl Board {
                         active,
                         c,
                         move |b, _, _| {
-                            b.tool_calls.global.source_filter = Some(target_src.clone());
-                            b.tool_calls.global.source_picker_open = false;
+                            b.tool_calls
+                                .global
+                                .select_source_filter(Some(target_src.clone()));
                         },
                     )
                     .h(px(22.))
@@ -3243,6 +3247,36 @@ mod tests {
         assert_eq!(g.selected_tool, None);
         assert_eq!(g.selected_source_cross, None);
         assert_eq!(g.selected_model, None);
+    }
+
+    #[core::prelude::v1::test]
+    fn source_picker_replaces_source_drilldown_and_preserves_status_filter() {
+        let mut state = GlobalState {
+            layout: LayoutMode::Stats,
+            status_filter: StatusFilter::Failed,
+            ..Default::default()
+        };
+        state.click_source_row("Codex", true);
+        assert_eq!(state.layout, LayoutMode::Log);
+        assert_eq!(state.list_scope("").source.as_deref(), Some("Codex"));
+
+        state.source_picker_open = true;
+        state.select_source_filter(Some("Claude Code".into()));
+        assert!(!state.source_picker_open);
+        assert_eq!(state.selected_source_cross, None);
+        assert_eq!(state.list_scope("").source.as_deref(), Some("Claude Code"));
+        assert_eq!(state.list_scope("").status, Some(ToolCallStatus::Failed));
+
+        state.select_source_filter(None);
+        assert_eq!(state.list_scope("").source, None);
+
+        state.click_source_row("Codex", true);
+        state.source_picker_open = true;
+        state.select_source_filter(None);
+        assert!(!state.source_picker_open);
+        assert_eq!(state.selected_source_cross, None);
+        assert_eq!(state.list_scope("").source, None);
+        assert_eq!(state.list_scope("").status, Some(ToolCallStatus::Failed));
     }
 
     #[core::prelude::v1::test]
