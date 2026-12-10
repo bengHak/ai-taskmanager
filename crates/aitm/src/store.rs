@@ -2007,12 +2007,13 @@ impl Store {
                 "(lower(t.tool_name) LIKE ? ESCAPE '\\' \
                   OR lower(t.canonical_name) LIKE ? ESCAPE '\\' \
                   OR lower(coalesce(t.target_summary,'')) LIKE ? ESCAPE '\\' \
+                  OR lower(coalesce(t.command_label,'')) LIKE ? ESCAPE '\\' \
                   OR lower(coalesce(t.error_summary,'')) LIKE ? ESCAPE '\\' \
                   OR lower(t.session_id) LIKE ? ESCAPE '\\' \
                   OR lower(coalesce(json_extract(s.body,'$.title'),json_extract(s.body,'$.discovered_name'),'')) LIKE ? ESCAPE '\\')"
                     .into(),
             );
-            for _ in 0..6 {
+            for _ in 0..7 {
                 binds.push(SqlVal::Text(like.clone()));
             }
         }
@@ -3277,6 +3278,56 @@ mod tests {
         assert_eq!(s2.speeds.len(), 2);
         assert_eq!(s2.local.as_ref().unwrap().output_rate, Some(68.0));
         assert_eq!(store.max_revision().unwrap(), rev_before);
+    }
+
+    #[test]
+    fn tool_calls_list_search_matches_stored_command_label() {
+        use crate::tool_calls::*;
+
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let mut recognized = ToolCallRecord::new(
+            "Codex",
+            "fixture-session",
+            "search-call",
+            "exec_command",
+            ToolCallOrigin::Transcript,
+        )
+        .unwrap();
+        recognized.command_label = Some("rg".into());
+        recognized.target_summary = Some("Scan files".into());
+        recognized.status = ToolCallStatus::Completed;
+        let mut legacy = ToolCallRecord::new(
+            "Codex",
+            "fixture-session",
+            "legacy-call",
+            "exec_command",
+            ToolCallOrigin::Transcript,
+        )
+        .unwrap();
+        legacy.target_summary = Some("File report_100%".into());
+        legacy.status = ToolCallStatus::Failed;
+        store.upsert_tool_calls(&[recognized, legacy]).unwrap();
+
+        let mut query = ListQuery {
+            source: Some("Codex".into()),
+            session_id: Some("fixture-session".into()),
+            search: " RG ".into(),
+            ..Default::default()
+        };
+        let page = store.list_tool_calls(&query, 0).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].call_uid, "search-call");
+
+        query.status = Some(ToolCallStatus::Failed);
+        assert_eq!(store.list_tool_calls(&query, 0).unwrap().total, 0);
+
+        query.search = "REPORT_100%".into();
+        let page = store.list_tool_calls(&query, 0).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].call_uid, "legacy-call");
+
+        query.search = "report%100".into();
+        assert_eq!(store.list_tool_calls(&query, 0).unwrap().total, 0);
     }
 
     #[test]
