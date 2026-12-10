@@ -28,6 +28,7 @@ def exercise(home):
     orca_data.mkdir(parents=True, exist_ok=True)
     env = {
         **os.environ,
+        "HOME": home,
         "AITM_HOME": home,
         "AITM_AUTO_DISCOVERY": "0",
         "CODEX_HOME": str(codex_home),
@@ -526,6 +527,60 @@ def exercise(home):
     offline = cli("doctor", "--source", "Antigravity", "--session", agy_id, "--json")
     assert {"cached", "gap_unknown", "session_idle"} <= {row["finding"] for row in json.loads(offline.stdout)["checks"]}
     assert agy_id.encode() not in offline.stdout and str(home).encode() not in offline.stdout
+
+    # Reopen a profile in the state left by older releases: both rows exist and
+    # both the live and structured-history cursors are already at the indexed end.
+    with closing(sqlite3.connect(Path(home) / "events.sqlite3")) as db, db:
+        cursors = {path: (offset, watermark) for path, offset, watermark in db.execute(
+            "SELECT artifact_path, byte_offset, watermark_int FROM tool_call_index_state "
+            "WHERE source='Codex' AND session_id=?",
+            (codex_id,),
+        )}
+        assert cursors[str(rollout)][0] == rollout.stat().st_size
+        assert cursors[f"codex-command-history:{rollout}"][1] == -1
+        db.execute("DELETE FROM tool_call_index_state WHERE source='Codex' AND session_id=? AND artifact_path=?",
+                   (codex_id, f"codex-code-mode-repair:{rollout}"))
+        db.execute(
+            """INSERT INTO tool_calls(source,session_id,call_uid,provider_call_id,seq,
+                   tool_name,canonical_name,category,status,started_at,ended_at,duration_ms,origin,updated_at)
+               SELECT source,session_id,'call_fixture_shell','call_fixture_shell',2,
+                   'exec','exec','other','completed',started_at-250,ended_at+25,duration_ms+275,origin,updated_at
+               FROM tool_calls WHERE source='Codex' AND session_id=? AND tool_name='command_execution'""",
+            (codex_id,),
+        )
+
+    def upgraded_calls():
+        return json.loads(cli("tool-calls", "--source", "Codex", "--session", codex_id, "--json").stdout)["items"]
+
+    hidden_rollout = rollout.with_suffix(".missing")
+    rollout.rename(hidden_rollout)
+    daemon = start()
+    try:
+        old_rows = upgraded_calls()
+        assert {row["tool_name"] for row in old_rows} == {"exec", "command_execution", "read_file"}
+        cli("rescan")
+        assert upgraded_calls() == old_rows
+        hidden_rollout.rename(rollout)
+        cli("unobserve", "Codex")
+        cli("rescan")
+        assert upgraded_calls() == old_rows
+        cli("observe", "Codex")
+        cli("rescan")
+        repaired = upgraded_calls()
+        shell_count = sum(row["tool_name"] in {"exec", "command_execution"} for row in repaired)
+        assert shell_count == 1, f"ordinary upgrade rescan left {shell_count} shell rows"
+        assert repaired == [structured, read]
+        stats = json.loads(cli("tool-calls", "--source", "Codex", "--session", codex_id,
+                               "--stats", "--canonical", "--json").stdout)
+        assert stats["summary"]["total_calls"] == 2
+        assert stats["summary"]["avg_duration_ms"] == 1000
+        shell = next(row for row in stats["by_tool"] if row["name"] == "shell")
+        assert shell["call_count"] == 1 and shell["total_duration_ms"] == 1000
+        cli("rescan")
+        assert upgraded_calls() == repaired
+    finally:
+        daemon.terminate()
+        daemon.wait(timeout=8)
 
 
 def exercise_legacy_v017_migration(home):

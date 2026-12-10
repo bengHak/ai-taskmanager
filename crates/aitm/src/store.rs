@@ -1829,6 +1829,20 @@ impl Store {
         Ok(changed)
     }
 
+    pub(crate) fn has_codex_code_mode_wrappers(&self, session_id: &str) -> Result<bool> {
+        Ok(self
+            .0
+            .prepare_cached(
+                "SELECT EXISTS (
+               SELECT 1 FROM tool_calls
+               WHERE source='Codex' AND session_id=?1 AND origin='transcript'
+                 AND provider_call_id=call_uid
+                 AND (tool_name='exec' OR (tool_name='tool' AND started_at IS NULL))
+             )",
+            )?
+            .query_row([session_id], |r| r.get(0))?)
+    }
+
     pub(crate) fn remove_codex_code_mode_duplicates(
         &mut self,
         session_id: &str,
@@ -1848,6 +1862,7 @@ impl Store {
                    AND EXISTS (
                      SELECT 1 FROM tool_calls
                      WHERE source='Codex' AND session_id=?1 AND call_uid=?3
+                       AND provider_call_id=?3 AND origin='transcript'
                        AND tool_name='command_execution' AND status IN ('completed', 'failed')
                    )",
             )?;

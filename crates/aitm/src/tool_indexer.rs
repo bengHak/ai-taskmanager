@@ -183,6 +183,11 @@ impl ToolIndexer {
                                 subagent,
                             );
                         }
+                        if pass_bytes < MAX_PASS_BYTES
+                            && (forced || pass_start.elapsed() < MAX_PASS_DURATION)
+                        {
+                            pass_bytes += self.repair_codex_code_mode(db, &session.id, &path);
+                        }
                     }
                 }
                 "OpenCode" => {
@@ -447,6 +452,8 @@ impl ToolIndexer {
                 history.artifact_path = codex_history_key(&artifact);
                 history.watermark_int = -1;
                 let _ = store.set_tool_call_index_state(&history);
+                history.artifact_path = codex_code_mode_repair_key(&artifact);
+                let _ = store.set_tool_call_index_state(&history);
             }
             let reset_from_start = prev.as_ref().is_none_or(|st| {
                 st.byte_offset < 0
@@ -632,6 +639,97 @@ impl ToolIndexer {
         state.watermark_int = if state.byte_offset >= end { -1 } else { end };
         let mut store = db.lock().unwrap();
         if store.upsert_tool_calls(&records).is_ok()
+            && store
+                .remove_codex_code_mode_duplicates(session_id, &code_mode.duplicates)
+                .is_ok()
+        {
+            let _ = store.set_tool_call_index_state(&state);
+        }
+        read_bytes
+    }
+
+    fn repair_codex_code_mode(&self, db: &Mutex<Store>, session_id: &str, path: &Path) -> usize {
+        let artifact = path.to_string_lossy();
+        let repair_key = codex_code_mode_repair_key(&artifact);
+        let (previous, live) = {
+            let mut store = db.lock().unwrap();
+            let Ok(previous) = store.get_tool_call_index_state("Codex", session_id, &repair_key)
+            else {
+                return 0;
+            };
+            if previous
+                .as_ref()
+                .is_some_and(|state| state.watermark_int < 0)
+                || store.is_paused("Codex")
+            {
+                return 0;
+            }
+            let Ok(Some(live)) = store.get_tool_call_index_state("Codex", session_id, &artifact)
+            else {
+                return 0;
+            };
+            if live.byte_offset <= 0 {
+                return 0;
+            }
+            match store.has_codex_code_mode_wrappers(session_id) {
+                Ok(true) => (previous, live),
+                Ok(false) => {
+                    let mut done = live;
+                    done.artifact_path = repair_key;
+                    done.watermark_int = -1;
+                    let _ = store.set_tool_call_index_state(&done);
+                    return 0;
+                }
+                Err(_) => return 0,
+            }
+        };
+
+        // Keep the upper bound fixed across ticks. The live index handles later appends.
+        let resume = previous
+            .as_ref()
+            .filter(|state| state.inode == live.inode && state.watermark_int <= live.byte_offset);
+        let end = resume.map_or(live.byte_offset, |state| state.watermark_int);
+        let offset = resume.map_or(0, |state| state.byte_offset);
+        let budget = usize::try_from(end - offset)
+            .unwrap_or(0)
+            .min(MAX_BYTES_PER_FILE_PER_TICK);
+        if budget == 0 {
+            return 0;
+        }
+        let mut code_mode = codex_code_mode::Scan::default();
+        let Ok(Some((_, mut state, read_bytes))) = scan_jsonl_incremental_inner(
+            "Codex",
+            session_id,
+            path,
+            resume,
+            budget,
+            None,
+            &mut None,
+            false,
+            JsonlFormat::CodexCodeModeRepair,
+            None,
+            Some(&mut code_mode),
+        ) else {
+            return 0;
+        };
+        if state.inode != live.inode
+            || state.file_len < end
+            || file_meta_stamp(path) != Some((state.inode, state.file_len, state.mtime_ns))
+        {
+            return read_bytes;
+        }
+        state.artifact_path = repair_key;
+        // A legacy cursor may stop within a discarded oversized line.
+        state.watermark_int = if state.byte_offset >= end || state.byte_offset == offset {
+            -1
+        } else {
+            end
+        };
+        let mut store = db.lock().unwrap();
+        if !store.is_paused("Codex")
+            && store
+                .get_tool_call_index_state("Codex", session_id, &state.artifact_path)
+                .is_ok_and(|current| current == previous)
             && store
                 .remove_codex_code_mode_duplicates(session_id, &code_mode.duplicates)
                 .is_ok()
@@ -900,6 +998,7 @@ pub enum JsonlFormat {
     Codex,
     CodexCommandHistory,
     CodexOutputRepair,
+    CodexCodeModeRepair,
     CopilotCli,
     AntigravityTranscript,
     GenericTranscript,
@@ -923,6 +1022,10 @@ fn codex_output_repair_key(artifact_path: &str) -> String {
     // Independent one-time bounded repair cursor for pre-indexed Codex rollouts
     // that still have Running rows whose matching oversized outputs were dropped.
     format!("codex-output-repair:{artifact_path}")
+}
+
+fn codex_code_mode_repair_key(artifact_path: &str) -> String {
+    format!("codex-code-mode-repair:{artifact_path}")
 }
 
 fn hermes_outcome_backfill_key(artifact_path: &str) -> String {
@@ -1054,7 +1157,11 @@ fn scan_jsonl_incremental_inner(
         }
     }
 
-    let effective_budget = byte_budget.max(MAX_TOOL_LINE_BYTES).max(JSONL_CHUNK_BYTES);
+    let effective_budget = if format == JsonlFormat::CodexCodeModeRepair {
+        byte_budget
+    } else {
+        byte_budget.max(MAX_TOOL_LINE_BYTES).max(JSONL_CHUNK_BYTES)
+    };
     let to_read_total = ((file_len - offset) as usize).min(effective_budget);
     let supports_oversized = format.supports_oversized_codex_output();
     let mut records = Vec::new();
@@ -1306,6 +1413,7 @@ fn parse_jsonl_line(
                 out.push(record);
             }
         }
+        JsonlFormat::CodexCodeModeRepair => {}
         JsonlFormat::CopilotCli => parse_copilot_jsonl_line(
             text,
             source,

@@ -36,7 +36,9 @@ impl Scan {
     // An output can arrive on a later collector tick or after a restart. Recover the
     // preceding context from a small window without retaining raw commands in SQLite.
     pub fn seed(&mut self, file: &mut (impl Read + Seek), offset: i64) -> io::Result<usize> {
-        let start = (offset - MAX_WRAPPER_SPAN).max(0);
+        // An eligible wrapper can start one span before the cursor, and another
+        // wrapper could already be open when it starts. Recover both spans.
+        let start = (offset - 2 * MAX_WRAPPER_SPAN).max(0);
         file.seek(SeekFrom::Start(start as u64))?;
         let mut bytes = Vec::new();
         file.take((offset - start) as u64).read_to_end(&mut bytes)?;
@@ -266,7 +268,10 @@ mod tests {
     use crate::{
         store::Store,
         tool_calls::{ListQuery, StatsQuery, ToolCallRecord, ToolCallStatus},
-        tool_indexer::{JsonlFormat, ToolIndexer},
+        tool_indexer::{
+            JsonlFormat, MAX_BYTES_PER_FILE_PER_TICK, ToolIndexer, codex_code_mode_repair_key,
+            codex_history_key, scan_jsonl_incremental,
+        },
     };
     use serde_json::json;
     use std::{fs::OpenOptions, io::Write, path::Path, sync::Mutex};
@@ -390,6 +395,8 @@ mod tests {
         unrelated["payload"]["name"] = json!("custom_search");
         let mut mismatched = command(COMMAND_ID, 0);
         mismatched["payload"]["item"]["command"][2] = json!("/bin/sleep 1");
+        let mut different_output = command(COMMAND_ID, 0);
+        different_output["payload"]["item"]["aggregated_output"] = json!("different result");
         let cases = [
             (
                 vec![
@@ -443,6 +450,14 @@ mod tests {
                 1,
             ),
             (
+                vec![
+                    start("call_one", SHELL_ONLY),
+                    different_output,
+                    output("call_one", 0),
+                ],
+                2,
+            ),
+            (
                 vec![unrelated, command(COMMAND_ID, 0), output("call_other", 0)],
                 2,
             ),
@@ -457,18 +472,129 @@ mod tests {
         ];
         let dir = tempfile::tempdir().unwrap();
         for (case, (events, expected)) in cases.into_iter().enumerate() {
-            let db = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
             let path = dir.path().join(format!("rollout-{case}.jsonl"));
             append(&path, &events);
-            let rows = index(&db, &path);
+            let live_db = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
+            let rows = index(&live_db, &path);
             assert_eq!(rows.len(), expected, "case {case}: {rows:?}");
+
+            let mut historical_store = Store::open(Path::new(":memory:")).unwrap();
+            let baseline = seed_legacy_index(&mut historical_store, &path);
+            let historical_db = Mutex::new(historical_store);
+            ToolIndexer::default().repair_codex_code_mode(&historical_db, "fixture", &path);
+            assert_eq!(index(&historical_db, &path), baseline, "case {case}");
         }
+    }
+
+    fn seed_legacy_index(store: &mut Store, path: &Path) -> Vec<ToolCallRecord> {
+        // The default scanner captures both IDs, as it did before the live matcher.
+        let (baseline, mut cursor, _) = scan_jsonl_incremental(
+            "Codex",
+            "fixture",
+            path,
+            None,
+            MAX_BYTES_PER_FILE_PER_TICK * 2,
+            None,
+            &mut None,
+            false,
+            JsonlFormat::Codex,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cursor.byte_offset, cursor.file_len);
+        store.upsert_tool_calls(&baseline).unwrap();
+        store.set_tool_call_index_state(&cursor).unwrap();
+        cursor.artifact_path = codex_history_key(&cursor.artifact_path);
+        cursor.watermark_int = -1;
+        store.set_tool_call_index_state(&cursor).unwrap();
+        store
+            .list_tool_calls(&ListQuery::default(), 0)
+            .unwrap()
+            .items
+    }
+
+    #[test]
+    fn historical_repair_resumes_across_a_chunk_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let db_path = dir.path().join("events.sqlite3");
+        let mut padding = vec![b' '; MAX_BYTES_PER_FILE_PER_TICK - 4096];
+        *padding.last_mut().unwrap() = b'\n';
+        std::fs::write(&path, padding).unwrap();
+        append(
+            &path,
+            &[start("call_one", SHELL_ONLY), command(COMMAND_ID, 7)],
+        );
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{}", " ".repeat(4096)).unwrap();
+        drop(file);
+        append(&path, &[output("call_one", 7)]);
+
+        let mut store = Store::open(&db_path).unwrap();
+        let baseline = seed_legacy_index(&mut store, &path);
+        assert_eq!(baseline.len(), 2);
+        let key = codex_code_mode_repair_key(&path.to_string_lossy());
+        let db = Mutex::new(store);
+        let indexer = ToolIndexer::default();
+        assert_eq!(
+            indexer.repair_codex_code_mode(&db, "fixture", &path),
+            MAX_BYTES_PER_FILE_PER_TICK
+        );
+        assert_eq!(index(&db, &path), baseline);
+        let saved = db
+            .lock()
+            .unwrap()
+            .get_tool_call_index_state("Codex", "fixture", &key)
+            .unwrap()
+            .unwrap();
+        assert!(saved.byte_offset > 0 && saved.byte_offset < saved.watermark_int);
+        drop(db);
+
+        let db = Mutex::new(Store::open(&db_path).unwrap());
+        let indexer = ToolIndexer::default();
+        let native = baseline
+            .iter()
+            .find(|row| row.call_uid == COMMAND_ID)
+            .unwrap();
+        assert!(indexer.repair_codex_code_mode(&db, "fixture", &path) > 0);
+        assert_eq!(index(&db, &path), std::slice::from_ref(native));
+        assert_eq!(native.status, ToolCallStatus::Failed);
+        assert_eq!(native.duration_ms, Some(11866));
+        let stats = db
+            .lock()
+            .unwrap()
+            .tool_call_stats(
+                &StatsQuery {
+                    include_commands: true,
+                    ..Default::default()
+                },
+                1796774445035,
+            )
+            .unwrap();
+        assert_eq!(stats.commands.unwrap().rows[0].name, "sleep");
+        assert_eq!(indexer.repair_codex_code_mode(&db, "fixture", &path), 0);
+    }
+
+    #[test]
+    fn resumed_matcher_remembers_a_wrapper_open_before_the_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        append(&path, &[start("call_first", SHELL_ONLY)]);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{}", " ".repeat(32 * 1024)).unwrap();
+        append(
+            &path,
+            &[start("call_second", SHELL_ONLY), command(COMMAND_ID, 0)],
+        );
+        writeln!(file, "{}", " ".repeat(40 * 1024)).unwrap();
+        let db = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
+        assert_eq!(index(&db, &path).len(), 3);
+        append(&path, &[output("call_second", 0), output("call_first", 0)]);
+        assert_eq!(index(&db, &path).len(), 3);
     }
 
     #[test]
     fn applies_during_existing_command_backfill_without_replaying_completed_history() {
-        use crate::tool_indexer::scan_jsonl_incremental;
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rollout.jsonl");
         append(
