@@ -1829,6 +1829,39 @@ impl Store {
         Ok(changed)
     }
 
+    pub(crate) fn remove_codex_code_mode_duplicates(
+        &mut self,
+        session_id: &str,
+        duplicates: &[(String, String)],
+    ) -> Result<()> {
+        if duplicates.is_empty() || self.is_paused("Codex") {
+            return Ok(());
+        }
+        let tx = self.0.transaction()?;
+        let mut changed = 0;
+        {
+            let mut delete = tx.prepare_cached(
+                "DELETE FROM tool_calls
+                 WHERE source='Codex' AND session_id=?1 AND call_uid=?2
+                   AND provider_call_id=?2 AND origin='transcript'
+                   AND (tool_name='exec' OR (tool_name='tool' AND started_at IS NULL))
+                   AND EXISTS (
+                     SELECT 1 FROM tool_calls
+                     WHERE source='Codex' AND session_id=?1 AND call_uid=?3
+                       AND tool_name='command_execution' AND status IN ('completed', 'failed')
+                   )",
+            )?;
+            for (wrapper, command) in duplicates {
+                changed += delete.execute(params![session_id, wrapper, command])?;
+            }
+        }
+        tx.commit()?;
+        if changed > 0 {
+            self.1 = self.1.wrapping_add(1);
+        }
+        Ok(())
+    }
+
     pub fn get_tool_call_index_state(
         &self,
         source: &str,
