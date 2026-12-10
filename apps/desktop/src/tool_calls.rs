@@ -283,6 +283,16 @@ impl GlobalState {
         self.expanded_call = None;
     }
 
+    fn jump_to_session(&mut self, key: Key, label: String, compact: bool) {
+        self.reset_filters();
+        self.session_filter = Some((key, label));
+        self.window = TimeWindow::All;
+        self.force_refresh = true;
+        if self.layout.effective(compact) == LayoutMode::Stats {
+            self.layout = LayoutMode::Log;
+        }
+    }
+
     pub(super) fn toggle_canonical(&mut self) {
         self.group_by_canonical = !self.group_by_canonical;
         if self.group_by_canonical {
@@ -332,6 +342,12 @@ impl GlobalState {
     }
 
     fn select_source_filter(&mut self, source: Option<String>) {
+        if self
+            .session_source()
+            .is_some_and(|session_source| source.as_deref() != Some(session_source))
+        {
+            self.session_filter = None;
+        }
         self.source_filter = source;
         self.selected_source_cross = None;
         self.source_picker_open = false;
@@ -350,24 +366,25 @@ impl GlobalState {
         }
     }
 
-    fn effective_stats_source(&self) -> Option<String> {
+    fn session_source(&self) -> Option<&str> {
         self.session_filter
             .as_ref()
-            .map(|((src, _), _)| src.clone())
-            .or_else(|| self.source_filter.clone())
+            .map(|((source, _), _)| source.as_str())
     }
 
-    fn effective_list_source(&self) -> Option<String> {
-        self.session_filter
-            .as_ref()
-            .map(|((src, _), _)| src.clone())
-            .or_else(|| self.selected_source_cross.clone())
-            .or_else(|| self.source_filter.clone())
+    fn effective_stats_source(&self) -> Option<&str> {
+        self.session_source().or(self.source_filter.as_deref())
+    }
+
+    fn effective_list_source(&self) -> Option<&str> {
+        self.session_source()
+            .or(self.selected_source_cross.as_deref())
+            .or(self.source_filter.as_deref())
     }
 
     fn stats_query(&self, search: &str) -> StatsQuery {
         StatsQuery {
-            source: self.effective_stats_source(),
+            source: self.effective_stats_source().map(str::to_owned),
             session_id: self.session_filter.as_ref().map(|((_, id), _)| id.clone()),
             window: self.window,
             group_by_canonical: self.group_by_canonical,
@@ -378,7 +395,7 @@ impl GlobalState {
 
     fn list_scope(&self, search: &str) -> ListScope {
         ListScope {
-            source: self.effective_list_source(),
+            source: self.effective_list_source().map(str::to_owned),
             session_id: self.session_filter.as_ref().map(|((_, id), _)| id.clone()),
             tool_name: self.selected_tool.clone(),
             canonical_name: self.selected_canonical.clone(),
@@ -818,10 +835,8 @@ impl Board {
         c: &mut Context<Self>,
     ) {
         self.go(Page::ToolCalls);
-        self.tool_calls.global.reset_filters();
-        self.tool_calls.global.session_filter = Some((key, label));
-        self.tool_calls.global.window = TimeWindow::All;
-        self.tool_calls.global.force_refresh = true;
+        let compact = f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT;
+        self.tool_calls.global.jump_to_session(key, label, compact);
         self.tool_calls_search
             .update(c, |input, c| input.set_value("", w, c));
         c.notify();
@@ -1648,7 +1663,8 @@ impl Board {
         }
 
         // Source filter selector
-        let source_label_text = match &self.tool_calls.global.source_filter {
+        let active_source = self.tool_calls.global.effective_stats_source();
+        let source_label_text = match active_source {
             Some(src) => format!(
                 "{}: {} ▾",
                 loc.pick("소스", "Source"),
@@ -1664,8 +1680,7 @@ impl Board {
             button(
                 "tc-source-toggle",
                 source_label_text,
-                self.tool_calls.global.source_filter.is_some()
-                    || self.tool_calls.global.source_picker_open,
+                active_source.is_some() || self.tool_calls.global.source_picker_open,
                 c,
                 |b, _, _| {
                     b.tool_calls.global.source_picker_open =
@@ -1749,8 +1764,8 @@ impl Board {
                     sources.insert(row_src.source.clone());
                 }
             }
-            if let Some(active_src) = &self.tool_calls.global.source_filter {
-                sources.insert(active_src.clone());
+            if let Some(active_src) = active_source {
+                sources.insert(active_src.to_owned());
             }
             let mut bar = row()
                 .flex_none()
@@ -1765,7 +1780,7 @@ impl Board {
                     button(
                         "tc-source-all",
                         loc.pick("모든 소스", "All sources"),
-                        self.tool_calls.global.source_filter.is_none(),
+                        active_source.is_none(),
                         c,
                         |b, _, _| b.tool_calls.global.select_source_filter(None),
                     )
@@ -1774,7 +1789,7 @@ impl Board {
                     .text_size(px(11.)),
                 );
             for src in sources {
-                let active = self.tool_calls.global.source_filter.as_deref() == Some(src.as_str());
+                let active = active_source == Some(src.as_str());
                 let label = display_service_name(&src).into_owned();
                 let target_src = src.clone();
                 bar = bar.child(
@@ -3241,7 +3256,7 @@ mod tests {
         g.click_source_row("Codex", false);
         g.click_model_row("gpt-5.3-codex", false);
         assert!(g.has_active_filters(""));
-        assert_eq!(g.effective_list_source().as_deref(), Some("Codex"));
+        assert_eq!(g.effective_list_source(), Some("Codex"));
         g.reset_filters();
         assert!(!g.has_active_filters(""));
         assert_eq!(g.selected_tool, None);
@@ -3277,6 +3292,79 @@ mod tests {
         assert_eq!(state.selected_source_cross, None);
         assert_eq!(state.list_scope("").source, None);
         assert_eq!(state.list_scope("").status, Some(ToolCallStatus::Failed));
+    }
+
+    #[core::prelude::v1::test]
+    fn session_jump_shows_provider_scoped_log_and_allows_broadening() {
+        let native_id = "shared-session";
+        for (source, other_source) in [("Codex", "Claude Code"), ("Claude Code", "Codex")] {
+            for (layout, compact, expected_layout) in [
+                (LayoutMode::Split, false, LayoutMode::Split),
+                (LayoutMode::Stats, false, LayoutMode::Log),
+                (LayoutMode::Split, true, LayoutMode::Log),
+                (LayoutMode::Stats, true, LayoutMode::Log),
+                (LayoutMode::Log, true, LayoutMode::Log),
+            ] {
+                let mut state = GlobalState {
+                    layout,
+                    source_filter: Some(other_source.into()),
+                    ..Default::default()
+                };
+                let key = (source.into(), native_id.into());
+                state.jump_to_session(key, source.into(), compact);
+                assert_eq!(state.layout, expected_layout);
+                assert_eq!(state.source_filter, None);
+                assert_eq!(state.effective_stats_source(), Some(source));
+                let scoped_list = state.list_scope("");
+                let scoped_stats = state.stats_query("");
+                assert_eq!(scoped_list.source.as_deref(), Some(source));
+                assert_eq!(scoped_stats.source.as_deref(), Some(source));
+                assert_eq!(scoped_list.session_id.as_deref(), Some(native_id));
+                assert_eq!(scoped_stats.session_id.as_deref(), Some(native_id));
+
+                state.session_filter = None;
+                assert_eq!(state.list_scope("").source, None);
+                assert_eq!(state.list_scope("").session_id, None);
+                assert_eq!(state.stats_query("").source, None);
+                assert_eq!(state.stats_query("").session_id, None);
+
+                state.jump_to_session((source.into(), native_id.into()), source.into(), compact);
+                state.status_filter = StatusFilter::Failed;
+                state.window = TimeWindow::Days7;
+                state.order = SortOrder::OldestFirst;
+                state.selected_tool = Some("test-tool".into());
+                state.selected_model = Some("test-model".into());
+                let scoped_list = state.list_scope("test search");
+                let scoped_stats = state.stats_query("test search");
+                state.select_source_filter(Some(source.into()));
+                assert_eq!(state.list_scope("test search"), scoped_list);
+                assert_eq!(state.stats_query("test search"), scoped_stats);
+
+                state.select_source_filter(Some(other_source.into()));
+                assert_eq!(
+                    state.list_scope("test search"),
+                    ListScope {
+                        source: Some(other_source.into()),
+                        session_id: None,
+                        ..scoped_list
+                    }
+                );
+                assert_eq!(
+                    state.stats_query("test search"),
+                    StatsQuery {
+                        source: Some(other_source.into()),
+                        session_id: None,
+                        ..scoped_stats
+                    }
+                );
+
+                state.jump_to_session((source.into(), native_id.into()), source.into(), compact);
+                state.select_source_filter(None);
+                assert_eq!(state.session_filter, None);
+                assert_eq!(state.list_scope("").source, None);
+                assert_eq!(state.stats_query("").source, None);
+            }
+        }
     }
 
     #[core::prelude::v1::test]
