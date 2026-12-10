@@ -1597,6 +1597,13 @@ impl Route {
     }
 }
 
+fn background_qa() -> bool {
+    cfg!(target_os = "macos")
+        && std::env::var("AITM_QA_BACKGROUND").as_deref() == Ok("1")
+        && std::env::var("AITM_AUTO_DISCOVERY").as_deref() == Ok("0")
+        && std::env::var_os("AITM_HOME").is_some_and(|home| !home.is_empty())
+}
+
 fn open_board(c: &mut App, route: Option<Route>) {
     let desktop = c.global::<Desktop>();
     if let Some((window, board)) = desktop.board.clone() {
@@ -1609,10 +1616,14 @@ fn open_board(c: &mut App, route: Option<Route>) {
                     c.notify();
                 });
             }
-            w.activate_window();
+            if !background_qa() {
+                w.activate_window();
+            }
         });
         if opened.is_ok() {
-            c.activate(true);
+            if !background_qa() {
+                c.activate(true);
+            }
             return;
         }
         open_new_board(c, route);
@@ -1644,6 +1655,7 @@ fn open_new_board(c: &mut App, route: Option<Route>) {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(820.), px(540.))),
+            focus: !background_qa(),
             titlebar: Some(TitlebarOptions {
                 title: Some("AITM".into()),
                 ..Default::default()
@@ -1663,11 +1675,20 @@ fn open_new_board(c: &mut App, route: Option<Route>) {
     )
     .expect("AITM window");
     c.global_mut::<Desktop>().board = Some(board);
-    c.activate(true);
+    if !background_qa() {
+        c.activate(true);
+    }
 }
 
 fn main() {
-    let application = gpui::application().with_assets(provider_icon::AppAssets);
+    let application = if background_qa() {
+        let platform = gpui::platform::current_platform(false);
+        platform.set_activation_policy(ActivationPolicy::Accessory);
+        gpui::Application::with_platform(platform)
+    } else {
+        gpui::application()
+    }
+    .with_assets(provider_icon::AppAssets);
     application.on_reopen(|c| {
         if c.has_global::<Desktop>() {
             open_board(c, None);
@@ -1675,7 +1696,7 @@ fn main() {
     });
     application.run(|c| {
         #[cfg(target_os = "macos")]
-        {
+        if !background_qa() {
             unsafe extern "C" {
                 fn aitm_set_unbundled_dock_icon(bytes: *const u8, len: usize);
             }
@@ -1716,7 +1737,9 @@ fn main() {
         })
         .detach();
         #[cfg(target_os = "macos")]
-        attention::start();
+        if !background_qa() {
+            attention::start();
+        }
         c.on_window_closed(|c, _| {
             if c.windows().is_empty() {
                 c.global_mut::<Desktop>().board = None;

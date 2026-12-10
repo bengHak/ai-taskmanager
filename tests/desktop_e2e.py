@@ -1,6 +1,7 @@
 """Exercise the native macOS window with Orca Computer Use and a private collector."""
 import argparse
 import json
+import mmap
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,8 @@ import datetime as dt
 import time
 import subprocess
 import tempfile
+
+from macos_background import ForegroundCheck
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,17 +27,24 @@ def main():
     parser.add_argument("--captures", type=Path, help="Save screenshots of the native window")
     args = parser.parse_args()
     binaries = args.bin_dir.resolve()
+    with (binaries / "aitm-desktop").open("rb") as executable:
+        with mmap.mmap(executable.fileno(), 0, access=mmap.ACCESS_READ) as image:
+            if image.find(b"AITM_QA_BACKGROUND") < 0:
+                raise RuntimeError("Build aitm-desktop with background QA support before running this test")
     if args.captures:
         args.captures.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="aitm-ux-") as directory:
-        env = dict(os.environ, AITM_AUTO_DISCOVERY="0", AITM_HOME=str(Path(directory) / "data"))
+    with tempfile.TemporaryDirectory(prefix="aitm-ux-") as directory, ForegroundCheck() as foreground:
+        env = dict(os.environ, AITM_AUTO_DISCOVERY="0", AITM_HOME=str(Path(directory) / "data"),
+                   AITM_QA_BACKGROUND="1")
         children = []
 
-        def start(name):
-            proc = subprocess.Popen([binaries / name], env=env, stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.DEVNULL)
+        def start(name, *args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL):
+            foreground.check()
+            proc = subprocess.Popen([binaries / name, *args], env=env, stdin=stdin, stdout=stdout,
+                                    text=True)
             children.append(proc)
+            foreground.track(proc.pid)
             return proc
 
         def ui(action, *options):
@@ -42,6 +52,7 @@ def main():
                        "--app", f"pid:{desktop.pid}", *options, "--json"]
             deadline = time.monotonic()+60
             while True:
+                foreground.check()
                 try:
                     result = subprocess.run(command, stdout=subprocess.PIPE, check=False, timeout=35)
                 except subprocess.TimeoutExpired:
@@ -51,7 +62,11 @@ def main():
                     continue
                 data = json.loads(result.stdout)
                 if data.get("ok"):
-                    return data["result"]
+                    result = data["result"]
+                    if result.get("action", {}).get("delivery") == "foreground":
+                        raise AssertionError(f"Orca reported foreground delivery for {action}")
+                    foreground.check()
+                    return result
                 error = data.get("error", {})
                 if (action not in {"wait", "get-app-state"} or desktop.poll() is not None
                         or error.get("code") not in {"app_not_found", "action_timeout", "wait_timeout"}
@@ -158,8 +173,13 @@ def main():
                     shot = ui("get-app-state", "--screenshot-scale", "1")["screenshot"]["path"]
                 shutil.copy2(shot, args.captures / (name + ".png"))
 
-        def cli(*cmd):
-            return subprocess.check_output([binaries / "aitm", *cmd], env=env, text=True)
+        def cli(*cmd, input=None, stdout=subprocess.PIPE):
+            stdin = subprocess.DEVNULL if input is None else subprocess.PIPE
+            with start("aitm", *cmd, stdin=stdin, stdout=stdout) as proc:
+                output, _ = proc.communicate(input)
+                if proc.returncode:
+                    raise subprocess.CalledProcessError(proc.returncode, proc.args)
+                return output
 
         def local_journey():
             data = Path(env["AITM_HOME"])
@@ -319,12 +339,9 @@ def main():
                 )
                 + "\n"
             )
-            subprocess.run(
-                [binaries / "aitm", "tool-calls", "--ingest"],
+            cli(
+                "tool-calls", "--ingest",
                 input=ingest_payload,
-                env=env,
-                text=True,
-                check=True,
                 stdout=subprocess.DEVNULL,
             )
             button("툴콜")
@@ -340,8 +357,15 @@ def main():
                 env.update(AITM_LOCALE="en", GEMINI_CLI_HOME=directory, ORCA_DATA_DIR=directory)
                 provider = Path(directory) / "antigravity-cli"
                 provider.mkdir()
-            start("aitm-daemon")
+            collector = start("aitm-daemon")
+            key_path = Path(env["AITM_HOME"]) / "ipc.key"
+            deadline = time.monotonic() + 10
+            while not key_path.exists() and collector.poll() is None and time.monotonic() < deadline:
+                time.sleep(.05)
+            if not key_path.exists():
+                raise RuntimeError("The isolated collector did not start")
             desktop = start("aitm-desktop")
+            tree()
             if args.doctor_only:
                 wait("Local connected")
                 sid = "1567b53e-591b-43bd-9949-46e42b549867"
@@ -352,8 +376,7 @@ def main():
                                  observed_at=(when+dt.timedelta(seconds=seq)).isoformat(), evidence="fixture", kind=kind)
                     if seq == 1:
                         event["payload"] = {"state":"working"}
-                    subprocess.run([binaries/"aitm","replay"], env=env, text=True,
-                                   input=json.dumps(event)+"\n", check=True)
+                    cli("replay", input=json.dumps(event)+"\n", stdout=None)
                 wait("Observation Issues   1")
                 click(r"button .*Observation Issues   1")
                 click(r"button .*" + sid[:8])
@@ -777,6 +800,7 @@ def main():
             desktop.terminate()
             desktop.wait(timeout=10)
             desktop = start("aitm-desktop")
+            tree()
             wait("9개 세션")
             wait("button 지금")
             # Relaunching directly into Timeline also starts with Running filter active by default.

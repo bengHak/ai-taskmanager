@@ -375,7 +375,7 @@ pub(super) fn subscribe(
                 }
                 if let Some((window, _)) = &c.global::<Desktop>().board {
                     let _ = window.update(c, |_, w, c| {
-                        if outcome.attention {
+                        if outcome.attention && !background_qa() {
                             w.request_attention();
                         }
                         #[cfg(all(target_os = "macos", feature = "visual-tests"))]
@@ -392,8 +392,8 @@ pub(super) fn subscribe(
                             }
                             return;
                         }
-                        // AppKit pauses its display link for covered windows.
-                        if !w.is_visible() && w.is_a11y_active() {
+                        // AppKit can pause its display link without a key window.
+                        if background_qa() || (!w.is_visible() && w.is_a11y_active()) {
                             w.refresh();
                             w.draw(c).clear(c);
                         }

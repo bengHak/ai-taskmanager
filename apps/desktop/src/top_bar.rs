@@ -308,6 +308,10 @@ pub(super) fn set_reduced(enabled: bool, c: &App) {
 }
 
 pub(super) fn refresh(feed: &Feed) {
+    // Background QA exercises the in-app preview and preference persistence.
+    if background_qa() {
+        return;
+    }
     BAR.with_borrow_mut(|bar| {
         if !bar.prefs.mode.enabled() {
             if !bar.closed {
