@@ -370,6 +370,16 @@ def exercise(home):
                 + "\n"
             )
             rf.write(json.dumps({
+                "timestamp": (started + dt.timedelta(seconds=3, milliseconds=750)).isoformat(),
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "call_id": "call_fixture_shell",
+                    "name": "exec",
+                    "input": 'text(await tools.exec_command({cmd:"git diff -- PRIVATE_FIXTURE_PATH",login:false,yield_time_ms:15000}))',
+                },
+            }) + "\n")
+            rf.write(json.dumps({
                 "timestamp": (started + dt.timedelta(seconds=5)).isoformat(),
                 "type": "event_msg",
                 "payload": {
@@ -378,13 +388,28 @@ def exercise(home):
                     "completed_at_ms": int((started + dt.timedelta(seconds=5)).timestamp() * 1000),
                     "item": {
                         "type": "CommandExecution",
-                        "id": "structured-command-1",
+                        "id": "exec-00000000-0000-4000-8000-000000000001",
                         "source": "unified_exec_startup",
                         "status": "completed",
-                        "command": ["git", "diff", "--", "PRIVATE_FIXTURE_PATH"],
+                        "command": ["/bin/zsh", "-c", "git diff -- PRIVATE_FIXTURE_PATH"],
                         "aggregated_output": "PRIVATE_COMMAND_OUTPUT",
                         "exit_code": 0,
                     },
+                },
+            }) + "\n")
+            rf.write(json.dumps({
+                "timestamp": (started + dt.timedelta(seconds=5, milliseconds=25)).isoformat(),
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_fixture_shell",
+                    "output": [
+                        {"type": "input_text", "text": "Script completed\nWall time 1.2 seconds\nOutput:\n"},
+                        {"type": "input_text", "text": json.dumps({
+                            "chunk_id": "a1b2c3", "wall_time_seconds": 1.0,
+                            "exit_code": 0, "output": "PRIVATE_COMMAND_OUTPUT",
+                        })},
+                    ],
                 },
             }) + "\n")
         cli("rescan")
@@ -408,7 +433,8 @@ def exercise(home):
         with closing(sqlite3.connect(Path(home) / "events.sqlite3")) as db:
             command_rows = db.execute(
                 "SELECT source, command_label, command_failed FROM tool_calls "
-                "WHERE call_uid IN ('toolu_int_1', 'cmd-1', 'structured-command-1') ORDER BY source, call_uid"
+                "WHERE call_uid IN ('toolu_int_1', 'cmd-1', 'exec-00000000-0000-4000-8000-000000000001') "
+                "ORDER BY source, call_uid"
             ).fetchall()
         assert command_rows == [
             ("Claude Code", "curl", 1), ("Codex", "cargo test", 0), ("Codex", "git diff", 0)
@@ -429,9 +455,10 @@ def exercise(home):
         rollout_calls = json.loads(
             cli("tool-calls", "--source", "Codex", "--session", codex_id, "--json").stdout
         )
-        assert rollout_calls["total"] == 2
+        assert rollout_calls["total"] == 2, [row["tool_name"] for row in rollout_calls["items"]]
         structured, read = rollout_calls["items"]
         assert structured["tool_name"] == "command_execution"
+        assert structured["status"] == "completed"
         assert structured.get("target_summary") is None and structured["duration_ms"] == 1000
         assert read["tool_name"] == "read_file"
         assert read["target_summary"] == "src/main.rs" and read["duration_ms"] == 1000

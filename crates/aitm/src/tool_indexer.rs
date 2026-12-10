@@ -1,5 +1,6 @@
 //! Incremental, non-blocking local file and SQLite tool-call indexers.
 //! All external file/DB I/O and parsing execute strictly outside `Store`'s writer lock.
+mod codex_code_mode;
 mod codex_oversized;
 
 use self::codex_oversized::{
@@ -413,7 +414,8 @@ impl ToolIndexer {
         } else {
             MAX_BYTES_PER_FILE_PER_TICK
         };
-        let Ok(Some((records, next_state, read_bytes))) = scan_jsonl_incremental(
+        let mut code_mode = codex_code_mode::Scan::default();
+        let Ok(Some((records, next_state, read_bytes))) = scan_jsonl_incremental_inner(
             source,
             session_id,
             path,
@@ -423,6 +425,8 @@ impl ToolIndexer {
             &mut active_model,
             subagent,
             format,
+            None,
+            (format == JsonlFormat::Codex).then_some(&mut code_mode),
         ) else {
             return 0;
         };
@@ -431,6 +435,9 @@ impl ToolIndexer {
         }
         let mut store = db.lock().unwrap();
         if store.upsert_tool_calls(&records).is_ok()
+            && store
+                .remove_codex_code_mode_duplicates(session_id, &code_mode.duplicates)
+                .is_ok()
             && store.set_tool_call_index_state(&next_state).is_ok()
             && format == JsonlFormat::Codex
         {
@@ -547,6 +554,7 @@ impl ToolIndexer {
             false,
             JsonlFormat::CodexOutputRepair,
             Some(&mut remaining_ids),
+            None,
         ) else {
             return 0;
         };
@@ -603,7 +611,8 @@ impl ToolIndexer {
         // and the live cursor remain in place while structured events are filled in.
         let remaining = usize::try_from(end - offset).unwrap_or(usize::MAX);
         let mut model = model.map(str::to_owned);
-        let Ok(Some((records, mut state, read_bytes))) = scan_jsonl_incremental(
+        let mut code_mode = codex_code_mode::Scan::default();
+        let Ok(Some((records, mut state, read_bytes))) = scan_jsonl_incremental_inner(
             "Codex",
             session_id,
             path,
@@ -613,6 +622,8 @@ impl ToolIndexer {
             &mut model,
             subagent,
             JsonlFormat::CodexCommandHistory,
+            None,
+            Some(&mut code_mode),
         ) else {
             return 0;
         };
@@ -620,7 +631,11 @@ impl ToolIndexer {
         let end = end.min(state.file_len);
         state.watermark_int = if state.byte_offset >= end { -1 } else { end };
         let mut store = db.lock().unwrap();
-        if store.upsert_tool_calls(&records).is_ok() {
+        if store.upsert_tool_calls(&records).is_ok()
+            && store
+                .remove_codex_code_mode_duplicates(session_id, &code_mode.duplicates)
+                .is_ok()
+        {
             let _ = store.set_tool_call_index_state(&state);
         }
         read_bytes
@@ -957,6 +972,7 @@ pub fn scan_jsonl_incremental(
         subagent,
         format,
         None,
+        None,
     )
 }
 
@@ -972,6 +988,7 @@ fn scan_jsonl_incremental_inner(
     subagent: bool,
     format: JsonlFormat,
     mut filter_call_ids: Option<&mut BTreeSet<String>>,
+    mut code_mode: Option<&mut codex_code_mode::Scan>,
 ) -> Result<Option<(Vec<ToolCallRecord>, IndexState, usize)>> {
     let Some((inode, file_len, mtime_ns)) = file_meta_stamp(path) else {
         return Ok(None);
@@ -1013,6 +1030,11 @@ fn scan_jsonl_incremental_inner(
     }
 
     let mut file = File::open(path)?;
+    let overlapped = if let Some(scan) = code_mode.as_deref_mut().filter(|_| offset > 0) {
+        scan.seed(&mut file, offset)?
+    } else {
+        0
+    };
     let mut discard_line = false;
     if offset > 0 {
         file.seek(SeekFrom::Start((offset - 1) as u64))?;
@@ -1070,7 +1092,13 @@ fn scan_jsonl_incremental_inner(
             if b == b'\n' {
                 let slice = &chunk_buf[start..=idx];
                 let total_len = line_len + slice.len() as i64;
+                let line_offset = offset;
                 offset += total_len;
+                if (discard_line || total_len > MAX_TOOL_LINE_BYTES as i64)
+                    && let Some(scan) = code_mode.as_deref_mut()
+                {
+                    scan.interrupt();
+                }
                 if let Some(mut sc) = oversized.take() {
                     sc.feed(slice);
                     if let Some(rec) = sc.finish(source, session_id) {
@@ -1078,32 +1106,26 @@ fn scan_jsonl_incremental_inner(
                     }
                 } else if !discard_line && total_len <= MAX_TOOL_LINE_BYTES as i64 {
                     let before_len = records.len();
-                    if carry.is_empty() {
-                        parse_jsonl_line(
-                            format,
-                            slice,
-                            source,
-                            session_id,
-                            project,
-                            active_model,
-                            subagent,
-                            &mut seq,
-                            &mut records,
-                        );
+                    let line = if carry.is_empty() {
+                        slice
                     } else {
                         carry.extend_from_slice(slice);
-                        parse_jsonl_line(
-                            format,
-                            &carry,
-                            source,
-                            session_id,
-                            project,
-                            active_model,
-                            subagent,
-                            &mut seq,
-                            &mut records,
-                        );
+                        &carry
+                    };
+                    if let Some(scan) = code_mode.as_deref_mut() {
+                        scan.observe(line, line_offset);
                     }
+                    parse_jsonl_line(
+                        format,
+                        line,
+                        source,
+                        session_id,
+                        project,
+                        active_model,
+                        subagent,
+                        &mut seq,
+                        &mut records,
+                    );
                     if let Some(ids) = filter_call_ids.as_deref_mut()
                         && records.len() > before_len
                     {
@@ -1230,7 +1252,7 @@ fn scan_jsonl_incremental_inner(
         mtime_ns,
         watermark_int: seq,
     };
-    Ok(Some((records, state, read_so_far)))
+    Ok(Some((records, state, read_so_far + overlapped)))
 }
 
 #[allow(clippy::too_many_arguments)]
