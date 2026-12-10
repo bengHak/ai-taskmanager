@@ -1,7 +1,8 @@
 use super::*;
 use aitm::tool_calls::{
-    DEFAULT_LIST_LIMIT, ListPage, ListQuery, ModelToolRow, SortOrder, SourceToolRow, StatsQuery,
-    StatsResponse, TimeWindow, ToolBreakdownRow, ToolCallRecord, ToolCallStatus, ToolCategory,
+    DEFAULT_LIST_LIMIT, ListPage, ListQuery, MAX_LIST_LIMIT, ModelToolRow, SortOrder,
+    SourceToolRow, StatsQuery, StatsResponse, TimeWindow, ToolBreakdownRow, ToolCallRecord,
+    ToolCallStatus, ToolCategory,
 };
 use std::collections::HashSet;
 
@@ -187,6 +188,37 @@ struct PagedListCache {
     loading_more: bool,
 }
 
+struct LoadedPrefix {
+    count: usize,
+    total: usize,
+    revision: u64,
+    last: ToolCallRecord,
+}
+
+impl LoadedPrefix {
+    fn can_extend(&self, page: &ListPage) -> bool {
+        page.offset == self.count && page.total == self.total && page.revision == self.revision
+    }
+
+    fn end_in(&self, items: &[ToolCallRecord], order: SortOrder) -> Option<usize> {
+        items.iter().enumerate().find_map(|(index, item)| {
+            if item.call_uid == self.last.call_uid
+                && item.source == self.last.source
+                && item.session_id == self.last.session_id
+            {
+                return Some(index + 1);
+            }
+            let position = (item.started_at, item.seq);
+            let last = (self.last.started_at, self.last.seq);
+            let beyond = match order {
+                SortOrder::NewestFirst => position < last,
+                SortOrder::OldestFirst => position > last,
+            };
+            beyond.then_some(index)
+        })
+    }
+}
+
 impl PagedListCache {
     fn clear(&mut self) {
         self.scope = None;
@@ -227,6 +259,84 @@ impl PagedListCache {
     fn remaining(&self) -> usize {
         self.total.saturating_sub(self.items.len())
     }
+
+    fn loaded_prefix(&self, scope: &ListScope) -> Option<LoadedPrefix> {
+        if self.scope.as_ref() != Some(scope) {
+            return None;
+        }
+        Some(LoadedPrefix {
+            count: self.items.len(),
+            total: self.total,
+            revision: self.revision,
+            last: self.items.last()?.clone(),
+        })
+    }
+}
+
+fn fetch_global_list(
+    scope: &ListScope,
+    prefix: Option<LoadedPrefix>,
+    load_more: bool,
+    force_refresh: bool,
+    mut fetch: impl FnMut(ListQuery) -> Result<ListPage, FetchError>,
+) -> Result<Option<ListPage>, FetchError> {
+    if load_more
+        && !force_refresh
+        && let Some(prefix) = &prefix
+    {
+        let page = fetch(scope.to_query(prefix.count, DEFAULT_LIST_LIMIT))?;
+        if prefix.can_extend(&page) {
+            return Ok(Some(page));
+        }
+    }
+
+    // Rebuild from offset zero. Keep the previous boundary within the loaded prefix even
+    // when newly matching rows have shifted it. Each IPC response still has a bounded size.
+    let extra = if load_more { DEFAULT_LIST_LIMIT } else { 0 };
+    let mut depth = prefix.as_ref().map_or(DEFAULT_LIST_LIMIT, |prefix| {
+        prefix.count.saturating_add(extra).max(DEFAULT_LIST_LIMIT)
+    });
+    let mut page = fetch(scope.to_query(0, depth.min(MAX_LIST_LIMIT)))?;
+    if let Some(prefix) = &prefix
+        && prefix.count == prefix.total
+    {
+        // Keep a small number of new calls visible even when they sort after an exhausted list.
+        let added = page
+            .total
+            .saturating_sub(prefix.total)
+            .min(DEFAULT_LIST_LIMIT);
+        depth = depth.max(prefix.count.saturating_add(added));
+    }
+    let mut boundary = prefix.as_ref();
+    let mut offset = 0;
+    loop {
+        if let Some(prefix) = boundary
+            && let Some(end) = prefix.end_in(&page.items[offset..], scope.order)
+        {
+            depth = depth.max((offset + end).saturating_add(extra));
+            boundary = None;
+        }
+        offset = page.items.len();
+        if !page.has_more || (boundary.is_none() && offset >= depth) {
+            if boundary.is_none() {
+                page.items.truncate(depth);
+            }
+            page.has_more = page.items.len() < page.total;
+            return Ok(Some(page));
+        }
+        let remaining = if offset < depth {
+            (depth - offset).min(MAX_LIST_LIMIT)
+        } else {
+            DEFAULT_LIST_LIMIT
+        };
+        let next = fetch(scope.to_query(offset, remaining))?;
+        if next.revision != page.revision || next.total != page.total || next.offset != offset {
+            // The collector changed while rebuilding. Leave the visible cache intact and retry.
+            return Ok(None);
+        }
+        page.items.extend(next.items);
+        page.has_more = next.has_more;
+    }
 }
 
 #[derive(Default)]
@@ -254,6 +364,7 @@ pub(super) struct GlobalState {
     last_list_key: Option<(ListScope, Option<u64>, Instant)>,
     stats: Option<StatsResponse>,
     list: PagedListCache,
+    list_paged: bool,
     error: Option<FetchError>,
     stats_task: Option<Task<()>>,
     list_task: Option<Task<()>>,
@@ -1032,7 +1143,7 @@ impl Board {
         let search = self.tool_calls_search.read(c).value().to_string();
         let stats_query = self.tool_calls.global.stats_query(&search);
         let list_scope = self.tool_calls.global.list_scope(&search);
-        let force = std::mem::take(&mut self.tool_calls.global.force_refresh);
+        let force = self.tool_calls.global.force_refresh;
         let had_error = self.tool_calls.global.error.is_some();
 
         if self.tool_calls.global.stats_task.is_none()
@@ -1076,55 +1187,88 @@ impl Board {
             }));
         }
 
-        if self.tool_calls.global.list_task.is_none()
-            && should_refetch(
-                self.tool_calls.global.last_list_key.as_ref(),
-                &list_scope,
-                rev,
-                force,
-                had_error,
-            )
+        let state = &mut self.tool_calls.global;
+        if state
+            .last_list_key
+            .as_ref()
+            .is_some_and(|(requested, _, _)| requested != &list_scope)
         {
-            self.fetch_global_tool_calls_page(list_scope, 0, false, rev, c);
+            state.list_task = None;
+            state.last_list_key = None;
+        }
+        if state
+            .list
+            .scope
+            .as_ref()
+            .is_some_and(|scope| scope != &list_scope)
+        {
+            state.list.clear();
+            state.list_paged = false;
+        }
+        if state.list_task.is_none()
+            && (state.list.loading_more
+                || should_refetch(
+                    state.last_list_key.as_ref(),
+                    &list_scope,
+                    rev,
+                    force,
+                    had_error,
+                ))
+        {
+            state.force_refresh = false;
+            self.fetch_global_tool_calls_page(list_scope, rev, force, c);
         }
     }
 
     fn fetch_global_tool_calls_page(
         &mut self,
         scope: ListScope,
-        offset: usize,
-        append: bool,
         rev: Option<u64>,
+        force: bool,
         c: &mut Context<Self>,
     ) {
-        if self.tool_calls.global.list_task.is_some() {
-            return;
-        }
-        if append {
-            self.tool_calls.global.list.loading_more = true;
+        let state = &mut self.tool_calls.global;
+        state.last_list_key = Some((scope.clone(), rev, Instant::now()));
+        let prefix = if state.list_paged {
+            state.list.loaded_prefix(&scope)
         } else {
-            self.tool_calls.global.last_list_key = Some((scope.clone(), rev, Instant::now()));
-        }
-        let query = scope.to_query(offset, DEFAULT_LIST_LIMIT);
-        self.tool_calls.global.list_task = Some(c.spawn(async move |this, c| {
+            None
+        };
+        let load_more = state.list.loading_more;
+        let request_scope = scope.clone();
+        state.list_task = Some(c.spawn(async move |this, c| {
             let result = c
                 .background_executor()
                 .spawn(async move {
-                    send(Request::ToolCalls { query })
-                        .map_err(|e| classify_ipc_error(&e))
-                        .and_then(|reply| reply.tool_calls.ok_or(FetchError::UnsupportedDaemon))
+                    fetch_global_list(&request_scope, prefix, load_more, force, |query| {
+                        send(Request::ToolCalls { query })
+                            .map_err(|e| classify_ipc_error(&e))
+                            .and_then(|reply| reply.tool_calls.ok_or(FetchError::UnsupportedDaemon))
+                    })
                 })
                 .await;
             let _ = this.update(c, |b, c| {
-                b.tool_calls.global.list_task = None;
-                b.tool_calls.global.list.loading_more = false;
-                match result {
-                    Ok(page) => {
-                        b.tool_calls.global.list.apply_page(scope, page, append);
-                        b.tool_calls.global.error = None;
-                    }
-                    Err(err) => {
-                        b.tool_calls.global.error = Some(err);
+                let state = &mut b.tool_calls.global;
+                state.list_task = None;
+                let search = b.tool_calls_search.read(c).value().to_string();
+                if state.list_scope(&search) != scope {
+                    state.last_list_key = None;
+                    state.list.loading_more = false;
+                } else if !state.force_refresh {
+                    match result {
+                        Ok(Some(page))
+                            if b.tool_calls_revision == rev
+                                || b.tool_calls_revision == Some(page.revision) =>
+                        {
+                            let append = page.offset != 0;
+                            state.list.apply_page(scope, page, append);
+                            state.error = None;
+                        }
+                        Ok(_) => state.last_list_key = None,
+                        Err(err) => {
+                            state.list.loading_more = false;
+                            state.error = Some(err);
+                        }
                     }
                 }
                 c.notify();
@@ -1133,11 +1277,12 @@ impl Board {
     }
 
     fn load_more_global_tool_calls(&mut self, c: &mut Context<Self>) {
-        let search = self.tool_calls_search.read(c).value().to_string();
-        let scope = self.tool_calls.global.list_scope(&search);
-        let offset = self.tool_calls.global.list.items.len();
-        let rev = self.tool_calls_revision;
-        self.fetch_global_tool_calls_page(scope, offset, true, rev, c);
+        let state = &mut self.tool_calls.global;
+        if state.list_task.is_none() && state.list.has_more {
+            state.list_paged = true;
+            state.list.loading_more = true;
+            self.sync_global_tool_calls(c);
+        }
     }
 
     /// Self-contained, reusable per-session Tool Calls section mounted inside the
@@ -3407,6 +3552,134 @@ mod tests {
         assert_eq!(cache.items.len(), 4);
         assert_eq!(cache.remaining(), 0);
         assert!(!cache.has_more);
+    }
+
+    #[core::prelude::v1::test]
+    fn global_pagination_rebuilds_a_consistent_prefix_through_collector_changes() {
+        let now = 1_750_000_000_000;
+        for order in [SortOrder::NewestFirst, SortOrder::OldestFirst] {
+            let mut store = aitm::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+            let record = |uid: &str, started_at| {
+                let mut item = make_record(uid, "exec_command", Some("pagination fixture"));
+                item.started_at = Some(started_at);
+                item.seq = 7;
+                item.status = ToolCallStatus::Failed;
+                item
+            };
+            let rows: Vec<_> = (0..349)
+                .map(|index| record(&format!("call-{index:03}"), now))
+                .collect();
+            let mut excluded = record("excluded", now);
+            excluded.status = ToolCallStatus::Completed;
+            store.upsert_tool_calls(&rows).unwrap();
+            store.upsert_tool_calls(&[excluded]).unwrap();
+            let scope = ListScope {
+                source: Some("Codex".into()),
+                session_id: Some("sess-1".into()),
+                status: Some(ToolCallStatus::Failed),
+                search: "pagination".into(),
+                order,
+                ..Default::default()
+            };
+            let mut cache = PagedListCache::default();
+            let apply = |cache: &mut PagedListCache, page: ListPage| {
+                let append = page.offset > 0;
+                cache.apply_page(scope.clone(), page, append);
+            };
+            let query = |store: &aitm::store::Store, query: ListQuery| {
+                assert!(query.limit <= MAX_LIST_LIMIT);
+                Ok(store.list_tool_calls(&query, now).unwrap())
+            };
+            for load_more in [false, true] {
+                let page =
+                    fetch_global_list(&scope, cache.loaded_prefix(&scope), load_more, false, |q| {
+                        query(&store, q)
+                    })
+                    .unwrap()
+                    .unwrap();
+                apply(&mut cache, page);
+            }
+            assert_eq!(cache.items.len(), 200);
+            let preceding = if order == SortOrder::NewestFirst {
+                now + 1
+            } else {
+                now - 1
+            };
+            let mut corrected = rows[0].clone();
+            corrected.target_summary = Some("pagination fixture updated".into());
+            let mut offsets = Vec::new();
+            let mixed = fetch_global_list(&scope, cache.loaded_prefix(&scope), true, false, |q| {
+                offsets.push(q.offset);
+                match offsets.len() {
+                    1 => store
+                        .upsert_tool_calls(std::slice::from_ref(&corrected))
+                        .unwrap(),
+                    3 => store
+                        .upsert_tool_calls(&[record("ahead-2", preceding)])
+                        .unwrap(),
+                    _ => 0,
+                };
+                query(&store, q)
+            })
+            .unwrap();
+            assert_eq!(offsets, [200, 0, 200]);
+            assert!(mixed.is_none());
+            assert_eq!(cache.items.len(), 200);
+            assert_eq!(cache.remaining(), 149);
+
+            store
+                .upsert_tool_calls(&[record("ahead-1", preceding)])
+                .unwrap();
+            let rebuilt =
+                fetch_global_list(&scope, cache.loaded_prefix(&scope), true, false, |q| {
+                    query(&store, q)
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(rebuilt.offset, 0);
+            apply(&mut cache, rebuilt);
+            assert_eq!(cache.items.len(), 302);
+            assert_eq!(cache.remaining(), 49);
+            assert!(cache.has_more);
+
+            let old_boundary = cache.items.last().unwrap().call_uid.clone();
+            store
+                .upsert_tool_calls(&[record("ahead-3", preceding)])
+                .unwrap();
+            for (load_more, expected) in [(false, 303), (true, 352)] {
+                let page =
+                    fetch_global_list(&scope, cache.loaded_prefix(&scope), load_more, false, |q| {
+                        query(&store, q)
+                    })
+                    .unwrap()
+                    .unwrap();
+                apply(&mut cache, page);
+                assert_eq!(cache.items.len(), expected);
+                assert_eq!(cache.items[302].call_uid, old_boundary);
+                assert_eq!(cache.remaining(), 352 - expected);
+                assert_eq!(cache.has_more, expected < 352);
+            }
+            let ids: HashSet<_> = cache
+                .items
+                .iter()
+                .map(|row| row.call_uid.as_str())
+                .collect();
+            assert_eq!(ids.len(), 352);
+            assert!(rows.iter().all(|row| ids.contains(row.call_uid.as_str())));
+            assert!(
+                ["ahead-1", "ahead-2", "ahead-3"]
+                    .iter()
+                    .all(|id| ids.contains(id))
+            );
+            assert!(
+                cache
+                    .loaded_prefix(&ListScope {
+                        search: "other".into(),
+                        ..scope.clone()
+                    })
+                    .is_none()
+            );
+        }
     }
 
     #[core::prelude::v1::test]

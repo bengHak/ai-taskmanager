@@ -2039,8 +2039,10 @@ impl Store {
             })?;
 
         let order_sql = match query.order {
-            tool_calls::SortOrder::NewestFirst => "ORDER BY t.started_at DESC, t.seq DESC",
-            tool_calls::SortOrder::OldestFirst => "ORDER BY t.started_at ASC, t.seq ASC",
+            tool_calls::SortOrder::NewestFirst => "ORDER BY t.started_at DESC, t.seq DESC, t.rowid",
+            tool_calls::SortOrder::OldestFirst => {
+                "ORDER BY t.started_at ASC, t.seq ASC, t.rowid DESC"
+            }
         };
         let list_sql = format!(
             "SELECT t.source,t.session_id,t.call_uid,t.provider_call_id,t.seq,t.run_id,
