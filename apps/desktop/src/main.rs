@@ -1278,10 +1278,11 @@ impl Board {
                         | Page::Performance
                 ),
                 |bar| {
-                    let search_w = if compact {
-                        if locale().is_en() { 132. } else { 134. }
-                    } else {
-                        204.
+                    let search_w = match (compact, locale().is_en(), self.page) {
+                        (false, _, _) => 204.,
+                        (true, true, Page::ToolCalls) => 164.,
+                        (true, true, _) => 132.,
+                        (true, false, _) => 134.,
                     };
                     let mut input = Input::new(self.active_search())
                         .small()
