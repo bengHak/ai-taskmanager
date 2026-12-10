@@ -1280,7 +1280,7 @@ impl Board {
                 |bar| {
                     let search_w = match (compact, locale().is_en(), self.page) {
                         (false, _, _) => 204.,
-                        (true, true, Page::ToolCalls) => 164.,
+                        (true, true, Page::Monitor | Page::ToolCalls) => 164.,
                         (true, true, _) => 132.,
                         (true, false, _) => 134.,
                     };
