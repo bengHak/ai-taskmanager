@@ -868,16 +868,19 @@ fn get_with_validated_redirects(
                 .header("X-GitHub-Api-Version", GITHUB_API_VERSION);
         }
         let response = req.call().map_err(|err| {
-            if !github_api
-                && matches!(
-                    err,
-                    ureq::Error::Io(_)
-                        | ureq::Error::Timeout(_)
-                        | ureq::Error::HostNotFound
-                        | ureq::Error::ConnectionFailed
-                )
-            {
-                anyhow::Error::new(err).context(PackageDownloadRequestError)
+            if matches!(
+                err,
+                ureq::Error::Io(_)
+                    | ureq::Error::Timeout(_)
+                    | ureq::Error::HostNotFound
+                    | ureq::Error::ConnectionFailed
+            ) {
+                let error = anyhow::Error::new(err);
+                if github_api {
+                    error.context(ReleaseCheckRequestError)
+                } else {
+                    error.context(PackageDownloadRequestError)
+                }
             } else {
                 anyhow!("{NETWORK_REQUEST_FAILED}: {err}")
             }
@@ -924,6 +927,15 @@ impl std::fmt::Display for ReleaseCheckHttpError {
 }
 
 impl std::error::Error for ReleaseCheckHttpError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseCheckRequestError;
+
+impl std::fmt::Display for ReleaseCheckRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(NETWORK_REQUEST_FAILED)
+    }
+}
 
 pub fn check_latest_release_with(
     api_url: &str,
@@ -2867,7 +2879,7 @@ mod tests {
             .collect();
         assert_eq!(paths, [release_path, package_path, package_path]);
 
-        // The same disconnect during the release check keeps its original diagnostic.
+        // The same disconnect during the release check has its own type and the same cause.
         let error = check_latest_release_with(
             &server.url(package_path),
             &policy,
@@ -2876,7 +2888,13 @@ mod tests {
             install_target,
         )
         .unwrap_err();
+        assert!(error.is::<ReleaseCheckRequestError>());
+        assert!(!error.is::<ReleaseCheckHttpError>());
         assert!(!error.is::<PackageDownloadRequestError>());
+        let Some(ureq::Error::Io(source)) = error.downcast_ref::<ureq::Error>() else {
+            panic!("expected I/O cause: {error:#}");
+        };
+        assert_eq!(source.kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(
             format!("{error:#}"),
             "네트워크 요청에 실패했습니다: io: Peer disconnected"
@@ -3174,6 +3192,7 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(error.downcast_ref(), Some(&ReleaseCheckHttpError(status)));
+            assert!(!error.is::<ReleaseCheckRequestError>());
             assert_eq!(error.to_string(), diagnostic);
         }
 

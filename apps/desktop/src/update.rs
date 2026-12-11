@@ -11,7 +11,7 @@ pub(super) use aitm::update::{
 };
 use aitm::update::{
     ChecksumMismatch, PackageDownloadHttpError, PackageDownloadReadError,
-    PackageDownloadRequestError, ReleaseCheckHttpError,
+    PackageDownloadRequestError, ReleaseCheckHttpError, ReleaseCheckRequestError,
 };
 use anyhow::Result;
 use gpui::{App, Entity};
@@ -108,6 +108,7 @@ pub(super) enum Status {
 pub(super) enum UpdateError {
     ChecksumMismatch(ChecksumMismatch),
     ReleaseCheckHttp(ReleaseCheckHttpError),
+    ReleaseCheckRequest,
     PackageDownloadHttp(PackageDownloadHttpError),
     PackageDownloadRequest,
     PackageDownloadInterrupted,
@@ -120,6 +121,8 @@ impl From<anyhow::Error> for UpdateError {
             Self::ChecksumMismatch(mismatch)
         } else if let Some(&failure) = error.downcast_ref::<ReleaseCheckHttpError>() {
             Self::ReleaseCheckHttp(failure)
+        } else if error.is::<ReleaseCheckRequestError>() {
+            Self::ReleaseCheckRequest
         } else if let Some(&failure) = error.downcast_ref::<PackageDownloadHttpError>() {
             Self::PackageDownloadHttp(failure)
         } else if error.is::<PackageDownloadRequestError>() {
@@ -139,6 +142,12 @@ impl UpdateError {
                 "SHA-256 verification failed. Installation stopped.".into()
             }
             Self::ChecksumMismatch(mismatch) => mismatch.to_string(),
+            Self::ReleaseCheckRequest => loc
+                .pick(
+                    "네트워크 오류로 업데이트를 확인하지 못했습니다. ‘업데이트 확인’을 눌러 다시 시도해 주세요.",
+                    "Network error checking for updates. Select “Check for updates” to retry.",
+                )
+                .into(),
             Self::PackageDownloadHttp(PackageDownloadHttpError(status)) => {
                 let reason = loc.pick("패키지 다운로드 실패", "Package download failed");
                 format!("{reason} (HTTP {status}).")
@@ -992,6 +1001,28 @@ mod tests {
         assert_eq!(err_model.headline, "v0.2.0 업데이트 실패");
         assert_eq!(err_model.detail.as_deref(), Some("네트워크 오류"));
         assert_eq!(err_model.primary_action, Some(BannerPrimaryAction::Install));
+    }
+
+    #[test]
+    fn release_check_request_failure_is_localized_and_allows_another_check() {
+        let source = io::Error::new(io::ErrorKind::UnexpectedEof, "Peer disconnected");
+        let error = UpdateError::from(anyhow::Error::new(source).context(ReleaseCheckRequestError));
+        assert_eq!(error, UpdateError::ReleaseCheckRequest);
+        assert_eq!(
+            error.message_for(Locale::En),
+            "Network error checking for updates. Select “Check for updates” to retry."
+        );
+        assert_eq!(
+            error.message_for(Locale::Ko),
+            "네트워크 오류로 업데이트를 확인하지 못했습니다. ‘업데이트 확인’을 눌러 다시 시도해 주세요."
+        );
+        let status = Status::Error {
+            error,
+            release_url: RELEASES_FALLBACK_URL.into(),
+            available: None,
+        };
+        assert!(!status.is_busy());
+        assert!(status.installable_update().is_none());
     }
 
     #[test]

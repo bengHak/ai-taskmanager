@@ -931,7 +931,15 @@ fn run_update(args: impl Iterator<Item = String>) -> Result<()> {
         env!("CARGO_PKG_VERSION"),
         aitm::update::Platform::current(),
         install_target.clone(),
-    )?;
+    )
+    .map_err(|err| {
+        if err.is::<aitm::update::ReleaseCheckRequestError>() {
+            // Keep the existing one-line diagnostic at the CLI boundary.
+            anyhow::anyhow!("{err:#}")
+        } else {
+            err
+        }
+    })?;
 
     match outcome {
         aitm::update::CheckOutcome::UpToDate {
