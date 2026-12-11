@@ -47,6 +47,19 @@ function installTestExtension(root, dir) {
   return { id, extension };
 }
 
+async function probeNativeHost(worker) {
+  return worker.evaluate(async () => {
+    try {
+      return await Promise.race([
+        chrome.runtime.sendNativeMessage("org.aitm.bridge", {}).then((reply) => ({ answered: reply?.ok === false })),
+        new Promise((resolve) => setTimeout(() => resolve({ error: "No native reply within 8 seconds" }), 8000)),
+      ]);
+    } catch (error) {
+      return { error: error.message };
+    }
+  });
+}
+
 async function test() {
   const root = path.resolve(__dirname, "../..");
   const win = process.platform === "win32";
@@ -199,15 +212,12 @@ async function test() {
       assert.deepEqual(snapshot().sessions, []);
       registered = true;
       const registryPath = windows("Register", "-ExtensionId", loaded.id);
-      assert.equal(path.normalize(registryPath), manifestPath);
+      assert.equal(registryPath, manifestPath);
       const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
       assert.equal(manifest.name, "org.aitm.bridge");
       assert.equal(manifest.type, "stdio");
       assert.deepEqual(manifest.allowed_origins, [`chrome-extension://${loaded.id}/`]);
-      assert.equal(
-        path.toNamespacedPath(fs.realpathSync.native(manifest.path)),
-        path.toNamespacedPath(fs.realpathSync.native(bin("aitm"))),
-      );
+      assert.equal(manifest.path, fs.realpathSync.native(bin("aitm")));
       console.log("Invoked Register now in the packaged desktop without Python. Verified HKCU, the matching extension origin, and the adjacent aitm.exe.");
     } else {
       assert.equal(loaded.id, id);
@@ -617,6 +627,18 @@ async function test() {
     console.log(
       "Passed: native Chrome delivery on four DOM fixtures, exact focus with a duplicate tab open, fast completion, freeze/resume, extension reload, durable replay, acknowledgements and tab teardown",
     );
+    if (win) {
+      const manifest = fs.readFileSync(manifestPath, "utf8");
+      assert.deepEqual(await probeNativeHost(await worker()), { answered: true });
+      try {
+        const legacyManifest = JSON.parse(manifest);
+        legacyManifest.path = path.toNamespacedPath(legacyManifest.path);
+        fs.writeFileSync(manifestPath, JSON.stringify(legacyManifest));
+        console.log("Legacy Windows executable path control:", await probeNativeHost(await worker()));
+      } finally {
+        fs.writeFileSync(manifestPath, manifest);
+      }
+    }
   } catch (error) {
     failed = true;
     const sw = ctx?.serviceWorkers()[0];
@@ -630,6 +652,8 @@ async function test() {
           })
           .catch((e) => e.message),
       );
+    if (win && sw && registered)
+      console.error("Chrome native messaging probe:", await probeNativeHost(sw).catch((e) => e.message));
     if (daemon?.exitCode === null)
       console.error(
         "Test sessions",

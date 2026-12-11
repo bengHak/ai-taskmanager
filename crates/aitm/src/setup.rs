@@ -82,7 +82,8 @@ pub fn chrome_manifest_path() -> Option<PathBuf> {
     {
         Some(
             PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-                .join("AITM/NativeMessagingHosts")
+                .join("AITM")
+                .join("NativeMessagingHosts")
                 .join(format!("{CHROME_HOST}.json")),
         )
     }
@@ -245,7 +246,13 @@ pub fn register_chrome_host_at(
         valid_chrome_extension_id(id),
         "확장 ID는 a부터 p까지의 소문자 32자입니다."
     );
-    let source_bin = fs::canonicalize(binary).context("aitm 실행 파일을 찾을 수 없습니다")?;
+    // Chrome can launch the Windows host through cmd.exe, which expects a
+    // conventional path when the executable fits in the Win32 path format.
+    #[cfg(windows)]
+    let canonicalize = dunce::canonicalize;
+    #[cfg(not(windows))]
+    let canonicalize = fs::canonicalize;
+    let source_bin = canonicalize(binary).context("aitm 실행 파일을 찾을 수 없습니다")?;
     ensure!(
         source_bin.is_file(),
         "aitm 실행 파일 경로가 올바르지 않습니다"

@@ -32,5 +32,6 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+dunce = "1"
 widestring = "1"
 winreg = "0.56"
