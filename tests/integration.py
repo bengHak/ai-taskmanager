@@ -13,6 +13,8 @@ import tempfile
 import threading
 import time
 
+from codex_doctor import exercise_repair
+
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "target/debug"
 CLI = BIN / ("aitm.exe" if os.name == "nt" else "aitm")
@@ -521,6 +523,7 @@ def exercise(home):
         finally:
             httpd.shutdown()
             httpd.server_close()
+        exercise_repair(cli, find, codex_home, Path(home), CLI, env)
     finally:
         daemon.terminate()
         daemon.wait(timeout=8)

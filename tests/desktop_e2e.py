@@ -12,7 +12,9 @@ import datetime as dt
 import time
 import subprocess
 import tempfile
+import uuid
 
+from codex_doctor import rollout_event, start_rollout, stream_start
 from macos_background import ForegroundCheck
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +24,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/debug")
     parser.add_argument("--doctor-only", action="store_true", help="Exercise scoped Doctor and verified idle reconciliation")
+    parser.add_argument("--codex-doctor", action="store_true", help="Exercise Codex stream repair in the selected locale")
     parser.add_argument("--local-only", action="store_true", help="Exercise local discovery using synthetic metadata")
     parser.add_argument("--onboarding-only", action="store_true", help="Exercise onboarding flow and empty monitor only")
     parser.add_argument("--captures", type=Path, help="Save screenshots of the native window")
@@ -36,7 +39,10 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="aitm-ux-") as directory, ForegroundCheck() as foreground:
         env = dict(os.environ, AITM_AUTO_DISCOVERY="0", AITM_HOME=str(Path(directory) / "data"),
-                   AITM_QA_BACKGROUND="1")
+                   AITM_QA_BACKGROUND="1", AITM_DISABLE_UPDATE_CHECK="1",
+                   CODEX_HOME=str(Path(directory) / "codex-home"),
+                   ORCA_DATA_DIR=str(Path(directory) / "orca-data"),
+                   GEMINI_CLI_HOME=str(Path(directory) / "gemini-home"))
         children = []
 
         def start(name, *args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL):
@@ -54,13 +60,19 @@ def main():
             while True:
                 foreground.check()
                 try:
-                    result = subprocess.run(command, stdout=subprocess.PIPE, check=False, timeout=35)
+                    with subprocess.Popen(command, stdout=subprocess.PIPE) as helper:
+                        try:
+                            foreground.track(helper.pid)
+                            output, _ = helper.communicate(timeout=35)
+                        finally:
+                            if helper.poll() is None:
+                                helper.kill()
                 except subprocess.TimeoutExpired:
                     if desktop.poll() is not None or time.monotonic() >= deadline:
                         raise
                     time.sleep(.2)
                     continue
-                data = json.loads(result.stdout)
+                data = json.loads(output)
                 if data.get("ok"):
                     result = data["result"]
                     if result.get("action", {}).get("delivery") == "foreground":
@@ -350,8 +362,65 @@ def main():
             wait("cargo test --workspace")
             print("Passed native local discovery filters, metrics, unknown state, paused service diagnostics, tool calls ingest, and timeline/performance running-only empty states.")
 
+        def codex_doctor():
+            def tr(ko, en):
+                return en if env.get("AITM_LOCALE") == "en" else ko
+
+            def issue_count(count):
+                return tr("관측 문제", "Observation Issues") + f"   {count}"
+
+            english_connected = "Connected" if env.get("AITM_QA_WINDOW") == "compact" else "Local connected"
+            wait(tr("로컬 연결 정상", english_connected))
+            target, other = str(uuid.uuid4()), str(uuid.uuid4())
+            rollout, turn = start_rollout(Path(env["CODEX_HOME"]), target)
+            for session in (target, other):
+                with start("aitm", "codex", stdin=subprocess.PIPE, stdout=subprocess.PIPE) as stream:
+                    stream.communicate(stream_start(session), timeout=8)
+                    assert stream.returncode == 1
+            rollout_event(rollout, "task_complete", turn)
+            before = {s["id"]: s for s in json.loads(cli("snapshot"))["sessions"]}
+            wait(issue_count(2))
+            click(r"button .*" + re.escape(issue_count(2)))
+            click(r"button .*" + target[:8])
+            wait(tr("세션 상세", "Session Detail"))
+            wait("text " + target)
+            wait(tr("연결 확인", "Check connection"))
+            assert "text " + other not in tree()
+            capture("codex-issue-detail")
+            button(tr("연결 확인", "Check connection"))
+            wait(tr("관측 진단", "Observation Doctor"))
+            wait(tr("원본 기록 · 완료 근거 확인", "Provider record · Completion recorded"))
+            wait(tr("이 세션 복구", "Repair this session"))
+            assert {s["id"]: s for s in json.loads(cli("snapshot"))["sessions"]} == before
+            capture("codex-doctor-ready")
+            button(tr("이 세션 복구", "Repair this session"))
+            wait(tr("세션 종료 상태 확인", "Verified terminal state for this session"))
+            capture("codex-doctor-repaired")
+            after = {s["id"]: s for s in json.loads(cli("snapshot"))["sessions"]}
+            assert after[other] == before[other]
+            assert list(after[target]["runs"]) == list(before[target]["runs"])
+            assert [m["phase"] for m in after[target]["marks"]] == ["Generating", "Gap", "Completed"]
+            button(tr("‹  모니터", "‹  Explorer"))
+            if env.get("AITM_QA_WINDOW") == "compact":
+                wait("text " + target)
+                wait(tr("관측 공백", "Observation gap"))
+                wait(tr("완료", "Completed"))
+                button(tr("닫기", "Close"))
+            wait(issue_count(1))
+            wait("button " + other[:8])
+            absent("button " + target[:8])
+            capture("codex-other-issue")
+            click(r"button .*" + re.escape(issue_count(1)))
+            click(r"button .*" + target[:8] + r".*" + tr("완료", "Completed"))
+            wait("text " + target)
+            wait(tr("세션 상세", "Session Detail"))
+            absent("button " + tr("연결 확인", "Check connection"))
+            capture("codex-completed-detail")
+            print(f"Passed desktop Codex Doctor in {env.get('AITM_LOCALE', 'ko')} "
+                  f"at {env.get('AITM_QA_WINDOW', 'default')} with scoped issue and detail refresh.")
+
         try:
-            if args.local_only or args.doctor_only:
+            if args.local_only or args.doctor_only or args.codex_doctor:
                 env["AITM_SKIP_ONBOARDING"] = "1"
             if args.doctor_only:
                 env.update(AITM_LOCALE="en", GEMINI_CLI_HOME=directory, ORCA_DATA_DIR=directory)
@@ -366,6 +435,9 @@ def main():
                 raise RuntimeError("The isolated collector did not start")
             desktop = start("aitm-desktop")
             tree()
+            if args.codex_doctor:
+                codex_doctor()
+                return
             if args.doctor_only:
                 wait("Local connected")
                 sid = "1567b53e-591b-43bd-9949-46e42b549867"

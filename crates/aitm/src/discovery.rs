@@ -1124,6 +1124,17 @@ fn codex_end(
         .find_map(|home| cache.codex(home, &s.id).ok()?.codex_turn_end)
 }
 
+pub(crate) fn codex_stream_proof(s: &Session) -> Option<crate::telemetry::CodexExecCompletion> {
+    crate::store::interrupted_codex_stream(s)?;
+    let homes = default_codex_homes();
+    let home = s
+        .local
+        .as_ref()
+        .and_then(|d| d.codex_home.as_ref())
+        .or_else(|| homes.first())?;
+    crate::telemetry::codex_exec_completion(home, &s.id)
+}
+
 fn recover_antigravity(db: &Mutex<Store>, cache: &mut Cache, homes: &[PathBuf]) -> Result<()> {
     let pending = db.lock().unwrap().antigravity_recovery_candidates()?;
     for s in pending {
@@ -1409,7 +1420,13 @@ pub(crate) fn default_orca_domain_db() -> Option<PathBuf> {
 /// the canonical session inside their transaction before accepting any proof.
 pub fn reconcile_session(db: &Mutex<Store>, source: &str, id: &str) -> Result<()> {
     let s = db.lock().unwrap().session(source, id)?;
-    if !s.observation_lost() || !s.runs.is_empty() {
+    if !s.runs.is_empty() {
+        if let Some(proof) = codex_stream_proof(&s) {
+            db.lock().unwrap().recover_codex_stream(id, &proof)?;
+        }
+        return Ok(());
+    }
+    if !s.observation_lost() {
         return Ok(());
     }
     let mut cache = Cache::default();

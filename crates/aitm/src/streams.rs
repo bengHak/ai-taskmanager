@@ -7,6 +7,9 @@ use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::{io::BufRead, time::Instant};
 use uuid::Uuid;
+
+pub(crate) const STREAM_EVIDENCE: &str = "구조화 이벤트";
+
 struct Producer {
     source: String,
     session: String,
@@ -39,7 +42,7 @@ impl Producer {
                 request_id: self.run.clone(),
                 run_id: self.run.clone(),
                 call_id: call.into(),
-                evidence: "구조화 이벤트".into(),
+                evidence: STREAM_EVIDENCE.into(),
                 change,
             }),
         })?;

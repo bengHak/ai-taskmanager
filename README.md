@@ -68,6 +68,8 @@ aitm doctor --help
 
 Use the exact source from the app, including the eight-character profile suffix for a Chrome source. Plain diagnosis leaves preferences and history untouched and can read saved history with the collector offline. **Repair this session** (CLI `--fix`) rechecks the selected local session against its provider records, or requests a snapshot from an already-open matching Chrome tab. A newer, authoritative idle record can move a session out of Observation Issues while keeping its Gap marks. A confirmed completion or failure keeps its own outcome. Missing tabs, quiet hooks, and missing files cannot establish what happened during a gap.
 
+For a newly created `codex exec --json` thread whose stream to `aitm codex` ends early, Doctor can verify the original run's completion from its local Codex rollout. The rollout must establish a single, matching turn that completed after the stream disconnected. Repair preserves the run and its Gap history.
+
 Choose `--repair rescan` to run local discovery and verify the selected session afterward. `--repair restart` uses the bundled collector's platform-specific reconnect/start controls. `--repair resume` explicitly enables the selected paused source. `--repair register-host` reuses an existing extension ID when available. For first-time registration or to open a conversation, use the existing Connections or session controls. A repair exits with status 0 after verification and 2 when the action is unavailable or recovery cannot be verified. The report states what was verified, such as a resumed preference, a responding collector, a fresh observer signal, or a persisted session outcome.
 
 ### Command Usage

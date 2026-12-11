@@ -55,6 +55,100 @@ fn pending_codex_recovery(s: &Session) -> bool {
     s.source == "Codex" && pending_local_recovery(s)
 }
 
+pub(crate) const CODEX_EXEC_RECOVERY_EVIDENCE: &str = "Codex 로컬 기록에서 턴 완료 확인";
+
+pub(crate) fn interrupted_codex_stream(s: &Session) -> Option<&str> {
+    let (id, run) = s.current_run()?;
+    let first = s.marks.first()?;
+    let gap = s.marks.last()?;
+    (s.source == "Codex"
+        && s.runs.len() == 1
+        && s.observers.len() == 1
+        && s.observers.get(id) == Some(&false)
+        && s.observed.get(id) == Some(&gap.at)
+        && run.request == *id
+        && uuid::Uuid::parse_str(id).is_ok_and(|id| id.get_version_num() == 4)
+        && matches!(run.phase, Phase::Generating | Phase::Tool)
+        && s.agent_state.is_none()
+        && first.phase == Phase::Generating
+        && first.at == s.since
+        && gap.phase == Phase::Gap
+        && gap.at == s.last
+        && s.marks
+            .iter()
+            .all(|m| m.run == *id && m.evidence == crate::streams::STREAM_EVIDENCE))
+    .then_some(id)
+}
+
+pub(crate) fn codex_stream_completion_at(
+    db: &Connection,
+    s: &Session,
+    proof: &telemetry::CodexExecCompletion,
+    now: i64,
+) -> Result<Option<i64>> {
+    let Some(run) = interrupted_codex_stream(s) else {
+        return Ok(None);
+    };
+    // Require the freshly created, single-turn exec rollout to bracket the
+    // original stream observations. A later turn in the thread cannot qualify.
+    if proof.started_at > s.since
+        || s.since.saturating_sub(proof.created_at) > 5_000
+        || proof.ended_at <= s.last.max(s.progress)
+        || proof.ended_at > now
+    {
+        return Ok(None);
+    }
+    let settings: Option<(bool, i64)> = db
+        .query_row(
+            "SELECT enabled,since FROM observation_settings WHERE source='Codex'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if settings.is_some_and(|(enabled, since)| !enabled || s.since < since) {
+        return Ok(None);
+    }
+    // Check the persisted producer sequence. Observer and run names alone are
+    // also available to inventory or unrelated replay clients.
+    let mut query = db.prepare(
+        "SELECT body FROM events WHERE source='Codex' AND observer=? ORDER BY epoch,seq",
+    )?;
+    let mut rows = query.query([run])?;
+    let mut prior_at = 0;
+    for (index, mark) in s.marks.iter().enumerate() {
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let event: Event = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        let seq = i64::try_from(index)? + 1;
+        let phase = match event.change {
+            Change::Generating => Phase::Generating,
+            Change::Tool if index > 0 => Phase::Tool,
+            Change::Lost if index + 1 == s.marks.len() => Phase::Gap,
+            _ => return Ok(None),
+        };
+        if event.event_id != format!("{run}-{seq}")
+            || event.source_id != s.source
+            || event.session_id != s.id
+            || event.observer_id != run
+            || event.request_id != run
+            || event.run_id != run
+            || event.epoch != 0
+            || event.seq != seq
+            || event.evidence != crate::streams::STREAM_EVIDENCE
+            || event.call_id != mark.call
+            || (index == 0 && !event.call_id.is_empty())
+            || event.observed_at.timestamp_millis() != mark.at
+            || mark.at < prior_at
+            || phase != mark.phase
+        {
+            return Ok(None);
+        }
+        prior_at = mark.at;
+    }
+    Ok((rows.next()?.is_none() && proof.unchanged()).then_some(proof.ended_at))
+}
+
 fn pending_antigravity_recovery(s: &Session) -> bool {
     s.source == "Antigravity" && pending_local_recovery(s)
 }
@@ -517,6 +611,33 @@ fn save(db: &Connection, s: &Session) -> Result<()> {
     Ok(())
 }
 impl Store {
+    pub(crate) fn recover_codex_stream(
+        &mut self,
+        id: &str,
+        proof: &telemetry::CodexExecCompletion,
+    ) -> Result<bool> {
+        let tx = self.0.transaction()?;
+        let mut s = load(&tx, "Codex", id)?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let Some(at) = codex_stream_completion_at(&tx, &s, proof, now)? else {
+            return Ok(false);
+        };
+        let (run_id, run) = s.runs.iter_mut().next().context("missing stream run")?;
+        run.phase = Phase::Completed;
+        run.at = at;
+        s.progress = at;
+        s.marks.push(Mark {
+            at,
+            phase: Phase::Completed,
+            run: run_id.clone(),
+            call: String::new(),
+            evidence: CODEX_EXEC_RECOVERY_EVIDENCE.into(),
+        });
+        save(&tx, &s)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub(crate) fn local_recovery_candidates(&self) -> Result<Vec<Session>> {
         let mut q = self.0.prepare_cached(
             "SELECT body FROM sessions WHERE source='Codex'

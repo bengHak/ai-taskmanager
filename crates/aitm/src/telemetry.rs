@@ -63,6 +63,22 @@ pub struct CodexTurnEnd {
     pub at: i64,
     pub outcome: Outcome,
 }
+
+pub(crate) struct CodexExecCompletion {
+    pub created_at: i64,
+    pub started_at: i64,
+    pub ended_at: i64,
+    path: PathBuf,
+    stamp: FileStamp,
+    db_path: PathBuf,
+    db_stamp: DbStamp,
+}
+
+impl CodexExecCompletion {
+    pub fn unchanged(&self) -> bool {
+        file_stamp(&self.path) == Some(self.stamp) && db_stamp(&self.db_path) == self.db_stamp
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AntigravitySummary {
     pub state: Option<crate::AgentState>,
@@ -204,6 +220,111 @@ struct Envelope {
     kind: String,
     payload: Option<Event>,
     timestamp: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Exec JSONL carries a thread ID and a bare turn.started event. The only
+/// unambiguous legacy match is a fresh exec thread with exactly one native turn.
+/// Inspect the entire bounded rollout so a discarded prefix cannot hide a turn.
+pub(crate) fn codex_exec_completion(home: &Path, id: &str) -> Option<CodexExecCompletion> {
+    const MAX_ROLLOUT: u64 = 2 * 1024 * 1024;
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(rename = "type")]
+        kind: String,
+        timestamp: chrono::DateTime<chrono::Utc>,
+        payload: Payload,
+    }
+    #[derive(Deserialize)]
+    struct Payload {
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        id: Option<String>,
+        source: Option<serde_json::Value>,
+        timestamp: Option<chrono::DateTime<chrono::Utc>>,
+        turn_id: Option<uuid::Uuid>,
+    }
+
+    let db_path = home.join("state_5.sqlite");
+    let db_version = db_stamp(&db_path);
+    let (path, _, _) = Cache::default().codex_rollout_info(home, id)?;
+    let canonical = path.canonicalize().ok()?;
+    if !canonical.starts_with(home.canonicalize().ok()?.join("sessions")) || !canonical.is_file() {
+        return None;
+    }
+    let stamp = file_stamp(&canonical)?;
+    if stamp.len > MAX_ROLLOUT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    File::open(&canonical)
+        .ok()?
+        .take(MAX_ROLLOUT + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 != stamp.len || file_stamp(&path) != Some(stamp) {
+        return None;
+    }
+    let mut lines = bytes.strip_suffix(b"\n")?.split(|&b| b == b'\n');
+    let meta: Entry = serde_json::from_slice(lines.next()?).ok()?;
+    if meta.kind != "session_meta"
+        || meta.payload.id.as_deref() != Some(id)
+        || meta.payload.source.as_ref()?.as_str() != Some("exec")
+    {
+        return None;
+    }
+    let created_at = meta.payload.timestamp?.timestamp_millis();
+    let mut start = None;
+    let mut ended_at = None;
+    for line in lines {
+        let text = std::str::from_utf8(line).ok()?;
+        if ![
+            "session_meta",
+            "task_started",
+            "task_complete",
+            "turn_aborted",
+            "thread_rolled_back",
+        ]
+        .iter()
+        .any(|kind| text.contains(kind))
+        {
+            continue;
+        }
+        let entry: Entry = serde_json::from_slice(line).ok()?;
+        let at = entry.timestamp.timestamp_millis();
+        match (entry.kind.as_str(), entry.payload.kind.as_deref()) {
+            ("session_meta", _) => return None,
+            ("event_msg", Some("task_started")) if start.is_none() => {
+                start = Some((entry.payload.turn_id?, at));
+            }
+            ("event_msg", Some("task_complete")) if ended_at.is_none() => {
+                let (turn, started_at) = start?;
+                if entry.payload.turn_id != Some(turn) || at <= started_at {
+                    return None;
+                }
+                ended_at = Some(at);
+            }
+            (
+                "event_msg",
+                Some("task_started" | "task_complete" | "turn_aborted" | "thread_rolled_back"),
+            ) => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    let (_, started_at) = start?;
+    (created_at > 0
+        && created_at <= meta.timestamp.timestamp_millis()
+        && meta.timestamp.timestamp_millis() <= started_at)
+        .then_some(CodexExecCompletion {
+            created_at,
+            started_at,
+            ended_at: ended_at?,
+            path,
+            stamp,
+            db_path,
+            db_stamp: db_version,
+        })
 }
 
 const MAX_CODEX_PROMPT_LINE_BYTES: usize = 8 * 1024 * 1024;

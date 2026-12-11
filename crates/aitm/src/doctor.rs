@@ -683,6 +683,27 @@ fn inspect(mut target: Target) -> Result<Inspection> {
     if let Some(s) = selected {
         history_checks(&mut r, s);
         let paused = snap.paused.contains(&s.source);
+        let stream_completion = if !paused && let Some(proof) = discovery::codex_stream_proof(s) {
+            let path = ipc::dir()?.join("events.sqlite3");
+            crate::telemetry::read_db(&path).ok().and_then(|db| {
+                crate::store::codex_stream_completion_at(&db, s, &proof, at)
+                    .ok()
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        if let Some(when) = stream_completion {
+            r.check("Provider record", Finding::Completed, Some(when));
+        }
+        if stream_completion.is_some()
+            || (s.phase() == Phase::Completed
+                && s.marks
+                    .last()
+                    .is_some_and(|m| m.evidence == crate::store::CODEX_EXEC_RECOVERY_EVIDENCE))
+        {
+            r.guidance.retain(|f| *f != Finding::WaitForEvent);
+        }
         if !paused
             && s.observation_lost()
             && s.runs.is_empty()
@@ -720,15 +741,16 @@ fn inspect(mut target: Target) -> Result<Inspection> {
                 || s.observers.contains_key("local-discovery")
             {
                 r.action(Action::Rescan);
-                if s.observation_lost()
-                    && s.runs.is_empty()
-                    && source_check(&s.source, &snap, online, at).0 != Finding::AdapterError
+                if stream_completion.is_some()
+                    || (s.observation_lost()
+                        && s.runs.is_empty()
+                        && source_check(&s.source, &snap, online, at).0 != Finding::AdapterError)
                 {
                     r.action(Action::Fix);
                 }
             }
         }
-        if s.observation_lost() && !is_web(&s.source) {
+        if stream_completion.is_none() && s.observation_lost() && !is_web(&s.source) {
             r.guide(Finding::CheckAccess);
         }
     } else if target.source.is_some() {
@@ -774,6 +796,21 @@ fn verify_session(
             .is_none_or(|(current, r)| current != id || r.phase == Phase::Failed)
     {
         return None;
+    }
+    if let Some(id) = crate::store::interrupted_codex_stream(before)
+        && after.observers == before.observers
+        && after.runs.len() == 1
+        && after.marks.len() == before.marks.len() + 1
+        && let (Some(run), Some(mark)) = (after.runs.get(id), after.marks.last())
+        && run.phase == Phase::Completed
+        && run.at == mark.at
+        && mark.phase == Phase::Completed
+        && mark.run == id
+        && mark.evidence == crate::store::CODEX_EXEC_RECOVERY_EVIDENCE
+        && mark.at > before.last
+        && mark.at <= checked
+    {
+        return Some(Finding::ConfirmedEnd);
     }
     if before.observation_lost()
         && after.agent_state == Some(AgentState::Done)
