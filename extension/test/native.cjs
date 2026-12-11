@@ -509,7 +509,7 @@ async function test() {
       // reloading an unpacked extension in chrome://extensions already has it on.
       await chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true });
       await chrome.developerPrivate.reload(id, { failQuietly: false });
-    }, id);
+    }, loaded.id);
     await eventually(
       "extension reattached to an existing tab",
       async () => {
