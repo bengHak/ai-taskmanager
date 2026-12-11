@@ -1041,6 +1041,21 @@ pub fn verify_sha256(actual_hex: &str, expected_hex: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackageDownloadHttpError(pub u16);
+
+impl std::fmt::Display for PackageDownloadHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "업데이트 패키지 다운로드에 실패했습니다 (HTTP {}).",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for PackageDownloadHttpError {}
+
 fn download_asset_to_file(
     asset: &ReleaseAsset,
     policy: &UrlPolicy,
@@ -1050,10 +1065,7 @@ fn download_asset_to_file(
     let agent = build_http_agent(policy, DOWNLOAD_TIMEOUT, Some(RECV_BODY_TIMEOUT));
     let mut response = get_with_validated_redirects(&agent, &asset.download_url, policy, false)?;
     let status = response.status().as_u16();
-    ensure!(
-        status == 200,
-        "업데이트 패키지 다운로드에 실패했습니다 (HTTP {status})."
-    );
+    ensure!(status == 200, PackageDownloadHttpError(status));
     let total = response.body().content_length().or(asset.size);
     if let Some(len) = total {
         ensure!(
@@ -1859,9 +1871,10 @@ mod tests {
     }
 
     impl MockServer {
-        fn start(routes: HashMap<String, MockResponse>) -> Self {
+        fn start(routes: impl FnOnce(&str) -> HashMap<String, MockResponse>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let routes = routes(&base_url);
             listener.set_nonblocking(true).unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let requests = Arc::new(Mutex::new(Vec::new()));
@@ -1933,7 +1946,7 @@ mod tests {
             });
 
             Self {
-                base_url: format!("http://{addr}"),
+                base_url,
                 stop,
                 requests,
                 handle: Some(handle),
@@ -2756,6 +2769,61 @@ mod tests {
     }
 
     #[test]
+    fn package_http_failure_after_successful_release_check_cleans_staging_on_retry() {
+        let package_path = "/AITM-macos-arm64.zip";
+        let release_path = "/releases/latest";
+        let server = MockServer::start(|origin| {
+            HashMap::from([
+                (package_path.into(), MockResponse::status(503)),
+                (
+                    release_path.into(),
+                    MockResponse::ok_json(serde_json::json!({
+                        "tag_name": "v0.2.0",
+                        "assets": [{
+                            "name": "AITM-macos-arm64.zip",
+                            "browser_download_url": format!("{origin}{package_path}"),
+                            "digest": format!("sha256:{}", "a".repeat(64))
+                        }]
+                    })),
+                ),
+            ])
+        });
+        let api_url = server.url(release_path);
+        let policy = UrlPolicy::from_api_url(&api_url, true).unwrap();
+        let staging = TempDir::new("stage-http-failure");
+        let CheckOutcome::UpdateAvailable(update) = check_latest_release_with(
+            &api_url,
+            &policy,
+            "0.1.1",
+            Platform::MacosArm64,
+            InstallTarget::MacosAppBundle {
+                app_path: staging.path().join("AITM.app"),
+            },
+        )
+        .unwrap() else {
+            panic!("expected UpdateAvailable");
+        };
+        for _ in 0..2 {
+            let error = download_and_stage_update(&update, &policy, staging.path(), |_| {
+                panic!("failed HTTP response must stop before download progress")
+            })
+            .unwrap_err();
+            assert_eq!(error.downcast_ref(), Some(&PackageDownloadHttpError(503)));
+            assert_eq!(
+                error.to_string(),
+                "업데이트 패키지 다운로드에 실패했습니다 (HTTP 503)."
+            );
+            assert!(fs::read_dir(staging.path()).unwrap().next().is_none());
+        }
+        let paths: Vec<_> = server
+            .recorded_requests()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(paths, [release_path, package_path, package_path]);
+    }
+
+    #[test]
     fn mock_http_end_to_end_check_redirect_verify_and_stage() {
         let mac_zip = build_macos_bundle_zip("AITM/", b"v0.2.0-desktop-binary");
         let mac_digest = sha256_bytes(&mac_zip);
@@ -2764,7 +2832,7 @@ mod tests {
         let zipslip_zip = build_zip_bytes(&[("../escape.txt", b"evil", None)]);
         let zipslip_digest = sha256_bytes(&zipslip_zip);
 
-        let dl_server = MockServer::start(HashMap::from([
+        let dl_routes = HashMap::from([
             (
                 "/download/mac-redirect".into(),
                 MockResponse::redirect("/download/mac-actual.zip".into()),
@@ -2785,9 +2853,10 @@ mod tests {
                 "/download/evil-redirect".into(),
                 MockResponse::redirect("https://evil.example/malicious.zip".into()),
             ),
-        ]));
+        ]);
+        let dl_server = MockServer::start(|_| dl_routes);
 
-        let api_server = MockServer::start(HashMap::from([
+        let api_routes = HashMap::from([
             (
                 "/releases/latest".into(),
                 MockResponse::ok_json(serde_json::json!({
@@ -2835,7 +2904,8 @@ mod tests {
             ("/403".into(), MockResponse::status(403)),
             ("/429".into(), MockResponse::status(429)),
             ("/503".into(), MockResponse::status(503)),
-        ]));
+        ]);
+        let api_server = MockServer::start(|_| api_routes);
 
         let api_url = api_server.url("/releases/latest");
         let api_policy = UrlPolicy::from_api_url(&api_url, true).unwrap();
