@@ -1014,10 +1014,21 @@ pub fn compute_file_sha256(path: &Path) -> Result<String> {
     Ok(hex_encode(&hasher.finalize()))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChecksumMismatch;
+
+impl std::fmt::Display for ChecksumMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("다운로드 파일의 SHA-256 무결성 검증에 실패했습니다. 설치를 중단했습니다.")
+    }
+}
+
+impl std::error::Error for ChecksumMismatch {}
+
 pub fn verify_sha256(actual_hex: &str, expected_hex: &str) -> Result<()> {
     ensure!(
         actual_hex.eq_ignore_ascii_case(expected_hex),
-        "다운로드 파일의 SHA-256 무결성 검증에 실패했습니다. 설치를 중단했습니다."
+        ChecksumMismatch
     );
     Ok(())
 }
@@ -2984,7 +2995,11 @@ mod tests {
         let err =
             download_and_stage_update(&bad_digest_update, &dl_policy, mismatch_base.path(), |_| {})
                 .unwrap_err();
-        assert!(err.to_string().contains("SHA-256"));
+        assert!(err.is::<ChecksumMismatch>());
+        assert_eq!(
+            err.to_string(),
+            "다운로드 파일의 SHA-256 무결성 검증에 실패했습니다. 설치를 중단했습니다."
+        );
         assert!(fs::read_dir(mismatch_base.path()).unwrap().next().is_none());
 
         // Zip-slip archive served over HTTP is refused even with a matching SHA-256 and cleans up staging.

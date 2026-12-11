@@ -2,6 +2,7 @@ use crate::{
     settings,
     style::{Locale, locale, now, t},
 };
+use aitm::update::ChecksumMismatch;
 pub(super) use aitm::update::{
     AvailableUpdate, CheckOutcome, DISABLE_UPDATE_CHECK_ENV, InstallTarget, Platform,
     RELEASES_FALLBACK_URL, StageProgress, StagedUpdate, UnsupportedReason,
@@ -94,10 +95,37 @@ pub(super) enum Status {
         update: AvailableUpdate,
     },
     Error {
-        message: String,
+        error: UpdateError,
         release_url: String,
         available: Option<AvailableUpdate>,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum UpdateError {
+    ChecksumMismatch(ChecksumMismatch),
+    Other(String),
+}
+
+impl From<anyhow::Error> for UpdateError {
+    fn from(error: anyhow::Error) -> Self {
+        match error.downcast::<ChecksumMismatch>() {
+            Ok(mismatch) => Self::ChecksumMismatch(mismatch),
+            Err(error) => Self::Other(format!("{error:#}")),
+        }
+    }
+}
+
+impl UpdateError {
+    pub(super) fn message_for(&self, loc: Locale) -> String {
+        match self {
+            Self::ChecksumMismatch(_) if loc.is_en() => {
+                "SHA-256 verification failed. Installation stopped.".into()
+            }
+            Self::ChecksumMismatch(mismatch) => mismatch.to_string(),
+            Self::Other(message) => message.clone(),
+        }
+    }
 }
 
 impl Status {
@@ -504,7 +532,7 @@ pub(super) fn home_banner_model_for_with_home(
             })
         }
         Status::Error {
-            message,
+            error,
             release_url,
             available: Some(u),
         } => {
@@ -529,7 +557,7 @@ pub(super) fn home_banner_model_for_with_home(
                 } else {
                     format!("v{} 업데이트 실패", u.latest_version)
                 },
-                detail: Some(message.clone()),
+                detail: Some(error.message_for(loc)),
                 progress_pct: None,
                 primary_action,
                 can_dismiss: true,
@@ -617,7 +645,7 @@ impl Updater {
                             }
                         } else {
                             updater.status = Status::Error {
-                                message: format!("{err:#}"),
+                                error: err.into(),
                                 release_url: RELEASES_FALLBACK_URL.to_owned(),
                                 available: None,
                             };
@@ -649,7 +677,7 @@ impl Updater {
         };
 
         let (progress_tx, progress_rx) = mpsc::channel::<StageProgress>();
-        let (done_tx, done_rx) = mpsc::channel::<Result<StagedUpdate, String>>();
+        let (done_tx, done_rx) = mpsc::channel::<Result<StagedUpdate, UpdateError>>();
         let worker_update = update.clone();
 
         thread::spawn(move || {
@@ -660,7 +688,7 @@ impl Updater {
                     let _ = progress_tx.send(progress);
                 })
             })()
-            .map_err(|err| format!("{err:#}"));
+            .map_err(UpdateError::from);
             let _ = done_tx.send(result);
         });
 
@@ -705,7 +733,7 @@ impl Updater {
                                     let _ = fs::remove_dir_all(&staged.staging_root);
                                     entity.update(c, |updater, c| {
                                         updater.status = Status::Error {
-                                            message: format!("{err:#}"),
+                                            error: err.into(),
                                             release_url: u.html_url.clone(),
                                             available: Some(u),
                                         };
@@ -716,11 +744,11 @@ impl Updater {
                         });
                         break;
                     }
-                    Ok(Err(message)) => {
+                    Ok(Err(error)) => {
                         let u = update.clone();
                         entity.update(c, |updater, c| {
                             updater.status = Status::Error {
-                                message,
+                                error,
                                 release_url: u.html_url.clone(),
                                 available: Some(u),
                             };
@@ -732,11 +760,13 @@ impl Updater {
                         let u = update.clone();
                         entity.update(c, |updater, c| {
                             updater.status = Status::Error {
-                                message: t(
-                                    "업데이트 작업이 예기치 않게 중단되었습니다.",
-                                    "Update task stopped unexpectedly.",
-                                )
-                                .into(),
+                                error: UpdateError::Other(
+                                    t(
+                                        "업데이트 작업이 예기치 않게 중단되었습니다.",
+                                        "Update task stopped unexpectedly.",
+                                    )
+                                    .into(),
+                                ),
                                 release_url: u.html_url.clone(),
                                 available: Some(u),
                             };
@@ -831,7 +861,7 @@ mod tests {
         assert_eq!(
             home_banner_model(
                 &Status::Error {
-                    message: "네트워크 오류".into(),
+                    error: UpdateError::Other("네트워크 오류".into()),
                     release_url: RELEASES_FALLBACK_URL.into(),
                     available: None,
                 },
@@ -890,7 +920,7 @@ mod tests {
 
         let err_model = home_banner_model(
             &Status::Error {
-                message: "SHA-256 검증 실패".into(),
+                error: UpdateError::Other("네트워크 오류".into()),
                 release_url: installable.html_url.clone(),
                 available: Some(installable),
             },
@@ -899,8 +929,43 @@ mod tests {
         .unwrap();
         assert_eq!(err_model.tone, BannerTone::Warning);
         assert_eq!(err_model.headline, "v0.2.0 업데이트 실패");
-        assert_eq!(err_model.detail.as_deref(), Some("SHA-256 검증 실패"));
+        assert_eq!(err_model.detail.as_deref(), Some("네트워크 오류"));
         assert_eq!(err_model.primary_action, Some(BannerPrimaryAction::Install));
+    }
+
+    #[test]
+    fn checksum_mismatch_is_localized_and_keeps_retry_available() {
+        let update = sample_update(
+            "0.2.0",
+            InstallTarget::MacosAppBundle {
+                app_path: PathBuf::from("/Applications/AITM.app"),
+            },
+        );
+        let error = UpdateError::from(
+            aitm::update::verify_sha256(&"a".repeat(64), &"b".repeat(64)).unwrap_err(),
+        );
+        let status = Status::Error {
+            error: error.clone(),
+            release_url: update.html_url.clone(),
+            available: Some(update.clone()),
+        };
+        for (loc, expected) in [
+            (
+                Locale::En,
+                "SHA-256 verification failed. Installation stopped.",
+            ),
+            (
+                Locale::Ko,
+                "다운로드 파일의 SHA-256 무결성 검증에 실패했습니다. 설치를 중단했습니다.",
+            ),
+        ] {
+            assert_eq!(error.message_for(loc), expected);
+            let banner = home_banner_model_for(&status, None, loc).unwrap();
+            assert_eq!(banner.detail.as_deref(), Some(expected));
+            assert_eq!(banner.primary_action, Some(BannerPrimaryAction::Install));
+        }
+        assert_eq!(status.installable_update(), Some(&update));
+        assert_eq!(status.release_url(), update.html_url);
     }
 
     #[test]
@@ -930,7 +995,7 @@ mod tests {
         assert_eq!(
             home_banner_model(
                 &Status::Error {
-                    message: "실패".into(),
+                    error: UpdateError::Other("실패".into()),
                     release_url: v020.html_url.clone(),
                     available: Some(v020),
                 },
@@ -1136,7 +1201,7 @@ mod tests {
         );
         let retry_banner = home_banner_model_for_with_home(
             &Status::Error {
-                message: "network error".into(),
+                error: UpdateError::Other("network error".into()),
                 release_url: sys_apps.html_url.clone(),
                 available: Some(sys_apps),
             },

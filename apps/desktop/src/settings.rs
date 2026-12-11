@@ -995,7 +995,7 @@ impl Board {
                 );
             }
             Status::Error {
-                message, available, ..
+                error, available, ..
             } => {
                 card = card.child(
                     row()
@@ -1003,7 +1003,7 @@ impl Board {
                         .gap(px(6.))
                         .child(glyph("circle-alert", AMBER, 14.))
                         .child(
-                            txt(message.clone(), 12., AMBER)
+                            txt(error.message_for(locale()), 12., AMBER)
                                 .flex_1()
                                 .min_w_0()
                                 .whitespace_normal(),
