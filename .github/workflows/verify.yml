@@ -27,7 +27,8 @@ jobs:
       - run: python tests/usage_dashboard.py
       - run: npx --no-install playwright-core install chromium
         working-directory: extension
-      - run: node test/native.cjs
+      - if: runner.os == 'macOS'
+        run: node test/native.cjs
         working-directory: extension
       - run: cargo build --locked --release --workspace
       - run: cargo test --locked --release -p aitm --lib usage_cached_100k -- --ignored --nocapture
@@ -42,6 +43,10 @@ jobs:
           path: target/AITM-macos-*.zip
       - if: runner.os == 'Windows'
         run: python scripts/package_windows.py --bin-dir target/release --abtop target/helper/bin/abtop.exe
+      - if: runner.os == 'Windows'
+        name: Verify first Chrome session from the Windows ZIP
+        run: node test/native.cjs ../target/AITM-windows-x64.zip
+        working-directory: extension
       - if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:

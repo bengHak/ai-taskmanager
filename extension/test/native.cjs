@@ -1,5 +1,5 @@
-// Use a temporary Chrome profile, collector and copied extension. On Windows the
-// production registration tool manages a test manifest under the current user.
+// Use a temporary Chrome profile and collector. Windows Verify starts with the
+// release ZIP and invokes Register now in the extracted desktop app.
 const { chromium } = require("playwright-core");
 const { spawn, spawnSync, execFileSync } = require("node:child_process");
 const { generateKeyPairSync, createHash } = require("node:crypto");
@@ -50,19 +50,28 @@ function installTestExtension(root, dir) {
 async function test() {
   const root = path.resolve(__dirname, "../..");
   const win = process.platform === "win32";
+  const archive = process.argv[2];
+  if (win) assert(archive, "Pass the Windows x64 distribution ZIP");
   const dir = fs.mkdtempSync(
-    path.join(win ? os.tmpdir() : "/tmp", "aitm-browser-"),
+    path.join(win ? fs.realpathSync.native(os.tmpdir()) : "/tmp", "aitm-browser-"),
   );
   const profile = path.join(dir, "profile");
   const env = { ...process.env, AITM_AUTO_DISCOVERY: "0", AITM_HOME: path.join(dir, "collector") };
   const filename = (name) => name + (win ? ".exe" : "");
-  const installed = path.join(dir, "bin");
-  fs.mkdirSync(installed);
-  for (const name of ["aitm", "aitm-daemon"])
-    fs.copyFileSync(
-      path.join(root, "target/debug", filename(name)),
-      path.join(installed, filename(name)),
-    );
+  const installed = path.join(dir, win ? "AITM Windows x64" : "bin");
+  const localAppData = path.join(dir, "local-app-data");
+  const manifestPath = path.join(localAppData, "AITM", "NativeMessagingHosts", "org.aitm.bridge.json");
+  const windowsEnv = { ...env, LOCALAPPDATA: localAppData, APPDATA: dir, HOME: dir, AITM_LOCALE: "en", AITM_DISABLE_UPDATE_CHECK: "1" };
+  const windows = (action, ...args) =>
+    execFileSync("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+      "-File", path.join(__dirname, "windows-package.ps1"),
+      "-Action", action, "-Package", installed, ...args,
+    ], {
+      env: windowsEnv,
+      timeout: 120000,
+      encoding: "utf8",
+    }).trim();
   const bin = (name) => path.join(installed, filename(name));
   const cli = (...args) =>
     execFileSync(bin("aitm"), args, {
@@ -73,13 +82,11 @@ async function test() {
     });
   const snapshot = () => JSON.parse(cli("snapshot"));
   const read = (id) => snapshot().sessions.find((s) => s.id === id);
-  const { extension, id } = installTestExtension(root, dir);
-  const registrationEnv = { ...env, HOME: dir, LOCALAPPDATA: dir };
   const configure = (...args) =>
     execFileSync(
-      win ? "python" : "python3",
+      "python3",
       [path.join(root, "scripts/configure.py"), "chrome", ...args],
-      { env: registrationEnv, encoding: "utf8" },
+      { env: { ...env, HOME: dir }, encoding: "utf8" },
     );
   let ctx,
     desktop,
@@ -114,27 +121,52 @@ async function test() {
        </div>
        ${ready ? `<div data-chatgpt-search-unit-key="a:2:assistant" data-chatgpt-search-message-ids="answer-${n}">TEST-ASSISTANT-REPLY</div>` : '<button data-testid="stop-button">Stop</button>'}
      </div>`;
-  const conversationTitle = "브라우저 테스트 대화";
+  const conversationTitle = win ? "First packaged Chrome session" : "브라우저 테스트 대화";
   const conversationHtml = (turn) => `<title>${conversationTitle}</title><body>${turn}</body>`;
   try {
-    await startDaemon();
+    let extension, id;
+    fs.mkdirSync(installed);
     if (win) {
-      const existing = spawnSync(
-        "reg",
-        [
-          "query",
-          "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\org.aitm.bridge",
-        ],
-        { stdio: "ignore" },
-      );
-      if (existing.error || existing.status !== 1)
-        throw Error(
-          "Use a Windows user without an existing AITM Chrome registration",
-        );
-      configure("--binary", bin("aitm"), "--extension-id", id, "--register");
-      registered = true;
+      fs.mkdirSync(localAppData);
+      execFileSync("tar.exe", ["-xf", path.resolve(archive), "-C", installed], { timeout: 60000 });
+      extension = path.join(installed, "extension");
+      const readme = fs.readFileSync(path.join(installed, "README.txt"), "utf8");
+      const steps = readme.split("Optional Chrome registration with Python 3")[0];
+      let position = 0;
+      for (const text of [
+        "Start AITM.cmd",
+        "Skip for now",
+        "Settings > Connections > How to Connect Chrome",
+        "chrome://extensions, enable Developer mode, and click Load unpacked",
+        "extension/ folder",
+        "32-character ID",
+        "Chrome extension ID (32 chars)",
+        "Register now",
+        "Open or reload a chat tab in ChatGPT, Claude, Gemini, or Grok",
+        "Explorer in AITM and look for the session",
+      ]) {
+        const next = steps.indexOf(text, position);
+        assert(next >= 0, `README first-use instructions missing: ${text}`);
+        position = next + text.length;
+      }
+      assert.doesNotMatch(steps, /configure\.py|Python/);
+      assert.match(readme, /py configure\.py chrome --binary aitm\.exe --extension-id YOUR_ID --register/);
+      assert.match(readme, /py configure\.py chrome --unregister/);
+      assert.match(readme, /py configure\.py claude --binary aitm\.exe --output aitm-hooks\.json/);
+      assert.match(readme, /--settings and the full path to aitm-hooks\.json/);
+      assert(fs.statSync(path.join(installed, "configure.py")).isFile());
+      const { version } = JSON.parse(fs.readFileSync(path.join(extension, "manifest.json")));
+      assert.equal(cli("--version").trim(), `aitm ${version}`);
+      windows("RequireClean");
+      console.log(`Checked the shipped README and extracted AITM ${version} to a path with spaces.`);
     } else {
-      const manifestPath = configure(
+      for (const name of ["aitm", "aitm-daemon"])
+        fs.copyFileSync(path.join(root, "target/debug", filename(name)), bin(name));
+      ({ extension, id } = installTestExtension(root, dir));
+    }
+    await startDaemon();
+    if (!win) {
+      const configured = configure(
         "--binary",
         bin("aitm"),
         "--extension-id",
@@ -146,7 +178,7 @@ async function test() {
         recursive: true,
       });
       fs.copyFileSync(
-        manifestPath,
+        configured,
         path.join(profile, "NativeMessagingHosts/org.aitm.bridge.json"),
       );
     }
@@ -155,13 +187,27 @@ async function test() {
       headless: process.env.AITM_CHROME_HEADFUL !== "1",
       ignoreDefaultArgs: ["--disable-extensions"],
       args: ["--enable-unsafe-extension-debugging"],
-      env: { ...env, HOME: dir },
+      env: win ? windowsEnv : { ...env, HOME: dir },
     });
     const control = await ctx.browser().newBrowserCDPSession();
     const loaded = await control.send("Extensions.loadUnpacked", {
       path: extension,
     });
-    assert.equal(loaded.id, id);
+    if (win) {
+      assert.match(loaded.id, /^[a-p]{32}$/);
+      assert.deepEqual(snapshot().sessions, []);
+      registered = true;
+      const registryPath = windows("Register", "-ExtensionId", loaded.id);
+      assert.equal(registryPath, manifestPath);
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      assert.equal(manifest.name, "org.aitm.bridge");
+      assert.equal(manifest.type, "stdio");
+      assert.deepEqual(manifest.allowed_origins, [`chrome-extension://${loaded.id}/`]);
+      assert.equal(fs.realpathSync.native(manifest.path), fs.realpathSync.native(bin("aitm")));
+      console.log("Invoked Register now in the packaged desktop without Python. Verified HKCU, the matching extension origin, and the adjacent aitm.exe.");
+    } else {
+      assert.equal(loaded.id, id);
+    }
     const worker = async () =>
       ctx.serviceWorkers()[0] ||
       (await ctx.waitForEvent("serviceworker", { timeout: 15000 }));
@@ -189,6 +235,11 @@ async function test() {
       return findings.includes("bridge") && findings.includes("matching_tab");
     });
     assert.equal(read("test-chat").discovered_name, conversationTitle);
+    if (win) {
+      assert.deepEqual(snapshot().sessions.map((session) => session.id), ["test-chat"]);
+      windows("Session", "-SessionTitle", conversationTitle);
+      console.log(`The packaged extension delivered the first synthetic ChatGPT session through native messaging in Chrome ${ctx.browser().version()}, and the packaged desktop showed it in Explorer.`);
+    }
     const addTurn = (html) =>
       page.evaluate(
         (html) => document.body.insertAdjacentHTML("beforeend", html),
@@ -251,7 +302,7 @@ async function test() {
         "--no-screenshot",
       );
     };
-    if (process.env.AITM_DESKTOP_E2E === "1") {
+    if (!win && process.env.AITM_DESKTOP_E2E === "1") {
       fs.writeFileSync(path.join(env.AITM_HOME, "onboarding"), "done\n");
       desktop = spawn(
         path.join(root, "target/debug", filename("aitm-desktop")),
@@ -589,9 +640,19 @@ async function test() {
       desktop?.kill();
       if (ctx) await ctx.close();
     } finally {
-      await stopDaemon();
-      if (registered) configure("--unregister");
-      fs.rmSync(dir, { recursive: true, force: true });
+      try {
+        if (registered) {
+          if (win) {
+            windows("Cleanup");
+            console.log("Verified cleanup of the isolated HKCU registration slot.");
+          } else {
+            configure("--unregister");
+          }
+        }
+      } finally {
+        await stopDaemon();
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+      }
     }
   }
 }

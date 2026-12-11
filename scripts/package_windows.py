@@ -40,10 +40,18 @@ def main():
         z.write(ROOT/"scripts/configure.py","configure.py")
         z.writestr("Start AITM.cmd",'@echo off\r\ncd /d "%~dp0"\r\nstart "" aitm-desktop.exe\r\n')
         z.writestr("README.txt", "Unzip the entire folder and run Start AITM.cmd. The collector stays running after the desktop closes.\r\n"
-                   "The Usage tab shows local token usage and estimated costs by client.\r\n"
-                   "Chrome: load extension/ unpacked at chrome://extensions. Register its ID with Python 3:\r\n"
+                   "The Usage tab shows local token usage and estimated costs by client.\r\n\r\n"
+                   "Connect Chrome\r\n"
+                   "1. If Getting Started appears, click Skip for now. Open Settings > Connections > How to Connect Chrome.\r\n"
+                   "2. In Chrome, open chrome://extensions, enable Developer mode, and click Load unpacked.\r\n"
+                   "   Select the extension/ folder from this ZIP.\r\n"
+                   "3. Copy the 32-character ID from the AITM extension card and paste it into the\r\n"
+                   "   Chrome extension ID (32 chars) field in AITM. Click Register now.\r\n"
+                   "4. Open or reload a chat tab in ChatGPT, Claude, Gemini, or Grok.\r\n"
+                   "   Return to Explorer in AITM and look for the session.\r\n\r\n"
+                   "Optional Chrome registration with Python 3, from the extracted folder:\r\n"
                    "py configure.py chrome --binary aitm.exe --extension-id YOUR_ID --register\r\n"
-                   "Remove registration: py configure.py chrome --unregister\r\n"
+                   "Remove registration: py configure.py chrome --unregister\r\n\r\n"
                    "Claude Code: py configure.py claude --binary aitm.exe --output aitm-hooks.json\r\n"
                    "Then start Claude Code with --settings and the full path to aitm-hooks.json.\r\n")
     print(a.output.resolve())
