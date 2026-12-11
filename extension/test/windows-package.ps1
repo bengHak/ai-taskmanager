@@ -6,6 +6,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+trap {
+    [Console]::Error.WriteLine($_.ScriptStackTrace)
+    throw
+}
 $registryPath = 'Software\Google\Chrome\NativeMessagingHosts\org.aitm.bridge'
 $manifest = Join-Path $env:LOCALAPPDATA 'AITM\NativeMessagingHosts\org.aitm.bridge.json'
 $desktopExe = Join-Path $Package 'aitm-desktop.exe'
@@ -112,11 +116,13 @@ function Wait-UI([string]$Label, [switch]$Prefix) {
         if ($null -ne $process -and $process.MainWindowHandle -ne [IntPtr]::Zero) {
             try {
                 $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
-                if ($Prefix) {
+                if ($null -ne $window -and $Prefix) {
                     foreach ($button in $window.FindAll($scope, $condition)) {
-                        if ($button.Current.Name.StartsWith($Label)) { return $button }
+                        if (([string]$button.Current.Name).StartsWith($Label, [StringComparison]::Ordinal)) {
+                            return $button
+                        }
                     }
-                } else {
+                } elseif ($null -ne $window) {
                     $element = $window.FindFirst($scope, $condition)
                     if ($null -ne $element) { return $element }
                 }
