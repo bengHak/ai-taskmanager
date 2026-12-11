@@ -14,7 +14,22 @@ ROOT = Path(__file__).resolve().parents[1]
 IDENTIFIER = "org.aitm.desktop"
 DEMO = """#!/bin/zsh
 set -eu
-bin="${0:A:h}/AITM.app/Contents/MacOS"
+version='@VERSION@'
+bin=""
+for app in "${0:A:h}/AITM.app" "/Applications/AITM.app" "$HOME/Applications/AITM.app"; do
+  candidate="$app/Contents/MacOS"
+  [[ -f "$candidate/aitm" && -x "$candidate/aitm" &&
+     -f "$candidate/aitm-daemon" && -x "$candidate/aitm-daemon" &&
+     -f "$candidate/aitm-desktop" && -x "$candidate/aitm-desktop" ]] || continue
+  if [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null)" == "$version" ]]; then
+    bin="$candidate"
+    break
+  fi
+done
+if [[ -z "$bin" ]]; then
+  printf 'AITM Demo requires AITM.app %s. Keep it beside this command or install it in /Applications or ~/Applications.\\n' "$version" >&2
+  exit 1
+fi
 export AITM_AUTO_DISCOVERY=0
 export AITM_HOME="$(mktemp -d "${TMPDIR:-/tmp}/aitm-demo.XXXXXXXX")"
 printf 'done\n' > "$AITM_HOME/onboarding"
@@ -124,7 +139,7 @@ def main():
         shutil.copy2(ROOT / "LICENSE", folder)
         shutil.copy2(ROOT / "apps/desktop/assets/Lucide-LICENSE", folder)
         demo = folder / "AITM Demo.command"
-        demo.write_text(DEMO, encoding="utf-8")
+        demo.write_text(DEMO.replace("@VERSION@", version), encoding="utf-8")
         demo.chmod(0o755)
         artifact = f"AITM-macos-{architecture}.zip"
         first_launch_recovery = "" if args.notary_profile else FIRST_LAUNCH_RECOVERY
@@ -165,7 +180,7 @@ def main():
             "View local token usage and estimated costs per client in the Usage tab.\n"
             "Enable the notch panel and menu bar status under Settings -> General -> Top-bar Task Status.\n"
             "Press Control+Option+Command+A to check sessions waiting for a response or with unread results. Press Enter to open the original session and R to acknowledge the latest result.\n"
-            "Open AITM Demo.command to preview the notch panel and UI with temporary sample data. Right-click the AITM menu bar icon and choose Quit AITM to clean up the demo.\n"
+            "Open AITM Demo.command to preview the notch panel and UI with temporary sample data. It uses AITM.app from the same version beside the command or in /Applications or ~/Applications. Right-click the AITM menu bar icon and choose Quit AITM to clean up the demo.\n"
             "For detailed Hermes hooks, copy adapters/hermes/aitm-observer into your user plugins directory and run `hermes plugins enable aitm-observer`. Set AITM_BIN to the absolute path of AITM.app/Contents/MacOS/aitm.\n", encoding="utf-8")
         archive = Path(tmp) / artifact
         subprocess.run(["ditto", "-c", "-k", "--keepParent", folder, archive], check=True)
