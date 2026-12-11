@@ -16,9 +16,32 @@ pub enum ChromeHostStatus {
     Registered {
         extension_id: Option<String>,
         binary_path: PathBuf,
-        binary_exists: bool,
+        binary_status: ChromeHostBinaryStatus,
     },
     Invalid(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChromeHostBinaryStatus {
+    Missing,
+    NotExecutable,
+    Ready,
+}
+
+impl ChromeHostBinaryStatus {
+    pub(crate) fn from_metadata(metadata: &fs::Metadata) -> Self {
+        if !metadata.is_file() {
+            return Self::Missing;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                return Self::NotExecutable;
+            }
+        }
+        Self::Ready
+    }
 }
 
 impl ChromeHostStatus {
@@ -26,7 +49,7 @@ impl ChromeHostStatus {
         matches!(
             self,
             Self::Registered {
-                binary_exists: true,
+                binary_status: ChromeHostBinaryStatus::Ready,
                 ..
             }
         )
@@ -130,11 +153,14 @@ pub fn chrome_host_status_at(manifest: &Path) -> ChromeHostStatus {
                 valid_chrome_extension_id(id).then(|| id.to_owned())
             })
         });
-    let binary_exists = binary_path.is_file();
+    let binary_status = fs::metadata(&binary_path).as_ref().map_or(
+        ChromeHostBinaryStatus::Missing,
+        ChromeHostBinaryStatus::from_metadata,
+    );
     ChromeHostStatus::Registered {
         extension_id,
         binary_path,
-        binary_exists,
+        binary_status,
     }
 }
 
@@ -282,10 +308,42 @@ mod tests {
         assert_eq!(status.extension_id(), Some(id));
         assert!(staged_bin.is_file());
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o644)).unwrap();
+            let blocked = chrome_host_status_at(&manifest);
+            assert!(!blocked.is_ready());
+            assert_eq!(blocked.extension_id(), Some(id));
+            assert!(matches!(
+                blocked,
+                ChromeHostStatus::Registered {
+                    binary_status: ChromeHostBinaryStatus::NotExecutable,
+                    ..
+                }
+            ));
+            register_chrome_host_at(
+                &src_bin,
+                blocked.extension_id().unwrap(),
+                &manifest,
+                Some(&staged_bin),
+            )
+            .unwrap();
+            assert_eq!(chrome_host_status_at(&manifest), status);
+        }
+
         fs::remove_file(&staged_bin).unwrap();
         let broken = chrome_host_status_at(&manifest);
         assert!(!broken.is_ready());
         assert_eq!(broken.extension_id(), Some(id));
+        assert!(matches!(
+            broken,
+            ChromeHostStatus::Registered {
+                binary_status: ChromeHostBinaryStatus::Missing,
+                ..
+            }
+        ));
 
         // One-click repair using the recorded extension ID restores host readiness.
         register_chrome_host_at(

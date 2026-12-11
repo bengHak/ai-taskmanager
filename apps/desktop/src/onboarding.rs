@@ -1,5 +1,5 @@
 use super::*;
-use aitm::setup::ChromeHostStatus;
+use aitm::setup::{ChromeHostBinaryStatus, ChromeHostStatus};
 use std::path::Path;
 
 const ONBOARDING_FILE: &str = "onboarding";
@@ -824,13 +824,10 @@ impl Board {
 
         let (chrome_text, chrome_color) = match &self.chrome_host {
             ChromeHostStatus::Registered {
-                binary_exists: true,
+                binary_status: ChromeHostBinaryStatus::Ready,
                 ..
             } => (t("등록됨", "Registered"), GREEN),
-            ChromeHostStatus::Registered {
-                binary_exists: false,
-                ..
-            } => (t("재등록 필요", "Re-register"), AMBER),
+            ChromeHostStatus::Registered { .. } => (t("재등록 필요", "Re-register"), AMBER),
             ChromeHostStatus::Invalid(_) => (t("확인 필요", "Check setup"), AMBER),
             ChromeHostStatus::NotRegistered => (t("미연결", "Not connected"), SUB),
         };

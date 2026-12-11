@@ -1,5 +1,6 @@
 use super::*;
 use aitm::navigation::BrowserPrompt;
+use aitm::setup::{ChromeHostBinaryStatus, ChromeHostStatus};
 
 type PromptTarget = (Key, String);
 mod steps;
@@ -530,18 +531,22 @@ impl Board {
 
     fn chrome_host_summary(&self) -> String {
         match &self.chrome_host {
-            aitm::setup::ChromeHostStatus::Registered {
-                binary_exists: true,
+            ChromeHostStatus::Registered {
+                binary_status: ChromeHostBinaryStatus::Ready,
                 ..
             } => t("등록됨 (정상)", "Registered (OK)").into(),
-            aitm::setup::ChromeHostStatus::Registered {
-                binary_exists: false,
+            ChromeHostStatus::Registered {
+                binary_status: ChromeHostBinaryStatus::NotExecutable,
+                ..
+            } => t("실행 권한 없음", "Execute permission missing").into(),
+            ChromeHostStatus::Registered {
+                binary_status: ChromeHostBinaryStatus::Missing,
                 ..
             } => t("실행 파일 재등록 필요", "Binary re-registration needed").into(),
-            aitm::setup::ChromeHostStatus::Invalid(reason) => {
+            ChromeHostStatus::Invalid(reason) => {
                 format!("{} · {reason}", t("설정 오류", "Config error"))
             }
-            aitm::setup::ChromeHostStatus::NotRegistered => t("미등록", "Not registered").into(),
+            ChromeHostStatus::NotRegistered => t("미등록", "Not registered").into(),
         }
     }
 

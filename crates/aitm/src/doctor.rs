@@ -5,6 +5,7 @@ use crate::{
     ipc::{self, Reply, Request},
     locale::Locale,
     navigation::{BrowserCoverage, TabCoverage},
+    setup::ChromeHostBinaryStatus,
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -338,16 +339,11 @@ fn chrome_manifest() -> Finding {
         return Finding::InvalidHost;
     }
     match fs::metadata(binary_path) {
-        Ok(m) if m.is_file() => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if m.permissions().mode() & 0o111 == 0 {
-                    return Finding::Permission;
-                }
-            }
-            Finding::Registered
-        }
+        Ok(m) => match ChromeHostBinaryStatus::from_metadata(&m) {
+            ChromeHostBinaryStatus::Missing => Finding::InvalidHost,
+            ChromeHostBinaryStatus::NotExecutable => Finding::Permission,
+            ChromeHostBinaryStatus::Ready => Finding::Registered,
+        },
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Finding::Permission,
         _ => Finding::InvalidHost,
     }

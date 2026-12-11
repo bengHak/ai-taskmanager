@@ -1,4 +1,5 @@
 use super::*;
+use aitm::setup::{ChromeHostBinaryStatus, ChromeHostStatus};
 
 #[derive(Default)]
 pub(super) enum ChromeCheck {
@@ -357,9 +358,9 @@ impl Board {
     pub(super) fn chrome_host_banner(&self, c: &Context<Self>) -> Div {
         let detected = self.chatgpt_test_target();
         let (icon, color, title_text, detail_text) = match &self.chrome_host {
-            aitm::setup::ChromeHostStatus::Registered {
+            ChromeHostStatus::Registered {
                 extension_id,
-                binary_exists: true,
+                binary_status: ChromeHostBinaryStatus::Ready,
                 ..
             } => (
                 "circle-check",
@@ -374,8 +375,21 @@ impl Board {
                     .map(|id| format!("{} {}", t("확장 ID", "Extension ID"), short_extension_id(id)))
                     .unwrap_or_default(),
             ),
-            aitm::setup::ChromeHostStatus::Registered {
-                binary_exists: false,
+            ChromeHostStatus::Registered {
+                binary_status: ChromeHostBinaryStatus::NotExecutable,
+                ..
+            } => (
+                "circle-alert",
+                AMBER,
+                t("Chrome 브리지를 실행할 수 없습니다", "Chrome bridge cannot run").to_owned(),
+                t(
+                    "등록된 브리지 파일에 실행 권한이 없습니다.",
+                    "The registered bridge file lacks execute permission.",
+                )
+                .to_owned(),
+            ),
+            ChromeHostStatus::Registered {
+                binary_status: ChromeHostBinaryStatus::Missing,
                 ..
             } => (
                 "circle-alert",
@@ -391,13 +405,13 @@ impl Board {
                 )
                 .to_owned(),
             ),
-            aitm::setup::ChromeHostStatus::Invalid(reason) => (
+            ChromeHostStatus::Invalid(reason) => (
                 "circle-alert",
                 AMBER,
                 t("Chrome 브리지 설정 확인 필요", "Check Chrome bridge setup").to_owned(),
                 reason.clone(),
             ),
-            aitm::setup::ChromeHostStatus::NotRegistered => (
+            ChromeHostStatus::NotRegistered => (
                 "globe",
                 SUB,
                 t("Chrome 브리지 미연결", "Chrome bridge not connected").to_owned(),
