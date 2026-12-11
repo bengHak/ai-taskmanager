@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 pub(super) struct SetupFiles {
     binary: PathBuf,
-    script: PathBuf,
-    extension: PathBuf,
+    script: Option<PathBuf>,
+    extension: Option<PathBuf>,
 }
 
 impl SetupFiles {
@@ -22,24 +22,66 @@ impl SetupFiles {
 
     pub(super) fn locate() -> Option<Self> {
         let exe = std::env::current_exe().ok()?;
+        Self::locate_for_exe(&exe)
+    }
+
+    fn locate_for_exe(exe: &Path) -> Option<Self> {
         let binary = exe.with_file_name(format!("aitm{}", std::env::consts::EXE_SUFFIX));
+        if !binary.is_file() {
+            return None;
+        }
+        let extension_at = |dir: &Path| {
+            let path = dir.join("extension");
+            path.join("manifest.json").is_file().then_some(path)
+        };
+        let script_at = |dir: &Path| {
+            [dir.join("configure.py"), dir.join("scripts/configure.py")]
+                .into_iter()
+                .find(|path| path.is_file())
+        };
+        if cfg!(target_os = "macos") {
+            let in_bundle = exe
+                .parent()
+                .is_some_and(|dir| dir.ends_with("Contents/MacOS"))
+                && exe
+                    .ancestors()
+                    .nth(3)
+                    .and_then(Path::extension)
+                    .is_some_and(|ext| ext == "app");
+            // Optional files in a release are beside the app bundle. Only source
+            // builds walk their ancestors to reach the repository's setup files.
+            let mut roots = exe
+                .ancestors()
+                .skip(if in_bundle { 4 } else { 1 })
+                .take(if in_bundle { 1 } else { usize::MAX });
+            return Some(Self {
+                binary,
+                script: roots.clone().find_map(script_at),
+                extension: roots.find_map(extension_at),
+            });
+        }
         for dir in exe.ancestors().skip(1) {
-            let extension = dir.join("extension");
-            if !extension.join("manifest.json").is_file() {
-                continue;
-            }
-            for script in [dir.join("configure.py"), dir.join("scripts/configure.py")] {
-                if script.is_file() && binary.is_file() {
-                    return Some(Self {
-                        binary,
-                        script,
-                        extension,
-                    });
-                }
+            if let (Some(script), Some(extension)) = (script_at(dir), extension_at(dir)) {
+                return Some(Self {
+                    binary,
+                    script: Some(script),
+                    extension: Some(extension),
+                });
             }
         }
         None
     }
+}
+
+fn setup_files_missing(details: Div) -> Div {
+    details.child(txt(
+        t(
+            "연결 파일을 찾을 수 없습니다. 배포 ZIP을 한 폴더에 풀고 README.txt의 연결 절차를 확인하세요.",
+            "Setup files not found. Extract the release ZIP into one folder and follow README.txt.",
+        ),
+        13.,
+        AMBER,
+    ))
 }
 
 fn quote(path: &Path) -> String {
@@ -237,17 +279,9 @@ impl Board {
                     .p(px(12.))
                     .border_t_1()
                     .border_color(rgb(LINE));
-                let details = match (&self.setup, id) {
-                    (Some(files), "chrome") => self.chrome_setup(files, details, c),
-                    (Some(files), _) => self.cli_setup(files, details, c),
-                    (None, _) => details.child(txt(
-                        t(
-                            "연결 파일을 찾을 수 없습니다. 배포 ZIP을 한 폴더에 풀고 README.txt의 연결 절차를 확인하세요.",
-                            "Setup files not found. Extract the release ZIP into one folder and follow README.txt.",
-                        ),
-                        13.,
-                        AMBER,
-                    )),
+                let details = match id {
+                    "chrome" => self.chrome_setup(details, c),
+                    _ => self.cli_setup(details, c),
                 };
                 guide = guide.child(details);
             }
@@ -470,13 +504,16 @@ impl Board {
             })
     }
 
-    pub(super) fn chrome_setup(&self, files: &SetupFiles, details: Div, c: &Context<Self>) -> Div {
-        let ext_dir = files.extension.clone();
-        let path = files.extension.display().to_string();
+    pub(super) fn chrome_setup(&self, details: Div, c: &Context<Self>) -> Div {
+        let Some(files) = &self.setup else {
+            return setup_files_missing(details);
+        };
         let binary = files.binary.clone();
+        let extension = files.extension.as_ref();
+        let script = files.script.as_ref();
         let value = self.extension.read(c).value();
-        let id = value.trim().to_owned();
-        let valid = aitm::setup::valid_chrome_extension_id(&id);
+        let id = value.trim();
+        let valid = aitm::setup::valid_chrome_extension_id(id);
         let details = details
             .child(self.chrome_host_banner(c))
             .child(
@@ -513,13 +550,22 @@ impl Board {
                     .child(connection_step(
                         2,
                         t("AITM 확장 불러오기", "Load the AITM extension"),
-                        t(
-                            "‘압축해제된 확장 프로그램을 로드’를 누르고 아래 extension 폴더를 선택하세요.",
-                            "Click 'Load unpacked' and select the extension folder below.",
-                        ),
+                        if extension.is_some() {
+                            t(
+                                "‘압축해제된 확장 프로그램을 로드’를 누르고 아래 extension 폴더를 선택하세요.",
+                                "Click 'Load unpacked' and select the extension folder below.",
+                            )
+                        } else {
+                            t(
+                                "‘압축해제된 확장 프로그램을 로드’를 누르고 설치한 AITM과 같은 버전의 배포 ZIP을 푼 폴더에서 extension/을 선택하세요.",
+                                "Click 'Load unpacked' and select extension/ from the extracted release ZIP for your installed AITM version.",
+                            )
+                        },
                     ))
-                    .child(
-                        row()
+                    .when_some(extension, |step, extension| {
+                        let ext_dir = extension.clone();
+                        let path = extension.display().to_string();
+                        let actions = row()
                             .pl(px(33.))
                             .flex_wrap()
                             .gap(px(6.))
@@ -558,16 +604,24 @@ impl Board {
                                     )
                                     .into();
                                 },
-                            )),
-                    ),
+                            ));
+                        step.child(actions)
+                    }),
             )
             .child(connection_step(
                 3,
                 t("로컬 수집기 연결", "Register the native bridge"),
-                t(
-                    "확장 카드의 32자 ID를 붙여넣은 뒤 바로 등록하거나, 터미널에서 등록 명령을 실행하세요.",
-                    "Paste the 32-character extension ID and click Register directly, or run the command in a terminal.",
-                ),
+                if script.is_some() {
+                    t(
+                        "확장 카드의 32자 ID를 붙여넣은 뒤 바로 등록하거나, 터미널에서 등록 명령을 실행하세요.",
+                        "Paste the 32-character extension ID and click Register directly, or run the command in a terminal.",
+                    )
+                } else {
+                    t(
+                        "확장 카드의 32자 ID를 붙여넣고 ‘바로 등록’을 누르세요.",
+                        "Paste the 32-character ID from the extension card and click Register now.",
+                    )
+                },
             ));
         let mut form = col().pl(px(33.)).gap(px(7.)).child(
             div().max_w(px(380.)).child(
@@ -576,13 +630,7 @@ impl Board {
             ),
         );
         if valid {
-            let py = if cfg!(windows) { "py" } else { "python3" };
-            let command = format!(
-                "{py} {} chrome --binary {} --extension-id {id} --register",
-                quote(&files.script),
-                quote(&files.binary)
-            );
-            let register_id = id.clone();
+            let register_id = id.to_owned();
             form = form.child(
                 row()
                     .flex_wrap()
@@ -617,27 +665,41 @@ impl Board {
                         .bg(wash(GREEN))
                         .text_color(rgb(TEXT)),
                     )
-                    .child(button(
-                        "register",
-                        t("등록 명령 복사", "Copy registration command"),
-                        false,
-                        c,
-                        move |b, _, c| {
-                            c.write_to_clipboard(ClipboardItem::new_string(command.clone()));
-                            b.notice = t(
-                                "등록 명령을 복사했습니다. 터미널에서 실행한 뒤 Chrome 대화 탭을 열어 확인하세요.",
-                                "Copied registration command. Run it in a terminal, then open a Chrome chat tab.",
-                            )
-                            .into();
-                        },
-                    )),
+                    .when_some(script, |row, script| {
+                        let py = if cfg!(windows) { "py" } else { "python3" };
+                        let command = format!(
+                            "{py} {} chrome --binary {} --extension-id {id} --register",
+                            quote(script),
+                            quote(&files.binary)
+                        );
+                        let copy_command = button(
+                            "register",
+                            t("등록 명령 복사", "Copy registration command"),
+                            false,
+                            c,
+                            move |b, _, c| {
+                                c.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+                                b.notice = t(
+                                    "등록 명령을 복사했습니다. 터미널에서 실행한 뒤 Chrome 대화 탭을 열어 확인하세요.",
+                                    "Copied registration command. Run it in a terminal, then open a Chrome chat tab.",
+                                )
+                                .into();
+                            },
+                        );
+                        row.child(copy_command)
+                    }),
             );
         } else {
             form = form.child(txt(
-                if id.is_empty() {
+                if id.is_empty() && script.is_some() {
                     t(
                         "등록 명령 복사 · 확장 ID 입력 필요",
                         "Enter a 32-character extension ID to register or copy the command",
+                    )
+                } else if id.is_empty() {
+                    t(
+                        "등록하려면 확장 ID 32자를 입력하세요.",
+                        "Enter a 32-character extension ID to register",
                     )
                 } else {
                     t(
@@ -652,7 +714,13 @@ impl Board {
         details.child(form)
     }
 
-    pub(super) fn cli_setup(&self, files: &SetupFiles, mut details: Div, c: &Context<Self>) -> Div {
+    pub(super) fn cli_setup(&self, mut details: Div, c: &Context<Self>) -> Div {
+        let Some(files) = &self.setup else {
+            return setup_files_missing(details);
+        };
+        let Some(script) = &files.script else {
+            return setup_files_missing(details);
+        };
         let py = if cfg!(windows) { "py" } else { "python3" };
         let prefix = if cfg!(windows) { "& " } else { "" };
         for (key, title, cmd) in [
@@ -661,7 +729,7 @@ impl Board {
                 t("Claude Code hook 설정", "Claude Code hook setup"),
                 format!(
                     "{py} {} claude --binary {} --output aitm-hooks.json",
-                    quote(&files.script),
+                    quote(script),
                     quote(&files.binary)
                 ),
             ),
@@ -1212,6 +1280,49 @@ impl Board {
 mod tests {
     use super::{ObservationState, ObservedSource};
     use aitm::{AgentState, Service, Session};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bundled_setup_uses_the_adjacent_binary_and_optional_release_files() {
+        use super::SetupFiles;
+        use std::fs;
+
+        let root = std::env::temp_dir().join(format!("aitm-setup-{}", uuid::Uuid::new_v4()));
+        let extracted = root.join("AITM");
+        let app = extracted.join("AITM.app");
+        let binaries = app.join("Contents/MacOS");
+        let desktop = binaries.join("aitm-desktop");
+        let binary = binaries.join("aitm");
+        fs::create_dir_all(&binaries).unwrap();
+        assert!(SetupFiles::locate_for_exe(&desktop).is_none());
+        fs::write(&binary, []).unwrap();
+        let extension = extracted.join("extension");
+        fs::create_dir(&extension).unwrap();
+        fs::write(extension.join("manifest.json"), "{}").unwrap();
+        let files = SetupFiles::locate_for_exe(&desktop).unwrap();
+        assert_eq!(files.extension.as_ref(), Some(&extension));
+        assert!(files.script.is_none());
+        let script = extracted.join("configure.py");
+        fs::write(&script, []).unwrap();
+        let files = SetupFiles::locate_for_exe(&desktop).unwrap();
+        assert_eq!(files.script.as_ref(), Some(&script));
+        assert_eq!(files.binary, binary);
+
+        let applications = root.join("Isolated Home/Applications");
+        fs::create_dir_all(&applications).unwrap();
+        let installed = applications.join("AITM.app");
+        fs::rename(app, &installed).unwrap();
+        // A parent of Applications can have another set of setup files.
+        fs::create_dir(root.join("extension")).unwrap();
+        fs::write(root.join("extension/manifest.json"), "{}").unwrap();
+        fs::write(root.join("configure.py"), []).unwrap();
+        let binaries = installed.join("Contents/MacOS");
+        let files = SetupFiles::locate_for_exe(&binaries.join("aitm-desktop")).unwrap();
+        assert_eq!(files.binary, binaries.join("aitm"));
+        assert!(files.extension.is_none());
+        assert!(files.script.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn stopped_auto_discovery_is_history_until_there_is_unsettled_work() {

@@ -1296,7 +1296,7 @@ impl Board {
         }
 
         if want_chrome {
-            let mut card = col()
+            let card = col()
                 .p(px(16.))
                 .gap(px(12.))
                 .rounded(px(11.))
@@ -1313,22 +1313,11 @@ impl Board {
                         .font_weight(FontWeight::SEMIBOLD),
                     ),
                 );
-            card = match &self.setup {
-                Some(files) => self.chrome_setup(files, card, c),
-                None => card.child(txt(
-                    t(
-                        "연결 파일을 찾을 수 없습니다. 배포 ZIP을 한 폴더에 풀고 README.txt의 연결 절차를 확인하세요.",
-                        "Setup files not found. Extract the release ZIP into one folder and follow README.txt.",
-                    ),
-                    13.,
-                    AMBER,
-                )),
-            };
-            body = body.child(card);
+            body = body.child(self.chrome_setup(card, c));
         }
 
         if want_cli {
-            let mut card = col()
+            let card = col()
                 .p(px(16.))
                 .gap(px(12.))
                 .rounded(px(11.))
@@ -1348,18 +1337,7 @@ impl Board {
                         .font_weight(FontWeight::SEMIBOLD),
                     ),
                 );
-            card = match &self.setup {
-                Some(files) => self.cli_setup(files, card, c),
-                None => card.child(txt(
-                    t(
-                        "연결 파일을 찾을 수 없습니다. 배포 ZIP을 한 폴더에 풀고 README.txt의 연결 절차를 확인하세요.",
-                        "Setup files not found. Extract the release ZIP into one folder and follow README.txt.",
-                    ),
-                    13.,
-                    AMBER,
-                )),
-            };
-            body = body.child(card);
+            body = body.child(self.cli_setup(card, c));
         }
 
         if !want_chrome && !want_cli {
