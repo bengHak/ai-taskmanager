@@ -138,16 +138,35 @@ def main():
             "Drag AITM.app into your Applications folder (or ~/Applications) and open it from there\n"
             "to avoid App Translocation.\n\n"
             f"{first_launch_recovery}"
-            "At launch, AITM auto-detects local Codex, Antigravity, and Hermes sessions. Collection continues after the window closes.\n"
+            "At launch, AITM auto-detects local Codex, Antigravity, and Hermes sessions. Collection continues after the window closes.\n\n"
+            "Chrome setup\n"
+            "In the installed AITM app, go to Settings > Connections > How to Connect Chrome.\n"
+            "Follow the steps there and click Register now. If AITM shows 'Setup files not found'\n"
+            "or you need to register manually, use the steps below.\n\n"
+            "Manual Chrome setup\n"
+            "1. Keep the extracted folder with configure.py and extension/. Use both from\n"
+            "   the same ZIP as the AITM.app you installed.\n"
+            "2. In Chrome, open chrome://extensions, enable Developer mode, and click Load unpacked.\n"
+            "   Select that extension/ folder and copy its 32-character ID from the extension card.\n"
+            "3. In Terminal, change to the extracted folder that contains configure.py. Run only\n"
+            "   the command for the location where you installed this release of AITM.app.\n"
+            "   Replace EXTENSION_ID with the ID you copied.\n\n"
+            "   AITM.app in /Applications\n"
+            "     python3 configure.py chrome --register \\\n"
+            '       --binary "/Applications/AITM.app/Contents/MacOS/aitm" --extension-id EXTENSION_ID\n\n'
+            "   AITM.app in ~/Applications\n"
+            "     python3 configure.py chrome --register \\\n"
+            '       --binary "$HOME/Applications/AITM.app/Contents/MacOS/aitm" --extension-id EXTENSION_ID\n\n'
+            "After registration, open or reload an existing ChatGPT conversation in Chrome.\n"
+            "Its title should appear in Monitor.\n"
+            "To remove registration, run this from the same Terminal folder.\n"
+            "  python3 configure.py chrome --unregister\n\n"
             "When a new release is available, in-app updates can replace AITM.app in place or install directly into Applications.\n"
             "View local token usage and estimated costs per client in the Usage tab.\n"
             "Enable the notch panel and menu bar status under Settings -> General -> Top-bar Task Status.\n"
             "Press Control+Option+Command+A to check sessions waiting for a response or with unread results. Press Enter to open the original session and R to acknowledge the latest result.\n"
             "Open AITM Demo.command to preview the notch panel and UI with temporary sample data. Right-click the AITM menu bar icon and choose Quit AITM to clean up the demo.\n"
-            "For detailed Hermes hooks, copy adapters/hermes/aitm-observer into your user plugins directory and run `hermes plugins enable aitm-observer`. Set AITM_BIN to the absolute path of AITM.app/Contents/MacOS/aitm.\n"
-            "Chrome extension: load the extension/ folder unpacked at chrome://extensions, then register it (replace EXTENSION_ID):\n"
-            "python3 configure.py chrome --register --binary /Applications/AITM.app/Contents/MacOS/aitm --extension-id EXTENSION_ID\n"
-            "Remove registration: python3 configure.py chrome --unregister\n", encoding="utf-8")
+            "For detailed Hermes hooks, copy adapters/hermes/aitm-observer into your user plugins directory and run `hermes plugins enable aitm-observer`. Set AITM_BIN to the absolute path of AITM.app/Contents/MacOS/aitm.\n", encoding="utf-8")
         archive = Path(tmp) / artifact
         subprocess.run(["ditto", "-c", "-k", "--keepParent", folder, archive], check=True)
         dest = out / app.name
