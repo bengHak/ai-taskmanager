@@ -9,7 +9,9 @@ pub(super) use aitm::update::{
     format_bytes, has_api_url_override, parse_version, should_auto_check_on_startup_with,
     spawn_detached_installer,
 };
-use aitm::update::{ChecksumMismatch, PackageDownloadHttpError, ReleaseCheckHttpError};
+use aitm::update::{
+    ChecksumMismatch, PackageDownloadHttpError, PackageDownloadReadError, ReleaseCheckHttpError,
+};
 use anyhow::Result;
 use gpui::{App, Entity};
 use std::{fs, io, sync::mpsc, thread, time::Duration};
@@ -106,6 +108,7 @@ pub(super) enum UpdateError {
     ChecksumMismatch(ChecksumMismatch),
     ReleaseCheckHttp(ReleaseCheckHttpError),
     PackageDownloadHttp(PackageDownloadHttpError),
+    PackageDownloadInterrupted,
     Other(String),
 }
 
@@ -117,6 +120,8 @@ impl From<anyhow::Error> for UpdateError {
             Self::ReleaseCheckHttp(failure)
         } else if let Some(&failure) = error.downcast_ref::<PackageDownloadHttpError>() {
             Self::PackageDownloadHttp(failure)
+        } else if error.is::<PackageDownloadReadError>() {
+            Self::PackageDownloadInterrupted
         } else {
             Self::Other(format!("{error:#}"))
         }
@@ -134,6 +139,12 @@ impl UpdateError {
                 let reason = loc.pick("패키지 다운로드 실패", "Package download failed");
                 format!("{reason} (HTTP {status}).")
             }
+            Self::PackageDownloadInterrupted => loc
+                .pick(
+                    "패키지 다운로드가 중단되었습니다.",
+                    "Package download was interrupted.",
+                )
+                .into(),
             Self::ReleaseCheckHttp(ReleaseCheckHttpError(status)) => match (loc.is_en(), status) {
                 (true, 404) => {
                     format!("No public GitHub release found (HTTP {status}). Try again later.")
@@ -572,7 +583,10 @@ pub(super) fn home_banner_model_for_with_home(
             }
             let mut detail = error.message_for(loc);
             let primary_action = if u.can_self_update() {
-                if matches!(error, UpdateError::PackageDownloadHttp(_)) {
+                if matches!(
+                    error,
+                    UpdateError::PackageDownloadHttp(_) | UpdateError::PackageDownloadInterrupted
+                ) {
                     detail.push_str(loc.pick(" 다시 시도해 주세요.", " Try again."));
                 }
                 if u.install_target.is_applications_install() {
@@ -1033,6 +1047,45 @@ mod tests {
             let banner = home_banner_model_for(&status, None, loc).unwrap();
             assert_eq!(banner.tone, BannerTone::Warning);
             assert_eq!(banner.detail, Some(format!("{detail}{retry}")));
+            assert_eq!(banner.primary_action, Some(BannerPrimaryAction::Install));
+        }
+        assert!(!status.is_busy());
+        assert_eq!(status.installable_update(), Some(&update));
+        assert_eq!(status.release_url(), update.html_url);
+    }
+
+    #[test]
+    fn interrupted_package_download_is_localized_and_keeps_retry_available() {
+        let update = sample_update(
+            "0.2.0",
+            InstallTarget::MacosAppBundle {
+                app_path: PathBuf::from("/Applications/AITM.app"),
+            },
+        );
+        let source = io::Error::new(io::ErrorKind::UnexpectedEof, "Peer disconnected");
+        let error = UpdateError::from(anyhow::Error::new(source).context(PackageDownloadReadError));
+        let status = Status::Error {
+            error: error.clone(),
+            release_url: update.html_url.clone(),
+            available: Some(update.clone()),
+        };
+
+        for (loc, detail, banner_detail) in [
+            (
+                Locale::En,
+                "Package download was interrupted.",
+                "Package download was interrupted. Try again.",
+            ),
+            (
+                Locale::Ko,
+                "패키지 다운로드가 중단되었습니다.",
+                "패키지 다운로드가 중단되었습니다. 다시 시도해 주세요.",
+            ),
+        ] {
+            assert_eq!(error.message_for(loc), detail);
+            let banner = home_banner_model_for(&status, None, loc).unwrap();
+            assert_eq!(banner.tone, BannerTone::Warning);
+            assert_eq!(banner.detail.as_deref(), Some(banner_detail));
             assert_eq!(banner.primary_action, Some(BannerPrimaryAction::Install));
         }
         assert!(!status.is_busy());

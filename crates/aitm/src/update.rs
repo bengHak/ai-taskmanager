@@ -1056,6 +1056,15 @@ impl std::fmt::Display for PackageDownloadHttpError {
 
 impl std::error::Error for PackageDownloadHttpError {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackageDownloadReadError;
+
+impl std::fmt::Display for PackageDownloadReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("다운로드 스트림을 읽지 못했습니다")
+    }
+}
+
 fn download_asset_to_file(
     asset: &ReleaseAsset,
     policy: &UrlPolicy,
@@ -1085,9 +1094,7 @@ fn download_asset_to_file(
     let mut last_reported = 0u64;
     on_progress(0, total);
     loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|err| anyhow!("다운로드 스트림을 읽지 못했습니다: {err}"))?;
+        let n = reader.read(&mut buf).context(PackageDownloadReadError)?;
         if n == 0 {
             break;
         }
@@ -1825,6 +1832,7 @@ mod tests {
         status: u16,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
+        declared_length: Option<usize>,
     }
 
     impl MockResponse {
@@ -1833,6 +1841,7 @@ mod tests {
                 status: 200,
                 headers: vec![("Content-Type".into(), "application/json".into())],
                 body: serde_json::to_vec(&body).unwrap(),
+                declared_length: None,
             }
         }
 
@@ -1841,6 +1850,7 @@ mod tests {
                 status: 200,
                 headers: vec![("Content-Type".into(), "application/zip".into())],
                 body,
+                declared_length: None,
             }
         }
 
@@ -1849,6 +1859,7 @@ mod tests {
                 status: 302,
                 headers: vec![("Location".into(), location)],
                 body: Vec::new(),
+                declared_length: None,
             }
         }
 
@@ -1857,6 +1868,7 @@ mod tests {
                 status: code,
                 headers: vec![("Content-Type".into(), "application/json".into())],
                 body: b"{}".to_vec(),
+                declared_length: None,
             }
         }
     }
@@ -1927,7 +1939,7 @@ mod tests {
                             let mut head = format!(
                                 "HTTP/1.1 {} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
                                 resp.status,
-                                resp.body.len()
+                                resp.declared_length.unwrap_or(resp.body.len())
                             );
                             for (k, v) in &resp.headers {
                                 head.push_str(&format!("{k}: {v}\r\n"));
@@ -2821,6 +2833,66 @@ mod tests {
             .map(|(path, _)| path)
             .collect();
         assert_eq!(paths, [release_path, package_path, package_path]);
+    }
+
+    #[test]
+    fn interrupted_package_body_preserves_read_error_and_cleans_staging() {
+        let package_path = "/package.zip";
+        let release_path = "/releases/latest";
+        let zip = build_macos_bundle_zip("AITM/", b"v0.2.0-desktop-binary");
+        let mut response = MockResponse::ok_bytes(zip[..zip.len() / 2].to_vec());
+        response.declared_length = Some(zip.len());
+        let server = MockServer::start(|origin| {
+            HashMap::from([
+                (package_path.into(), response),
+                (
+                    release_path.into(),
+                    MockResponse::ok_json(serde_json::json!({
+                        "tag_name": "v0.2.0",
+                        "assets": [{
+                            "name": "AITM-macos-arm64.zip",
+                            "browser_download_url": format!("{origin}{package_path}"),
+                            "digest": format!("sha256:{}", sha256_bytes(&zip))
+                        }]
+                    })),
+                ),
+            ])
+        });
+        let api_url = server.url(release_path);
+        let policy = UrlPolicy::from_api_url(&api_url, true).unwrap();
+        let staging = TempDir::new("stage-interrupted");
+        let CheckOutcome::UpdateAvailable(update) = check_latest_release_with(
+            &api_url,
+            &policy,
+            "0.1.1",
+            Platform::MacosArm64,
+            InstallTarget::MacosAppBundle {
+                app_path: staging.path().join("AITM.app"),
+            },
+        )
+        .unwrap() else {
+            panic!("expected UpdateAvailable");
+        };
+        let mut stages = Vec::new();
+        let error = download_and_stage_update(&update, &policy, staging.path(), |stage| {
+            stages.push(stage);
+        })
+        .unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&PackageDownloadReadError));
+        let source = error.downcast_ref::<io::Error>().unwrap();
+        assert_eq!(source.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            format!("{error:#}"),
+            format!("다운로드 스트림을 읽지 못했습니다: {source}")
+        );
+        assert_eq!(
+            stages,
+            [StageProgress::Downloading {
+                downloaded: 0,
+                total: Some(zip.len() as u64),
+            }]
+        );
+        assert!(fs::read_dir(staging.path()).unwrap().next().is_none());
     }
 
     #[test]
