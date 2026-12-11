@@ -513,7 +513,10 @@ impl Board {
             .ok()
             .and_then(|(_, policy)| policy.validate_release_page_url(&url))
             .unwrap_or_else(|| update::RELEASES_FALLBACK_URL.to_owned());
-        match open::that(&validated) {
+        self.open_release_url(&validated);
+    }
+    fn open_release_url(&mut self, url: &str) {
+        match open::that(url) {
             Ok(()) => {
                 self.notice = t(
                     "릴리즈 페이지를 기본 브라우저에서 열었습니다.",

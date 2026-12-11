@@ -13,6 +13,7 @@ pub(super) struct SetupFiles {
     binary: PathBuf,
     script: Option<PathBuf>,
     extension: Option<PathBuf>,
+    in_macos_bundle: bool,
 }
 
 impl SetupFiles {
@@ -23,6 +24,16 @@ impl SetupFiles {
     pub(super) fn locate() -> Option<Self> {
         let exe = std::env::current_exe().ok()?;
         Self::locate_for_exe(&exe)
+    }
+
+    fn extension_release_url(&self) -> Option<String> {
+        (self.in_macos_bundle && self.extension.is_none()).then(|| {
+            format!(
+                "{}/tag/v{}",
+                update::RELEASES_FALLBACK_URL,
+                env!("CARGO_PKG_VERSION")
+            )
+        })
     }
 
     fn locate_for_exe(exe: &Path) -> Option<Self> {
@@ -58,6 +69,7 @@ impl SetupFiles {
                 binary,
                 script: roots.clone().find_map(script_at),
                 extension: roots.find_map(extension_at),
+                in_macos_bundle: in_bundle,
             });
         }
         for dir in exe.ancestors().skip(1) {
@@ -66,6 +78,7 @@ impl SetupFiles {
                     binary,
                     script: Some(script),
                     extension: Some(extension),
+                    in_macos_bundle: false,
                 });
             }
         }
@@ -510,6 +523,7 @@ impl Board {
         };
         let binary = files.binary.clone();
         let extension = files.extension.as_ref();
+        let extension_release = files.extension_release_url();
         let script = files.script.as_ref();
         let value = self.extension.read(c).value();
         let id = value.trim();
@@ -554,6 +568,11 @@ impl Board {
                             t(
                                 "‘압축해제된 확장 프로그램을 로드’를 누르고 아래 extension 폴더를 선택하세요.",
                                 "Click 'Load unpacked' and select the extension folder below.",
+                            )
+                        } else if extension_release.is_some() {
+                            t(
+                                "릴리즈 페이지의 Assets에서 macOS ZIP을 다운로드하고 압축을 푸세요. Chrome에서 ‘압축해제된 확장 프로그램을 로드’를 눌러 extension/ 폴더를 선택하세요.",
+                                "Under Assets, download and unzip the macOS ZIP. In Chrome, click 'Load unpacked' and select its extension/ folder.",
                             )
                         } else {
                             t(
@@ -606,6 +625,15 @@ impl Board {
                                 },
                             ));
                         step.child(actions)
+                    })
+                    .when_some(extension_release, |step, url| {
+                        step.child(row().pl(px(33.)).child(button(
+                            "open-extension-release",
+                            t("설치 버전 릴리즈 열기", "Open matching release"),
+                            false,
+                            c,
+                            move |b, _, _| b.open_release_url(&url),
+                        )))
                     }),
             )
             .child(connection_step(
@@ -1301,6 +1329,7 @@ mod tests {
         fs::write(extension.join("manifest.json"), "{}").unwrap();
         let files = SetupFiles::locate_for_exe(&desktop).unwrap();
         assert_eq!(files.extension.as_ref(), Some(&extension));
+        assert!(files.extension_release_url().is_none());
         assert!(files.script.is_none());
         let script = extracted.join("configure.py");
         fs::write(&script, []).unwrap();
@@ -1321,6 +1350,14 @@ mod tests {
         assert_eq!(files.binary, binaries.join("aitm"));
         assert!(files.extension.is_none());
         assert!(files.script.is_none());
+        let url = files.extension_release_url().unwrap();
+        assert_eq!(
+            url,
+            concat!(
+                "https://github.com/bengHak/ai-taskmanager/releases/tag/v",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
