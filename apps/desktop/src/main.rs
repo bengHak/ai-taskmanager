@@ -183,6 +183,7 @@ impl Board {
                 b.received = feed.received;
                 if reconnected {
                     b.tool_calls.on_collector_reconnected();
+                    b.usage.on_collector_reconnected();
                 }
                 if reconnected
                     && (b.notice.contains("수집기")

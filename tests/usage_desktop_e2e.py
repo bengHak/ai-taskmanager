@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -20,7 +21,10 @@ def fake_clients(root, bins):
     root.mkdir()
     def executable(name, code):
         path = root/name
-        put(path, f"#!{sys.executable}\n" + code)
+        put(path, f"#!{sys.executable}\n" + """import os,pathlib
+if pids := os.environ.get('AITM_TEST_PIDS'):
+    (pathlib.Path(pids)/str(os.getpid())).write_text(pathlib.Path(__file__).name)
+""" + code)
         path.chmod(0o755)
     executable("codex", """import sys,json,time
 assert sys.argv[1:] == ['app-server']
@@ -50,11 +54,10 @@ else:
     print(json.dumps([{'provider':'Claude','plan':'Max','freshness':{'fetched_at':int(time.time()),'stale':False},'metrics':[{'label':'Session','used_percent':18},{'label':'Opus','used_percent':49}]}]))
 """)
     executable("aitm-usage-events", """import os,sys,time,pathlib
-if pids := os.environ.get('AITM_TEST_PIDS'):
-    (pathlib.Path(pids)/str(os.getpid())).touch()
 gate=os.environ.get('AITM_TEST_SCAN_GATE')
 if gate:
     while not pathlib.Path(gate).exists():time.sleep(.1)
+if (pathlib.Path(os.environ['AITM_HOME'])/'fail-event-scan').exists():sys.exit(1)
 binary=os.environ['AITM_TEST_EVENTS']
 os.execv(binary,[binary])
 """)
@@ -74,7 +77,23 @@ def custom_date_logs(profile):
         "".join(json.dumps(row)+"\n" for row in rows))
 
 
-def journey(bins, output, lang, size, custom_dates_only=False):
+def connection_log(profile, tokens):
+    # Keep event times distinct from the file's modification time.
+    stamp = (datetime.now(timezone.utc)-timedelta(minutes=3)).isoformat(timespec="seconds")
+    path = profile/f".codex/sessions/rollout-2026-12-11T00-00-00-{THREAD}.jsonl"
+    if not path.exists():
+        meta = dict(type="session_meta", payload=dict(id=THREAD, cwd="/tmp/synthetic", model_provider="openai"))
+        put(path, json.dumps(meta)+"\n")
+    rows = [
+        dict(type="turn_context", timestamp=stamp, payload=dict(model="gpt-5")),
+        dict(type="event_msg", timestamp=stamp, payload=dict(type="token_count", info=dict(
+            last_token_usage=dict(input_tokens=tokens-10, output_tokens=10)))),
+    ]
+    with path.open("a", encoding="utf-8") as stream:
+        stream.writelines(json.dumps(row)+"\n" for row in rows)
+
+
+def journey(bins, output, lang, size, custom_dates_only=False, connection_only=False):
     with tempfile.TemporaryDirectory(prefix="aitm-usage-ui-") as tmp, ForegroundCheck() as foreground:
         foreground.track(os.getpid())
         root = Path(tmp)
@@ -85,7 +104,13 @@ def journey(bins, output, lang, size, custom_dates_only=False):
         days = [190, 124, 91, 52, 15, 7, 6, 5, 4, 3, 2, 2, 1, 0]
         times = [(today-timedelta(days=d)+timedelta(hours=int(i==11)*4)).isoformat() for i,d in enumerate(days)]
         spike = (today-timedelta(days=2)).date().isoformat()
-        if custom_dates_only:
+        if connection_only:
+            config = profile/".config/tokscale"
+            put(config/"settings.json", json.dumps({"scanner": {"bucketTimezone": "Asia/Seoul"}}))
+            for name in ["litellm", "models-dev", "openrouter"]:
+                put(config/"cache"/f"pricing-{name}.json", json.dumps({"timestamp": int(time.time()), "data": {}}))
+            connection_log(profile, 183)
+        elif custom_dates_only:
             custom_date_logs(profile)
             config = profile/".config/tokscale"
         else:
@@ -97,17 +122,20 @@ def journey(bins, output, lang, size, custom_dates_only=False):
                    HOME=str(profile), AITM_TOKSCALE_HOME=str(profile),
                    AITM_TOKSCALE_BIN=str(root/"bin/tokscale"), TOKSCALE_CONFIG_DIR=str(config),
                    AITM_LOCALE=lang, AITM_DISABLE_UPDATE_CHECK="1", TZ="Asia/Seoul",
+                   CODEX_HOME=str(profile/".codex"), ORCA_DATA_DIR=str(profile/"orca"),
+                   GEMINI_CLI_HOME=str(profile/"gemini"),
                    PATH=str(root/"bin")+os.pathsep+os.environ["PATH"])
         env["AITM_TEST_EVENTS"]=str(bins/"aitm-usage-events")
         pids = root/"pids"
         pids.mkdir()
         env["AITM_TEST_PIDS"] = str(pids)
-        if custom_dates_only:
+        if custom_dates_only or connection_only:
             env.update({k: "http://127.0.0.1:1" for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]})
-        slow=not custom_dates_only and lang=="en" and size=="wide"
+        slow=not (custom_dates_only or connection_only) and lang=="en" and size=="wide"
         if slow:env["AITM_TEST_SCAN_GATE"]=str(root/"allow-scan")
         output.mkdir(parents=True,exist_ok=True)
         processes=[]
+        background_actions = 0
         session = str(uuid.uuid4())
         def check_foreground():
             for path in pids.iterdir():
@@ -120,6 +148,7 @@ def journey(bins, output, lang, size, custom_dates_only=False):
             return proc
         def loc(en,ko):return en if lang=="en" else ko
         def ui(action,*args):
+            nonlocal background_actions
             cmd=[os.environ.get("ORCA_CLI_COMMAND") or "orca","computer",action,"--app",f"pid:{app.pid}",
                  "--session",session,*args,"--json"]
             with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
@@ -134,6 +163,7 @@ def journey(bins, output, lang, size, custom_dates_only=False):
             if not data.get("ok"):raise RuntimeError(data.get("error"))
             if action not in {"get-app-state", "wait"}:
                 assert data["result"]["action"]["delivery"] == "background", data["result"]["action"]
+                background_actions += 1
             return data["result"]
         def tree():
             try:
@@ -274,8 +304,83 @@ def journey(bins, output, lang, size, custom_dates_only=False):
             dst=output/f"{lang}-{size}-{name}.png"
             shutil.copyfile(shot,dst)
             print(dst,flush=True)
+        def connection(daemon):
+            waiting = loc("Wait for reconnection or select Restart collector.",
+                          "연결을 기다리거나 수집기 재시작을 선택하세요.")
+            no_report = loc("No report yet.", "아직 수집 결과가 없습니다.")
+            last_report = loc("Showing the last report.", "마지막 수집 결과입니다.")
+            failed = loc("Collection failed · select Recollect to retry", "수집 실패 · 새로 수집으로 다시 시도하세요")
+            restart = loc("Restart collector", "수집기 재시작")
+            refresh = loc("Recollect", "새로 수집")
+            total = loc("Total tokens", "총 토큰")
+            stamp = re.compile(r"^\s*\d+ text (\d{2}:\d{2}:\d{2}\s+·\s+Asia/Seoul)$", re.M)
+
+            def read_report(state, tokens):
+                assert re.search(r"text "+re.escape(total)+r"\n\s*\d+ text "+str(tokens)+r"$", state, re.M), state
+                return stamp.search(state)[1]
+
+            def evidence(label, state):
+                filtered = [line for line in state.splitlines() if any(
+                    text in line for text in [waiting, failed, restart, refresh, total, "Asia/Seoul"]
+                ) or re.search(r"text (?:183|287|311)$", line)]
+                (output/f"{lang}-{size}-{label}.txt").write_text("\n".join(filtered)+"\n", encoding="utf-8")
+                capture(label)
+
+            def outage(message):
+                ui("wait", "--text", message+" "+waiting, "--timeout", "20000")
+                state = tree()
+                assert f"button {restart}" in state and failed not in state, state
+                assert any("button" in line and refresh in line and "disabled" in line.lower()
+                           for line in state.splitlines()), state
+                return state
+
+            def report(tokens):
+                try:
+                    ui("wait", "--text", f"text {tokens}", "--timeout", "25000")
+                except RuntimeError as err:
+                    raise AssertionError(f"Expected {tokens} tokens:\n{tree()}") from err
+                ui("wait", "--enabled", refresh)
+                state = tree()
+                assert restart not in state and waiting not in state and failed not in state, state
+                return read_report(state, tokens), state
+
+            state = outage(no_report)
+            assert stamp.search(state) is None and total not in state, state
+            evidence("outage-empty", state)
+            daemon.send_signal(signal.SIGCONT)
+            first, state = report(183)
+            evidence("before", state)
+            daemon.send_signal(signal.SIGSTOP)
+            connection_log(profile, 104)
+            state = outage(last_report)
+            assert read_report(state, 183) == first, state
+            evidence("outage-retained", state)
+            daemon.kill()
+            daemon.wait(timeout=10)
+            replacement = start("aitm-daemon")
+            recovered, state = report(287)
+            assert replacement.poll() is None and recovered != first, state
+            evidence("recovered", state)
+
+            failure = home/"fail-event-scan"
+            failure.touch()
+            click(refresh)
+            ui("wait", "--text", failed, "--timeout", "20000")
+            ui("wait", "--enabled", refresh)
+            state = tree()
+            assert waiting not in state and restart not in state, state
+            assert read_report(state, 287) == recovered, state
+            evidence("connected-scan-failed", state)
+            failure.unlink()
+            connection_log(profile, 24)
+            click(refresh)
+            retried, state = report(311)
+            assert retried != recovered, state
+            evidence("retried", state)
+            print(f"Passed Usage in {lang} at {size}: 183 ({first}) → 287 ({recovered}) automatically, "
+                  f"then 311 ({retried}) via Recollect after a connected scan failure.")
         try:
-            start("aitm-daemon")
+            daemon = start("aitm-daemon")
             deadline=time.monotonic()+30
             while not (home/"aitm.sock").exists() and time.monotonic()<deadline:time.sleep(.1)
             msg={"key":(home/"ipc.key").read_text(),"request":{"op":"inventory","report":{
@@ -284,8 +389,13 @@ def journey(bins, output, lang, size, custom_dates_only=False):
             with socket.socket(socket.AF_UNIX) as s:
                 s.connect(str(home/"aitm.sock"));s.sendall(json.dumps(msg).encode()+b"\n")
                 assert not json.loads(s.makefile("rb").readline()).get("error")
+            if connection_only:
+                daemon.send_signal(signal.SIGSTOP)
             app=start("aitm-desktop")
             click(loc("Usage","사용량"))
+            if connection_only:
+                connection(daemon)
+                return
             if custom_dates_only:
                 custom_dates()
                 return
@@ -342,8 +452,11 @@ def journey(bins, output, lang, size, custom_dates_only=False):
         finally:
             for proc in reversed(processes):
                 if proc.poll() is None:
-                    proc.terminate();proc.wait(timeout=12)
+                    proc.terminate()
+                    proc.send_signal(signal.SIGCONT)
+                    proc.wait(timeout=12)
             check_foreground()
+            print(f"Background actions: {background_actions}/{background_actions}.", flush=True)
 
 
 if __name__=="__main__":
@@ -352,6 +465,8 @@ if __name__=="__main__":
     parser.add_argument("--captures",type=Path,required=True)
     parser.add_argument("--locale",choices=["en","ko"],default="en")
     parser.add_argument("--size",choices=["wide","medium","compact"],default="wide")
-    parser.add_argument("--custom-dates-only", action="store_true", help="Test date validation and dismissal against Seoul day boundaries")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--custom-dates-only", action="store_true", help="Test date validation and dismissal against Seoul day boundaries")
+    mode.add_argument("--connection-only", action="store_true", help="Test held collector IPC, automatic recovery and a connected scan failure")
     args=parser.parse_args()
-    journey(args.bin_dir.resolve(),args.captures.resolve(),args.locale,args.size,args.custom_dates_only)
+    journey(args.bin_dir.resolve(),args.captures.resolve(),args.locale,args.size,args.custom_dates_only,args.connection_only)

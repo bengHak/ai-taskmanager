@@ -99,6 +99,13 @@ pub(super) struct View {
     calculation: Option<Task<()>>,
 }
 
+impl View {
+    pub(super) fn on_collector_reconnected(&mut self) {
+        self.polled = None;
+        self.status = None;
+    }
+}
+
 impl Board {
     fn usage_bucket_focus(&self, c: &Context<Self>) -> FocusHandle {
         let i = self.usage.chart_count.get();
@@ -120,6 +127,9 @@ impl Board {
         self.usage.location.selected = None;
     }
     fn poll_dashboard(&mut self, c: &mut Context<Self>) {
+        if self.status.is_some() {
+            return;
+        }
         let v = &mut self.usage;
         let interval = if v.status == Some(Status::Scanning) {
             1
@@ -163,7 +173,8 @@ impl Board {
                             b.usage.results = None;
                         }
                     }
-                    Err(_) => b.usage.status = Some(Status::Failed),
+                    Err(_) if b.status.is_none() => b.usage.status = Some(Status::Failed),
+                    Err(_) => {}
                 }
                 c.notify();
             });
@@ -558,7 +569,12 @@ impl Board {
                         .px(px(14.))
                         .py(px(5.))
                         .gap(px(12.))
-                        .child(txt(message, 12., color))
+                        .child(
+                            txt(message, 12., color)
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal(),
+                        )
                         .when(
                             self.usage.fallback || self.usage.status == Some(Status::Unavailable),
                             |r| {
@@ -618,6 +634,22 @@ impl Board {
     }
 
     fn usage_status(&self) -> Option<(&'static str, u32)> {
+        if self.status.is_some() {
+            return Some((
+                if self.usage.index.is_some() {
+                    t(
+                        "마지막 수집 결과입니다. 연결을 기다리거나 수집기 재시작을 선택하세요.",
+                        "Showing the last report. Wait for reconnection or select Restart collector.",
+                    )
+                } else {
+                    t(
+                        "아직 수집 결과가 없습니다. 연결을 기다리거나 수집기 재시작을 선택하세요.",
+                        "No report yet. Wait for reconnection or select Restart collector.",
+                    )
+                },
+                AMBER,
+            ));
+        }
         Some(match self.usage.status {
             Some(Status::Disabled) => (
                 t(

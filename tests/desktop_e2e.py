@@ -38,12 +38,14 @@ def main():
         args.captures.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="aitm-ux-") as directory, ForegroundCheck() as foreground:
+        foreground.track(os.getpid())
         env = dict(os.environ, AITM_AUTO_DISCOVERY="0", AITM_HOME=str(Path(directory) / "data"),
-                   AITM_QA_BACKGROUND="1", AITM_DISABLE_UPDATE_CHECK="1",
+                   HOME=directory, AITM_QA_BACKGROUND="1", AITM_DISABLE_UPDATE_CHECK="1",
                    CODEX_HOME=str(Path(directory) / "codex-home"),
                    ORCA_DATA_DIR=str(Path(directory) / "orca-data"),
                    GEMINI_CLI_HOME=str(Path(directory) / "gemini-home"))
         children = []
+        background_actions = 0
 
         def start(name, *args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL):
             foreground.check()
@@ -54,6 +56,7 @@ def main():
             return proc
 
         def ui(action, *options):
+            nonlocal background_actions
             command = [os.environ.get("ORCA_CLI_COMMAND") or "orca", "computer", action,
                        "--app", f"pid:{desktop.pid}", *options, "--json"]
             deadline = time.monotonic()+60
@@ -75,8 +78,9 @@ def main():
                 data = json.loads(output)
                 if data.get("ok"):
                     result = data["result"]
-                    if result.get("action", {}).get("delivery") == "foreground":
-                        raise AssertionError(f"Orca reported foreground delivery for {action}")
+                    if action not in {"wait", "get-app-state"}:
+                        assert result.get("action", {}).get("delivery") == "background", result
+                        background_actions += 1
                     foreground.check()
                     return result
                 error = data.get("error", {})
@@ -906,6 +910,7 @@ def main():
                 if proc.poll() is None:
                     proc.terminate()
                     proc.wait(timeout=10)
+            print(f"Background actions: {background_actions}/{background_actions}.", flush=True)
 
 
 if __name__ == "__main__":

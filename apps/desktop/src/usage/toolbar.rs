@@ -150,13 +150,34 @@ impl Board {
                     ));
                 }
             }
-            header = header.child(compact_button(
-                "usage-refresh",
-                t("새로 수집", "Recollect"),
-                false,
-                c,
-                |b, _, _| b.usage.refresh = true,
-            ));
+            let recollect = t("새로 수집", "Recollect");
+            header = header.child(
+                gpui::base::Button::new("usage-refresh")
+                    .accessibility_id("usage-refresh")
+                    .accessibility_label(recollect)
+                    .disabled(self.status.is_some())
+                    .h(px(24.))
+                    .px(px(8.))
+                    .flex_none()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(CONTROL_BORDER))
+                    .bg(rgb(RAISED))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(TEXT_SOFT))
+                    .when(self.status.is_none(), |button| button.cursor_pointer())
+                    .focus_visible(|s| s.border_color(rgb(ACCENT)))
+                    .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                    .styles(|s| s.disabled(|s| s.bg(rgb(SURFACE_DIM)).text_color(rgb(MUTED))))
+                    .child(recollect)
+                    .on_click(c.listener(|b, _, _, c| {
+                        if b.status.is_none() {
+                            b.usage.refresh = true;
+                            c.notify();
+                        }
+                    })),
+            );
         }
         let mut nav = strip().bg(rgb(SURFACE)).gap(px(5.));
         if !self.usage.history.is_empty() {
