@@ -49,7 +49,10 @@ if ($Action -eq 'Cleanup') {
             $key = $base.OpenSubKey($registryPath)
             if ($null -ne $key) {
                 try {
-                    if ($key.GetValue('') -ne $manifest -or $key.ValueCount -ne 1 -or $key.SubKeyCount -ne 0) {
+                    $registeredPath = $key.GetValue('')
+                    if ($registeredPath -isnot [string] -or
+                        [IO.Path]::GetFullPath($registeredPath) -ne $manifest -or
+                        $key.ValueCount -ne 1 -or $key.SubKeyCount -ne 0) {
                         throw 'The registration slot no longer contains only this test registration. It was preserved.'
                     }
                 } finally { $key.Dispose() }
@@ -145,7 +148,14 @@ function Click-Button([string]$Label) {
 if ($Action -eq 'Register') {
     Assert-CleanSlot
     if ($ExtensionId -cnotmatch '^[a-p]{32}$') { throw 'Expected a Chrome extension ID.' }
-    Start-Process -FilePath (Join-Path $Package 'Start AITM.cmd') -WorkingDirectory $Package
+    $launcher = [Diagnostics.ProcessStartInfo]::new($env:ComSpec, '/d /c call "Start AITM.cmd"')
+    $launcher.WorkingDirectory = $Package
+    $launcher.UseShellExecute = $false
+    $launcher.CreateNoWindow = $true
+    $launch = [Diagnostics.Process]::Start($launcher)
+    try {
+        if (!$launch.WaitForExit(10000) -or $launch.ExitCode -ne 0) { throw 'Start AITM.cmd failed.' }
+    } finally { $launch.Dispose() }
     Click-Button 'Skip for now'
     Click-Button 'Settings'
     Click-Button 'Connections'
@@ -159,7 +169,12 @@ if ($Action -eq 'Register') {
     try {
         $key = $base.OpenSubKey($registryPath)
         if ($null -eq $key) { throw 'The desktop did not register the AITM native host under HKCU.' }
-        try { $key.GetValue('') } finally { $key.Dispose() }
+        try {
+            if ($key.GetValueKind('') -ne [Microsoft.Win32.RegistryValueKind]::String) {
+                throw 'The native host registry entry must be REG_SZ.'
+            }
+            $key.GetValue('')
+        } finally { $key.Dispose() }
     } finally { $base.Dispose() }
 } else {
     Click-Button 'Explorer'

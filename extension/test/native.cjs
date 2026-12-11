@@ -91,6 +91,7 @@ async function test() {
   let ctx,
     desktop,
     daemon,
+    failed = false,
     registered = false;
   async function startDaemon() {
     daemon = spawn(bin("aitm-daemon"), [], { env, stdio: "ignore" });
@@ -198,12 +199,15 @@ async function test() {
       assert.deepEqual(snapshot().sessions, []);
       registered = true;
       const registryPath = windows("Register", "-ExtensionId", loaded.id);
-      assert.equal(registryPath, manifestPath);
+      assert.equal(path.normalize(registryPath), manifestPath);
       const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
       assert.equal(manifest.name, "org.aitm.bridge");
       assert.equal(manifest.type, "stdio");
       assert.deepEqual(manifest.allowed_origins, [`chrome-extension://${loaded.id}/`]);
-      assert.equal(fs.realpathSync.native(manifest.path), fs.realpathSync.native(bin("aitm")));
+      assert.equal(
+        path.toNamespacedPath(fs.realpathSync.native(manifest.path)),
+        path.toNamespacedPath(fs.realpathSync.native(bin("aitm"))),
+      );
       console.log("Invoked Register now in the packaged desktop without Python. Verified HKCU, the matching extension origin, and the adjacent aitm.exe.");
     } else {
       assert.equal(loaded.id, id);
@@ -614,6 +618,7 @@ async function test() {
       "Passed: native Chrome delivery on four DOM fixtures, exact focus with a duplicate tab open, fast completion, freeze/resume, extension reload, durable replay, acknowledgements and tab teardown",
     );
   } catch (error) {
+    failed = true;
     const sw = ctx?.serviceWorkers()[0];
     if (sw)
       console.error(
@@ -649,6 +654,9 @@ async function test() {
             configure("--unregister");
           }
         }
+      } catch (cleanupError) {
+        if (!failed) throw cleanupError;
+        console.error("Native host cleanup also failed:", cleanupError);
       } finally {
         await stopDaemon();
         fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
