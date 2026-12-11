@@ -148,14 +148,9 @@ function Click-Button([string]$Label) {
 if ($Action -eq 'Register') {
     Assert-CleanSlot
     if ($ExtensionId -cnotmatch '^[a-p]{32}$') { throw 'Expected a Chrome extension ID.' }
-    $launcher = [Diagnostics.ProcessStartInfo]::new($env:ComSpec, '/d /c call "Start AITM.cmd"')
-    $launcher.WorkingDirectory = $Package
-    $launcher.UseShellExecute = $false
-    $launcher.CreateNoWindow = $true
-    $launch = [Diagnostics.Process]::Start($launcher)
-    try {
-        if (!$launch.WaitForExit(10000) -or $launch.ExitCode -ne 0) { throw 'Start AITM.cmd failed.' }
-    } finally { $launch.Dispose() }
+    # The desktop stays running after this helper exits. Start it without
+    # attaching the Node caller's captured output pipes to the launcher.
+    Start-Process -FilePath (Join-Path $Package 'Start AITM.cmd') -WorkingDirectory $Package
     Click-Button 'Skip for now'
     Click-Button 'Settings'
     Click-Button 'Connections'
