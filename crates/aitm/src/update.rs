@@ -946,6 +946,15 @@ impl std::fmt::Display for ReleaseCheckReadError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseCheckParseError;
+
+impl std::fmt::Display for ReleaseCheckParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("릴리즈 메타데이터 JSON을 해석하지 못했습니다.")
+    }
+}
+
 pub fn check_latest_release_with(
     api_url: &str,
     policy: &UrlPolicy,
@@ -965,8 +974,7 @@ pub fn check_latest_release_with(
         .limit(MAX_API_RESPONSE_BYTES)
         .read_to_string()
         .context(ReleaseCheckReadError)?;
-    let release: GitHubRelease =
-        serde_json::from_str(&body).context("릴리즈 메타데이터 JSON을 해석하지 못했습니다.")?;
+    let release: GitHubRelease = serde_json::from_str(&body).context(ReleaseCheckParseError)?;
     ensure!(!release.draft, "공개되지 않은 초안 릴리즈입니다.");
     let latest = parse_version(&release.tag_name).ok_or_else(|| {
         anyhow!(
@@ -2946,6 +2954,7 @@ mod tests {
 
         let error = check("/short").unwrap_err();
         assert!(error.is::<ReleaseCheckReadError>());
+        assert!(!error.is::<ReleaseCheckParseError>());
         let Some(ureq::Error::Io(source)) = error.downcast_ref::<ureq::Error>() else {
             panic!("expected I/O cause: {error:#}");
         };
@@ -2956,8 +2965,9 @@ mod tests {
         );
 
         let error = check("/malformed").unwrap_err();
+        assert!(error.is::<ReleaseCheckParseError>());
         assert!(!error.is::<ReleaseCheckReadError>());
-        assert!(error.is::<serde_json::Error>());
+        assert!(error.downcast_ref::<serde_json::Error>().unwrap().is_eof());
         assert_eq!(
             error.to_string(),
             "릴리즈 메타데이터 JSON을 해석하지 못했습니다."

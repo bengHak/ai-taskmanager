@@ -257,28 +257,39 @@ fn platform_asset_name() -> &'static str {
 }
 
 #[test]
-fn update_check_incomplete_response_keeps_cli_error() {
+fn update_check_metadata_response_failures_keep_cli_errors() {
     let path = "/releases/latest";
-    let response = MockResponse {
-        body: b"{\"tag_name\":\"".to_vec(),
-        declared_length: Some(512),
-        ..MockResponse::status(200)
-    };
-    let server = MockServer::start(HashMap::from([(path.into(), response)]));
-    let temp = TempDir::new("incomplete-response");
-    let result = Command::new(aitm_bin())
-        .args(["update", "--check", "--json"])
-        .env("AITM_HOME", temp.path())
-        .env("AITM_UPDATE_API_URL", server.url(path))
-        .output()
-        .unwrap();
-    assert_eq!(result.status.code(), Some(1));
-    assert!(result.stdout.is_empty());
-    assert_eq!(
-        String::from_utf8(result.stderr).unwrap().trim_end(),
-        "Error: 릴리즈 응답을 읽지 못했습니다: io: Peer disconnected"
-    );
-    assert_eq!(server.paths(), [path]);
+    for (declared_length, expected_error) in [
+        (
+            Some(512),
+            "Error: 릴리즈 응답을 읽지 못했습니다: io: Peer disconnected",
+        ),
+        (
+            None,
+            "Error: 릴리즈 메타데이터 JSON을 해석하지 못했습니다.\n\nCaused by:\n    EOF while parsing a string at line 1 column 13",
+        ),
+    ] {
+        let response = MockResponse {
+            body: b"{\"tag_name\":\"".to_vec(),
+            declared_length,
+            ..MockResponse::status(200)
+        };
+        let server = MockServer::start(HashMap::from([(path.into(), response)]));
+        let temp = TempDir::new("metadata-response");
+        let result = Command::new(aitm_bin())
+            .args(["update", "--check", "--json"])
+            .env("AITM_HOME", temp.path())
+            .env("AITM_UPDATE_API_URL", server.url(path))
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(result.stderr).unwrap().trim_end(),
+            expected_error
+        );
+        assert_eq!(server.paths(), [path]);
+    }
 }
 
 #[test]

@@ -11,8 +11,8 @@ pub(super) use aitm::update::{
 };
 use aitm::update::{
     ChecksumMismatch, PackageDownloadHttpError, PackageDownloadReadError,
-    PackageDownloadRequestError, ReleaseCheckHttpError, ReleaseCheckReadError,
-    ReleaseCheckRequestError,
+    PackageDownloadRequestError, ReleaseCheckHttpError, ReleaseCheckParseError,
+    ReleaseCheckReadError, ReleaseCheckRequestError,
 };
 use anyhow::Result;
 use gpui::{App, Entity};
@@ -111,6 +111,7 @@ pub(super) enum UpdateError {
     ReleaseCheckHttp(ReleaseCheckHttpError),
     ReleaseCheckRequest,
     ReleaseCheckRead,
+    ReleaseCheckParse,
     PackageDownloadHttp(PackageDownloadHttpError),
     PackageDownloadRequest,
     PackageDownloadInterrupted,
@@ -127,6 +128,8 @@ impl From<anyhow::Error> for UpdateError {
             Self::ReleaseCheckRequest
         } else if error.is::<ReleaseCheckReadError>() {
             Self::ReleaseCheckRead
+        } else if error.is::<ReleaseCheckParseError>() {
+            Self::ReleaseCheckParse
         } else if let Some(&failure) = error.downcast_ref::<PackageDownloadHttpError>() {
             Self::PackageDownloadHttp(failure)
         } else if error.is::<PackageDownloadRequestError>() {
@@ -156,6 +159,12 @@ impl UpdateError {
                 .pick(
                     "업데이트 확인 응답을 끝까지 받지 못했습니다. ‘업데이트 확인’을 눌러 다시 시도해 주세요.",
                     "The update check received an incomplete response. Select “Check for updates” to retry.",
+                )
+                .into(),
+            Self::ReleaseCheckParse => loc
+                .pick(
+                    "업데이트 확인 응답의 릴리즈 정보가 올바르지 않습니다. ‘업데이트 확인’을 눌러 다시 시도해 주세요.",
+                    "The update check received invalid release information. Select “Check for updates” to retry.",
                 )
                 .into(),
             Self::PackageDownloadHttp(PackageDownloadHttpError(status)) => {
@@ -1047,6 +1056,28 @@ mod tests {
         assert_eq!(
             error.message_for(Locale::Ko),
             "업데이트 확인 응답을 끝까지 받지 못했습니다. ‘업데이트 확인’을 눌러 다시 시도해 주세요."
+        );
+        let status = Status::Error {
+            error,
+            release_url: RELEASES_FALLBACK_URL.into(),
+            available: None,
+        };
+        assert!(!status.is_busy());
+        assert!(status.installable_update().is_none());
+    }
+
+    #[test]
+    fn release_check_parse_failure_is_localized_and_allows_another_check() {
+        let source = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let error = UpdateError::from(anyhow::Error::new(source).context(ReleaseCheckParseError));
+        assert_eq!(error, UpdateError::ReleaseCheckParse);
+        assert_eq!(
+            error.message_for(Locale::En),
+            "The update check received invalid release information. Select “Check for updates” to retry."
+        );
+        assert_eq!(
+            error.message_for(Locale::Ko),
+            "업데이트 확인 응답의 릴리즈 정보가 올바르지 않습니다. ‘업데이트 확인’을 눌러 다시 시도해 주세요."
         );
         let status = Status::Error {
             error,
