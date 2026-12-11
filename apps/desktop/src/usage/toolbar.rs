@@ -1,11 +1,51 @@
 use super::*;
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub(super) enum Menu {
+pub(super) enum Filter {
     Clients,
     Models,
     Providers,
-    Dates,
+}
+
+pub(super) enum Menu {
+    Filter(Filter),
+    Dates(DateEditor),
+}
+
+pub(super) struct DateEditor {
+    start: Entity<InputState>,
+    end: Entity<InputState>,
+    error: Option<DateError>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DateError {
+    InvalidDate,
+    ReversedRange,
+}
+
+impl DateError {
+    fn message(&self) -> &'static str {
+        match self {
+            Self::InvalidDate => t(
+                "시작일과 종료일에 유효한 날짜를 YYYY-MM-DD 형식으로 입력하세요.",
+                "Enter valid start and end dates in YYYY-MM-DD format.",
+            ),
+            Self::ReversedRange => t(
+                "시작일은 종료일과 같거나 그보다 이전이어야 합니다.",
+                "The start date must be on or before the end date.",
+            ),
+        }
+    }
+}
+
+fn custom_period(start: &str, end: &str) -> Result<Period, DateError> {
+    let start = start.parse().map_err(|_| DateError::InvalidDate)?;
+    let end = end.parse().map_err(|_| DateError::InvalidDate)?;
+    if start > end {
+        return Err(DateError::ReversedRange);
+    }
+    Ok(Period::Custom(start, end))
 }
 
 pub(super) fn group_name(g: Group) -> &'static str {
@@ -176,9 +216,13 @@ impl Board {
             ))
             .child(div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(LINE)));
         for (menu, name, count) in [
-            (Menu::Clients, t("클라이언트", "Client"), q.clients.len()),
-            (Menu::Models, t("모델", "Model"), q.models.len()),
-            (Menu::Providers, t("공급자", "Provider"), q.providers.len()),
+            (Filter::Clients, t("클라이언트", "Client"), q.clients.len()),
+            (Filter::Models, t("모델", "Model"), q.models.len()),
+            (
+                Filter::Providers,
+                t("공급자", "Provider"),
+                q.providers.len(),
+            ),
         ] {
             let name = if count > 0 {
                 format!("{name} · {count}")
@@ -189,13 +233,13 @@ impl Board {
                 compact_button(
                     format!("usage-filter-{menu:?}"),
                     name,
-                    count > 0 || self.usage.menu == Some(menu),
+                    count > 0 || matches!(&self.usage.menu, Some(Menu::Filter(f)) if *f == menu),
                     c,
                     move |b, _, _| {
-                        b.usage.menu = if b.usage.menu == Some(menu) {
+                        b.usage.menu = if matches!(&b.usage.menu, Some(Menu::Filter(f)) if *f == menu) {
                             None
                         } else {
-                            Some(menu)
+                            Some(Menu::Filter(menu))
                         };
                     },
                 )
@@ -204,7 +248,7 @@ impl Board {
             );
         }
         let mut result = col().flex_none().child(bar);
-        if let Some(menu) = self.usage.menu {
+        if let Some(menu) = &self.usage.menu {
             result = result.child(self.usage_menu(menu, c));
         }
         let mut chips = strip();
@@ -218,6 +262,7 @@ impl Board {
                 true,
                 c,
                 move |b, _, _| {
+                    b.dismiss_usage_dates();
                     b.usage.location.query.scope.remove(i);
                     b.usage.location.page = 0;
                 },
@@ -239,7 +284,10 @@ impl Board {
                 format!("{}  ×", label(&k)),
                 true,
                 c,
-                move |b, _, _| b.toggle_usage_filter(&k),
+                move |b, _, _| {
+                    b.dismiss_usage_dates();
+                    b.toggle_usage_filter(&k);
+                },
             ));
         }
         if !q.scope.is_empty()
@@ -267,52 +315,56 @@ impl Board {
         self.usage.location.page = 0;
         self.usage.location.selected = None;
     }
-    fn usage_menu(&self, menu: Menu, c: &Context<Self>) -> Div {
-        let mut bar = strip().bg(rgb(RAISED));
-        if menu == Menu::Dates {
-            if let Some((a, b)) = &self.usage.dates {
-                for (input, name) in [(a, t("시작일", "Start date")), (b, t("종료일", "End date"))]
-                {
-                    bar = bar.child(txt(name, 11., SUB)).child(
-                        div()
-                            .w(px(130.))
-                            .child(Input::new(input).small().aria_label(name)),
-                    );
-                }
-                bar = bar.child(compact_button(
-                    "apply-period",
-                    t("적용", "Apply"),
-                    true,
-                    c,
-                    |b, _, c| {
-                        if let Some((a, last)) = &b.usage.dates
-                            && let (Ok(a), Ok(last)) = (
-                                a.read(c).value().parse::<NaiveDate>(),
-                                last.read(c).value().parse::<NaiveDate>(),
-                            )
-                            && a <= last
-                        {
-                            b.usage_period(Period::Custom(a, last));
-                        } else {
-                            b.usage.hint = t(
-                                "시작일과 종료일을 YYYY-MM-DD 순서로 입력하세요",
-                                "Enter valid start and end dates as YYYY-MM-DD",
-                            )
-                            .into();
-                        }
-                    },
-                ));
+    fn usage_menu(&self, menu: &Menu, c: &Context<Self>) -> Div {
+        let mut bar = strip();
+        if let Menu::Dates(editor) = menu {
+            for (input, name) in [
+                (&editor.start, t("시작일", "Start date")),
+                (&editor.end, t("종료일", "End date")),
+            ] {
+                bar = bar.child(
+                    row()
+                        .flex_none()
+                        .gap(px(5.))
+                        .child(txt(name, 11., SUB))
+                        .child(
+                            div()
+                                .w(px(130.))
+                                .child(Input::new(input).small().aria_label(name)),
+                        ),
+                );
             }
-        } else if let Some((_, idx)) = &self.usage.index {
+            bar = bar.child(compact_button(
+                "apply-period",
+                t("적용", "Apply"),
+                true,
+                c,
+                |b, w, c| {
+                    let Some(Menu::Dates(editor)) = b.usage.menu.as_mut() else {
+                        return;
+                    };
+                    match custom_period(&editor.start.read(c).value(), &editor.end.read(c).value())
+                    {
+                        Ok(period) => {
+                            b.usage_period(period);
+                            b.root.focus(w, c);
+                        }
+                        Err(error) => editor.error = Some(error),
+                    }
+                },
+            ));
+        } else if let Menu::Filter(filter) = menu
+            && let Some((_, idx)) = &self.usage.index
+        {
             let q = &self.usage.location.query;
-            let values: Vec<(Bucket, bool)> = match menu {
-                Menu::Clients => idx
+            let values: Vec<(Bucket, bool)> = match filter {
+                Filter::Clients => idx
                     .choices
                     .clients
                     .iter()
                     .map(|v| (Bucket::Agent(v.clone()), q.clients.contains(v)))
                     .collect(),
-                Menu::Models => idx
+                Filter::Models => idx
                     .choices
                     .models
                     .iter()
@@ -323,13 +375,12 @@ impl Board {
                         )
                     })
                     .collect(),
-                Menu::Providers => idx
+                Filter::Providers => idx
                     .choices
                     .providers
                     .iter()
                     .map(|v| (Bucket::Provider(v.clone()), q.providers.contains(v)))
                     .collect(),
-                Menu::Dates => vec![],
             };
             for (i, (key, active)) in values.into_iter().enumerate() {
                 bar = bar.child(compact_button(
@@ -346,17 +397,35 @@ impl Board {
             t("닫기", "Done"),
             false,
             c,
-            |b, _, _| b.usage.menu = None,
+            |b, w, c| {
+                if matches!(b.usage.menu.take(), Some(Menu::Dates(_))) {
+                    b.root.focus(w, c);
+                }
+            },
         ));
+        let mut content = col().bg(rgb(RAISED)).child(bar);
+        if let Menu::Dates(DateEditor {
+            error: Some(error), ..
+        }) = menu
+        {
+            content = content.child(
+                txt(error.message(), 11.5, AMBER)
+                    .px(px(density::PAGE_PAD_X))
+                    .pb(px(5.)),
+            );
+        }
         div().max_h(px(160.)).child(
             div()
                 .id("usage-menu-scroll")
                 .max_h(px(160.))
                 .overflow_y_scroll()
-                .child(bar),
+                .child(content),
         )
     }
     fn usage_dates(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if matches!(self.usage.menu, Some(Menu::Dates(_))) {
+            return;
+        }
         let today = chrono::Local::now().date_naive();
         let (a, b) = self
             .usage
@@ -365,18 +434,21 @@ impl Board {
             .period
             .dates(today)
             .unwrap_or((today, today));
-        let a = c.new(|c| {
+        let start = c.new(|c| {
             let mut input = InputState::new(w, c);
             input.set_value(a.to_string(), w, c);
             input
         });
-        let b = c.new(|c| {
+        let end = c.new(|c| {
             let mut input = InputState::new(w, c);
             input.set_value(b.to_string(), w, c);
             input
         });
-        self.usage.dates = Some((a, b));
-        self.usage.menu = Some(Menu::Dates);
+        self.usage.menu = Some(Menu::Dates(DateEditor {
+            start,
+            end,
+            error: None,
+        }));
     }
     fn export_usage(&mut self, csv: bool, c: &mut Context<Self>) {
         let Some(report) = self
@@ -427,5 +499,37 @@ impl Board {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DateError, Period, custom_period};
+    use chrono::NaiveDate;
+
+    #[test]
+    fn custom_dates_distinguish_invalid_dates_and_reversed_ranges() {
+        assert_eq!(
+            custom_period("invalid", "2026-12-10"),
+            Err(DateError::InvalidDate)
+        );
+        assert_eq!(
+            custom_period("2026-12-09", "2026-02-30"),
+            Err(DateError::InvalidDate)
+        );
+        assert_eq!(
+            custom_period("2026-12-11", "2026-12-10"),
+            Err(DateError::ReversedRange)
+        );
+        let start = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        let end = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        assert_eq!(
+            custom_period("2026-12-09", "2026-12-10"),
+            Ok(Period::Custom(start, end))
+        );
+        assert_eq!(
+            custom_period("2026-12-10", "2026-12-10"),
+            Ok(Period::Custom(end, end))
+        );
     }
 }

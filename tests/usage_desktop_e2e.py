@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
+from macos_background import ForegroundCheck
 from usage_dashboard import logs, put, ROOT, THREAD
 
 
@@ -48,6 +50,8 @@ else:
     print(json.dumps([{'provider':'Claude','plan':'Max','freshness':{'fetched_at':int(time.time()),'stale':False},'metrics':[{'label':'Session','used_percent':18},{'label':'Opus','used_percent':49}]}]))
 """)
     executable("aitm-usage-events", """import os,sys,time,pathlib
+if pids := os.environ.get('AITM_TEST_PIDS'):
+    (pathlib.Path(pids)/str(os.getpid())).touch()
 gate=os.environ.get('AITM_TEST_SCAN_GATE')
 if gate:
     while not pathlib.Path(gate).exists():time.sleep(.1)
@@ -56,8 +60,23 @@ os.execv(binary,[binary])
 """)
 
 
-def journey(bins, output, lang, size):
-    with tempfile.TemporaryDirectory(prefix="aitm-usage-ui-") as tmp:
+def custom_date_logs(profile):
+    rows = [dict(type="session_meta", payload=dict(id=THREAD, cwd="/tmp/synthetic", model_provider="openai"))]
+    # The first and last events fall outside the selected Seoul dates.
+    for stamp, tokens in [("2026-12-08T14:59:00Z", 263), ("2026-12-08T15:01:00Z", 262),
+                          ("2026-12-10T14:59:00Z", 396), ("2026-12-10T15:01:00Z", 399)]:
+        rows.extend([
+            dict(type="turn_context", timestamp=stamp, payload=dict(model="gpt-5")),
+            dict(type="event_msg", timestamp=stamp, payload=dict(type="token_count", info=dict(
+                last_token_usage=dict(input_tokens=tokens-30, output_tokens=30)))),
+        ])
+    put(profile/f".codex/sessions/rollout-2026-12-08T14-59-00-{THREAD}.jsonl",
+        "".join(json.dumps(row)+"\n" for row in rows))
+
+
+def journey(bins, output, lang, size, custom_dates_only=False):
+    with tempfile.TemporaryDirectory(prefix="aitm-usage-ui-") as tmp, ForegroundCheck() as foreground:
+        foreground.track(os.getpid())
         root = Path(tmp)
         home = root/"data"
         profile = root/"profile"
@@ -66,33 +85,63 @@ def journey(bins, output, lang, size):
         days = [190, 124, 91, 52, 15, 7, 6, 5, 4, 3, 2, 2, 1, 0]
         times = [(today-timedelta(days=d)+timedelta(hours=int(i==11)*4)).isoformat() for i,d in enumerate(days)]
         spike = (today-timedelta(days=2)).date().isoformat()
-        config = logs(profile,times,[12,20,14,8,16,8,10,23,18,36,499,834,44,22])
+        if custom_dates_only:
+            custom_date_logs(profile)
+            config = profile/".config/tokscale"
+        else:
+            config = logs(profile,times,[12,20,14,8,16,8,10,23,18,36,499,834,44,22])
         for file, value in [("onboarding","done"),("top-bar","off"),("locale",lang)]:
             put(home/file,value)
         env = dict(os.environ, AITM_HOME=str(home), AITM_AUTO_DISCOVERY="0", AITM_TOKSCALE="1",
-                   AITM_QA_CAPTURE="1", AITM_QA_WINDOW=size, AITM_TOKSCALE_HOME=str(profile),
+                   AITM_QA_BACKGROUND="1", AITM_QA_CAPTURE="1", AITM_QA_WINDOW=size,
+                   HOME=str(profile), AITM_TOKSCALE_HOME=str(profile),
                    AITM_TOKSCALE_BIN=str(root/"bin/tokscale"), TOKSCALE_CONFIG_DIR=str(config),
                    AITM_LOCALE=lang, AITM_DISABLE_UPDATE_CHECK="1", TZ="Asia/Seoul",
                    PATH=str(root/"bin")+os.pathsep+os.environ["PATH"])
         env["AITM_TEST_EVENTS"]=str(bins/"aitm-usage-events")
-        slow=lang=="en" and size=="wide"
+        pids = root/"pids"
+        pids.mkdir()
+        env["AITM_TEST_PIDS"] = str(pids)
+        if custom_dates_only:
+            env.update({k: "http://127.0.0.1:1" for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]})
+        slow=not custom_dates_only and lang=="en" and size=="wide"
         if slow:env["AITM_TEST_SCAN_GATE"]=str(root/"allow-scan")
         output.mkdir(parents=True,exist_ok=True)
         processes=[]
+        session = str(uuid.uuid4())
+        def check_foreground():
+            for path in pids.iterdir():
+                foreground.track(int(path.name))
+            foreground.check()
         def start(name):
             proc=subprocess.Popen([bins/name],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             processes.append(proc)
+            foreground.track(proc.pid)
             return proc
         def loc(en,ko):return en if lang=="en" else ko
         def ui(action,*args):
-            cmd=[os.environ.get("ORCA_CLI_COMMAND") or "orca","computer",action,"--app",f"pid:{app.pid}",*args,"--json"]
-            result=subprocess.run(cmd,capture_output=True,timeout=42)
-            data=json.loads(result.stdout)
+            cmd=[os.environ.get("ORCA_CLI_COMMAND") or "orca","computer",action,"--app",f"pid:{app.pid}",
+                 "--session",session,*args,"--json"]
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                foreground.track(proc.pid)
+                try:
+                    stdout, _ = proc.communicate(timeout=42)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+            check_foreground()
+            data=json.loads(stdout)
             if not data.get("ok"):raise RuntimeError(data.get("error"))
+            if action not in {"get-app-state", "wait"}:
+                assert data["result"]["action"]["delivery"] == "background", data["result"]["action"]
             return data["result"]
         def tree():
-            try:return ui("get-app-state","--no-screenshot")["snapshot"]["treeText"]
-            except RuntimeError:return ""
+            try:
+                return ui("get-app-state", "--no-screenshot")["snapshot"]["treeText"]
+            except RuntimeError as error:
+                if error.args[0].get("code") not in {"app_not_found", "window_not_found", "action_timeout"}:
+                    raise
+                return ""
         def find(pattern):
             deadline=time.monotonic()+50
             while time.monotonic()<deadline:
@@ -107,6 +156,109 @@ def journey(bins, output, lang, size):
             ui("click","--element-index",button(name,exact),"--no-screenshot")
         def key(key):
             ui("press-key","--key",key,"--no-screenshot")
+        def custom_dates():
+            custom = loc("Custom", "직접 선택")
+            start = loc("Start date", "시작일")
+            end = loc("End date", "종료일")
+            apply = loc("Apply", "적용")
+            invalid = loc("Enter valid start and end dates in YYYY-MM-DD format.",
+                          "시작일과 종료일에 유효한 날짜를 YYYY-MM-DD 형식으로 입력하세요.")
+            reversed_range = loc("The start date must be on or before the end date.",
+                                 "시작일은 종료일과 같거나 그보다 이전이어야 합니다.")
+            original = "2026-12-09 – 2026-12-10"
+            field_role = r"text field(?: \(settable\))? "
+
+            def field_pattern(label):
+                return field_role+re.escape(label)
+
+            def draft(label, value, state):
+                assert re.search(field_pattern(label)+r",[^\n]*Value: "+re.escape(value)+r"$", state, re.M), state
+
+            def edit(label, value):
+                pattern = field_pattern(label)
+                if not re.search(pattern+r",[^\n]*Value: "+re.escape(value)+r"$", tree(), re.M):
+                    try:
+                        ui("set-value", "--element-index", find(pattern), "--value", value, "--no-screenshot")
+                    except RuntimeError as error:
+                        if error.args[0].get("code") != "verification_failed":
+                            raise
+                        if not re.search(pattern+r",[^\n]*Value: "+re.escape(value)+r"$", tree(), re.M):
+                            ui("click", "--element-index", find(pattern), "--no-screenshot")
+                            ui("hotkey", "--key", "CmdOrCtrl+A", "--no-screenshot")
+                            ui("type-text", "--text", value, "--no-screenshot")
+                draft(label, value, tree())
+
+            def open_original():
+                click(custom)
+                button(apply)
+                state = report(658, original, editor=True)
+                draft(start, "2026-12-09", state)
+                draft(end, "2026-12-10", state)
+
+            def report(tokens, period, editor=False, error=None):
+                expect = error or str(tokens)
+                ui("wait", "--text", expect)
+                state = tree()
+                assert f"text {period}" in state, state
+                total = loc("Total tokens", "총 토큰")
+                assert re.search(r"text "+re.escape(total)+r"[^\n]*\n\s*\d+ text "+str(tokens)+r"$", state, re.M), state
+                assert (f"button {apply}" in state) == editor, state
+                assert (invalid in state) == (error == invalid), state
+                assert (reversed_range in state) == (error == reversed_range), state
+                return state
+
+            def reject_reversed():
+                edit(start, "2026-12-11")
+                click(apply)
+                state = report(658, original, editor=True, error=reversed_range)
+                draft(start, "2026-12-11", state)
+                draft(end, "2026-12-10", state)
+                return state
+
+            button("CSV")
+            click(custom)
+            edit(start, "2026-12-09")
+            edit(end, "2026-12-10")
+            click(apply)
+            report(658, original)
+
+            open_original()
+            edit(start, "invalid")
+            click(apply)
+            state = report(658, original, editor=True, error=invalid)
+            draft(start, "invalid", state)
+            capture("date-invalid")
+            reject_reversed()
+            capture("date-reversed")
+            click(loc("Done", "닫기"))
+            report(658, original)
+            capture("date-dismissed")
+
+            explorer = loc("Explorer", "모니터")
+            agents = loc("Agents", "에이전트")
+            for label in [loc("Client", "클라이언트"), agents, explorer]:
+                open_original()
+                reject_reversed()
+                click(label)
+                if label == explorer:
+                    click(loc("Usage", "사용량"))
+                report(658, original)
+                if label == agents:
+                    click(loc("Overview", "개요"))
+
+            open_original()
+            reject_reversed()
+            ui("click", "--element-index", find(field_pattern(start)), "--no-screenshot")
+            key("Escape")
+            report(658, original)
+            open_original()
+            reject_reversed()
+            edit(start, "2026-12-10")
+            click(apply)
+            report(396, "2026-12-10 – 2026-12-10")
+            capture("date-corrected")
+            print(f"Passed custom dates in {lang} at {size}, including Done, Escape, filter/screen navigation and same-day correction.")
+
         def capture(name):
             shot=home/"capture.png"
             shot.unlink(missing_ok=True)
@@ -134,6 +286,9 @@ def journey(bins, output, lang, size):
                 assert not json.loads(s.makefile("rb").readline()).get("error")
             app=start("aitm-desktop")
             click(loc("Usage","사용량"))
+            if custom_dates_only:
+                custom_dates()
+                return
             if slow:
                 ui("wait","--text","Reading local usage history")
                 click("Models")
@@ -188,6 +343,7 @@ def journey(bins, output, lang, size):
             for proc in reversed(processes):
                 if proc.poll() is None:
                     proc.terminate();proc.wait(timeout=12)
+            check_foreground()
 
 
 if __name__=="__main__":
@@ -196,5 +352,6 @@ if __name__=="__main__":
     parser.add_argument("--captures",type=Path,required=True)
     parser.add_argument("--locale",choices=["en","ko"],default="en")
     parser.add_argument("--size",choices=["wide","medium","compact"],default="wide")
+    parser.add_argument("--custom-dates-only", action="store_true", help="Test date validation and dismissal against Seoul day boundaries")
     args=parser.parse_args()
-    journey(args.bin_dir.resolve(),args.captures.resolve(),args.locale,args.size)
+    journey(args.bin_dir.resolve(),args.captures.resolve(),args.locale,args.size,args.custom_dates_only)

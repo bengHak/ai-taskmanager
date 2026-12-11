@@ -89,7 +89,6 @@ pub(super) struct View {
     chart_focus: std::cell::RefCell<Vec<FocusHandle>>,
     chart_count: std::cell::Cell<usize>,
     menu: Option<toolbar::Menu>,
-    dates: Option<(Entity<InputState>, Entity<InputState>)>,
     hint: String,
     status: Option<Status>,
     refresh: bool,
@@ -114,6 +113,7 @@ impl Board {
         if self.usage.location.query.search == value {
             return;
         }
+        self.dismiss_usage_dates();
         self.usage.location.query.search = value;
         self.usage.legacy.page = 0;
         self.usage.location.page = 0;
@@ -388,6 +388,11 @@ impl Board {
             focus.unwrap_or_else(|| self.root.clone()).focus(w, c);
         }
     }
+    pub(super) fn dismiss_usage_dates(&mut self) {
+        if matches!(self.usage.menu, Some(toolbar::Menu::Dates(_))) {
+            self.usage.menu = None;
+        }
+    }
     fn usage_period(&mut self, period: Period) {
         self.usage.location.query.period = period;
         self.usage.location.query.scope.retain(|key| {
@@ -427,11 +432,12 @@ impl Board {
             return false;
         }
         let k = e.keystroke.key.as_str();
-        if k == "escape" && (!search || self.usage.detail.is_some()) {
+        let editing_dates = matches!(self.usage.menu, Some(toolbar::Menu::Dates(_)));
+        if k == "escape" && (!search || editing_dates || self.usage.detail.is_some()) {
             self.back_usage(w, c);
             return true;
         }
-        if self.usage.menu == Some(toolbar::Menu::Dates) {
+        if editing_dates {
             return false;
         }
         if e.keystroke.modifiers.platform
@@ -561,7 +567,10 @@ impl Board {
                                     t("기존 보고서", "Legacy report"),
                                     false,
                                     c,
-                                    |b, _, _| b.usage.show_legacy = true,
+                                    |b, _, _| {
+                                        b.dismiss_usage_dates();
+                                        b.usage.show_legacy = true;
+                                    },
                                 ))
                             },
                         ),

@@ -930,6 +930,7 @@ impl Board {
     }
     fn go(&mut self, page: Page) {
         if self.page == Page::Usage && page != Page::Usage {
+            self.dismiss_usage_dates();
             self.stop_usage_subscriptions();
         }
         self.page = page;
