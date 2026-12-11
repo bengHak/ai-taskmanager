@@ -10,7 +10,8 @@ pub(super) use aitm::update::{
     spawn_detached_installer,
 };
 use aitm::update::{
-    ChecksumMismatch, PackageDownloadHttpError, PackageDownloadReadError, ReleaseCheckHttpError,
+    ChecksumMismatch, PackageDownloadHttpError, PackageDownloadReadError,
+    PackageDownloadRequestError, ReleaseCheckHttpError,
 };
 use anyhow::Result;
 use gpui::{App, Entity};
@@ -108,6 +109,7 @@ pub(super) enum UpdateError {
     ChecksumMismatch(ChecksumMismatch),
     ReleaseCheckHttp(ReleaseCheckHttpError),
     PackageDownloadHttp(PackageDownloadHttpError),
+    PackageDownloadRequest,
     PackageDownloadInterrupted,
     Other(String),
 }
@@ -120,6 +122,8 @@ impl From<anyhow::Error> for UpdateError {
             Self::ReleaseCheckHttp(failure)
         } else if let Some(&failure) = error.downcast_ref::<PackageDownloadHttpError>() {
             Self::PackageDownloadHttp(failure)
+        } else if error.is::<PackageDownloadRequestError>() {
+            Self::PackageDownloadRequest
         } else if error.is::<PackageDownloadReadError>() {
             Self::PackageDownloadInterrupted
         } else {
@@ -139,6 +143,12 @@ impl UpdateError {
                 let reason = loc.pick("패키지 다운로드 실패", "Package download failed");
                 format!("{reason} (HTTP {status}).")
             }
+            Self::PackageDownloadRequest => loc
+                .pick(
+                    "네트워크 오류로 패키지 다운로드를 시작하지 못했습니다.",
+                    "Network error starting the package download.",
+                )
+                .into(),
             Self::PackageDownloadInterrupted => loc
                 .pick(
                     "패키지 다운로드가 중단되었습니다.",
@@ -585,7 +595,9 @@ pub(super) fn home_banner_model_for_with_home(
             let primary_action = if u.can_self_update() {
                 if matches!(
                     error,
-                    UpdateError::PackageDownloadHttp(_) | UpdateError::PackageDownloadInterrupted
+                    UpdateError::PackageDownloadHttp(_)
+                        | UpdateError::PackageDownloadRequest
+                        | UpdateError::PackageDownloadInterrupted
                 ) {
                     detail.push_str(loc.pick(" 다시 시도해 주세요.", " Try again."));
                 }
@@ -1047,6 +1059,51 @@ mod tests {
             let banner = home_banner_model_for(&status, None, loc).unwrap();
             assert_eq!(banner.tone, BannerTone::Warning);
             assert_eq!(banner.detail, Some(format!("{detail}{retry}")));
+            assert_eq!(banner.primary_action, Some(BannerPrimaryAction::Install));
+        }
+        assert!(!status.is_busy());
+        assert_eq!(status.installable_update(), Some(&update));
+        assert_eq!(status.release_url(), update.html_url);
+    }
+
+    #[test]
+    fn package_request_failure_is_localized_and_keeps_retry_available() {
+        let update = sample_update(
+            "0.2.0",
+            InstallTarget::MacosAppBundle {
+                app_path: PathBuf::from("/Applications/AITM.app"),
+            },
+        );
+        let diagnostic = "네트워크 요청에 실패했습니다: io: Peer disconnected";
+        let source = io::Error::new(io::ErrorKind::UnexpectedEof, "io: Peer disconnected");
+        let error =
+            UpdateError::from(anyhow::Error::new(source).context(PackageDownloadRequestError));
+        let status = Status::Error {
+            error: error.clone(),
+            release_url: update.html_url.clone(),
+            available: Some(update.clone()),
+        };
+
+        for (loc, detail, banner_detail) in [
+            (
+                Locale::En,
+                "Network error starting the package download.",
+                "Network error starting the package download. Try again.",
+            ),
+            (
+                Locale::Ko,
+                "네트워크 오류로 패키지 다운로드를 시작하지 못했습니다.",
+                "네트워크 오류로 패키지 다운로드를 시작하지 못했습니다. 다시 시도해 주세요.",
+            ),
+        ] {
+            assert_eq!(error.message_for(loc), detail);
+            assert_eq!(
+                UpdateError::from(anyhow::anyhow!(diagnostic)).message_for(loc),
+                diagnostic
+            );
+            let banner = home_banner_model_for(&status, None, loc).unwrap();
+            assert_eq!(banner.tone, BannerTone::Warning);
+            assert_eq!(banner.detail.as_deref(), Some(banner_detail));
             assert_eq!(banner.primary_action, Some(BannerPrimaryAction::Install));
         }
         assert!(!status.is_busy());

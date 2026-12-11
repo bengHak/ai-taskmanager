@@ -43,6 +43,7 @@ const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 4096;
 const MAX_REDIRECTS: usize = 5;
+const NETWORK_REQUEST_FAILED: &str = "네트워크 요청에 실패했습니다";
 
 const MACOS_BUNDLE_ID: &str = "org.aitm.desktop";
 
@@ -866,9 +867,21 @@ fn get_with_validated_redirects(
                 .header("Accept", GITHUB_ACCEPT)
                 .header("X-GitHub-Api-Version", GITHUB_API_VERSION);
         }
-        let response = req
-            .call()
-            .map_err(|err| anyhow!("네트워크 요청에 실패했습니다: {err}"))?;
+        let response = req.call().map_err(|err| {
+            if !github_api
+                && matches!(
+                    err,
+                    ureq::Error::Io(_)
+                        | ureq::Error::Timeout(_)
+                        | ureq::Error::HostNotFound
+                        | ureq::Error::ConnectionFailed
+                )
+            {
+                anyhow::Error::new(err).context(PackageDownloadRequestError)
+            } else {
+                anyhow!("{NETWORK_REQUEST_FAILED}: {err}")
+            }
+        })?;
         let status = response.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             ensure!(
@@ -1055,6 +1068,15 @@ impl std::fmt::Display for PackageDownloadHttpError {
 }
 
 impl std::error::Error for PackageDownloadHttpError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackageDownloadRequestError;
+
+impl std::fmt::Display for PackageDownloadRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(NETWORK_REQUEST_FAILED)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PackageDownloadReadError;
@@ -1884,6 +1906,13 @@ mod tests {
 
     impl MockServer {
         fn start(routes: impl FnOnce(&str) -> HashMap<String, MockResponse>) -> Self {
+            Self::start_with_disconnect(None, routes)
+        }
+
+        fn start_with_disconnect(
+            disconnect_path: Option<&'static str>,
+            routes: impl FnOnce(&str) -> HashMap<String, MockResponse>,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let base_url = format!("http://{}", listener.local_addr().unwrap());
             let routes = routes(&base_url);
@@ -1925,6 +1954,9 @@ mod tests {
                                 }
                             }
                             req_log.lock().unwrap().push((path.clone(), headers));
+                            if disconnect_path == Some(path.as_str()) {
+                                continue;
+                            }
                             let resp = routes
                                 .get(&path)
                                 .cloned()
@@ -2781,6 +2813,77 @@ mod tests {
     }
 
     #[test]
+    fn package_request_disconnect_is_typed_and_retries_without_checking_metadata() {
+        let package_path = "/AITM-macos-arm64.zip";
+        let release_path = "/releases/latest";
+        let server = MockServer::start_with_disconnect(Some(package_path), |origin| {
+            HashMap::from([(
+                release_path.into(),
+                MockResponse::ok_json(serde_json::json!({
+                    "tag_name": "v0.2.0",
+                    "assets": [{
+                        "name": "AITM-macos-arm64.zip",
+                        "browser_download_url": format!("{origin}{package_path}")
+                    }]
+                })),
+            )])
+        });
+        let api_url = server.url(release_path);
+        let policy = UrlPolicy::from_api_url(&api_url, true).unwrap();
+        let staging = TempDir::new("stage-request-disconnect");
+        let install_target = InstallTarget::MacosAppBundle {
+            app_path: staging.path().join("AITM.app"),
+        };
+        let CheckOutcome::UpdateAvailable(update) = check_latest_release_with(
+            &api_url,
+            &policy,
+            "0.1.1",
+            Platform::MacosArm64,
+            install_target.clone(),
+        )
+        .unwrap() else {
+            panic!("expected UpdateAvailable");
+        };
+        for _ in 0..2 {
+            let error = download_and_stage_update(&update, &policy, staging.path(), |_| {
+                panic!("disconnect before a response must stop before download progress")
+            })
+            .unwrap_err();
+            assert!(error.is::<PackageDownloadRequestError>());
+            let Some(ureq::Error::Io(source)) = error.downcast_ref::<ureq::Error>() else {
+                panic!("expected I/O cause: {error:#}");
+            };
+            assert_eq!(source.kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(
+                format!("{error:#}"),
+                "네트워크 요청에 실패했습니다: io: Peer disconnected"
+            );
+            assert!(fs::read_dir(staging.path()).unwrap().next().is_none());
+        }
+        let paths: Vec<_> = server
+            .recorded_requests()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(paths, [release_path, package_path, package_path]);
+
+        // The same disconnect during the release check keeps its original diagnostic.
+        let error = check_latest_release_with(
+            &server.url(package_path),
+            &policy,
+            "0.1.1",
+            Platform::MacosArm64,
+            install_target,
+        )
+        .unwrap_err();
+        assert!(!error.is::<PackageDownloadRequestError>());
+        assert_eq!(
+            format!("{error:#}"),
+            "네트워크 요청에 실패했습니다: io: Peer disconnected"
+        );
+    }
+
+    #[test]
     fn package_http_failure_after_successful_release_check_cleans_staging_on_retry() {
         let package_path = "/AITM-macos-arm64.zip";
         let release_path = "/releases/latest";
@@ -3124,10 +3227,10 @@ mod tests {
         let bad_redirect_base = TempDir::new("stage-bad-redirect");
         let mut evil_update = (*update).clone();
         evil_update.asset.as_mut().unwrap().download_url = dl_server.url("/download/evil-redirect");
-        assert!(
+        let error =
             download_and_stage_update(&evil_update, &dl_policy, bad_redirect_base.path(), |_| {})
-                .is_err()
-        );
+                .unwrap_err();
+        assert!(!error.is::<PackageDownloadRequestError>());
         assert!(
             fs::read_dir(bad_redirect_base.path())
                 .unwrap()

@@ -1101,7 +1101,15 @@ fn run_update(args: impl Iterator<Item = String>) -> Result<()> {
                         }
                     }
                 },
-            )?;
+            )
+            .map_err(|err| {
+                if err.is::<aitm::update::PackageDownloadRequestError>() {
+                    // Keep the existing one-line diagnostic at the CLI boundary.
+                    anyhow::anyhow!("{err:#}")
+                } else {
+                    err
+                }
+            })?;
 
             if let Err(err) = aitm::update::spawn_detached_installer(&staged, false) {
                 let _ = std::fs::remove_dir_all(&staged.staging_root);
