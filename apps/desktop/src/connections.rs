@@ -27,14 +27,49 @@ impl SetupFiles {
         Self::locate_for_exe(&exe)
     }
 
-    fn extension_release_url(&self) -> Option<String> {
-        (self.in_macos_bundle && self.extension.is_none()).then(|| {
+    fn release_url_for_missing_file(&self, file: Option<&Path>) -> Option<String> {
+        (self.in_macos_bundle && file.is_none()).then(|| {
             format!(
                 "{}/tag/v{}",
                 update::RELEASES_FALLBACK_URL,
                 env!("CARGO_PKG_VERSION")
             )
         })
+    }
+
+    fn cli_commands(&self) -> impl Iterator<Item = (&'static str, &'static str, String)> {
+        let py = if cfg!(windows) { "py" } else { "python3" };
+        let prefix = if cfg!(windows) { "& " } else { "" };
+        let binary = quote(&self.binary);
+        let hooks = self.script.as_ref().map(|script| {
+            [
+                (
+                    "hook-config",
+                    t("Claude Code hook 설정", "Claude Code hook setup"),
+                    format!(
+                        "{py} {} claude --binary {binary} --output aitm-hooks.json",
+                        quote(script)
+                    ),
+                ),
+                (
+                    "hook-start",
+                    t("Claude Code 실행", "Launch Claude Code"),
+                    "claude --settings ./aitm-hooks.json".into(),
+                ),
+            ]
+        });
+        hooks.into_iter().flatten().chain([
+            (
+                "gateway",
+                "OpenClaw Gateway",
+                format!("{prefix}{binary} openclaw"),
+            ),
+            (
+                "orca-sync",
+                t("Orca 세션 연결", "Connect Orca sessions"),
+                format!("{prefix}{binary} orca"),
+            ),
+        ])
     }
 
     fn locate_for_exe(exe: &Path) -> Option<Self> {
@@ -537,7 +572,7 @@ impl Board {
         };
         let binary = files.binary.clone();
         let extension = files.extension.as_ref();
-        let extension_release = files.extension_release_url();
+        let extension_release = files.release_url_for_missing_file(files.extension.as_deref());
         let script = files.script.as_ref();
         let value = self.extension.read(c).value();
         let id = value.trim();
@@ -760,37 +795,31 @@ impl Board {
         let Some(files) = &self.setup else {
             return setup_files_missing(details);
         };
-        let Some(script) = &files.script else {
-            return setup_files_missing(details);
-        };
-        let py = if cfg!(windows) { "py" } else { "python3" };
-        let prefix = if cfg!(windows) { "& " } else { "" };
-        for (key, title, cmd) in [
-            (
-                "hook-config",
-                t("Claude Code hook 설정", "Claude Code hook setup"),
-                format!(
-                    "{py} {} claude --binary {} --output aitm-hooks.json",
-                    quote(script),
-                    quote(&files.binary)
-                ),
-            ),
-            (
-                "hook-start",
-                t("Claude Code 실행", "Launch Claude Code"),
-                "claude --settings ./aitm-hooks.json".into(),
-            ),
-            (
-                "gateway",
-                "OpenClaw Gateway",
-                format!("{prefix}{} openclaw", quote(&files.binary)),
-            ),
-            (
-                "orca-sync",
-                t("Orca 세션 연결", "Connect Orca sessions"),
-                format!("{prefix}{} orca", quote(&files.binary)),
-            ),
-        ] {
+        if let Some(url) = files.release_url_for_missing_file(files.script.as_deref()) {
+            details = details.child(
+                col()
+                    .gap(px(6.))
+                    .child(
+                        txt(
+                            t(
+                                "Claude Code hook을 설정하려면 설치 버전의 macOS ZIP에서 configure.py를 꺼내 AITM.app 옆에 두고 AITM을 다시 여세요.",
+                                "For Claude Code hooks, extract configure.py from the matching macOS ZIP, place it next to AITM.app, and reopen AITM.",
+                            ),
+                            13.,
+                            SUB,
+                        )
+                        .whitespace_normal(),
+                    )
+                    .child(row().child(button(
+                        "open-hook-release",
+                        t("설치 버전 릴리즈 열기", "Open matching release"),
+                        false,
+                        c,
+                        move |b, _, _| b.open_release_url(&url),
+                    ))),
+            );
+        }
+        for (key, title, cmd) in files.cli_commands() {
             let copy_label = if locale().is_en() {
                 format!("Copy {title} command")
             } else {
@@ -1343,13 +1372,29 @@ mod tests {
         fs::write(extension.join("manifest.json"), "{}").unwrap();
         let files = SetupFiles::locate_for_exe(&desktop).unwrap();
         assert_eq!(files.extension.as_ref(), Some(&extension));
-        assert!(files.extension_release_url().is_none());
+        assert!(
+            files
+                .release_url_for_missing_file(files.extension.as_deref())
+                .is_none()
+        );
         assert!(files.script.is_none());
         let script = extracted.join("configure.py");
         fs::write(&script, []).unwrap();
         let files = SetupFiles::locate_for_exe(&desktop).unwrap();
         assert_eq!(files.script.as_ref(), Some(&script));
         assert_eq!(files.binary, binary);
+        assert!(
+            files
+                .release_url_for_missing_file(files.script.as_deref())
+                .is_none()
+        );
+        assert_eq!(
+            files
+                .cli_commands()
+                .map(|(key, _, _)| key)
+                .collect::<Vec<_>>(),
+            ["hook-config", "hook-start", "gateway", "orca-sync"]
+        );
 
         let applications = root.join("Isolated Home/Applications");
         fs::create_dir_all(&applications).unwrap();
@@ -1364,13 +1409,26 @@ mod tests {
         assert_eq!(files.binary, binaries.join("aitm"));
         assert!(files.extension.is_none());
         assert!(files.script.is_none());
-        let url = files.extension_release_url().unwrap();
+        let expected_url = concat!(
+            "https://github.com/bengHak/ai-taskmanager/releases/tag/v",
+            env!("CARGO_PKG_VERSION")
+        );
+        for file in [files.extension.as_deref(), files.script.as_deref()] {
+            assert_eq!(
+                files.release_url_for_missing_file(file).as_deref(),
+                Some(expected_url)
+            );
+        }
+        let binary = super::quote(&files.binary);
         assert_eq!(
-            url,
-            concat!(
-                "https://github.com/bengHak/ai-taskmanager/releases/tag/v",
-                env!("CARGO_PKG_VERSION")
-            )
+            files
+                .cli_commands()
+                .map(|(key, _, command)| (key, command))
+                .collect::<Vec<_>>(),
+            [
+                ("gateway", format!("{binary} openclaw")),
+                ("orca-sync", format!("{binary} orca")),
+            ]
         );
         fs::remove_dir_all(root).unwrap();
     }
