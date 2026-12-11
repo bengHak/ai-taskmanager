@@ -41,6 +41,7 @@ struct State {
     last_attempt: Option<Instant>,
     status: Status,
     good: Option<(i64, Arc<Vec<Record>>)>,
+    refresh_pending: bool,
 }
 
 #[derive(Clone)]
@@ -61,6 +62,7 @@ impl Default for Collector {
                 last_attempt: None,
                 good: None,
                 status: legacy.state.lock().unwrap().status,
+                refresh_pending: false,
             })),
         }
     }
@@ -68,30 +70,29 @@ impl Default for Collector {
 
 impl Collector {
     pub fn page(&self, offset: usize, known_revision: Option<i64>, refresh: bool) -> Page {
+        self.page_with_scan(offset, known_revision, refresh, scan)
+    }
+
+    fn page_with_scan(
+        &self,
+        offset: usize,
+        known_revision: Option<i64>,
+        refresh: bool,
+        collect: impl FnMut(&std::path::Path) -> Result<Vec<Record>> + Send + 'static,
+    ) -> Page {
         let (status, good) = {
             let mut state = self.state.lock().unwrap();
-            if let Some(binary) = &self.binary
-                && state.status != Status::Scanning
+            if state.status == Status::Scanning {
+                state.refresh_pending |= refresh;
+            } else if let Some(binary) = &self.binary
                 && (refresh || state.last_attempt.is_none_or(|t| t.elapsed() >= REFRESH))
             {
                 state.status = Status::Scanning;
                 state.last_attempt = Some(Instant::now());
                 let shared = self.state.clone();
                 let path = binary.clone();
-                std::thread::spawn(move || {
-                    let result = scan(&path);
-                    let mut state = shared.lock().unwrap();
-                    match result {
-                        Ok(records) => {
-                            let now = chrono::Utc::now().timestamp_millis();
-                            let revision =
-                                state.good.as_ref().map_or(now, |(old, _)| now.max(old + 1));
-                            state.good = Some((revision, Arc::new(records)));
-                            state.status = Status::Ready;
-                        }
-                        Err(_) => state.status = Status::Failed,
-                    }
-                });
+                let mut collect = collect;
+                std::thread::spawn(move || run_scans(&shared, || collect(&path)));
             }
             (state.status, state.good.clone())
         };
@@ -111,6 +112,28 @@ impl Collector {
             }
         }
         page
+    }
+}
+
+fn run_scans(shared: &Mutex<State>, mut collect: impl FnMut() -> Result<Vec<Record>>) {
+    loop {
+        let result = collect();
+        let mut state = shared.lock().unwrap();
+        let status = match result {
+            Ok(records) => {
+                let now = chrono::Utc::now().timestamp_millis();
+                let revision = state.good.as_ref().map_or(now, |(old, _)| now.max(old + 1));
+                state.good = Some((revision, Arc::new(records)));
+                Status::Ready
+            }
+            Err(_) => Status::Failed,
+        };
+        if !std::mem::take(&mut state.refresh_pending) {
+            state.status = status;
+            return;
+        }
+        // Keep Scanning across the handoff so requests cannot start a competing helper.
+        state.last_attempt = Some(Instant::now());
     }
 }
 
@@ -207,6 +230,82 @@ fn collect_pages(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn overlapping_refreshes_coalesce_and_survive_failure() {
+        let timeout = Duration::from_secs(5);
+        for (refresh, first_fails) in [(false, false), (true, false), (true, true)] {
+            let collector = Collector {
+                binary: Some("unused-in-test".into()),
+                state: Arc::new(Mutex::new(State {
+                    last_attempt: None,
+                    status: Status::Ready,
+                    good: Some((1, Arc::new(vec![record(183)]))),
+                    refresh_pending: false,
+                })),
+            };
+            let (started_tx, started) = mpsc::channel();
+            let (finish, finish_rx) = mpsc::channel();
+            let initial = collector.page_with_scan(0, None, true, move |_| {
+                started_tx.send(()).unwrap();
+                finish_rx.recv_timeout(timeout).unwrap()
+            });
+            assert_eq!(initial.status, Status::Scanning);
+            started.recv_timeout(timeout).unwrap();
+
+            for explicit in [false, refresh, false, refresh, refresh] {
+                let page = collector.page_with_scan(0, None, explicit, |_| {
+                    panic!("a separate worker started during an active scan")
+                });
+                assert_eq!(page.status, Status::Scanning);
+                assert_eq!(page.revision, Some(1));
+                assert_eq!(page.rows[0].input, 183);
+            }
+            finish
+                .send(if first_fails {
+                    Err(anyhow::anyhow!("first scan failed"))
+                } else {
+                    Ok(vec![record(392)])
+                })
+                .unwrap();
+
+            if refresh {
+                started.recv_timeout(timeout).unwrap();
+                let during_trailing = collector.page(0, None, false);
+                assert_eq!(during_trailing.status, Status::Scanning);
+                if first_fails {
+                    assert_eq!(during_trailing.revision, Some(1));
+                    assert_eq!(during_trailing.rows[0].input, 183);
+                } else {
+                    assert!(during_trailing.revision > Some(1));
+                    assert_eq!(during_trailing.rows[0].input, 392);
+                }
+                finish.send(Ok(vec![record(496)])).unwrap();
+            }
+
+            let deadline = Instant::now() + timeout;
+            let final_page = loop {
+                let page = collector.page(0, None, false);
+                if page.status != Status::Scanning {
+                    break page;
+                }
+                assert!(Instant::now() < deadline, "unexpected additional scan");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(final_page.status, Status::Ready);
+            assert!(final_page.revision > Some(1));
+            assert_eq!(final_page.rows[0].input, if refresh { 496 } else { 392 });
+        }
+    }
+
+    fn record(input: i64) -> Record {
+        Record {
+            input,
+            ..Record::default()
+        }
+    }
+
     fn page(rev: i64, total: usize) -> Page {
         Page {
             status: Status::Ready,
