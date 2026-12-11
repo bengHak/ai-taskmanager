@@ -2,7 +2,6 @@ use crate::{
     settings,
     style::{Locale, locale, now, t},
 };
-use aitm::update::ChecksumMismatch;
 pub(super) use aitm::update::{
     AvailableUpdate, CheckOutcome, DISABLE_UPDATE_CHECK_ENV, InstallTarget, Platform,
     RELEASES_FALLBACK_URL, StageProgress, StagedUpdate, UnsupportedReason,
@@ -10,6 +9,7 @@ pub(super) use aitm::update::{
     format_bytes, has_api_url_override, parse_version, should_auto_check_on_startup_with,
     spawn_detached_installer,
 };
+use aitm::update::{ChecksumMismatch, ReleaseCheckHttpError};
 use anyhow::Result;
 use gpui::{App, Entity};
 use std::{fs, io, sync::mpsc, thread, time::Duration};
@@ -104,14 +104,18 @@ pub(super) enum Status {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum UpdateError {
     ChecksumMismatch(ChecksumMismatch),
+    ReleaseCheckHttp(ReleaseCheckHttpError),
     Other(String),
 }
 
 impl From<anyhow::Error> for UpdateError {
     fn from(error: anyhow::Error) -> Self {
-        match error.downcast::<ChecksumMismatch>() {
-            Ok(mismatch) => Self::ChecksumMismatch(mismatch),
-            Err(error) => Self::Other(format!("{error:#}")),
+        if let Some(&mismatch) = error.downcast_ref::<ChecksumMismatch>() {
+            Self::ChecksumMismatch(mismatch)
+        } else if let Some(&failure) = error.downcast_ref::<ReleaseCheckHttpError>() {
+            Self::ReleaseCheckHttp(failure)
+        } else {
+            Self::Other(format!("{error:#}"))
         }
     }
 }
@@ -123,6 +127,26 @@ impl UpdateError {
                 "SHA-256 verification failed. Installation stopped.".into()
             }
             Self::ChecksumMismatch(mismatch) => mismatch.to_string(),
+            Self::ReleaseCheckHttp(ReleaseCheckHttpError(status)) => match (loc.is_en(), status) {
+                (true, 404) => {
+                    format!("No public GitHub release found (HTTP {status}). Try again later.")
+                }
+                (false, 404) => format!(
+                    "공개된 GitHub 릴리즈를 아직 찾을 수 없습니다 (HTTP {status}). 잠시 후 다시 시도해 주세요."
+                ),
+                (true, 403 | 429) => format!(
+                    "GitHub API rate limit reached (HTTP {status}). Try again later or open the release page."
+                ),
+                (false, 403 | 429) => format!(
+                    "GitHub API 요청 한도에 도달했습니다 (HTTP {status}). 잠시 후 다시 시도하거나 릴리즈 페이지를 열어 주세요."
+                ),
+                (true, _) => format!(
+                    "Could not check GitHub releases (HTTP {status}). Try again in a moment."
+                ),
+                (false, _) => format!(
+                    "GitHub 릴리즈 조회에 실패했습니다 (HTTP {status}). 잠시 후 다시 시도해 주세요."
+                ),
+            },
             Self::Other(message) => message.clone(),
         }
     }
@@ -931,6 +955,40 @@ mod tests {
         assert_eq!(err_model.headline, "v0.2.0 업데이트 실패");
         assert_eq!(err_model.detail.as_deref(), Some("네트워크 오류"));
         assert_eq!(err_model.primary_action, Some(BannerPrimaryAction::Install));
+    }
+
+    #[test]
+    fn release_check_http_failure_is_localized_and_allows_another_check() {
+        let error = UpdateError::from(anyhow::Error::new(ReleaseCheckHttpError(503)));
+        assert_eq!(
+            error.message_for(Locale::En),
+            "Could not check GitHub releases (HTTP 503). Try again in a moment."
+        );
+        assert_eq!(
+            error.message_for(Locale::Ko),
+            "GitHub 릴리즈 조회에 실패했습니다 (HTTP 503). 잠시 후 다시 시도해 주세요."
+        );
+        let status = Status::Error {
+            error,
+            release_url: RELEASES_FALLBACK_URL.into(),
+            available: None,
+        };
+        assert!(!status.is_busy());
+        assert!(status.installable_update().is_none());
+        assert_eq!(status.release_url(), RELEASES_FALLBACK_URL);
+
+        for (code, en, ko) in [
+            (404, "No public GitHub release", "공개된 GitHub 릴리즈"),
+            (403, "GitHub API rate limit", "GitHub API 요청 한도"),
+            (429, "GitHub API rate limit", "GitHub API 요청 한도"),
+        ] {
+            let error = UpdateError::from(anyhow::Error::new(ReleaseCheckHttpError(code)));
+            for (loc, reason) in [(Locale::En, en), (Locale::Ko, ko)] {
+                let message = error.message_for(loc);
+                assert!(message.starts_with(reason), "{message}");
+                assert!(message.contains(&format!("HTTP {code}")), "{message}");
+            }
+        }
     }
 
     #[test]

@@ -895,6 +895,23 @@ fn get_with_validated_redirects(
     bail!("리다이렉트 횟수가 너무 많아 요청을 중단했습니다.")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseCheckHttpError(pub u16);
+
+impl std::fmt::Display for ReleaseCheckHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            404 => f.write_str("공개된 GitHub 릴리즈를 아직 찾을 수 없습니다."),
+            403 | 429 => f.write_str(
+                "GitHub API 요청 한도에 도달했습니다. 잠시 후 다시 시도하거나 릴리즈 페이지를 열어 주세요.",
+            ),
+            status => write!(f, "GitHub 릴리즈 조회에 실패했습니다 (HTTP {status})."),
+        }
+    }
+}
+
+impl std::error::Error for ReleaseCheckHttpError {}
+
 pub fn check_latest_release_with(
     api_url: &str,
     policy: &UrlPolicy,
@@ -907,16 +924,7 @@ pub fn check_latest_release_with(
     let agent = build_http_agent(policy, API_TIMEOUT, Some(API_TIMEOUT));
     let mut response = get_with_validated_redirects(&agent, api_url, policy, true)?;
     let status = response.status().as_u16();
-    match status {
-        200 => {}
-        404 => bail!("공개된 GitHub 릴리즈를 아직 찾을 수 없습니다."),
-        403 | 429 => {
-            bail!(
-                "GitHub API 요청 한도에 도달했습니다. 잠시 후 다시 시도하거나 릴리즈 페이지를 열어 주세요."
-            )
-        }
-        other => bail!("GitHub 릴리즈 조회에 실패했습니다 (HTTP {other})."),
-    }
+    ensure!(status == 200, ReleaseCheckHttpError(status));
     let body = response
         .body_mut()
         .with_config()
@@ -2825,6 +2833,8 @@ mod tests {
             ),
             ("/404".into(), MockResponse::status(404)),
             ("/403".into(), MockResponse::status(403)),
+            ("/429".into(), MockResponse::status(429)),
+            ("/503".into(), MockResponse::status(503)),
         ]));
 
         let api_url = api_server.url("/releases/latest");
@@ -2862,7 +2872,7 @@ mod tests {
                 .is_some_and(|ua| ua.starts_with("AITM/"))
         );
 
-        // Same version -> UpToDate with verified release metadata, prerelease -> UpToDate, 404/403 -> clean Korean error.
+        // Same version and prerelease both report UpToDate.
         let same_outcome = check_latest_release_with(
             &api_server.url("/releases/same"),
             &api_policy,
@@ -2902,30 +2912,25 @@ mod tests {
             .unwrap(),
             CheckOutcome::UpToDate { .. }
         ));
-        assert!(
-            check_latest_release_with(
-                &api_server.url("/404"),
+        // The desktop gets a status code while library and CLI diagnostics stay stable.
+        let rate_limit = "GitHub API 요청 한도에 도달했습니다. 잠시 후 다시 시도하거나 릴리즈 페이지를 열어 주세요.";
+        for (status, diagnostic) in [
+            (403, rate_limit),
+            (404, "공개된 GitHub 릴리즈를 아직 찾을 수 없습니다."),
+            (429, rate_limit),
+            (503, "GitHub 릴리즈 조회에 실패했습니다 (HTTP 503)."),
+        ] {
+            let error = check_latest_release_with(
+                &api_server.url(&format!("/{status}")),
                 &api_policy,
                 "0.1.1",
                 Platform::MacosArm64,
                 InstallTarget::Unsupported(UnsupportedReason::DevelopmentBuild),
             )
-            .unwrap_err()
-            .to_string()
-            .contains("릴리즈")
-        );
-        assert!(
-            check_latest_release_with(
-                &api_server.url("/403"),
-                &api_policy,
-                "0.1.1",
-                Platform::MacosArm64,
-                InstallTarget::Unsupported(UnsupportedReason::DevelopmentBuild),
-            )
-            .unwrap_err()
-            .to_string()
-            .contains("한도")
-        );
+            .unwrap_err();
+            assert_eq!(error.downcast_ref(), Some(&ReleaseCheckHttpError(status)));
+            assert_eq!(error.to_string(), diagnostic);
+        }
 
         // Exercise macOS download -> 302 redirect -> SHA-256 verification -> extraction -> bundle validation.
         let dl_policy = UrlPolicy::from_api_url(&dl_server.url("/"), true).unwrap();
