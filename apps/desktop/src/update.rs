@@ -11,7 +11,8 @@ pub(super) use aitm::update::{
 };
 use aitm::update::{
     ChecksumMismatch, PackageDownloadHttpError, PackageDownloadReadError,
-    PackageDownloadRequestError, ReleaseCheckHttpError, ReleaseCheckRequestError,
+    PackageDownloadRequestError, ReleaseCheckHttpError, ReleaseCheckReadError,
+    ReleaseCheckRequestError,
 };
 use anyhow::Result;
 use gpui::{App, Entity};
@@ -109,6 +110,7 @@ pub(super) enum UpdateError {
     ChecksumMismatch(ChecksumMismatch),
     ReleaseCheckHttp(ReleaseCheckHttpError),
     ReleaseCheckRequest,
+    ReleaseCheckRead,
     PackageDownloadHttp(PackageDownloadHttpError),
     PackageDownloadRequest,
     PackageDownloadInterrupted,
@@ -123,6 +125,8 @@ impl From<anyhow::Error> for UpdateError {
             Self::ReleaseCheckHttp(failure)
         } else if error.is::<ReleaseCheckRequestError>() {
             Self::ReleaseCheckRequest
+        } else if error.is::<ReleaseCheckReadError>() {
+            Self::ReleaseCheckRead
         } else if let Some(&failure) = error.downcast_ref::<PackageDownloadHttpError>() {
             Self::PackageDownloadHttp(failure)
         } else if error.is::<PackageDownloadRequestError>() {
@@ -146,6 +150,12 @@ impl UpdateError {
                 .pick(
                     "네트워크 오류로 업데이트를 확인하지 못했습니다. ‘업데이트 확인’을 눌러 다시 시도해 주세요.",
                     "Network error checking for updates. Select “Check for updates” to retry.",
+                )
+                .into(),
+            Self::ReleaseCheckRead => loc
+                .pick(
+                    "업데이트 확인 응답을 끝까지 받지 못했습니다. ‘업데이트 확인’을 눌러 다시 시도해 주세요.",
+                    "The update check received an incomplete response. Select “Check for updates” to retry.",
                 )
                 .into(),
             Self::PackageDownloadHttp(PackageDownloadHttpError(status)) => {
@@ -1015,6 +1025,28 @@ mod tests {
         assert_eq!(
             error.message_for(Locale::Ko),
             "네트워크 오류로 업데이트를 확인하지 못했습니다. ‘업데이트 확인’을 눌러 다시 시도해 주세요."
+        );
+        let status = Status::Error {
+            error,
+            release_url: RELEASES_FALLBACK_URL.into(),
+            available: None,
+        };
+        assert!(!status.is_busy());
+        assert!(status.installable_update().is_none());
+    }
+
+    #[test]
+    fn release_check_read_failure_is_localized_and_allows_another_check() {
+        let source = io::Error::new(io::ErrorKind::UnexpectedEof, "Peer disconnected");
+        let error = UpdateError::from(anyhow::Error::new(source).context(ReleaseCheckReadError));
+        assert_eq!(error, UpdateError::ReleaseCheckRead);
+        assert_eq!(
+            error.message_for(Locale::En),
+            "The update check received an incomplete response. Select “Check for updates” to retry."
+        );
+        assert_eq!(
+            error.message_for(Locale::Ko),
+            "업데이트 확인 응답을 끝까지 받지 못했습니다. ‘업데이트 확인’을 눌러 다시 시도해 주세요."
         );
         let status = Status::Error {
             error,

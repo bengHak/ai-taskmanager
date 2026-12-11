@@ -933,7 +933,9 @@ fn run_update(args: impl Iterator<Item = String>) -> Result<()> {
         install_target.clone(),
     )
     .map_err(|err| {
-        if err.is::<aitm::update::ReleaseCheckRequestError>() {
+        if err.is::<aitm::update::ReleaseCheckRequestError>()
+            || err.is::<aitm::update::ReleaseCheckReadError>()
+        {
             // Keep the existing one-line diagnostic at the CLI boundary.
             anyhow::anyhow!("{err:#}")
         } else {

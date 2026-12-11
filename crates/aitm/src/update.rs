@@ -937,6 +937,15 @@ impl std::fmt::Display for ReleaseCheckRequestError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseCheckReadError;
+
+impl std::fmt::Display for ReleaseCheckReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("릴리즈 응답을 읽지 못했습니다")
+    }
+}
+
 pub fn check_latest_release_with(
     api_url: &str,
     policy: &UrlPolicy,
@@ -955,7 +964,7 @@ pub fn check_latest_release_with(
         .with_config()
         .limit(MAX_API_RESPONSE_BYTES)
         .read_to_string()
-        .map_err(|err| anyhow!("릴리즈 응답을 읽지 못했습니다: {err}"))?;
+        .context(ReleaseCheckReadError)?;
     let release: GitHubRelease =
         serde_json::from_str(&body).context("릴리즈 메타데이터 JSON을 해석하지 못했습니다.")?;
     ensure!(!release.draft, "공개되지 않은 초안 릴리즈입니다.");
@@ -2899,6 +2908,71 @@ mod tests {
             format!("{error:#}"),
             "네트워크 요청에 실패했습니다: io: Peer disconnected"
         );
+    }
+
+    #[test]
+    fn release_check_body_read_errors_are_distinct_from_json_errors() {
+        let latest = MockResponse::ok_json(serde_json::json!({"tag_name": "v0.1.1"}));
+        let mut oversized = latest.clone();
+        oversized
+            .body
+            .resize(MAX_API_RESPONSE_BYTES as usize + 1, b' ');
+        let malformed = MockResponse {
+            body: b"{\"tag_name\":\"".to_vec(),
+            ..MockResponse::status(200)
+        };
+        let short = MockResponse {
+            declared_length: Some(512),
+            ..malformed.clone()
+        };
+        let server = MockServer::start(|_| {
+            HashMap::from([
+                ("/short".into(), short),
+                ("/malformed".into(), malformed),
+                ("/oversized".into(), oversized),
+                ("/latest".into(), latest),
+            ])
+        });
+        let policy = UrlPolicy::from_api_url(&server.url("/latest"), true).unwrap();
+        let check = |path| {
+            check_latest_release_with(
+                &server.url(path),
+                &policy,
+                "0.1.1",
+                Platform::MacosArm64,
+                InstallTarget::Unsupported(UnsupportedReason::DevelopmentBuild),
+            )
+        };
+
+        let error = check("/short").unwrap_err();
+        assert!(error.is::<ReleaseCheckReadError>());
+        let Some(ureq::Error::Io(source)) = error.downcast_ref::<ureq::Error>() else {
+            panic!("expected I/O cause: {error:#}");
+        };
+        assert_eq!(source.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            format!("{error:#}"),
+            "릴리즈 응답을 읽지 못했습니다: io: Peer disconnected"
+        );
+
+        let error = check("/malformed").unwrap_err();
+        assert!(!error.is::<ReleaseCheckReadError>());
+        assert!(error.is::<serde_json::Error>());
+        assert_eq!(
+            error.to_string(),
+            "릴리즈 메타데이터 JSON을 해석하지 못했습니다."
+        );
+
+        let error = check("/oversized").unwrap_err();
+        assert!(error.is::<ReleaseCheckReadError>());
+        assert!(matches!(
+            error.downcast_ref::<ureq::Error>(),
+            Some(ureq::Error::BodyExceedsLimit(MAX_API_RESPONSE_BYTES))
+        ));
+        assert!(matches!(
+            check("/latest").unwrap(),
+            CheckOutcome::UpToDate { .. }
+        ));
     }
 
     #[test]

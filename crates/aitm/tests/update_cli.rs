@@ -45,6 +45,7 @@ struct MockResponse {
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    declared_length: Option<usize>,
 }
 
 impl MockResponse {
@@ -53,6 +54,7 @@ impl MockResponse {
             status: 200,
             headers: vec![("Content-Type".into(), "application/json".into())],
             body: serde_json::to_vec(&body).unwrap(),
+            declared_length: None,
         }
     }
 
@@ -61,6 +63,7 @@ impl MockResponse {
             status: 200,
             headers: vec![("Content-Type".into(), "application/zip".into())],
             body,
+            declared_length: None,
         }
     }
 
@@ -69,6 +72,7 @@ impl MockResponse {
             status: code,
             headers: vec![("Content-Type".into(), "application/json".into())],
             body: b"{}".to_vec(),
+            declared_length: None,
         }
     }
 }
@@ -128,7 +132,7 @@ impl MockServer {
                         let mut head = format!(
                             "HTTP/1.1 {} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
                             resp.status,
-                            resp.body.len()
+                            resp.declared_length.unwrap_or(resp.body.len())
                         );
                         for (k, v) in &resp.headers {
                             head.push_str(&format!("{k}: {v}\r\n"));
@@ -250,6 +254,31 @@ fn platform_asset_name() -> &'static str {
     aitm::update::Platform::current()
         .expected_asset_name()
         .unwrap_or("AITM-macos-arm64.zip")
+}
+
+#[test]
+fn update_check_incomplete_response_keeps_cli_error() {
+    let path = "/releases/latest";
+    let response = MockResponse {
+        body: b"{\"tag_name\":\"".to_vec(),
+        declared_length: Some(512),
+        ..MockResponse::status(200)
+    };
+    let server = MockServer::start(HashMap::from([(path.into(), response)]));
+    let temp = TempDir::new("incomplete-response");
+    let result = Command::new(aitm_bin())
+        .args(["update", "--check", "--json"])
+        .env("AITM_HOME", temp.path())
+        .env("AITM_UPDATE_API_URL", server.url(path))
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(result.stderr).unwrap().trim_end(),
+        "Error: 릴리즈 응답을 읽지 못했습니다: io: Peer disconnected"
+    );
+    assert_eq!(server.paths(), [path]);
 }
 
 #[test]
@@ -529,7 +558,7 @@ fn update_rejects_sha256_mismatch_and_applies_valid_package_in_installed_layout(
                         } else {
                             "Not Found"
                         },
-                        resp.body.len()
+                        resp.declared_length.unwrap_or(resp.body.len())
                     );
                     for (k, v) in &resp.headers {
                         head.push_str(&format!("{k}: {v}\r\n"));
@@ -718,7 +747,7 @@ fn update_from_dev_build_installs_into_mock_applications_dir_and_logs() {
                         } else {
                             "Not Found"
                         },
-                        resp.body.len()
+                        resp.declared_length.unwrap_or(resp.body.len())
                     );
                     for (k, v) in &resp.headers {
                         head.push_str(&format!("{k}: {v}\r\n"));
