@@ -2216,10 +2216,11 @@ impl Store {
                   OR lower(t.canonical_name) LIKE ? ESCAPE '\\' \
                   OR lower(coalesce(t.target_summary,'')) LIKE ? ESCAPE '\\' \
                   OR lower(coalesce(t.model,'')) LIKE ? ESCAPE '\\' \
-                  OR lower(t.source) LIKE ? ESCAPE '\\')"
+                  OR lower(t.source) LIKE ? ESCAPE '\\' \
+                  OR lower(coalesce(t.command_label,'')) LIKE ? ESCAPE '\\')"
                     .into(),
             );
-            for _ in 0..5 {
+            for _ in 0..6 {
                 binds.push(SqlVal::Text(like.clone()));
             }
         }
@@ -3283,10 +3284,11 @@ mod tests {
     }
 
     #[test]
-    fn tool_calls_list_search_matches_stored_command_label() {
+    fn tool_calls_search_matches_stored_command_label_across_views() {
         use crate::tool_calls::*;
 
         let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let now = 10_000_000;
         let mut recognized = ToolCallRecord::new(
             "Codex",
             "fixture-session",
@@ -3296,8 +3298,16 @@ mod tests {
         )
         .unwrap();
         recognized.command_label = Some("rg".into());
-        recognized.target_summary = Some("Scan files".into());
+        recognized.target_summary = Some("Scan fixture files".into());
         recognized.status = ToolCallStatus::Completed;
+        recognized.started_at = Some(now - 1_000);
+        let mut older = recognized.clone();
+        older.call_uid = "older-call".into();
+        older.started_at = Some(now - 7_200_001);
+        let mut other_session = recognized.clone();
+        other_session.session_id = "other-session".into();
+        let mut other_source = recognized.clone();
+        other_source.source = "Antigravity".into();
         let mut legacy = ToolCallRecord::new(
             "Codex",
             "fixture-session",
@@ -3306,30 +3316,74 @@ mod tests {
             ToolCallOrigin::Transcript,
         )
         .unwrap();
-        legacy.target_summary = Some("File report_100%".into());
+        legacy.target_summary = Some("Read fixture report_100%".into());
         legacy.status = ToolCallStatus::Failed;
-        store.upsert_tool_calls(&[recognized, legacy]).unwrap();
+        legacy.started_at = Some(now - 2_000);
+        store
+            .upsert_tool_calls(&[recognized, legacy, older, other_session, other_source])
+            .unwrap();
 
         let mut query = ListQuery {
             source: Some("Codex".into()),
             session_id: Some("fixture-session".into()),
+            window: TimeWindow::Hour1,
             search: " RG ".into(),
             ..Default::default()
         };
-        let page = store.list_tool_calls(&query, 0).unwrap();
+        let stats = |query: &ListQuery| {
+            store
+                .tool_call_stats(
+                    &StatsQuery {
+                        source: query.source.clone(),
+                        session_id: query.session_id.clone(),
+                        window: query.window,
+                        search: query.search.clone(),
+                        include_commands: true,
+                        ..Default::default()
+                    },
+                    now,
+                )
+                .unwrap()
+        };
+
+        let page = store.list_tool_calls(&query, now).unwrap();
         assert_eq!(page.total, 1);
         assert_eq!(page.items[0].call_uid, "search-call");
 
+        let matched = stats(&query);
+        assert_eq!(matched.summary.total_calls, 1);
+        assert_eq!(matched.by_tool.len(), 1);
+        assert_eq!(matched.by_tool[0].name, "exec_command");
+        assert_eq!(matched.by_tool[0].call_count, 1);
+        let commands = matched.commands.unwrap();
+        assert_eq!(commands.rows.len(), 1);
+        assert_eq!(commands.rows[0].name, "rg");
+        assert_eq!(commands.rows[0].current.calls, 1);
+
         query.status = Some(ToolCallStatus::Failed);
-        assert_eq!(store.list_tool_calls(&query, 0).unwrap().total, 0);
+        assert_eq!(store.list_tool_calls(&query, now).unwrap().total, 0);
+        query.status = None;
 
-        query.search = "REPORT_100%".into();
-        let page = store.list_tool_calls(&query, 0).unwrap();
-        assert_eq!(page.total, 1);
-        assert_eq!(page.items[0].call_uid, "legacy-call");
-
-        query.search = "report%100".into();
-        assert_eq!(store.list_tool_calls(&query, 0).unwrap().total, 0);
+        for (search, expected) in [
+            ("fixture", 2),
+            ("REPORT_100%", 1),
+            ("report%100", 0),
+            ("r_", 0),
+            ("unrelated", 0),
+            ("", 2),
+        ] {
+            query.search = search.into();
+            assert_eq!(
+                store.list_tool_calls(&query, now).unwrap().total,
+                expected,
+                "Log results for {search:?}"
+            );
+            assert_eq!(
+                stats(&query).summary.total_calls,
+                expected as u64,
+                "Stats results for {search:?}"
+            );
+        }
     }
 
     #[test]
