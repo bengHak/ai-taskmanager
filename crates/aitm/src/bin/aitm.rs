@@ -171,6 +171,20 @@ fn main() -> Result<()> {
             serde_json::to_string_pretty(&schemars::schema_for!(Event))?
         ),
         Some("doctor") => doctor_command(args)?,
+        Some("chrome") => {
+            let usage = "Usage: aitm chrome unregister";
+            match (args.next().as_deref(), args.next()) {
+                (Some("unregister"), None) => {
+                    setup::unregister_chrome_host()?;
+                    println!(
+                        "Cleared Chrome native host registration for {}",
+                        setup::CHROME_HOST
+                    );
+                }
+                (Some("-h" | "--help"), None) => println!("{usage}"),
+                _ => anyhow::bail!("{usage}"),
+            }
+        }
         Some("snapshot") => println!(
             "{}",
             serde_json::to_string_pretty(&send(Request::Snapshot)?.snapshot)?
@@ -302,7 +316,7 @@ fn main() -> Result<()> {
         None => native()?,
         Some(origin) if origin.starts_with("chrome-extension://") => native()?,
         _ => anyhow::bail!(
-            "usage: aitm doctor [--source SOURCE] [--session ID] [--json] [--fix | --repair ACTION] | snapshot | rescan | monitor-clients | usage [--client ID] [--search TEXT] [--page N] [--refresh] | tool-calls [--source S] [--session ID] [--tool NAME] [--canonical] [--status ST] [--since 1h|24h|7d|30d|all] [--search TEXT] [--limit N] [--offset N] [--stats] [--json] | replay [--client ID] < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT | ack-issue/undo-issue SOURCE SESSION | ack-all-issues | focus/refresh-browser/reopen-browser SOURCE SESSION | update [--check] [--json] [--yes]"
+            "usage: aitm doctor [--source SOURCE] [--session ID] [--json] [--fix | --repair ACTION] | chrome unregister | snapshot | rescan | monitor-clients | usage [--client ID] [--search TEXT] [--page N] [--refresh] | tool-calls [--source S] [--session ID] [--tool NAME] [--canonical] [--status ST] [--since 1h|24h|7d|30d|all] [--search TEXT] [--limit N] [--offset N] [--stats] [--json] | replay [--client ID] < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT | ack-issue/undo-issue SOURCE SESSION | ack-all-issues | focus/refresh-browser/reopen-browser SOURCE SESSION | update [--check] [--json] [--yes]"
         ),
     }
     Ok(())

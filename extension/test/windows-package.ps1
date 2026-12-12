@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('RequireClean', 'Register', 'Preview', 'Session', 'Cleanup')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('RequireClean', 'Register', 'Preview', 'Session', 'Unregister', 'Cleanup')][string]$Action,
     [Parameter(Mandatory)][string]$Package,
     [string]$ExtensionId,
     [string]$SessionTitle
@@ -42,6 +42,14 @@ function Stop-TestDesktop {
     }
 }
 
+function Assert-TestRegistration($Key) {
+    if ($null -eq $Key -or $Key.ValueCount -ne 1 -or $Key.SubKeyCount -ne 0 -or
+        $Key.GetValue('') -isnot [string] -or [IO.Path]::GetFullPath($Key.GetValue('')) -ne $manifest -or
+        $Key.GetValueKind('') -ne [Microsoft.Win32.RegistryValueKind]::String) {
+        throw 'The registration slot does not contain only this test registration. It was preserved.'
+    }
+}
+
 if ($Action -eq 'RequireClean') {
     Assert-CleanSlot
     return
@@ -53,19 +61,92 @@ if ($Action -eq 'Cleanup') {
         try {
             $key = $base.OpenSubKey($registryPath)
             if ($null -ne $key) {
-                try {
-                    $registeredPath = $key.GetValue('')
-                    if ($registeredPath -isnot [string] -or
-                        [IO.Path]::GetFullPath($registeredPath) -ne $manifest -or
-                        $key.ValueCount -ne 1 -or $key.SubKeyCount -ne 0) {
-                        throw 'The registration slot no longer contains only this test registration. It was preserved.'
-                    }
-                } finally { $key.Dispose() }
+                try { Assert-TestRegistration $key } finally { $key.Dispose() }
                 $base.DeleteSubKey($registryPath)
             }
         } finally { $base.Dispose() }
         Assert-CleanSlot
     }
+    return
+}
+
+if ($Action -eq 'Unregister') {
+    $isolatedAppData = Join-Path (Split-Path -Parent $Package) 'local-app-data'
+    if ($env:LOCALAPPDATA -ne $isolatedAppData -or $ExtensionId -cnotmatch '^[a-p]{32}$') {
+        throw 'The packaged removal check requires the isolated LOCALAPPDATA and original extension ID.'
+    }
+    $cli = Join-Path $Package 'aitm.exe'
+    $noPython = Join-Path $isolatedAppData 'no-python'
+    $null = [IO.Directory]::CreateDirectory($noPython)
+
+    function Invoke-Unregister([string]$ExpectedError) {
+        $info = [Diagnostics.ProcessStartInfo]::new($cli, 'chrome unregister')
+        $info.WorkingDirectory = $Package
+        $info.UseShellExecute = $false
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $info.EnvironmentVariables['PATH'] = $noPython
+        $process = [Diagnostics.Process]::Start($info)
+        try {
+            $output = $process.StandardOutput.ReadToEndAsync()
+            $errors = $process.StandardError.ReadToEndAsync()
+            if (!$process.WaitForExit(10000)) {
+                $process.Kill()
+                throw 'Packaged unregistration timed out.'
+            }
+            if ($ExpectedError) {
+                if ($process.ExitCode -eq 0 -or !$errors.Result.Contains($ExpectedError)) {
+                    throw "Expected '$ExpectedError'. Exit $($process.ExitCode): $($errors.Result)"
+                }
+            } elseif ($process.ExitCode -ne 0 -or $output.Result -notmatch 'Cleared Chrome native host registration') {
+                throw "Unregistration failed. Exit $($process.ExitCode): $($errors.Result) $($output.Result)"
+            }
+        } finally { $process.Dispose() }
+    }
+
+    $sentinel = Join-Path (Split-Path -Parent $manifest) 'org.example.foreign.json'
+    $foreign = '{"name":"org.example.foreign"}'
+    [IO.File]::WriteAllText($sentinel, $foreign)
+    $original = [IO.File]::ReadAllText($manifest)
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser', 'Registry64')
+    try {
+        $key = $base.OpenSubKey($registryPath, $true)
+        try {
+            Assert-TestRegistration $key
+            $key.SetValue('', $sentinel)
+            try {
+                Invoke-Unregister 'uses a different manifest'
+                if ($key.GetValue('') -ne $sentinel -or [IO.File]::ReadAllText($manifest) -cne $original) {
+                    throw 'The CLI changed the foreign registry value or the managed manifest.'
+                }
+            } finally {
+                if ($key.GetValue('') -eq $sentinel) { $key.SetValue('', $manifest) }
+            }
+        } finally { if ($null -ne $key) { $key.Dispose() } }
+
+        Invoke-Unregister
+        Assert-CleanSlot
+        if (Test-Path -LiteralPath $manifest) { throw 'The managed manifest survived unregistration.' }
+        Invoke-Unregister
+
+        $newId = if ($ExtensionId -ne ('a' * 32)) { 'a' * 32 } else { 'b' * 32 }
+        $configured = & python (Join-Path $Package 'configure.py') chrome --register --binary $cli --extension-id $newId
+        if ($LASTEXITCODE -ne 0 -or $configured -ne $manifest) { throw 'Packaged re-registration failed.' }
+        $key = $base.OpenSubKey($registryPath)
+        try { Assert-TestRegistration $key } finally { if ($null -ne $key) { $key.Dispose() } }
+        $data = [IO.File]::ReadAllText($manifest) | ConvertFrom-Json
+        if ($data.name -ne 'org.aitm.bridge' -or $data.path -ne $cli -or
+            $data.allowed_origins.Count -ne 1 -or $data.allowed_origins[0] -ne "chrome-extension://$newId/") {
+            throw 'The re-registered manifest does not match the packaged CLI and new extension ID.'
+        }
+        Invoke-Unregister
+        Assert-CleanSlot
+        if ((Test-Path -LiteralPath $manifest) -or [IO.File]::ReadAllText($sentinel) -cne $foreign -or
+            !(Test-Path -LiteralPath $cli -PathType Leaf)) {
+            throw 'Removal must clear the managed manifest and preserve the foreign file and packaged CLI.'
+        }
+    } finally { $base.Dispose() }
+    Write-Output 'The packaged CLI removed the exact HKCU key and manifest without Python on PATH, tolerated repeat removal, and removed a registration made with a different ID. It rejected the foreign registry target and preserved the sentinel.'
     return
 }
 

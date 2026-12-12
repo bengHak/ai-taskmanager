@@ -167,7 +167,9 @@ async function test() {
       }
       assert.doesNotMatch(steps, /configure\.py|Python/);
       assert.match(readme, /py configure\.py chrome --binary aitm\.exe --extension-id YOUR_ID --register/);
-      assert.match(readme, /py configure\.py chrome --unregister/);
+      assert.match(readme, /\.\\aitm\.exe chrome unregister/);
+      assert.match(readme, /remove the AITM extension/);
+      assert.match(readme, /reload the extension/);
       assert.match(readme, /py configure\.py claude --binary aitm\.exe --output aitm-hooks\.json/);
       assert.match(readme, /--settings and the full path to aitm-hooks\.json/);
       assert(fs.statSync(path.join(installed, "configure.py")).isFile());
@@ -643,6 +645,9 @@ async function test() {
       } finally {
         fs.writeFileSync(manifestPath, manifest);
       }
+      await ctx.close();
+      ctx = undefined;
+      console.log(windows("Unregister", "-ExtensionId", loaded.id));
     }
   } catch (error) {
     failed = true;

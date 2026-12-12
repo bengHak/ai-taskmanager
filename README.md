@@ -172,6 +172,18 @@ The extension also attaches to already-open conversation tabs. Historical respon
 
 Opening Session Detail for a ChatGPT session reads the current or most recent prompt from that conversation tab. The text is displayed up to 512 grapheme clusters and 2 KiB, and is never persisted to the AITM event DB or extension storage.
 
+#### Remove Chrome native host registration
+
+Use the CLI bundled with the release. Python is optional for setup and is unnecessary for removal.
+
+| Installation | Command |
+| --- | --- |
+| macOS, AITM.app in `/Applications` | `"/Applications/AITM.app/Contents/MacOS/aitm" chrome unregister` |
+| macOS, AITM.app in `~/Applications` | `"$HOME/Applications/AITM.app/Contents/MacOS/aitm" chrome unregister` |
+| Windows, from PowerShell in the extracted folder | `.\aitm.exe chrome unregister` |
+
+In `chrome://extensions`, remove the AITM extension if you're finished with it. If you register the host again, reload the extension and open or reload a conversation.
+
 #### From a source checkout
 
 From the repository root, run `cargo build --workspace`. Follow step 2 with the checkout's `extension/` folder, which already contains compiled JavaScript. To register the native host from the terminal, replace `EXTENSION_ID` with the ID you copied and run the command for your platform.
@@ -184,7 +196,7 @@ On Windows, use `py scripts/configure.py chrome --binary target/debug/aitm.exe -
 
 Start AITM using the source commands under [Running](#running), then follow step 4 to check the conversation. You can also register in the app as in step 3. When the guide finds the checkout's extension folder, **Copy extension path** copies its path.
 
-The setup helper prints the manifest path. On macOS, it installs the bridge executed by Chrome under your user Application Support directory. To remove registration, run `python3 scripts/configure.py chrome --unregister` and uninstall the extension from Chrome. On Windows, use `py scripts/configure.py chrome --unregister` to remove the user registry entry. When developing adapters, rebuild the scripts with `cd extension && npm ci && npm run build`.
+The setup helper prints the manifest path. On macOS, it installs the bridge executed by Chrome under your user Application Support directory. To remove registration using a source build, run `target/debug/aitm chrome unregister` (or `.\target\debug\aitm.exe chrome unregister` in PowerShell). When developing adapters, rebuild the scripts with `cd extension && npm ci && npm run build`.
 
 ### Claude Code
 

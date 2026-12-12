@@ -60,8 +60,12 @@ def main():
                    "4. Open or reload a chat tab in ChatGPT, Claude, Gemini, or Grok.\r\n"
                    "   Return to Explorer in AITM and look for the session.\r\n\r\n"
                    "Optional Chrome registration with Python 3, from the extracted folder:\r\n"
-                   "py configure.py chrome --binary aitm.exe --extension-id YOUR_ID --register\r\n"
-                   "Remove registration: py configure.py chrome --unregister\r\n\r\n"
+                   "py configure.py chrome --binary aitm.exe --extension-id YOUR_ID --register\r\n\r\n"
+                   "Remove Chrome native host registration without Python\r\n"
+                   "From PowerShell in the extracted folder, run:\r\n"
+                   ".\\aitm.exe chrome unregister\r\n"
+                   "In chrome://extensions, remove the AITM extension if you're finished with it.\r\n"
+                   "If you register again, reload the extension and open or reload a conversation.\r\n\r\n"
                    "Claude Code: py configure.py claude --binary aitm.exe --output aitm-hooks.json\r\n"
                    "Then start Claude Code with --settings and the full path to aitm-hooks.json.\r\n")
     print(a.output.resolve())

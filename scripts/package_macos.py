@@ -175,8 +175,12 @@ def main():
             '       --binary "$HOME/Applications/AITM.app/Contents/MacOS/aitm" --extension-id EXTENSION_ID\n\n'
             "After registration, open or reload an existing ChatGPT conversation in Chrome.\n"
             "Its title should appear in Monitor.\n"
-            "To remove registration, run this from the same Terminal folder.\n"
-            "  python3 configure.py chrome --unregister\n\n"
+            "Remove Chrome native host registration without Python\n"
+            "In Terminal, run the command for the location where you installed AITM.app.\n"
+            '  "/Applications/AITM.app/Contents/MacOS/aitm" chrome unregister\n'
+            '  "$HOME/Applications/AITM.app/Contents/MacOS/aitm" chrome unregister\n'
+            "In chrome://extensions, remove the AITM extension if you're finished with it.\n"
+            "If you register again, reload the extension and open or reload a conversation.\n\n"
             "When a new release is available, in-app updates can replace AITM.app in place or install directly into Applications.\n"
             "View local token usage and estimated costs per client in the Usage tab.\n"
             "Enable the notch panel and menu bar status under Settings -> General -> Top-bar Task Status.\n"

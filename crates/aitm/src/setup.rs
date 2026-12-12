@@ -1,14 +1,16 @@
-//! Chrome Native Messaging host inspection and registration helpers.
+//! Chrome Native Messaging host inspection, registration, and removal.
 use anyhow::{Context, Result, ensure};
 #[cfg(not(windows))]
 use directories::BaseDirs;
 use serde_json::{Value, json};
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
 };
 
 pub const CHROME_HOST: &str = "org.aitm.bridge";
+#[cfg(windows)]
+const CHROME_REGISTRY_KEY: &str = r"Software\Google\Chrome\NativeMessagingHosts\org.aitm.bridge";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChromeHostStatus {
@@ -181,7 +183,7 @@ pub fn register_chrome_host(binary: &Path, extension_id: &str) -> Result<PathBuf
         let status = std::process::Command::new("reg.exe")
             .args([
                 "add",
-                &format!(r"HKCU\Software\Google\Chrome\NativeMessagingHosts\{CHROME_HOST}"),
+                &format!(r"HKCU\{CHROME_REGISTRY_KEY}"),
                 "/ve",
                 "/t",
                 "REG_SZ",
@@ -196,6 +198,138 @@ pub fn register_chrome_host(binary: &Path, extension_id: &str) -> Result<PathBuf
     }
 
     Ok(path)
+}
+
+pub fn unregister_chrome_host() -> Result<()> {
+    let manifest =
+        chrome_manifest_path().context("Could not locate the Chrome native host manifest")?;
+    ensure!(
+        manifest.is_absolute(),
+        "Expected an absolute Chrome native host manifest path"
+    );
+    #[cfg(target_os = "macos")]
+    let staged_binary =
+        Some(mac_host_binary_path().context("Could not locate the staged Chrome bridge")?);
+    #[cfg(not(target_os = "macos"))]
+    let staged_binary: Option<PathBuf> = None;
+    let manifest_present = regular_file_present(&manifest)?;
+    if manifest_present {
+        let data: Value = serde_json::from_slice(
+            &fs::read(&manifest)
+                .with_context(|| format!("Could not read {}", manifest.display()))?,
+        )
+        .with_context(|| format!("Invalid native host manifest at {}", manifest.display()))?;
+        ensure!(
+            data.get("name").and_then(Value::as_str) == Some(CHROME_HOST),
+            "Unexpected native host in {}",
+            manifest.display()
+        );
+        if let Some(binary) = &staged_binary {
+            ensure!(
+                data.get("path").and_then(Value::as_str).map(Path::new) == Some(binary.as_path()),
+                "Native host manifest at {} uses a different bridge",
+                manifest.display()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    unregister_windows_chrome_key(&manifest)?;
+    if let Some(binary) = &staged_binary
+        && regular_file_present(binary)?
+    {
+        remove_file_if_present(binary)?;
+    }
+    // Keep the manifest until the platform registration or staged bridge has been removed.
+    if manifest_present {
+        remove_file_if_present(&manifest)?;
+    }
+    Ok(())
+}
+
+fn regular_file_present(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                meta.is_file(),
+                "Expected a regular file at {}",
+                path.display()
+            );
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("Could not inspect {}", path.display())),
+    }
+}
+
+fn remove_file_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("Could not remove {}", path.display())),
+    }
+}
+
+#[cfg(windows)]
+fn unregister_windows_chrome_key(manifest: &Path) -> Result<()> {
+    use std::ffi::OsString;
+    use winreg::{
+        RegKey,
+        enums::{HKEY_CURRENT_USER, REG_SZ},
+        types::FromRegValue,
+    };
+
+    let current_user = RegKey::predef(HKEY_CURRENT_USER);
+    let key = match current_user.open_subkey(CHROME_REGISTRY_KEY) {
+        Ok(key) => key,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).context("Could not open the current user's Chrome native host key");
+        }
+    };
+    let value = key
+        .get_raw_value("")
+        .context("Could not read the Chrome native host key's default value")?;
+    ensure!(
+        value.vtype == REG_SZ,
+        "Expected a manifest path (REG_SZ) in the Chrome native host key"
+    );
+    let registered = PathBuf::from(OsString::from_reg_value(&value)?);
+    ensure!(
+        registered.is_absolute() && same_windows_manifest(&registered, manifest)?,
+        "Registered Chrome native host uses a different manifest: {}",
+        registered.display()
+    );
+    let info = key
+        .query_info()
+        .context("Could not inspect the Chrome native host key")?;
+    ensure!(
+        info.values == 1 && info.sub_keys == 0,
+        "Chrome native host key contains unexpected values or subkeys"
+    );
+    match current_user.delete_subkey(CHROME_REGISTRY_KEY) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).context("Could not remove the current user's Chrome native host key"),
+    }
+}
+
+#[cfg(windows)]
+fn same_windows_manifest(registered: &Path, managed: &Path) -> Result<bool> {
+    if registered == managed {
+        return Ok(true);
+    }
+    // Account for equivalent spellings (including a different drive-letter case)
+    // while refusing an unresolvable alternate path.
+    let canonical = |path: &Path| match dunce::canonicalize(path) {
+        Ok(path) => Ok(Some(path)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("Could not resolve {}", path.display())),
+    };
+    let Some(registered) = canonical(registered)? else {
+        return Ok(false);
+    };
+    Ok(canonical(managed)?.as_ref() == Some(&registered))
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
