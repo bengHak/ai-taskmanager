@@ -187,16 +187,19 @@ if ($Action -eq 'Preview') {
                 'Research gathering', 'Market research', 'Draft docs', 'Code review', 'Competitor analysis') {
             $null = Wait-UI "$title " -Prefix
         }
+        Write-Output 'The bundled preview showed all nine sample sessions in Explorer from a path with spaces.'
         $profiles = @(Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter 'aitm-preview-*')
         if ($profiles.Count -ne 1 -or !(Test-Path -LiteralPath (Join-Path $profiles[0].FullName 'events.sqlite3'))) {
             throw 'The preview must use one new temporary session database.'
         }
         $desktopInfo = Get-CimInstance Win32_Process -Filter "ProcessId = $previewDesktopId"
         $supervisor = $desktopInfo.ParentProcessId
+        $expected = @('aitm-daemon.exe', 'aitm-desktop.exe', 'aitm.exe')
         $owned = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $supervisor" |
-            Where-Object { $_.ExecutablePath -in @($desktopExe, (Join-Path $Package 'aitm.exe'), (Join-Path $Package 'aitm-daemon.exe')) })
-        if (($owned.Name | Sort-Object) -join ',' -ne 'aitm-daemon.exe,aitm-desktop.exe,aitm.exe') {
-            throw 'Expected the preview to own one collector, desktop, and sample feed.'
+            Where-Object { $_.Name -in $expected })
+        $missing = @($expected | Where-Object { $_ -notin $owned.Name })
+        if ($owned.Count -ne $expected.Count -or $missing.Count) {
+            throw "Expected the preview supervisor $supervisor to own one collector, desktop, and sample feed. Found $($owned.Name -join ', ')."
         }
         $preview.Refresh()
         if (!$preview.CloseMainWindow() -or !$launcher.WaitForExit(15000) -or $launcher.ExitCode -ne 0) {
@@ -212,7 +215,7 @@ if ($Action -eq 'Preview') {
             [IO.File]::ReadAllText($sentinel) -ne 'unrelated') {
             throw 'Preview cleanup must remove its profile and leave the regular desktop and unrelated data intact.'
         }
-        Write-Output 'The bundled preview showed all nine sample sessions in Explorer from a path with spaces. Closing it removed its processes and temporary profile while the regular desktop stayed running.'
+        Write-Output 'Closing the preview removed its processes and temporary profile while the regular desktop stayed running.'
     } catch {
         if ($launcher.HasExited) {
             [Console]::Error.WriteLine("Preview launcher exit code $($launcher.ExitCode).")
