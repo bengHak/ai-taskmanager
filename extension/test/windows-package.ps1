@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('RequireClean', 'Register', 'Session', 'Cleanup')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('RequireClean', 'Register', 'Preview', 'Session', 'Cleanup')][string]$Action,
     [Parameter(Mandatory)][string]$Package,
     [string]$ExtensionId,
     [string]$SessionTitle
@@ -13,6 +13,7 @@ trap {
 $registryPath = 'Software\Google\Chrome\NativeMessagingHosts\org.aitm.bridge'
 $manifest = Join-Path $env:LOCALAPPDATA 'AITM\NativeMessagingHosts\org.aitm.bridge.json'
 $desktopExe = Join-Path $Package 'aitm-desktop.exe'
+$previewDesktopId = $null
 
 function Assert-CleanSlot {
     foreach ($hive in 'CurrentUser', 'LocalMachine') {
@@ -31,7 +32,7 @@ function Assert-CleanSlot {
 
 function Get-TestDesktop {
     Get-Process -Name 'aitm-desktop' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -eq $desktopExe }
+        Where-Object { $_.Path -eq $desktopExe -and ($null -eq $previewDesktopId -or $_.Id -eq $previewDesktopId) }
 }
 
 function Stop-TestDesktop {
@@ -149,6 +150,72 @@ function Click-Button([string]$Label) {
         $process = Get-TestDesktop | Select-Object -First 1
         [WindowClick]::At($process.MainWindowHandle, ($rect.X + $rect.Width / 2), ($rect.Y + $rect.Height / 2))
     }
+}
+
+if ($Action -eq 'Preview') {
+    $regularDesktop = Get-TestDesktop | Select-Object -First 1
+    if ($null -eq $regularDesktop) { throw 'Start the regular packaged desktop before the preview.' }
+    $outsidePackage = Split-Path -Parent $Package
+    $env:TEMP = Join-Path $outsidePackage 'preview temp [literal]'
+    $env:TMP = $env:TEMP
+    $null = [IO.Directory]::CreateDirectory($env:TEMP)
+    $sentinel = Join-Path $env:TEMP 'keep.txt'
+    $emptyInput = Join-Path $outsidePackage 'preview-stdin.txt'
+    $launcherError = Join-Path $outsidePackage 'preview-stderr.txt'
+    [IO.File]::WriteAllText($sentinel, 'unrelated')
+    [IO.File]::WriteAllText($emptyInput, '')
+    $env:AITM_TEST_PREVIEW_LAUNCHER = Join-Path $Package 'Preview AITM Monitor.cmd'
+    $launcher = Start-Process -FilePath $env:ComSpec -ArgumentList '/d /s /v:off /c ""%AITM_TEST_PREVIEW_LAUNCHER%""' `
+        -WorkingDirectory $outsidePackage -RedirectStandardInput $emptyInput -RedirectStandardError $launcherError -PassThru
+    $preview = $null
+    try {
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $preview = Get-TestDesktop | Where-Object { $_.Id -ne $regularDesktop.Id } | Select-Object -First 1
+            if ($preview -or $launcher.HasExited) { break }
+            Start-Sleep -Milliseconds 150
+        } while ($timer.Elapsed.TotalSeconds -lt 35)
+        if (!$preview) { throw 'The preview launcher did not start a separate packaged desktop.' }
+        $previewDesktopId = $preview.Id
+        Click-Button 'Explorer'
+        foreach ($title in 'Fix login error', 'News digest bot', 'Test hardening', 'Migration review', `
+                'Research gathering', 'Market research', 'Draft docs', 'Code review', 'Competitor analysis') {
+            $null = Wait-UI "$title " -Prefix
+        }
+        $profiles = @(Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter 'aitm-preview-*')
+        if ($profiles.Count -ne 1 -or !(Test-Path -LiteralPath (Join-Path $profiles[0].FullName 'events.sqlite3'))) {
+            throw 'The preview must use one new temporary session database.'
+        }
+        $desktopInfo = Get-CimInstance Win32_Process -Filter "ProcessId = $previewDesktopId"
+        $supervisor = $desktopInfo.ParentProcessId
+        $owned = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $supervisor" |
+            Where-Object { $_.ExecutablePath -in @($desktopExe, (Join-Path $Package 'aitm.exe'), (Join-Path $Package 'aitm-daemon.exe')) })
+        if (($owned.Name | Sort-Object) -join ',' -ne 'aitm-daemon.exe,aitm-desktop.exe,aitm.exe') {
+            throw 'Expected the preview to own one collector, desktop, and sample feed.'
+        }
+        $preview.Refresh()
+        if (!$preview.CloseMainWindow() -or !$launcher.WaitForExit(15000) -or $launcher.ExitCode -ne 0) {
+            throw 'Closing the preview window did not stop its launcher successfully.'
+        }
+        foreach ($process in $owned) {
+            $remaining = Get-CimInstance Win32_Process -Filter "ProcessId = $($process.ProcessId)"
+            if ($remaining -and $remaining.CreationDate -eq $process.CreationDate) {
+                throw "The preview left $($process.Name) running."
+            }
+        }
+        if ((Test-Path -LiteralPath $profiles[0].FullName) -or $regularDesktop.HasExited -or
+            [IO.File]::ReadAllText($sentinel) -ne 'unrelated') {
+            throw 'Preview cleanup must remove its profile and leave the regular desktop and unrelated data intact.'
+        }
+        Write-Output 'The bundled preview showed all nine sample sessions in Explorer from a path with spaces. Closing it removed its processes and temporary profile while the regular desktop stayed running.'
+    } catch {
+        [Console]::Error.WriteLine([IO.File]::ReadAllText($launcherError))
+        throw
+    } finally {
+        if ($preview -and !$preview.HasExited) { Stop-TestDesktop }
+        $null = $launcher.WaitForExit(35000)
+    }
+    return
 }
 
 if ($Action -eq 'Register') {

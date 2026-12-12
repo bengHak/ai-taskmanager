@@ -39,8 +39,18 @@ def main():
         z.write(ROOT/"apps/desktop/assets/Lucide-LICENSE","licenses/Lucide.txt")
         z.write(ROOT/"scripts/configure.py","configure.py")
         z.writestr("Start AITM.cmd",'@echo off\r\ncd /d "%~dp0"\r\nstart "" aitm-desktop.exe\r\n')
+        z.writestr("Preview AITM Monitor.cmd", '@echo off\r\n'
+                   'setlocal DisableDelayedExpansion\r\n'
+                   '"%~dp0aitm.exe" demo --preview\r\n'
+                   'if errorlevel 1 (\r\n'
+                   '    pause\r\n'
+                   '    exit /b 1\r\n'
+                   ')\r\n')
         z.writestr("README.txt", "Unzip the entire folder and run Start AITM.cmd. The collector stays running after the desktop closes.\r\n"
                    "The Usage tab shows local token usage and estimated costs by client.\r\n\r\n"
+                   "Preview Monitor\r\n"
+                   "Run Preview AITM Monitor.cmd from the extracted folder and select Explorer to see nine sample sessions.\r\n"
+                   "The preview uses the bundled apps and a temporary profile. Close the AITM window to end the preview.\r\n\r\n"
                    "Connect Chrome\r\n"
                    "1. If Getting Started appears, click Skip for now. Open Settings > Connections > How to Connect Chrome.\r\n"
                    "2. In Chrome, open chrome://extensions, enable Developer mode, and click Load unpacked.\r\n"

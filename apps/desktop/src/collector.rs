@@ -221,6 +221,13 @@ pub fn subscribe() -> (mpsc::Receiver<Result<CollectorUpdate, String>>, Handle) 
     let (tx, recv) = mpsc::sync_channel(1);
     let (cmd_tx, cmd_rx) = mpsc::sync_channel(4);
     thread::spawn(move || {
+        let mut launch = || {
+            // The Windows package preview owns its collector for the entire run.
+            if cfg!(windows) && std::env::var_os("AITM_PREVIEW_MANAGES_COLLECTOR").is_some() {
+                return Err(std::io::Error::other("The preview collector stopped"));
+            }
+            start_collector()
+        };
         let mut cursor = None;
         let mut known_sessions = BTreeSet::<Key>::new();
         let mut last_prompt_revision = None;
@@ -242,7 +249,7 @@ pub fn subscribe() -> (mpsc::Receiver<Result<CollectorUpdate, String>>, Handle) 
                 Instant::now(),
                 force_restart,
                 &mut changes,
-                &mut start_collector,
+                &mut launch,
                 &mut thread::sleep,
             );
             let update = match r {

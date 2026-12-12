@@ -44,7 +44,7 @@ jobs:
       - if: runner.os == 'Windows'
         run: python scripts/package_windows.py --bin-dir target/release --abtop target/helper/bin/abtop.exe
       - if: runner.os == 'Windows'
-        name: Verify first Chrome session from the Windows ZIP
+        name: Verify Monitor preview and first Chrome session from the Windows ZIP
         run: node test/native.cjs ../target/AITM-windows-x64.zip
         working-directory: extension
       - if: runner.os == 'Windows'

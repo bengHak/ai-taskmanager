@@ -2,6 +2,10 @@ use aitm::{ipc::*, *};
 use anyhow::{Context, Result, ensure};
 use std::io::{self, BufRead, Read, Write};
 
+#[cfg(windows)]
+#[path = "aitm/windows_preview.rs"]
+mod windows_preview;
+
 const DOCTOR_HELP: &str = "Usage: aitm doctor [--source SOURCE] [--session ID] [--json] [--fix | --repair ACTION]
 Inspect local observation without changing anything. Use the exact source shown in AITM.
 --fix runs one safe repair for the selected session. It never resumes, restarts or opens tabs.
@@ -252,7 +256,14 @@ fn main() -> Result<()> {
             hook.process = aitm::process::claude_ancestor();
             send(Request::Hook { hook })?;
         }
-        Some("demo") => demo(args.next().as_deref() == Some("--live"))?,
+        Some("demo") => match args.next().as_deref() {
+            #[cfg(windows)]
+            Some("--preview") => {
+                ensure!(args.next().is_none(), "usage: aitm demo --preview");
+                windows_preview::run(demo_fixture(locale::current()).sessions.len())?;
+            }
+            flag => demo(flag == Some("--live"))?,
+        },
         Some(mode @ ("observe" | "unobserve")) => {
             let source = args.next().context("missing source")?;
             send(Request::Observe {

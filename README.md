@@ -54,6 +54,8 @@ Compare the result with the **SHA-256** in the `AITM-windows-x64.zip` row on tha
 
 Once the values match, extract the entire ZIP into one folder and run `Start AITM.cmd` from that folder. The package includes AITM, local observation and usage collection tools, the Chrome extension, the Hermes plugin, and the connection configuration helper.
 
+To try Monitor with sample data, run `Preview AITM Monitor.cmd` from the extracted folder, then select **Explorer** to see nine sample sessions. The preview runs directly from the ZIP bundle without a source checkout, Rust, or Python. Close the AITM window to stop the preview and remove its temporary profile.
+
 ### Build from source
 
 To run from source on macOS or Windows with the repository's pinned Rust toolchain (via rustup) and Python 3 installed, run from the repository root:

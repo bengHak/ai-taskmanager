@@ -1,6 +1,6 @@
 [package]
 name = "aitm"
-version = "0.1.54"
+version = "0.1.55"
 edition = "2024"
 license = "MIT"
 
@@ -34,4 +34,5 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 dunce = "1"
 widestring = "1"
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_System_Threading"] }
 winreg = "0.56"

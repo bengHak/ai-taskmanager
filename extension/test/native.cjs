@@ -149,6 +149,8 @@ async function test() {
       let position = 0;
       for (const text of [
         "Start AITM.cmd",
+        "Preview AITM Monitor.cmd",
+        "select Explorer to see nine sample sessions",
         "Skip for now",
         "Settings > Connections > How to Connect Chrome",
         "chrome://extensions, enable Developer mode, and click Load unpacked",
@@ -219,6 +221,8 @@ async function test() {
       assert.deepEqual(manifest.allowed_origins, [`chrome-extension://${loaded.id}/`]);
       assert.equal(manifest.path, fs.realpathSync.native(bin("aitm")));
       console.log("Invoked Register now in the packaged desktop without Python. Verified HKCU, the matching extension origin, and the adjacent aitm.exe.");
+      console.log(windows("Preview"));
+      assert.deepEqual(snapshot().sessions, [], "The preview must leave the regular collector and its sessions intact");
     } else {
       assert.equal(loaded.id, id);
     }
