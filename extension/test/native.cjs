@@ -175,6 +175,21 @@ async function test() {
       assert(fs.statSync(path.join(installed, "configure.py")).isFile());
       const { version } = JSON.parse(fs.readFileSync(path.join(extension, "manifest.json")));
       assert.equal(cli("--version").trim(), `aitm ${version}`);
+      assert.match(cli("tool-calls", "--help"), /aitm tool-calls --stats\b/);
+      for (const args of [
+        ["--stats", "--tool", "Bash", "--status", "failed"],
+        ["--tool", "Bash", "--status", "failed", "--stats"],
+      ]) {
+        const rejected = spawnSync(bin("aitm"), ["tool-calls", ...args, "--json"], {
+          env, timeout: 5000, encoding: "utf8",
+        });
+        assert.ifError(rejected.error);
+        assert.ok(rejected.status > 0);
+        assert.equal(rejected.stdout, "");
+        assert.match(rejected.stderr, /--stats cannot be combined with list-only options: --tool, --status/);
+      }
+      const digest = createHash("sha256").update(fs.readFileSync(archive)).digest("hex");
+      console.log(`Packaged CLI help and stats option guard passed for ${path.basename(archive)} (SHA-256 ${digest}).`);
       windows("RequireClean");
       console.log(`Checked the shipped README and extracted AITM ${version} to a path with spaces.`);
     } else {

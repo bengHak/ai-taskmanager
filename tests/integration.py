@@ -72,6 +72,20 @@ def exercise(home):
     offline = json.loads(cli("doctor", "--source", "Orca", "--json").stdout)
     assert {"offline", "missing"} <= {row["finding"] for row in offline["checks"]}
     assert not (Path(home) / "events.sqlite3").exists() and not (Path(home) / "ipc.key").exists()
+
+    # These must fail with a usage error even before a collector is available.
+    list_options = [("--tool", "Bash"), ("--status", "failed"), ("--limit", "100"),
+                    ("--offset", "0"), ("--oldest",)]
+    for option in list_options:
+        for args in [("--stats", *option), (*option, "--stats")]:
+            rejected = cli("tool-calls", *args, "--json", check=False)
+            expected = f"--stats cannot be combined with list-only options: {option[0]}".encode()
+            assert rejected.returncode != 0 and not rejected.stdout, rejected
+            assert expected in rejected.stderr, rejected.stderr
+    combined = cli("tool-calls", "--status", "failed", "--stats", "--tool", "Bash", check=False)
+    assert combined.returncode != 0 and not combined.stdout, combined
+    assert b"--stats cannot be combined with list-only options: --tool, --status" in combined.stderr
+
     daemon = start()
     try:
         e = dict(schema_version=1, event_id="ready", source_id="ChatGPT · fixture", session_id="test-web",
@@ -417,9 +431,10 @@ def exercise(home):
             }) + "\n")
         cli("rescan")
 
-        tc_list = json.loads(
-            cli("tool-calls", "--source", "Claude Code", "--session", "test-tc-claude", "--json").stdout
-        )
+        tc_scope = ("--source", "Claude Code", "--session", "test-tc-claude",
+                    "--since", "1h", "--search", "Bash", "--json")
+        tc_list = json.loads(cli("tool-calls", *tc_scope, "--tool", "Bash", "--status", "failed",
+                                 "--limit", "1", "--offset", "0", "--oldest").stdout)
         assert tc_list["total"] == 1
         rec = tc_list["items"][0]
         assert rec["tool_name"] == "Bash"
@@ -454,6 +469,11 @@ def exercise(home):
         shell_row = next(r for r in tc_stats_canon["by_tool"] if r["name"] == "shell")
         assert "Bash" in shell_row["raw_aliases"]
         assert "command_execution" in shell_row["raw_aliases"]
+
+        tc_stats_filtered = json.loads(cli("tool-calls", *tc_scope, "--stats", "--canonical").stdout)
+        assert tc_stats_filtered["summary"]["total_calls"] == 1
+        assert tc_stats_filtered["summary"]["failed_count"] == 1
+        assert [row["name"] for row in tc_stats_filtered["by_tool"]] == ["shell"]
 
         rollout_calls = json.loads(
             cli("tool-calls", "--source", "Codex", "--session", codex_id, "--json").stdout

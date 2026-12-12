@@ -12,6 +12,13 @@ Inspect local observation without changing anything. Use the exact source shown 
 --repair accepts restart, resume, rescan, resync, or register-host. Rescan and resync require a session.
 Exit 0 for a diagnostic or verified action, 2 for an unavailable or unverified action.";
 
+const TOOL_CALLS_HELP: &str = "Usage:
+  aitm tool-calls [--source S] [--session ID] [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
+                  [--tool NAME] [--canonical] [--status ST] [--limit N] [--offset N] [--oldest]
+  aitm tool-calls --stats [--source S] [--session ID] [--since 1h|24h|7d|30d|all] [--search TEXT] [--json] [--canonical]
+List mode: --canonical matches --tool against canonical names.
+Stats mode: --canonical groups the breakdown by canonical name.";
+
 fn doctor_command(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut target = doctor::Target::default();
     let mut action = None;
@@ -316,7 +323,7 @@ fn main() -> Result<()> {
         None => native()?,
         Some(origin) if origin.starts_with("chrome-extension://") => native()?,
         _ => anyhow::bail!(
-            "usage: aitm doctor [--source SOURCE] [--session ID] [--json] [--fix | --repair ACTION] | chrome unregister | snapshot | rescan | monitor-clients | usage [--client ID] [--search TEXT] [--page N] [--refresh] | tool-calls [--source S] [--session ID] [--tool NAME] [--canonical] [--status ST] [--since 1h|24h|7d|30d|all] [--search TEXT] [--limit N] [--offset N] [--stats] [--json] | replay [--client ID] < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT | ack-issue/undo-issue SOURCE SESSION | ack-all-issues | focus/refresh-browser/reopen-browser SOURCE SESSION | update [--check] [--json] [--yes]"
+            "usage: aitm doctor [--source SOURCE] [--session ID] [--json] [--fix | --repair ACTION] | chrome unregister | snapshot | rescan | monitor-clients | usage [--client ID] [--search TEXT] [--page N] [--refresh] | tool-calls [--help] | replay [--client ID] < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT | ack-issue/undo-issue SOURCE SESSION | ack-all-issues | focus/refresh-browser/reopen-browser SOURCE SESSION | update [--check] [--json] [--yes]"
         ),
     }
     Ok(())
@@ -1216,8 +1223,8 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut status = None;
     let mut window = tool_calls::TimeWindow::All;
     let mut search = String::new();
-    let mut limit = tool_calls::DEFAULT_LIST_LIMIT;
-    let mut offset = 0usize;
+    let mut limit = None;
+    let mut offset = None;
     let mut oldest = false;
     let mut stats = false;
     let mut json_out = false;
@@ -1244,27 +1251,27 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
             "--search" => search = args.next().context("missing --search value")?,
             "--limit" => {
-                limit = args
-                    .next()
-                    .context("missing --limit value")?
-                    .parse()
-                    .context("invalid --limit number")?;
+                limit = Some(
+                    args.next()
+                        .context("missing --limit value")?
+                        .parse()
+                        .context("invalid --limit number")?,
+                );
             }
             "--offset" => {
-                offset = args
-                    .next()
-                    .context("missing --offset value")?
-                    .parse()
-                    .context("invalid --offset number")?;
+                offset = Some(
+                    args.next()
+                        .context("missing --offset value")?
+                        .parse()
+                        .context("invalid --offset number")?,
+                );
             }
             "--oldest" => oldest = true,
             "--stats" => stats = true,
             "--json" => json_out = true,
             "--ingest" => ingest = true,
             "--help" | "-h" => {
-                println!(
-                    "usage: aitm tool-calls [--source S] [--session ID] [--tool NAME] [--canonical] [--status ST] [--since 1h|24h|7d|30d|all] [--search TEXT] [--limit N] [--offset N] [--oldest] [--stats] [--json]"
-                );
+                println!("{TOOL_CALLS_HELP}");
                 return Ok(());
             }
             other => anyhow::bail!("unknown tool-calls option {other}"),
@@ -1344,6 +1351,21 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
     }
 
     if stats {
+        let list_options: Vec<_> = [
+            (tool.is_some(), "--tool"),
+            (status.is_some(), "--status"),
+            (limit.is_some(), "--limit"),
+            (offset.is_some(), "--offset"),
+            (oldest, "--oldest"),
+        ]
+        .into_iter()
+        .filter_map(|(used, option)| used.then_some(option))
+        .collect();
+        ensure!(
+            list_options.is_empty(),
+            "--stats cannot be combined with list-only options: {}",
+            list_options.join(", ")
+        );
         let query = tool_calls::StatsQuery {
             source,
             session_id,
@@ -1408,8 +1430,8 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
             } else {
                 tool_calls::SortOrder::NewestFirst
             },
-            offset,
-            limit,
+            offset: offset.unwrap_or_default(),
+            limit: limit.unwrap_or(tool_calls::DEFAULT_LIST_LIMIT),
         };
         let page = send(Request::ToolCalls { query })?
             .tool_calls
