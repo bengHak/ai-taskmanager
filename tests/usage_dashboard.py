@@ -150,6 +150,24 @@ def exercise(bins, root):
         hours = [r["key"]["Hour"] for r in good["report"]["rows"]]
         assert sorted(h[2] for h in hours if h[1]==1)==[-18000,-14400]
         assert good["report"]["summary"]["sessions"] == 2
+
+        def custom_dates(start, end):
+            return ["--query", json.dumps({"period": {"Custom": [start, end]},
+                                           "clients": ["codex", "claude"]})]
+
+        ordered = wait("ready", *custom_dates("2026-10-31", "2026-11-01"))["report"]
+        assert len(ordered["rows"]) == 2 and ordered["summary"]["tokens"] == 786
+        same_day = wait("ready", *custom_dates("2026-11-01", "2026-11-01"))["report"]
+        assert len(same_day["rows"]) == 1 and same_day["summary"]["tokens"] == 591
+        empty = wait("ready", *custom_dates("2026-11-02", "2026-11-03"))["report"]
+        assert empty["rows"] == []
+        reversed_dates = custom_dates("2026-11-01", "2026-10-31")
+        for args in (reversed_dates, ["--all", *reversed_dates, "--refresh"]):
+            invalid = subprocess.run([*cli, *args], env=env, capture_output=True, timeout=10)
+            assert invalid.returncode != 0 and invalid.stdout == b"", "Reversed dates produced a report"
+            assert b"Custom date range end (2026-10-31) must be on or after start (2026-11-01)" in invalid.stderr
+        assert wait("ready", *reversed_dates, "--all")["report"] == ordered
+
         (helpers/("aitm-usage-events"+EXE)).rename(helpers/"held-helper")
         run([*cli, "--refresh", *q])
         failed = wait("failed", *q)

@@ -597,6 +597,11 @@ pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()
             _ => anyhow::bail!("usage: aitm usage dashboard [--query JSON] [--all] [--refresh]"),
         }
     }
+    if let Period::Custom(start, end) = query.period
+        && end < start
+    {
+        anyhow::bail!("Custom date range end ({end}) must be on or after start ({start})");
+    }
     let zone = system_zone().context("local time zone unavailable")?;
     let (page, fallback) = super::events::cli_snapshot(refresh)?;
     let report = page.revision.map(|_| {
