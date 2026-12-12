@@ -129,7 +129,7 @@ Run `aitm monitor-clients` to list the 64 client IDs and their display names in 
 | --- | --- | --- |
 | ChatGPT | Chrome extension and native host | Generation and completion of standard text conversations, tab binding, and observation gaps. Recognizes both the current ChatGPT layout and the previous turn layout. |
 | Gemini, Claude, Grok Web | Site-specific DOM adapters in the same extension | Experimental support. Uses identifiable response elements, generating signals, and each response's copy UI. Coverage varies by service and mode. |
-| Claude Code | Auto-discovery in release bundles, or add AITM hooks to Claude Code settings | Submissions, tools, approvals, responses, and session end. When the PID, start time, and single-session attribution of the native Claude process running the hook are verified, CPU and RAM are displayed on that row. You can copy a session-resume command for an existing terminal from the panel. |
+| Claude Code | Auto-discovery on macOS and Windows. Optional AITM hooks for detailed events. | Auto-discovery looks for local sessions tied to running Claude Code processes. Hooks cover submissions, tools, approvals, responses, and session end. When the PID, start time, and single-session attribution of the native Claude process running the hook are verified, CPU and RAM are displayed on that row. You can copy a session-resume command for an existing terminal from the panel. |
 | Codex CLI | macOS auto-discovery. Optionally pipe `codex exec --json …` output to `aitm codex` | Thread, command, and turn success/failure, completion usage, and per-collection-window response average. Live receive-rate measurement requires actual output token events. |
 | Antigravity CLI | Auto-discovery on macOS | Conversation ID, status, model, input/output/cache tokens, and dedicated process info for running CLI instances. |
 | Ollama | Pipe JSONL output from `/api/chat` or `/api/generate` into `aitm ollama SESSION` | Estimated live receive TPS for streaming text using `cl100k_base`, plus engine TPS, request average, and token usage from the final chunk. Tokenization runs in-memory inside the adapter. |
@@ -169,6 +169,55 @@ Start AITM using the source commands under [Running](#running), then follow step
 The setup helper prints the manifest path. On macOS, it installs the bridge executed by Chrome under your user Application Support directory. To remove registration, run `python3 scripts/configure.py chrome --unregister` and uninstall the extension from Chrome. On Windows, use `py scripts/configure.py chrome --unregister` to remove the user registry entry. When developing adapters, rebuild the scripts with `cd extension && npm ci && npm run build`.
 
 ### Claude Code
+
+#### Find your first session from a release ZIP
+
+1. On macOS, extract `AITM-macos-arm64.zip`, move `AITM.app` from the extracted `AITM` folder to `/Applications` or `~/Applications`, and open it from there. On Windows, extract all of `AITM-windows-x64.zip` into one folder and run `Start AITM.cmd` from that folder. If **Getting Started** appears, click **Skip for now**.
+2. In a local terminal on the same machine, run `claude` in your project. Send a message in the interactive Claude Code session and leave it open.
+3. Give AITM about eight seconds for a discovery scan, then look for the **Claude Code** session in **Explorer**. AITM looks for a running `claude` process (`claude.exe` on Windows) and session metadata it can match to that process. The release bundle handles discovery without Python, Rust, a source checkout, or Claude Code hooks.
+
+#### Optional hooks from a release ZIP
+
+Use Python 3 and the `configure.py` from the same ZIP as your running AITM. The helper writes a separate settings file for detailed hook events.
+
+**macOS.** In Terminal, change to the extracted `AITM` folder that contains `configure.py` and set the output path.
+
+```sh
+AITM_HOOK_SETTINGS="$PWD/aitm-hooks.json"
+```
+
+Run the command for your installed app location.
+
+```sh
+# /Applications
+python3 configure.py claude --binary "/Applications/AITM.app/Contents/MacOS/aitm" --output "$AITM_HOOK_SETTINGS"
+
+# ~/Applications
+python3 configure.py claude --binary "$HOME/Applications/AITM.app/Contents/MacOS/aitm" --output "$AITM_HOOK_SETTINGS"
+```
+
+In the same Terminal, change to your project and start Claude Code with the absolute settings path.
+
+```sh
+claude --settings "$AITM_HOOK_SETTINGS"
+```
+
+**Windows.** In Command Prompt (`cmd.exe`), change to the extracted folder containing `configure.py`, `aitm.exe`, and `Start AITM.cmd`. Use the Python 3 launcher to generate the file.
+
+```bat
+set "AITM_HOOK_SETTINGS=%CD%\aitm-hooks.json"
+py configure.py claude --binary "%CD%\aitm.exe" --output "%AITM_HOOK_SETTINGS%"
+```
+
+In the same Command Prompt, change to your project and start Claude Code with the absolute settings path.
+
+```bat
+claude --settings "%AITM_HOOK_SETTINGS%"
+```
+
+The Windows helper generates a command with Windows command-line quoting. If Claude Code's hook shell cannot parse it, its exec form accepts the absolute path to `aitm.exe` as `command` and `["hook"]` as `args`. [Claude Code hook command formats](https://code.claude.com/docs/en/hooks#exec-form-and-shell-form)
+
+#### Optional hooks from a source checkout
 
 ```sh
 python3 scripts/configure.py claude --binary target/debug/aitm --output aitm-hooks.json
