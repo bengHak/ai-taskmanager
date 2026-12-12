@@ -143,19 +143,30 @@ In the commands above, `aitm` refers to the compiled `target/debug/aitm` binary 
 
 ### Chrome
 
-In the AITM app, go to **Settings → Connections → How to Connect Chrome** to copy the extension path and register the native host. After registering, open an existing ChatGPT conversation in Chrome; the app shows `ChatGPT tab detected`. Click **Test opening original tab** to verify that the tab comes into focus.
+#### From a release ZIP
 
-1. Open `chrome://extensions`, enable Developer mode, click **Load unpacked**, and select the repository's `extension` folder (which already contains compiled JavaScript).
-2. Register the native host for your user account using that extension ID. Replace `EXTENSION_ID` below with the actual ID, and append `.exe` to the binary path on Windows.
-3. Start the collector and open a conversation to observe. The extension also attaches to already-open conversation tabs. Monitor displays the conversation title, and historical responses discovered on initial attach are recorded as already acknowledged. **Open Chrome tab** activates the tab in the observed profile; if the tab cannot be found, an option appears to open the URL in your default browser.
+1. Keep the `extension/` folder from the ZIP that matches the version of AITM you're running. On macOS, keep `AITM/extension/` from the extracted ZIP after moving `AITM.app` to Applications, then open the app. On Windows, extract the entire ZIP, keep `extension/` beside `Start AITM.cmd`, and run that launcher. If **Getting Started** appears, click **Skip for now**.
+2. In Chrome, open `chrome://extensions`, turn on **Developer mode**, and click **Load unpacked**. Select the extracted `extension/` folder and copy the 32-character ID from the AITM extension card.
+3. In AITM, go to **Settings → Connections → How to Connect Chrome**. Paste the ID into **Chrome extension ID (32 chars)** and click **Register now**.
+4. Open or reload a ChatGPT conversation in Chrome. Return to AITM's **Explorer** in the Monitor window and look for the conversation title.
+
+The extension also attaches to already-open conversation tabs. Historical responses discovered on initial attach are recorded as already acknowledged. The Chrome guide shows **ChatGPT tab detected** when it finds a conversation. Click **Test opening original tab** to verify that Chrome focuses the tab. **Open Chrome tab** in Session Detail activates the tab in the observed profile. If the tab cannot be found, an option appears to open the URL in your default browser.
 
 Opening Session Detail for a ChatGPT session reads the current or most recent prompt from that conversation tab. The text is displayed up to 512 grapheme clusters and 2 KiB, and is never persisted to the AITM event DB or extension storage.
+
+#### From a source checkout
+
+From the repository root, run `cargo build --workspace`. Follow step 2 with the checkout's `extension/` folder, which already contains compiled JavaScript. To register the native host from the terminal, replace `EXTENSION_ID` with the ID you copied and run the command for your platform.
 
 ```sh
 python3 scripts/configure.py chrome --binary target/debug/aitm --extension-id EXTENSION_ID --register
 ```
 
-The setup helper prints the manifest path. On macOS, it installs the bridge executed by Chrome under your user Application Support directory. To remove it, run `python3 scripts/configure.py chrome --unregister` and uninstall the extension from Chrome. On Windows, the same command cleans up the user registry entry. When developing adapters, rebuild the scripts with `cd extension && npm ci && npm run build`.
+On Windows, use `py scripts/configure.py chrome --binary target/debug/aitm.exe --extension-id EXTENSION_ID --register`.
+
+Start AITM using the source commands under [Running](#running), then follow step 4 to check the conversation. You can also register in the app as in step 3. When the guide finds the checkout's extension folder, **Copy extension path** copies its path.
+
+The setup helper prints the manifest path. On macOS, it installs the bridge executed by Chrome under your user Application Support directory. To remove registration, run `python3 scripts/configure.py chrome --unregister` and uninstall the extension from Chrome. On Windows, use `py scripts/configure.py chrome --unregister` to remove the user registry entry. When developing adapters, rebuild the scripts with `cd extension && npm ci && npm run build`.
 
 ### Claude Code
 
