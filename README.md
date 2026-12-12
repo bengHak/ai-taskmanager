@@ -120,7 +120,7 @@ Both release bundles include Tokscale 4.23.1 and an offline companion built from
 
 **Subscriptions** checks the selected provider on demand. Codex uses the installed app-server and a managed ChatGPT login. It displays reported quota windows and available banked resets, including expiries when supplied. Claude uses the pinned helper's Claude-only quota read. Claude's reset-credit inventory is available in its account settings. No provider login is needed to browse or export local usage. [Codex rate limits](https://learn.chatgpt.com/docs/app-server) · [Claude Settings](https://claude.ai/settings/usage)
 
-For a source build, run `python3 scripts/install_tokscale.py target/debug` to install both helpers. `AITM_TOKSCALE_BIN` selects a matching Tokscale executable with the companion beside it. `aitm usage` retains the original CLI report. `aitm usage dashboard --all` reads the dashboard report from the local daemon.
+For a source build, run `python3 scripts/install_tokscale.py target/debug` to install both helpers. `AITM_TOKSCALE_BIN` selects a matching Tokscale executable with the companion beside it. `aitm usage` retains the original CLI report. `aitm usage dashboard --all` reads the dashboard report from the local daemon. Use `--query '{"period":"All","group":"Agent","clients":["codex"]}'` to report all-time Codex usage. Omitted fields use their defaults. Unknown fields cause the command to exit with an error and no report.
 
 ## Viewing Already-Running Sessions
 

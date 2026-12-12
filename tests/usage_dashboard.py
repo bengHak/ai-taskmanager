@@ -132,6 +132,7 @@ def exercise(bins, root):
     undated = [v for v in map(json.loads, projected) if v["session"] == "no-event-date"]
     assert len(undated) == 1 and undated[0]["at"] is None
     missing.unlink()
+    warp_cache.unlink()
     daemon = subprocess.Popen([bins/("aitm-daemon"+EXE)], env=env, stderr=subprocess.DEVNULL)
     try:
         cli = [bins/("aitm"+EXE), "usage", "dashboard"]
@@ -150,6 +151,18 @@ def exercise(bins, root):
         hours = [r["key"]["Hour"] for r in good["report"]["rows"]]
         assert sorted(h[2] for h in hours if h[1]==1)==[-18000,-14400]
         assert good["report"]["summary"]["sessions"] == 2
+
+        agent_query = {"group": "Agent", "period": "All"}
+        codex = wait("ready", "--query", json.dumps(dict(agent_query, clients=["codex"])))["report"]
+        assert (codex["summary"]["sessions"], codex["summary"]["tokens"]) == (1, 526)
+        assert [row["key"] for row in codex["rows"]] == [{"Agent": "codex"}]
+        all_agents = wait("ready", "--query", json.dumps(agent_query))["report"]
+        assert (all_agents["summary"]["sessions"], all_agents["summary"]["tokens"]) == (2, 786)
+        assert sorted(row["key"]["Agent"] for row in all_agents["rows"]) == ["claude", "codex"]
+        typo = subprocess.run([*cli, "--query", json.dumps(dict(agent_query, client=["codex"]))],
+                              env=env, capture_output=True, timeout=10)
+        assert typo.returncode == 1 and typo.stdout == b"", typo
+        assert b"unknown field `client`" in typo.stderr, typo.stderr
 
         def custom_dates(start, end):
             return ["--query", json.dumps({"period": {"Custom": [start, end]},
@@ -190,7 +203,7 @@ def exercise(bins, root):
                     data = json.loads(safe(child.communicate(timeout=100)[0]))
                     assert child.returncode == 0 and data["local_fallback"]
                     assert data["report"] == good["report"]
-        print("Passed pinned graph/models/monthly/hourly, native Codex + Claude reconciliation, UTC offsets, Warp, privacy, and retained last-good IPC.")
+        print("Passed pinned graph/models/monthly/hourly, native Codex + Claude reconciliation, UTC offsets, Warp, privacy, dashboard query validation, and retained last-good IPC.")
     finally:
         daemon.terminate()
         daemon.wait(timeout=10)

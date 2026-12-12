@@ -136,7 +136,7 @@ pub enum Sort {
 }
 
 #[derive(Default, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Query {
     pub period: Period,
     pub clients: BTreeSet<String>,
