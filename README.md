@@ -14,6 +14,8 @@ By default, Explorer displays a status-grouped session list. Enable **Settings �
 
 ## Running
 
+### macOS release
+
 On Apple Silicon Macs, download `AITM-macos-arm64.zip` and find its published **SHA-256** value on the release page for the same version. [Official AITM releases](https://github.com/bengHak/ai-taskmanager/releases)
 
 In Terminal, from the folder containing the ZIP, run this command before unzipping it.
@@ -38,6 +40,22 @@ When you launch a newer macOS app build, it checks for an older collector using 
 
 When a new GitHub release is available, you can review release notes and update safely from the single-line update banner at the top of Monitor or from **Settings → General → Updates**. On macOS, if AITM is running from App Translocation, a read-only volume, or a development build path (`target/`), in-app updates and `aitm update` leave the workspace untouched and can install the verified release directly into `/Applications/AITM.app` (or `~/Applications/AITM.app`). From a terminal, run `aitm update --check` (or `--json`) to check for the latest release, and run `aitm update` to verify the SHA-256 digest and apply the update. When no writable install target is available (such as Windows development builds or read-only directories), AITM points you to the verified release URL instead.
 
+### Windows release
+
+Download `AITM-windows-x64.zip` from the official release page for the version you want to install. [Official AITM releases](https://github.com/bengHak/ai-taskmanager/releases)
+
+Open PowerShell in the folder where your browser saved the ZIP and run the following command before extracting it.
+
+```powershell
+(Get-FileHash -LiteralPath '.\AITM-windows-x64.zip' -Algorithm SHA256).Hash
+```
+
+Compare the result with the **SHA-256** in the `AITM-windows-x64.zip` row on that same version's release page. Uppercase and lowercase letters are equivalent. If the values differ or PowerShell cannot read the file, stop before extracting or running it.
+
+Once the values match, extract the entire ZIP into one folder and run `Start AITM.cmd` from that folder. The package includes AITM, local observation and usage collection tools, the Chrome extension, the Hermes plugin, and the connection configuration helper.
+
+### Build from source
+
 To run from source on macOS or Windows with the repository's pinned Rust toolchain (via rustup) and Python 3 installed, run from the repository root:
 
 ```sh
@@ -51,8 +69,6 @@ python3 scripts/start.py
 ```
 
 Normal runs store data in the user's application data directory. On Windows, you can use `py` instead of `python3` in the commands above. To run the collector and desktop app in separate terminals, use `cargo run --bin aitm-daemon` and `cargo run --bin aitm-desktop`, respectively. Setting `AITM_HOME` connects processes that share the same directory.
-
-For the Windows release bundle, extract the entire ZIP into a single folder and run `Start AITM.cmd`. The package includes AITM, local observation and usage collection tools, the Chrome extension, the Hermes plugin, and the connection configuration helper.
 
 ### Observation Doctor
 
