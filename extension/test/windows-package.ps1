@@ -8,7 +8,7 @@ param(
 $ErrorActionPreference = 'Stop'
 trap {
     [Console]::Error.WriteLine($_.ScriptStackTrace)
-    throw
+    throw $_
 }
 $registryPath = 'Software\Google\Chrome\NativeMessagingHosts\org.aitm.bridge'
 $manifest = Join-Path $env:LOCALAPPDATA 'AITM\NativeMessagingHosts\org.aitm.bridge.json'
@@ -160,13 +160,18 @@ if ($Action -eq 'Preview') {
     $env:TMP = $env:TEMP
     $null = [IO.Directory]::CreateDirectory($env:TEMP)
     $sentinel = Join-Path $env:TEMP 'keep.txt'
-    $emptyInput = Join-Path $outsidePackage 'preview-stdin.txt'
-    $launcherError = Join-Path $outsidePackage 'preview-stderr.txt'
     [IO.File]::WriteAllText($sentinel, 'unrelated')
-    [IO.File]::WriteAllText($emptyInput, '')
     $env:AITM_TEST_PREVIEW_LAUNCHER = Join-Path $Package 'Preview AITM Monitor.cmd'
-    $launcher = Start-Process -FilePath $env:ComSpec -ArgumentList '/d /s /v:off /c ""%AITM_TEST_PREVIEW_LAUNCHER%""' `
-        -WorkingDirectory $outsidePackage -RedirectStandardInput $emptyInput -RedirectStandardError $launcherError -PassThru
+    $launcherInfo = [Diagnostics.ProcessStartInfo]::new($env:ComSpec, '/d /s /v:off /c ""%AITM_TEST_PREVIEW_LAUNCHER%""')
+    $launcherInfo.WorkingDirectory = $outsidePackage
+    $launcherInfo.UseShellExecute = $false
+    $launcherInfo.RedirectStandardInput = $true
+    $launcherInfo.RedirectStandardOutput = $true
+    $launcherInfo.RedirectStandardError = $true
+    $launcher = [Diagnostics.Process]::Start($launcherInfo)
+    $launcher.StandardInput.Close()
+    $launcherOutput = $launcher.StandardOutput.ReadToEndAsync()
+    $launcherError = $launcher.StandardError.ReadToEndAsync()
     $preview = $null
     try {
         $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -209,7 +214,12 @@ if ($Action -eq 'Preview') {
         }
         Write-Output 'The bundled preview showed all nine sample sessions in Explorer from a path with spaces. Closing it removed its processes and temporary profile while the regular desktop stayed running.'
     } catch {
-        [Console]::Error.WriteLine([IO.File]::ReadAllText($launcherError))
+        if ($launcher.HasExited) {
+            [Console]::Error.WriteLine("Preview launcher exit code $($launcher.ExitCode).")
+            foreach ($stream in $launcherOutput, $launcherError) {
+                if ($stream.Wait(1000)) { [Console]::Error.WriteLine($stream.Result) }
+            }
+        }
         throw
     } finally {
         if ($preview -and !$preview.HasExited) { Stop-TestDesktop }

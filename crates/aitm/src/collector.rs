@@ -12,6 +12,10 @@ fn collector_path() -> std::io::Result<std::path::PathBuf> {
 
 pub fn start_collector() -> std::io::Result<()> {
     use std::process::{Command, Stdio};
+    // The Windows package preview manages its own collector, including after a failure.
+    if cfg!(windows) && std::env::var_os("AITM_PREVIEW_MANAGES_COLLECTOR").is_some() {
+        return Err(std::io::Error::other("The preview collector stopped"));
+    }
     let mut command = Command::new(collector_path()?);
     command
         .stdin(Stdio::null())

@@ -222,6 +222,7 @@ async function test() {
       assert.equal(manifest.path, fs.realpathSync.native(bin("aitm")));
       console.log("Invoked Register now in the packaged desktop without Python. Verified HKCU, the matching extension origin, and the adjacent aitm.exe.");
       console.log(windows("Preview"));
+      assert.doesNotThrow(() => process.kill(daemon.pid, 0), "The regular collector must keep running after preview cleanup");
       assert.deepEqual(snapshot().sessions, [], "The preview must leave the regular collector and its sessions intact");
     } else {
       assert.equal(loaded.id, id);

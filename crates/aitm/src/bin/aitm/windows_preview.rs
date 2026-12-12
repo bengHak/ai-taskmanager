@@ -11,7 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::System::{
-    Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler},
+    Console::{
+        CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, GetConsoleCP, SetConsoleCtrlHandler,
+    },
     Threading::CREATE_NO_WINDOW,
 };
 
@@ -64,11 +66,22 @@ impl Drop for OwnedChild {
 
 pub(super) fn run(session_count: usize) -> Result<()> {
     // The callback only touches a static flag. Child and profile ownership stay here.
-    if unsafe { SetConsoleCtrlHandler(Some(console_control), 1) } == 0 {
+    // A caller can also run the launcher without an attached console.
+    if unsafe { GetConsoleCP() != 0 && SetConsoleCtrlHandler(Some(console_control), 1) == 0 } {
         return Err(std::io::Error::last_os_error()).context("Could not register preview cleanup");
     }
-    let profile = tempfile::Builder::new().prefix("aitm-preview-").tempdir()?;
+    let profile = tempfile::Builder::new()
+        .prefix("aitm-preview-")
+        .tempdir()
+        .context("Could not create a temporary preview profile")?;
     let result = open(profile.path(), session_count);
+    if result.is_err() && !CANCELLED.load(Relaxed) {
+        for name in ["collector.log", "feed.log"] {
+            if let Ok(log) = fs::read_to_string(profile.path().join(name)) {
+                eprint!("{log}");
+            }
+        }
+    }
     let cleanup = profile
         .close()
         .context("Could not remove the preview profile");
@@ -94,8 +107,10 @@ fn open(profile: &Path, session_count: usize) -> Result<()> {
     };
     fs::write(profile.join("onboarding"), "done\n")?;
     let snapshot_path = profile.join("preview-snapshot.json");
-    let mut collector =
-        OwnedChild::start(&mut command("aitm-daemon.exe"), "the preview collector")?;
+    let mut collector = OwnedChild::start(
+        command("aitm-daemon.exe").stderr(fs::File::create(profile.join("collector.log"))?),
+        "the preview collector",
+    )?;
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut feed = None;
     loop {
@@ -117,7 +132,9 @@ fn open(profile: &Path, session_count: usize) -> Result<()> {
             let snapshot: Snapshot = serde_json::from_reader(fs::File::open(&snapshot_path)?)?;
             if feed.is_none() {
                 feed = Some(OwnedChild::start(
-                    command("aitm.exe").args(["demo", "--live"]),
+                    command("aitm.exe")
+                        .args(["demo", "--live"])
+                        .stderr(fs::File::create(profile.join("feed.log"))?),
                     "the sample feed",
                 )?);
             } else if snapshot.sessions.len() == session_count {
