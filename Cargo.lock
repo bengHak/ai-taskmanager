@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "aitm"
-version = "0.1.53"
+version = "0.1.54"
 dependencies = [
  "anyhow",
  "chrono",
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "aitm-desktop"
-version = "0.1.53"
+version = "0.1.54"
 dependencies = [
  "aitm",
  "anyhow",

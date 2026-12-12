@@ -1688,7 +1688,7 @@ try {
     $copied = $false
     for ($attempt = 0; $attempt -lt 15; $attempt++) {
       try {
-        Copy-Item -LiteralPath $item.FullName -Destination $dest -Recurse -Force
+        Copy-Item -LiteralPath $item.FullName -Destination $TargetDir -Recurse -Force
         $copied = $true
         break
       } catch {
@@ -3722,19 +3722,33 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_swap_script_replaces_binaries_preserves_user_files_and_cleans_staging() {
+    fn windows_swap_script_updates_existing_install_in_place() {
         let temp = TempDir::new("win-swap");
-        let target_dir = temp.path().join("Install");
+        let target_dir = temp.path().join("AITM Install");
         let staging_root = temp.path().join("staging");
         let staged_dir = staging_root.join("extracted");
 
-        fs::create_dir_all(&target_dir).unwrap();
+        let installed_extension = target_dir.join("extension");
+        fs::create_dir_all(installed_extension.join("dist")).unwrap();
+        fs::write(
+            installed_extension.join("manifest.json"),
+            br#"{"version":"0.1.1"}"#,
+        )
+        .unwrap();
+        fs::write(installed_extension.join("dist/worker.js"), b"// old worker").unwrap();
         fs::write(target_dir.join("aitm-desktop.exe"), b"old-v0.1.1").unwrap();
         fs::write(target_dir.join("aitm-daemon.exe"), b"old-daemon").unwrap();
         fs::write(target_dir.join("aitm.exe"), b"old-cli").unwrap();
         fs::write(target_dir.join("aitm-hooks.json"), b"{\"keep\":true}").unwrap();
 
-        fs::create_dir_all(&staged_dir).unwrap();
+        let staged_extension = staged_dir.join("extension");
+        fs::create_dir_all(staged_extension.join("dist")).unwrap();
+        fs::write(
+            staged_extension.join("manifest.json"),
+            br#"{"version":"0.2.0"}"#,
+        )
+        .unwrap();
+        fs::write(staged_extension.join("dist/worker.js"), b"// new worker").unwrap();
         fs::write(staged_dir.join("aitm-desktop.exe"), b"new-v0.2.0").unwrap();
         fs::write(staged_dir.join("aitm-daemon.exe"), b"new-daemon").unwrap();
         fs::write(staged_dir.join("aitm.exe"), b"new-cli").unwrap();
@@ -3783,6 +3797,16 @@ mod tests {
             fs::read(target_dir.join("aitm-daemon.exe")).unwrap(),
             b"new-daemon"
         );
+        assert_eq!(fs::read(target_dir.join("aitm.exe")).unwrap(), b"new-cli");
+        assert_eq!(
+            fs::read(installed_extension.join("manifest.json")).unwrap(),
+            br#"{"version":"0.2.0"}"#
+        );
+        assert_eq!(
+            fs::read(installed_extension.join("dist/worker.js")).unwrap(),
+            b"// new worker"
+        );
+        assert!(!installed_extension.join("extension").exists());
         assert_eq!(
             fs::read(target_dir.join("aitm-hooks.json")).unwrap(),
             b"{\"keep\":true}"
