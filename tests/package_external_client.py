@@ -30,8 +30,14 @@ def check(package, root, version, command, system_install=False):
         shell = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command"]
         daemon = package / "aitm-daemon.exe"
         replay = r"""& {
+    $previousInputEncoding = [Console]::InputEncoding
     $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-    Get-Content -Encoding UTF8 .\events.jsonl | .\aitm.exe replay --client cline
+    try {
+        [Console]::InputEncoding = $OutputEncoding
+        Get-Content -Encoding UTF8 .\events.jsonl | .\aitm.exe replay --client cline
+    } finally {
+        [Console]::InputEncoding = $previousInputEncoding
+    }
 }"""
     else:
         app = Path("/Applications/AITM.app") if system_install else home / "Applications/AITM.app"
@@ -55,6 +61,10 @@ def check(package, root, version, command, system_install=False):
     assert reported_version == f"aitm {version}", reported_version
     clients = json.loads(run(f"{command} monitor-clients"))
     assert len(clients) == len(set(clients.values())) == 64 and clients["cline"] == "Cline", clients
+    if windows:
+        encoding = run('"PowerShell $($PSVersionTable.PSVersion), console input preamble bytes: '
+                       '$([Console]::InputEncoding.GetPreamble().Length)"')
+        print(encoding.decode().strip(), flush=True)
     with subprocess.Popen([daemon], cwd=package, env=env, stdin=subprocess.DEVNULL) as collector:
         try:
             deadline = time.monotonic() + 15

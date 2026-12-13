@@ -185,8 +185,14 @@ On Windows, open PowerShell in the extracted ZIP folder and put `events.jsonl` b
 ```powershell
 .\aitm.exe monitor-clients
 & {
+    $previousInputEncoding = [Console]::InputEncoding
     $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-    Get-Content -Encoding UTF8 .\events.jsonl | .\aitm.exe replay --client cline
+    try {
+        [Console]::InputEncoding = $OutputEncoding
+        Get-Content -Encoding UTF8 .\events.jsonl | .\aitm.exe replay --client cline
+    } finally {
+        [Console]::InputEncoding = $previousInputEncoding
+    }
 }
 ```
 
