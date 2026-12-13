@@ -190,7 +190,7 @@ async function test() {
       }
       const digest = createHash("sha256").update(fs.readFileSync(archive)).digest("hex");
       console.log(`Packaged CLI help and stats option guard passed for ${path.basename(archive)} (SHA-256 ${digest}).`);
-      windows("RequireClean");
+      console.log(windows("Doctor"));
       console.log(`Checked the shipped README and extracted AITM ${version} to a path with spaces.`);
     } else {
       for (const name of ["aitm", "aitm-daemon"])

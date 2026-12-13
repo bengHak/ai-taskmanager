@@ -76,13 +76,24 @@ Normal runs store data in the user's application data directory. On Windows, you
 
 Open **Observation Issues**, select a session, and choose **Check connection**. Settings → Observation opens Doctor with that session selected. **Run Doctor** checks the collector, version and build, source discovery, and the last observer or run evidence. For Chrome it checks host registration separately from a profile response, matching tab, and observed traffic. Older extensions can answer a profile ping without identifying a tab. **Copy report** copies the same redacted fields as CLI JSON, including timestamps in Unix milliseconds.
 
-```sh
-aitm doctor
-aitm doctor --source Codex --session SESSION_ID --json
-aitm doctor --source Antigravity --session SESSION_ID --fix
-aitm doctor --source 'ChatGPT · PROFILE8' --session CONVERSATION_ID --repair resync
-aitm doctor --help
-```
+Run the read-only Doctor command for your installation. On Windows, open PowerShell in the extracted ZIP folder containing `aitm.exe` and `Start AITM.cmd`.
+
+| Installation | Command |
+| --- | --- |
+| macOS, AITM.app in `/Applications` | `"/Applications/AITM.app/Contents/MacOS/aitm" doctor` |
+| macOS, AITM.app in `~/Applications` | `"$HOME/Applications/AITM.app/Contents/MacOS/aitm" doctor` |
+| Windows, PowerShell in the extracted folder | `.\aitm.exe doctor` |
+
+For a [source build](#build-from-source), run `cargo build --workspace` from the repository root, then run `./target/debug/aitm doctor` on macOS or `.\target\debug\aitm.exe doctor` in PowerShell from that same directory.
+
+Append the options below to the command for your installation. For example, in the extracted Windows folder, run `.\aitm.exe doctor --source Codex --session SESSION_ID --json` with your session ID.
+
+| To do this | Append these options |
+| --- | --- |
+| Diagnose a Codex session and print JSON | `--source Codex --session SESSION_ID --json` |
+| Repair an Antigravity session | `--source Antigravity --session SESSION_ID --fix` |
+| Resync an open ChatGPT conversation | `--source 'ChatGPT · PROFILE8' --session CONVERSATION_ID --repair resync` |
+| Show all options | `--help` |
 
 Use the exact source from the app, including the eight-character profile suffix for a Chrome source. Plain diagnosis leaves preferences and history untouched and can read saved history with the collector offline. **Repair this session** (CLI `--fix`) rechecks the selected local session against its provider records, or requests a snapshot from an already-open matching Chrome tab. A newer, authoritative idle record can move a session out of Observation Issues while keeping its Gap marks. A confirmed completion or failure keeps its own outcome. Missing tabs, quiet hooks, and missing files cannot establish what happened during a gap.
 

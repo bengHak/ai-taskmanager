@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('RequireClean', 'Register', 'Preview', 'Session', 'Unregister', 'Cleanup')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Doctor', 'Register', 'Preview', 'Session', 'Unregister', 'Cleanup')][string]$Action,
     [Parameter(Mandatory)][string]$Package,
     [string]$ExtensionId,
     [string]$SessionTitle
@@ -50,8 +50,27 @@ function Assert-TestRegistration($Key) {
     }
 }
 
-if ($Action -eq 'RequireClean') {
+if ($Action -eq 'Doctor') {
     Assert-CleanSlot
+    if (Test-Path -LiteralPath $env:AITM_HOME) { throw 'Doctor requires a fresh test profile.' }
+    $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
+    Set-Location -LiteralPath $Package
+    $version = (Get-Content -Raw -LiteralPath '.\extension\manifest.json' | ConvertFrom-Json).version
+    $output = .\aitm.exe doctor
+    if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch "(?m)^Observation Doctor .+ app $([regex]::Escape($version)) \(" -or
+        ($output -join "`n") -notmatch '(?m)^IPC .+ Collector offline') {
+        throw "Packaged Doctor failed. Exit $LASTEXITCODE. $output"
+    }
+    $json = .\aitm.exe doctor --json
+    if ($LASTEXITCODE -ne 0) { throw "Packaged Doctor JSON failed. Exit $LASTEXITCODE." }
+    $report = ($json -join "`n") | ConvertFrom-Json
+    $ipc = $report.checks | Where-Object { $_.component -eq 'IPC' }
+    if ($report.app_version -ne $version -or $report.checked_at -le 0 -or $report.repair -or
+        $ipc.finding -ne 'offline' -or (Test-Path -LiteralPath $env:AITM_HOME)) {
+        throw 'Packaged Doctor did not report an offline collector and preserve the fresh profile.'
+    }
+    Assert-CleanSlot
+    Write-Output "PowerShell in the extracted ZIP root with spaces and a system-only PATH ran .\aitm.exe doctor and .\aitm.exe doctor --json. Both exited 0, reported AITM $version and an offline collector, and left the fresh profile and Chrome registration untouched."
     return
 }
 
