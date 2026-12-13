@@ -43,6 +43,9 @@ jobs:
         name: Check for updates from the macOS ZIP
         run: python tests/package_update_check.py target/AITM-macos-*.zip
       - if: runner.os == 'macOS'
+        name: Verify external client replay from the macOS ZIP
+        run: python tests/package_external_client.py --system-install target/AITM-macos-*.zip
+      - if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4
         with:
           name: AITM-macos
@@ -56,6 +59,9 @@ jobs:
       - if: runner.os == 'Windows'
         name: Check for updates from the Windows ZIP
         run: python tests/package_update_check.py target/AITM-windows-x64.zip
+      - if: runner.os == 'Windows'
+        name: Verify external client replay from the Windows ZIP
+        run: python tests/package_external_client.py target/AITM-windows-x64.zip
       - if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:

@@ -164,7 +164,41 @@ The collector re-scans roughly every 8 seconds. Local counter-based tok/s measur
 
 ### Connecting External Client Session State
 
-Run `aitm monitor-clients` to list the 64 client IDs and their display names in Monitor. Clients with custom observers or local hooks can feed session events conforming to [`aitm schema`](protocol/event-v1.schema.json) via `aitm replay --client CLIENT_ID < events.jsonl`. When `--client` is specified, `source_id` may be omitted. Sources that only provide usage summaries require separate session events to appear in Monitor.
+Use the CLI bundled with your ZIP to list the 64 Monitor client IDs and their display names, then send session events from an existing `events.jsonl` file. Start AITM normally to run the collector before replaying events. Run the commands from the folder containing `events.jsonl`.
+
+If `AITM.app` is in `/Applications`, run these commands in Terminal.
+
+```sh
+"/Applications/AITM.app/Contents/MacOS/aitm" monitor-clients
+"/Applications/AITM.app/Contents/MacOS/aitm" replay --client cline < events.jsonl
+```
+
+If `AITM.app` is in `~/Applications`, run these commands in Terminal.
+
+```sh
+"$HOME/Applications/AITM.app/Contents/MacOS/aitm" monitor-clients
+"$HOME/Applications/AITM.app/Contents/MacOS/aitm" replay --client cline < events.jsonl
+```
+
+On Windows, open PowerShell in the extracted ZIP folder and put `events.jsonl` beside `aitm.exe`.
+
+```powershell
+.\aitm.exe monitor-clients
+& {
+    $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    Get-Content -Encoding UTF8 .\events.jsonl | .\aitm.exe replay --client cline
+}
+```
+
+From a [source checkout](#build-from-source), run `cargo build --workspace` from the repository root. Use `./target/debug/aitm` in Terminal or `.\target\debug\aitm.exe` in PowerShell in place of the bundled executable.
+
+Write one [session event](protocol/event-v1.schema.json) per line. The `--client` option sets `source_id` to the selected client's display name, so the file can omit that field. Without `--client`, each event must provide its own `source_id`. For example, save this line in `events.jsonl` and update `observed_at` to the current UTC time before replaying it.
+
+```json
+{"schema_version":1,"event_id":"example-1","session_id":"example-session","request_id":"example-request","run_id":"example-run","observer_id":"example-observer","epoch":1,"seq":1,"observed_at":"2026-12-14T00:00:00Z","evidence":"local observer","kind":"generation.started"}
+```
+
+After replaying, look for the session under **Cline** in Monitor's **Explorer**. Replace `cline` with another listed client ID to use that client's display name. Sources that only provide usage summaries require separate session events to appear in Monitor.
 
 ## Connecting Live Sources
 
