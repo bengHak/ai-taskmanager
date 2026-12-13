@@ -440,6 +440,16 @@ impl Board {
                 )
                 .to_owned(),
             ),
+            ChromeHostStatus::InvalidTransport { .. } => (
+                "circle-alert",
+                AMBER,
+                t("Chrome 브리지를 다시 등록하세요", "Re-register the Chrome bridge").to_owned(),
+                t(
+                    "브리지 등록의 전송 유형은 stdio여야 합니다.",
+                    "The registration must use the stdio transport.",
+                )
+                .to_owned(),
+            ),
             ChromeHostStatus::Invalid(reason) => (
                 "circle-alert",
                 AMBER,

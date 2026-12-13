@@ -779,6 +779,8 @@ impl Board {
             .collect();
         let chrome_running = self.data.resources.iter().any(|r| r.name == "Chrome 전체");
         let chrome_ready = self.chrome_host.is_ready();
+        let invalid_transport =
+            matches!(self.chrome_host, ChromeHostStatus::InvalidTransport { .. });
 
         let session_summary = if session_count > 0 {
             let names: Vec<_> = session_sources.iter().copied().take(3).collect();
@@ -827,7 +829,9 @@ impl Board {
                 binary_status: ChromeHostBinaryStatus::Ready,
                 ..
             } => (t("등록됨", "Registered"), GREEN),
-            ChromeHostStatus::Registered { .. } => (t("재등록 필요", "Re-register"), AMBER),
+            ChromeHostStatus::Registered { .. } | ChromeHostStatus::InvalidTransport { .. } => {
+                (t("재등록 필요", "Re-register"), AMBER)
+            }
             ChromeHostStatus::Invalid(_) => (t("확인 필요", "Check setup"), AMBER),
             ChromeHostStatus::NotRegistered => (t("미연결", "Not connected"), SUB),
         };
@@ -998,6 +1002,8 @@ impl Board {
         let chrome_selected = self.onboarding.want_chrome;
         let chrome_badge = if chrome_ready {
             badge(t("브리지 등록됨", "Bridge registered"), GREEN)
+        } else if invalid_transport {
+            badge(t("브리지 재등록 필요", "Re-register bridge"), AMBER)
         } else if chrome_running {
             badge(
                 t(
@@ -1064,6 +1070,11 @@ impl Board {
                         t(
                             "이미 브리지가 등록되어 있습니다. 확장 재등록이나 폴더 확인이 필요할 때 선택하세요.",
                             "Bridge is already registered. Select if you want to re-register or check the extension folder.",
+                        )
+                    } else if invalid_transport {
+                        t(
+                            "이 항목을 선택한 뒤 다음 단계에서 브리지를 다시 등록하세요.",
+                            "Select this card to re-register the bridge in the next step.",
                         )
                     } else {
                         t(
@@ -1580,21 +1591,25 @@ impl Board {
                     GREEN
                 },
             ))
-            .child(badge(
-                if self.chrome_host.is_ready() {
-                    t("Chrome 브리지 등록됨", "Chrome bridge registered")
-                } else {
-                    t(
-                        "Chrome 미연결 · 나중에 설정 가능",
-                        "Chrome not connected · configure later",
-                    )
-                },
-                if self.chrome_host.is_ready() {
-                    GREEN
-                } else {
-                    MUTED
-                },
-            ));
+            .child({
+                let (label, color) = match self.chrome_host {
+                    ChromeHostStatus::InvalidTransport { .. } => (
+                        t("Chrome 브리지 재등록 필요", "Re-register Chrome bridge"),
+                        AMBER,
+                    ),
+                    _ if self.chrome_host.is_ready() => {
+                        (t("Chrome 브리지 등록됨", "Chrome bridge registered"), GREEN)
+                    }
+                    _ => (
+                        t(
+                            "Chrome 미연결 · 나중에 설정 가능",
+                            "Chrome not connected · configure later",
+                        ),
+                        MUTED,
+                    ),
+                };
+                badge(label, color)
+            });
         #[cfg(target_os = "macos")]
         let summary = {
             let mode = top_bar::mode();

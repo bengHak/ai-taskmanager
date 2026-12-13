@@ -11,6 +11,7 @@ import sqlite3
 import datetime as dt
 import time
 import subprocess
+import sys
 import tempfile
 import uuid
 
@@ -27,6 +28,7 @@ def main():
     parser.add_argument("--codex-doctor", action="store_true", help="Exercise Codex stream repair in the selected locale")
     parser.add_argument("--local-only", action="store_true", help="Exercise local discovery using synthetic metadata")
     parser.add_argument("--onboarding-only", action="store_true", help="Exercise onboarding flow and empty monitor only")
+    parser.add_argument("--chrome-transport", action="store_true", help="Exercise Chrome host transport repair")
     parser.add_argument("--captures", type=Path, help="Save screenshots of the native window")
     args = parser.parse_args()
     binaries = args.bin_dir.resolve()
@@ -39,8 +41,10 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="aitm-ux-") as directory, ForegroundCheck() as foreground:
         foreground.track(os.getpid())
+        home = Path(directory) / "isolated home" if args.chrome_transport else Path(directory)
+        home.mkdir(exist_ok=True)
         env = dict(os.environ, AITM_AUTO_DISCOVERY="0", AITM_HOME=str(Path(directory) / "data"),
-                   HOME=directory, AITM_QA_BACKGROUND="1", AITM_DISABLE_UPDATE_CHECK="1",
+                   HOME=str(home), AITM_QA_BACKGROUND="1", AITM_DISABLE_UPDATE_CHECK="1",
                    CODEX_HOME=str(Path(directory) / "codex-home"),
                    ORCA_DATA_DIR=str(Path(directory) / "orca-data"),
                    GEMINI_CLI_HOME=str(Path(directory) / "gemini-home"))
@@ -85,7 +89,7 @@ def main():
                     return result
                 error = data.get("error", {})
                 if (action not in {"wait", "get-app-state"} or desktop.poll() is not None
-                        or error.get("code") not in {"app_not_found", "action_timeout", "wait_timeout"}
+                        or error.get("code") not in {"app_not_found", "window_not_found", "action_timeout", "wait_timeout"}
                         or time.monotonic()>=deadline):
                     raise RuntimeError(error)
                 time.sleep(.2)
@@ -196,6 +200,95 @@ def main():
                 if proc.returncode:
                     raise subprocess.CalledProcessError(proc.returncode, proc.args)
                 return output
+
+        def chrome_transport():
+            def tr(ko, en):
+                return en if env.get("AITM_LOCALE") == "en" else ko
+
+            def doctor(finding):
+                report = json.loads(cli("doctor", "--source", "Chrome", "--json"))
+                host, = (row for row in report["checks"] if row["component"] == "Chrome host")
+                assert host["finding"] == finding, report
+                assert ("register-host" in report["actions"]) == (finding == "invalid_host"), report
+
+            registered = tr("Chrome 네이티브 브리지 등록됨", "Chrome native bridge registered")
+            invalid = tr("Chrome 브리지를 다시 등록하세요", "Re-register the Chrome bridge")
+            repair = tr("바로 재등록", "Re-register now")
+            check_status = tr("상태 확인", "Check status")
+            chrome_guide = tr("Chrome 연결 방법", "How to Connect Chrome")
+            extension_id = "abcdefghijklmnopabcdefghijklmnop"
+            with subprocess.Popen(
+                [sys.executable, ROOT / "scripts/configure.py", "chrome", "--register",
+                 "--binary", binaries / "aitm", "--extension-id", extension_id],
+                env=env, stdout=subprocess.PIPE, text=True,
+            ) as configure:
+                foreground.track(configure.pid)
+                output, _ = configure.communicate(timeout=10)
+                assert configure.returncode == 0
+            manifest = Path(output.strip())
+            healthy = json.loads(manifest.read_text())
+            assert manifest.is_relative_to(home) and healthy["type"] == "stdio"
+            assert os.access(healthy["path"], os.X_OK)
+
+            def connections():
+                button(tr("연결", "Connections"))
+                if "button " + check_status not in tree():
+                    button(chrome_guide)
+
+            def guide():
+                button(tr("일반", "General"))
+                button(tr("시작 가이드 열기", "Open guide"))
+                button(tr("다음", "Next"))
+                wait(tr("실시간 환경 감지", "Live environment scan"))
+                wait(tr("text 재등록 필요", "text Re-register"))
+                button(tr("다음", "Next"))
+                button(tr("Chrome 연결 안내 표시", "Toggle Chrome guide"))
+
+            def assert_repaired():
+                wait(registered)
+                absent("button " + repair)
+                repaired = json.loads(manifest.read_text())
+                assert repaired["type"] == "stdio"
+                assert repaired["allowed_origins"] == [f"chrome-extension://{extension_id}/"]
+                assert os.access(repaired["path"], os.X_OK)
+                doctor("registered")
+
+            button(tr("설정", "Settings"))
+            connections()
+            button(check_status)
+            assert_repaired()
+            capture("chrome-connections-healthy")
+
+            manifest.write_text(json.dumps(dict(healthy, type="invalid-transport")))
+            doctor("invalid_host")
+            button(check_status)
+            wait(invalid)
+            wait("button " + repair)
+            absent(registered)
+            capture("chrome-connections-invalid")
+
+            guide()
+            wait(invalid)
+            wait("button " + repair)
+            absent(registered)
+            capture("chrome-getting-started-invalid")
+            button(repair)
+            assert_repaired()
+            capture("chrome-getting-started-repaired")
+            button(tr("가이드 닫기", "Close guide"))
+            connections()
+            wait(registered)
+
+            del healthy["type"]
+            manifest.write_text(json.dumps(healthy))
+            doctor("invalid_host")
+            button(check_status)
+            wait(invalid)
+            absent(registered)
+            button(repair)
+            assert_repaired()
+            capture("chrome-connections-repaired")
+            print("Passed Chrome host transport controls, Doctor, and re-registration from both desktop surfaces.")
 
         def local_journey():
             data = Path(env["AITM_HOME"])
@@ -424,7 +517,7 @@ def main():
                   f"at {env.get('AITM_QA_WINDOW', 'default')} with scoped issue and detail refresh.")
 
         try:
-            if args.local_only or args.doctor_only or args.codex_doctor:
+            if args.local_only or args.doctor_only or args.codex_doctor or args.chrome_transport:
                 env["AITM_SKIP_ONBOARDING"] = "1"
             if args.doctor_only:
                 env.update(AITM_LOCALE="en", GEMINI_CLI_HOME=directory, ORCA_DATA_DIR=directory)
@@ -439,6 +532,9 @@ def main():
                 raise RuntimeError("The isolated collector did not start")
             desktop = start("aitm-desktop")
             tree()
+            if args.chrome_transport:
+                chrome_transport()
+                return
             if args.codex_doctor:
                 codex_doctor()
                 return

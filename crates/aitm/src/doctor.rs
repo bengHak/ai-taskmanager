@@ -321,17 +321,17 @@ fn chrome_manifest() -> Finding {
         Ok(s) => s,
         Err(e) => return io_finding(&e),
     };
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&data) else {
-        return Finding::InvalidHost;
-    };
-    if v["type"] != "stdio" {
+    if !path.is_file() {
         return Finding::InvalidHost;
     }
+    let Ok(raw) = std::str::from_utf8(&data) else {
+        return Finding::InvalidHost;
+    };
     let crate::setup::ChromeHostStatus::Registered {
         extension_id: Some(_),
         binary_path,
         ..
-    } = crate::setup::chrome_host_status_at(&path)
+    } = crate::setup::chrome_host_status_from_manifest(raw)
     else {
         return Finding::InvalidHost;
     };

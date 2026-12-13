@@ -543,6 +543,9 @@ impl Board {
                 binary_status: ChromeHostBinaryStatus::Missing,
                 ..
             } => t("실행 파일 재등록 필요", "Binary re-registration needed").into(),
+            ChromeHostStatus::InvalidTransport { .. } => {
+                t("브리지 재등록 필요", "Bridge re-registration needed").into()
+            }
             ChromeHostStatus::Invalid(reason) => {
                 format!("{} · {reason}", t("설정 오류", "Config error"))
             }

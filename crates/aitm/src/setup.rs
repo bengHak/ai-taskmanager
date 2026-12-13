@@ -20,6 +20,9 @@ pub enum ChromeHostStatus {
         binary_path: PathBuf,
         binary_status: ChromeHostBinaryStatus,
     },
+    InvalidTransport {
+        extension_id: Option<String>,
+    },
     Invalid(String),
 }
 
@@ -59,7 +62,9 @@ impl ChromeHostStatus {
 
     pub fn extension_id(&self) -> Option<&str> {
         match self {
-            Self::Registered { extension_id, .. } => extension_id.as_deref(),
+            Self::Registered { extension_id, .. } | Self::InvalidTransport { extension_id } => {
+                extension_id.as_deref()
+            }
             _ => None,
         }
     }
@@ -134,7 +139,11 @@ pub fn chrome_host_status_at(manifest: &Path) -> ChromeHostStatus {
     let Ok(raw) = fs::read_to_string(manifest) else {
         return ChromeHostStatus::Invalid("매니페스트 파일을 읽을 수 없습니다".into());
     };
-    let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+    chrome_host_status_from_manifest(&raw)
+}
+
+pub(crate) fn chrome_host_status_from_manifest(raw: &str) -> ChromeHostStatus {
+    let Ok(data) = serde_json::from_str::<Value>(raw) else {
         return ChromeHostStatus::Invalid("매니페스트 JSON 형식이 올바르지 않습니다".into());
     };
     if data.get("name").and_then(Value::as_str) != Some(CHROME_HOST) {
@@ -143,7 +152,6 @@ pub fn chrome_host_status_at(manifest: &Path) -> ChromeHostStatus {
     let Some(path_str) = data.get("path").and_then(Value::as_str) else {
         return ChromeHostStatus::Invalid("브리지 실행 경로가 비어 있습니다".into());
     };
-    let binary_path = PathBuf::from(path_str);
     let extension_id = data
         .get("allowed_origins")
         .and_then(Value::as_array)
@@ -156,6 +164,10 @@ pub fn chrome_host_status_at(manifest: &Path) -> ChromeHostStatus {
                 valid_chrome_extension_id(id).then(|| id.to_owned())
             })
         });
+    if data.get("type").and_then(Value::as_str) != Some("stdio") {
+        return ChromeHostStatus::InvalidTransport { extension_id };
+    }
+    let binary_path = PathBuf::from(path_str);
     let binary_status = fs::metadata(&binary_path).as_ref().map_or(
         ChromeHostBinaryStatus::Missing,
         ChromeHostBinaryStatus::from_metadata,
@@ -448,6 +460,50 @@ mod tests {
         assert!(status.is_ready());
         assert_eq!(status.extension_id(), Some(id));
         assert!(staged_bin.is_file());
+
+        let healthy: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        for transport in [Some(json!("invalid-transport")), None, Some(json!(false))] {
+            let mut data = healthy.clone();
+            if let Some(transport) = transport {
+                data["type"] = transport;
+            } else {
+                data.as_object_mut().unwrap().remove("type").unwrap();
+            }
+            fs::write(&manifest, data.to_string()).unwrap();
+            let invalid = chrome_host_status_at(&manifest);
+            assert_eq!(
+                invalid,
+                ChromeHostStatus::InvalidTransport {
+                    extension_id: Some(id.to_owned()),
+                }
+            );
+            assert!(!invalid.is_ready());
+            register_chrome_host_at(
+                &src_bin,
+                invalid.extension_id().unwrap(),
+                &manifest,
+                Some(&staged_bin),
+            )
+            .unwrap();
+            assert_eq!(chrome_host_status_at(&manifest), status);
+        }
+
+        let mut data = healthy.clone();
+        data["type"] = json!("invalid-transport");
+        data["allowed_origins"] = json!(["chrome-extension://invalid/"]);
+        assert_eq!(
+            chrome_host_status_from_manifest(&data.to_string()),
+            ChromeHostStatus::InvalidTransport { extension_id: None }
+        );
+        data["name"] = json!("org.example.foreign");
+        assert!(matches!(
+            chrome_host_status_from_manifest(&data.to_string()),
+            ChromeHostStatus::Invalid(_)
+        ));
+        assert!(matches!(
+            chrome_host_status_from_manifest("{"),
+            ChromeHostStatus::Invalid(_)
+        ));
 
         #[cfg(unix)]
         {
