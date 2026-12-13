@@ -38,8 +38,6 @@ On macOS, press **Control+Option+Command+A** to view `Needs Response` and `Unrea
 
 When you launch a newer macOS app build, it checks for an older collector using the same data directory and replaces it with the collector bundled in the app. Existing sessions and acknowledged results remain in the local DB. If you already have the Chrome extension installed, replace the files in your existing extension folder with the new version and reload the extension at `chrome://extensions`.
 
-When a new GitHub release is available, you can review release notes and update safely from the single-line update banner at the top of Monitor or from **Settings → General → Updates**. On macOS, if AITM is running from App Translocation, a read-only volume, or a development build path (`target/`), in-app updates and `aitm update` leave the workspace untouched and can install the verified release directly into `/Applications/AITM.app` (or `~/Applications/AITM.app`). From a terminal, run `aitm update --check` (or `--json`) to check for the latest release, and run `aitm update` to verify the SHA-256 digest and apply the update. When no writable install target is available (such as Windows development builds or read-only directories), AITM points you to the verified release URL instead.
-
 ### Windows release
 
 Download `AITM-windows-x64.zip` from the official release page for the version you want to install. [Official AITM releases](https://github.com/bengHak/ai-taskmanager/releases)
@@ -55,6 +53,22 @@ Compare the result with the **SHA-256** in the `AITM-windows-x64.zip` row on tha
 Once the values match, extract the entire ZIP into one folder and run `Start AITM.cmd` from that folder. The package includes AITM, local observation and usage collection tools, the Chrome extension, the Hermes plugin, and the connection configuration helper.
 
 To try Monitor with sample data, run `Preview AITM Monitor.cmd` from the extracted folder, then select **Explorer** to see nine sample sessions. The preview runs directly from the ZIP bundle without a source checkout, Rust, or Python. Close the AITM window to stop the preview and remove its temporary profile.
+
+### Update AITM
+
+When a new GitHub release is available, you can review release notes and update from the banner at the top of Monitor or from **Settings → General → Updates**.
+
+To check from a terminal without downloading or installing an update, use the CLI that came with your release. On Windows, open PowerShell in the extracted ZIP folder containing `aitm.exe` and `Start AITM.cmd`.
+
+| Installation | Check for updates |
+| --- | --- |
+| macOS, AITM.app in `/Applications` | `"/Applications/AITM.app/Contents/MacOS/aitm" update --check` |
+| macOS, AITM.app in `~/Applications` | `"$HOME/Applications/AITM.app/Contents/MacOS/aitm" update --check` |
+| Windows, PowerShell in the extracted folder | `.\aitm.exe update --check` |
+
+Append `--json` to the check command for machine-readable output. Keep `--check` for a check-only run. To apply an available update, run the same command with `--check` removed. AITM downloads the package, verifies its SHA-256 digest, and starts installation.
+
+From a [source checkout](#build-from-source), run `cargo run --locked --bin aitm -- update --check` from the repository root. On macOS, in-app and CLI updates can install the verified release into `/Applications/AITM.app` or `~/Applications/AITM.app` when launched from a development build (`target/`), App Translocation, or a read-only volume. The source checkout stays untouched. When no writable install target is available, such as a Windows development build or a read-only Windows folder, AITM gives you the release page URL for a manual update.
 
 ### Build from source
 
