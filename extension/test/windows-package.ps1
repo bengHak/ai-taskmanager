@@ -201,7 +201,7 @@ public static class WindowClick {
 }
 '@
 
-function Wait-UI([string]$Label, [switch]$Prefix, [switch]$Editable, [string]$AutomationId) {
+function Wait-UI([string]$Label, [switch]$Prefix, [switch]$Editable, [string]$AutomationId, [string]$AutomationIdPrefix) {
     $condition = if ($Prefix) {
         [System.Windows.Automation.PropertyCondition]::new(
             [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
@@ -229,11 +229,16 @@ function Wait-UI([string]$Label, [switch]$Prefix, [switch]$Editable, [string]$Au
         if ($null -ne $process -and $process.MainWindowHandle -ne [IntPtr]::Zero) {
             try {
                 $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
-                if ($null -ne $window -and $Prefix) {
-                    foreach ($button in $window.FindAll($scope, $condition)) {
-                        if (([string]$button.Current.Name).StartsWith($Label, [StringComparison]::Ordinal)) {
-                            return $button
+                if ($null -ne $window -and ($Prefix -or $AutomationIdPrefix)) {
+                    foreach ($element in $window.FindAll($scope, $condition)) {
+                        $current = $element.Current
+                        if ($Prefix -and !([string]$current.Name).StartsWith($Label, [StringComparison]::Ordinal)) {
+                            continue
                         }
+                        if ($AutomationIdPrefix -and !([string]$current.AutomationId).StartsWith($AutomationIdPrefix, [StringComparison]::Ordinal)) {
+                            continue
+                        }
+                        return $element
                     }
                 } elseif ($null -ne $window) {
                     $element = $window.FindFirst($scope, $condition)
@@ -246,11 +251,11 @@ function Wait-UI([string]$Label, [switch]$Prefix, [switch]$Editable, [string]$Au
         Start-Sleep -Milliseconds 150
     } while ($timer.Elapsed.TotalSeconds -lt 15)
     $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
-    throw "Could not find '$Label' (AutomationId '$AutomationId') in the packaged desktop via UI Automation (Windows session $session)."
+    throw "Could not find '$Label' (AutomationId '$AutomationId', prefix '$AutomationIdPrefix') in the packaged desktop via UI Automation (Windows session $session)."
 }
 
-function Click-Button([string]$Label, [string]$AutomationId, [switch]$Prefix) {
-    $element = Wait-UI $Label -AutomationId $AutomationId -Prefix:$Prefix
+function Click-Button([string]$Label, [string]$AutomationId, [switch]$Prefix, [string]$AutomationIdPrefix) {
+    $element = Wait-UI $Label -AutomationId $AutomationId -Prefix:$Prefix -AutomationIdPrefix $AutomationIdPrefix
     $pattern = $null
     if ($element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
         $pattern.Invoke()
@@ -332,7 +337,7 @@ if ($Action -eq 'UsageComparison') {
     }
     Click-Button 'Provider' -AutomationId 'usage-filter-Providers'
     $null = Wait-UI 'Done' -AutomationId 'usage-menu-done'
-    Click-Button 'openai'
+    Click-Button 'openai' -AutomationIdPrefix 'usage-choice-'
     $null = Wait-UI "Provider $dot 1" -AutomationId 'usage-filter-Providers'
     foreach ($label in '45', '60', '-15', "qa-shared-model $dot openai $dot Token change +25") {
         $null = Wait-UI $label
@@ -340,12 +345,12 @@ if ($Action -eq 'UsageComparison') {
     Write-Output 'The same-day comparison and provider filter passed.'
     Click-Button 'Model' -AutomationId 'usage-filter-Models'
     $null = Wait-UI 'Done' -AutomationId 'usage-menu-done'
-    Click-Button "qa-shared-model $dot openai"
+    Click-Button "qa-shared-model $dot openai" -AutomationIdPrefix 'usage-choice-'
     $null = Wait-UI "Model $dot 1" -AutomationId 'usage-filter-Models'
     foreach ($label in '45', '20', '+25', "qa-shared-model $dot openai $dot Token change +25") {
         $null = Wait-UI $label
     }
-    Click-Button "qa-shared-model $dot openai"
+    Click-Button "qa-shared-model $dot openai" -AutomationIdPrefix 'usage-choice-'
     $null = Wait-UI 'Model' -AutomationId 'usage-filter-Models'
     $null = Wait-UI '-15'
     Set-DateRange '2026-12-03' '2026-12-03'
