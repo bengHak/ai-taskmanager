@@ -201,7 +201,7 @@ public static class WindowClick {
 }
 '@
 
-function Wait-UI([string]$Label, [switch]$Prefix, [switch]$Editable) {
+function Wait-UI([string]$Label, [switch]$Prefix, [switch]$Editable, [string]$AutomationId) {
     $condition = if ($Prefix) {
         [System.Windows.Automation.PropertyCondition]::new(
             [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
@@ -215,6 +215,12 @@ function Wait-UI([string]$Label, [switch]$Prefix, [switch]$Editable) {
             [System.Windows.Automation.AutomationElement]::IsValuePatternAvailableProperty, $true)
         $condition = [System.Windows.Automation.AndCondition]::new(
             [System.Windows.Automation.Condition[]]@($condition, $valueCondition))
+    }
+    if ($AutomationId) {
+        $idCondition = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::AutomationIdProperty, $AutomationId)
+        $condition = [System.Windows.Automation.AndCondition]::new(
+            [System.Windows.Automation.Condition[]]@($condition, $idCondition))
     }
     $scope = [System.Windows.Automation.TreeScope]::Descendants
     $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -240,11 +246,11 @@ function Wait-UI([string]$Label, [switch]$Prefix, [switch]$Editable) {
         Start-Sleep -Milliseconds 150
     } while ($timer.Elapsed.TotalSeconds -lt 15)
     $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
-    throw "Could not find '$Label' in the packaged desktop via UI Automation (Windows session $session)."
+    throw "Could not find '$Label' (AutomationId '$AutomationId') in the packaged desktop via UI Automation (Windows session $session)."
 }
 
-function Click-Button([string]$Label) {
-    $element = Wait-UI $Label
+function Click-Button([string]$Label, [string]$AutomationId) {
+    $element = Wait-UI $Label -AutomationId $AutomationId
     $pattern = $null
     if ($element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
         $pattern.Invoke()
@@ -294,7 +300,6 @@ if ($Action -eq 'CommandDrilldown') {
 if ($Action -eq 'UsageComparison') {
     $dot = [char]0x00B7
     $dash = [char]0x2013
-    $clear = [char]0x00D7
     function Set-DateRange([string]$Start, [string]$End) {
         Click-Button 'Custom'
         foreach ($name in 'Start date', 'End date') {
@@ -325,19 +330,23 @@ if ($Action -eq 'UsageComparison') {
             "gpt-5-legacy $dot openai $dot Previous only $dot Token change -40") {
         $null = Wait-UI $label
     }
-    Click-Button 'Provider'
+    Click-Button 'Provider' -AutomationId 'usage-filter-Providers'
+    $null = Wait-UI 'Done' -AutomationId 'usage-menu-done'
     Click-Button 'openai'
-    Click-Button 'Done'
+    $null = Wait-UI "Provider $dot 1" -AutomationId 'usage-filter-Providers'
     foreach ($label in '45', '60', '-15', "qa-shared-model $dot openai $dot Token change +25") {
         $null = Wait-UI $label
     }
-    Click-Button 'Model'
+    Write-Output 'The same-day comparison and provider filter passed.'
+    Click-Button 'Model' -AutomationId 'usage-filter-Models'
+    $null = Wait-UI 'Done' -AutomationId 'usage-menu-done'
     Click-Button "qa-shared-model $dot openai"
-    Click-Button 'Done'
+    $null = Wait-UI "Model $dot 1" -AutomationId 'usage-filter-Models'
     foreach ($label in '45', '20', '+25', "qa-shared-model $dot openai $dot Token change +25") {
         $null = Wait-UI $label
     }
-    Click-Button "qa-shared-model $dot openai  $clear"
+    Click-Button "qa-shared-model $dot openai"
+    $null = Wait-UI 'Model' -AutomationId 'usage-filter-Models'
     $null = Wait-UI '-15'
     Set-DateRange '2026-12-03' '2026-12-03'
     $null = Wait-UI 'No token counts observed in either period. Undated records are excluded.'
