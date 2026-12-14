@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::OsStr,
     fs,
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{Arc, Condvar, Mutex, Weak, mpsc},
     thread,
     time::Duration,
 };
@@ -24,23 +24,46 @@ struct RescanState {
 struct RescanTrigger {
     state: Mutex<RescanState>,
     wake: Condvar,
+    offline_wake: Option<mpsc::SyncSender<()>>,
 }
 
 impl RescanTrigger {
-    fn nudge(&self) {
+    fn start(store: &Arc<Mutex<Store>>, discovery_enabled: bool) -> Arc<Self> {
+        if discovery_enabled {
+            return Arc::new(Self::default());
+        }
+        let (wake, requests) = mpsc::sync_channel(1);
+        let trigger = Arc::new(Self {
+            offline_wake: Some(wake),
+            ..Self::default()
+        });
+        let queued = Arc::downgrade(&trigger);
+        let store = store.clone();
+        // File-backed recovery does not need process information when discovery is disabled.
+        thread::spawn(move || recover_offline(&store, &queued, requests));
+        trigger
+    }
+
+    fn request(&self, waiter: Option<mpsc::SyncSender<()>>) {
         let mut state = self.state.lock().unwrap();
-        state.requested = true;
-        self.wake.notify_all();
+        state.waiters.extend(waiter);
+        if !state.requested {
+            state.requested = true;
+            if let Some(wake) = &self.offline_wake {
+                let _ = wake.try_send(());
+            } else {
+                self.wake.notify_one();
+            }
+        }
+    }
+
+    fn nudge(&self) {
+        self.request(None);
     }
 
     fn rescan_now(&self, timeout: Duration) -> Result<()> {
         let (tx, rx) = mpsc::sync_channel(1);
-        {
-            let mut state = self.state.lock().unwrap();
-            state.requested = true;
-            state.waiters.push(tx);
-            self.wake.notify_all();
-        }
+        self.request(Some(tx));
         rx.recv_timeout(timeout)
             .context("local scan did not finish")
     }
@@ -122,10 +145,10 @@ fn main() -> Result<()> {
     });
     let output = metrics.clone();
     let bindings = db.clone();
-    let rescan = Arc::new(RescanTrigger::default());
-    let sample_rescan = rescan.clone();
-    let discovery_prompts = prompts.clone();
-    thread::spawn(move || sample(output, bindings, sample_rescan, discovery_prompts));
+    let discovery = discovery::start(db.clone(), prompts.clone());
+    let rescan = RescanTrigger::start(&db, discovery.is_some());
+    let discovery = discovery.map(|tx| (tx, rescan.clone()));
+    thread::spawn(move || sample(output, bindings, discovery));
     eprintln!("AITM collecting in {}", path.display());
     let browsers = Arc::new(navigation::Browsers::default());
     let browser_prompt_attempts = Arc::new(Mutex::new(BTreeMap::<(String, String), String>::new()));
@@ -644,13 +667,32 @@ fn classify_other_process(name: &OsStr) -> Option<&'static str> {
     }
 }
 
+fn recover_offline(
+    store: &Mutex<Store>,
+    rescan: &Weak<RescanTrigger>,
+    requests: mpsc::Receiver<()>,
+) {
+    while requests.recv().is_ok() {
+        // Drop the temporary strong reference before touching the store. Dropping
+        // the last request handle then closes the channel even during recovery.
+        let Some((_, waiters)) = rescan.upgrade().map(|trigger| trigger.take()) else {
+            break;
+        };
+        if let Err(e) = discovery::recover_offline_now(store) {
+            eprintln!("Offline recovery: {e}");
+        } else {
+            for waiter in waiters {
+                let _ = waiter.try_send(());
+            }
+        }
+    }
+}
+
 fn sample(
     out: Arc<Mutex<Snapshot>>,
     store: Arc<Mutex<Store>>,
-    rescan: Arc<RescanTrigger>,
-    prompts: Arc<Mutex<prompt::PromptStore>>,
+    discovery: Option<(mpsc::SyncSender<discovery::Probe>, Arc<RescanTrigger>)>,
 ) {
-    let discovery = discovery::start(store.clone(), prompts);
     let mut sys = System::new();
     let mut inspected = HashSet::<(Pid, u64)>::new();
     let mut tracked_pids = Vec::<Pid>::new();
@@ -671,7 +713,9 @@ fn sample(
         .with_cwd(UpdateKind::Always)
         .with_environ(UpdateKind::OnlyIfNotSet);
     loop {
-        let (forced, waiters) = rescan.take();
+        let (forced, waiters) = discovery
+            .as_ref()
+            .map_or_else(|| (false, Vec::new()), |(_, rescan)| rescan.take());
         let now_instant = std::time::Instant::now();
         let due = discovery.is_some() && (forced || now_instant >= next_probe);
         let full_scan = !previous || forced || due || now_instant >= next_full_scan;
@@ -757,7 +801,7 @@ fn sample(
             }
         }
         let mut retry_soon = false;
-        if due && let Some(tx) = &discovery {
+        if due && let Some((tx, rescan)) = &discovery {
             let probe = discovery::Probe::new(candidates, &sys, groups.contains_key("Orca"));
             let probe = if forced {
                 probe.with_rescan(waiters)
@@ -773,14 +817,6 @@ fn sample(
                     retry_soon = true;
                 }
                 Err(_) => {}
-            }
-        } else if forced {
-            if let Err(e) = discovery::recover_offline_now(&store) {
-                eprintln!("Offline recovery: {e}");
-            } else {
-                for waiter in waiters {
-                    let _ = waiter.try_send(());
-                }
             }
         }
         let mut owners: BTreeMap<ProcessKey, Vec<(String, String)>> = BTreeMap::new();
@@ -856,19 +892,154 @@ fn sample(
             };
         }
         previous = true;
-        rescan.wait(if retry_soon {
+        let delay = if retry_soon {
             Duration::from_millis(100)
         } else {
             Duration::from_secs(2)
-        });
+        };
+        if let Some((_, rescan)) = &discovery {
+            rescan.wait(delay);
+        } else {
+            thread::sleep(delay);
+        }
     }
 }
 
 #[cfg(test)]
 mod rescan_tests {
     use super::*;
+
     #[test]
     fn timeout_is_not_scan_completion() {
-        assert!(RescanTrigger::default().rescan_now(Duration::ZERO).is_err());
+        let error = RescanTrigger::default()
+            .rescan_now(Duration::ZERO)
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<mpsc::RecvTimeoutError>(),
+            Some(&mpsc::RecvTimeoutError::Timeout)
+        );
+    }
+
+    #[test]
+    fn offline_requests_coalesce_until_taken() {
+        let (wake, requests) = mpsc::sync_channel(1);
+        let trigger = RescanTrigger {
+            offline_wake: Some(wake),
+            ..RescanTrigger::default()
+        };
+        let (first, first_reply) = mpsc::sync_channel(1);
+        let (second, second_reply) = mpsc::sync_channel(1);
+        trigger.nudge();
+        assert_eq!(requests.try_recv(), Ok(()));
+        trigger.request(Some(first));
+        trigger.request(Some(second));
+        assert_eq!(requests.try_recv(), Err(mpsc::TryRecvError::Empty));
+        let (requested, waiters) = trigger.take();
+        assert!(requested);
+        assert_eq!(waiters.len(), 2);
+        // A failed recovery drops its waiters without acknowledging completion.
+        drop(waiters);
+        assert_eq!(
+            first_reply.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        );
+        assert_eq!(
+            second_reply.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        );
+        trigger.nudge();
+        assert_eq!(requests.try_recv(), Ok(()));
+        drop(trigger);
+        assert_eq!(requests.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn offline_rescan_completes_without_process_sampling() -> Result<()> {
+        use std::{env, path::PathBuf, process::Command};
+
+        // Give the real discovery and recovery code isolated provider paths without
+        // changing the environment of any other tests in the process.
+        const PROFILE: &str = "AITM_RESCAN_TEST_PROFILE";
+        const NAME: &str = "rescan_tests::offline_rescan_completes_without_process_sampling";
+        let Some(profile) = env::var_os(PROFILE) else {
+            let profile = tempfile::tempdir()?;
+            let result = Command::new(env::current_exe()?)
+                .args(["--exact", NAME])
+                .env(PROFILE, profile.path())
+                .env("AITM_AUTO_DISCOVERY", "0")
+                .env("CODEX_HOME", profile.path())
+                .env("GEMINI_CLI_HOME", profile.path())
+                .env("ORCA_DATA_DIR", profile.path())
+                .output()?;
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            ensure!(
+                result.status.success() && stdout.contains("1 passed;"),
+                "isolated rescan test failed\n{stdout}{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return Ok(());
+        };
+        let profile = PathBuf::from(profile);
+        let session_id = "f52a6237-4a15-452b-a905-6e3e7dda639c";
+        let rollout = profile.join("sessions/rollout.jsonl");
+        fs::create_dir_all(rollout.parent().unwrap())?;
+        fs::write(
+            &rollout,
+            concat!(
+                r#"{"type":"event_msg","timestamp":"2026-01-01T00:00:00Z","payload":{"type":"task_started"}}"#,
+                "\n",
+                r#"{"type":"event_msg","timestamp":"2026-01-01T00:00:02Z","payload":{"type":"task_complete"}}"#,
+                "\n"
+            ),
+        )?;
+        {
+            let codex_db = rusqlite::Connection::open(profile.join("state_5.sqlite"))?;
+            codex_db.execute_batch(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT,
+                 model TEXT, git_branch TEXT, tokens_used INTEGER);",
+            )?;
+            codex_db.execute(
+                "INSERT INTO threads VALUES (?1,?2,'/project',NULL,NULL,0)",
+                (session_id, rollout.to_str().unwrap()),
+            )?;
+        }
+        let mut store = Store::open(&profile.join("events.sqlite3"))?;
+        let mut event: Event = serde_json::from_value(serde_json::json!({
+            "schema_version": 1, "event_id": "started", "source_id": "Codex",
+            "session_id": session_id, "observer_id": "local-discovery", "epoch": 1, "seq": 1,
+            "observed_at": "2026-01-01T00:00:00Z", "evidence": "fixture",
+            "kind": "agent.state", "payload": {"state": "working"}
+        }))?;
+        assert!(store.ingest(&event)?);
+        event.event_id = "gap".into();
+        event.seq = 2;
+        event.observed_at += chrono::TimeDelta::seconds(1);
+        event.change = Change::Lost;
+        assert!(store.ingest(&event)?);
+        assert!(store.session("Codex", session_id)?.observation_lost());
+        let store = Arc::new(Mutex::new(store));
+        let discovery = discovery::start(
+            store.clone(),
+            Arc::new(Mutex::new(prompt::PromptStore::default())),
+        );
+        assert!(discovery.is_none());
+        let trigger = RescanTrigger::start(&store, discovery.is_some());
+
+        // Leave the metrics sampler unscheduled. Under the old ordering there
+        // was no worker to handle this request until the sampler ran.
+        let guard = store.lock().unwrap();
+        assert!(trigger.rescan_now(Duration::ZERO).is_err());
+        assert_eq!(guard.session("Codex", session_id)?.recovered_outcome, None);
+        drop(guard);
+        trigger.rescan_now(Duration::from_secs(5))?;
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .session("Codex", session_id)?
+                .recovered_outcome,
+            Some(Outcome::Completed)
+        );
+        Ok(())
     }
 }

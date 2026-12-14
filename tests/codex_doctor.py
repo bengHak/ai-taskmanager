@@ -50,7 +50,10 @@ def exercise_repair(cli, find, home, data_dir, binary, env):
 
     def doctor(session, *args):
         output = cli("doctor", "--source", "Codex", "--session", session, "--json", *args, check=False)
-        assert output.returncode in (0, 2), output.stderr
+        assert output.returncode in (0, 2), (
+            f"Doctor {args} exited {output.returncode} "
+            f"(stdout: {len(output.stdout)} bytes, stderr: {len(output.stderr)} bytes)"
+        )
         assert session.encode() not in output.stdout
         return output.returncode, json.loads(output.stdout)
 
@@ -145,7 +148,14 @@ def exercise_repair(cli, find, home, data_dir, binary, env):
     assert persisted() == db_before
 
     rc, rescanned = doctor(session, "--repair", "rescan")
-    assert rc == 2 and rescanned["repair"] == "no_change" and find(session) == before
+    after_rescan = find(session)
+    changed_fields = sorted(key for key in before.keys() | after_rescan.keys()
+                            if key not in before or key not in after_rescan or before[key] != after_rescan[key])
+    rescan_status = (f"Doctor rescan returned exit={rc}, repair={rescanned['repair']}, "
+                     f"changed session fields={changed_fields}")
+    assert rc == 2, rescan_status
+    assert rescanned["repair"] == "no_change", rescan_status
+    assert after_rescan == before, rescan_status
     other = {case: find(sid) for case, sid in cases.items() if sid != session}
     rc, fixed = doctor(session, "--fix")
     assert rc == 0 and fixed["repair"] == "confirmed_end", fixed
