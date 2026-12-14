@@ -63,7 +63,7 @@ jobs:
         name: Verify external client replay from the Windows ZIP
         run: python tests/package_external_client.py target/AITM-windows-x64.zip
       - if: runner.os == 'Windows'
-        name: Verify By Command drill-down from the Windows ZIP
+        name: Verify By Command drill-down and failure triage from the Windows ZIP
         run: python tests/command_drilldown.py target/AITM-windows-x64.zip
       - if: runner.os == 'Windows'
         name: Verify Usage Models comparison from the Windows ZIP

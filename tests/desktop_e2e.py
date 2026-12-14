@@ -1,5 +1,6 @@
 """Exercise the native macOS window with Orca Computer Use and a private collector."""
 import argparse
+from contextlib import closing
 import json
 import mmap
 import os
@@ -31,6 +32,7 @@ def main():
     parser.add_argument("--onboarding-only", action="store_true", help="Exercise onboarding flow and empty monitor only")
     parser.add_argument("--chrome-transport", action="store_true", help="Exercise Chrome host transport repair")
     parser.add_argument("--command-drilldown", action="store_true", help="Exercise By Command with synthetic calls")
+    parser.add_argument("--command-triage", action="store_true", help="Exercise By Command failure triage")
     parser.add_argument("--captures", type=Path, help="Save screenshots of the native window")
     args = parser.parse_args()
     binaries = args.bin_dir.resolve()
@@ -192,7 +194,7 @@ def main():
                         time.sleep(.1)
                     assert shot.exists(), "Build aitm-desktop with --features visual-tests for Metal captures"
                 else:
-                    options = [] if args.command_drilldown else ["--screenshot-scale", "1"]
+                    options = [] if args.command_drilldown or args.command_triage else ["--screenshot-scale", "1"]
                     shot = ui("get-app-state", *options)["screenshot"]["path"]
                 shutil.copy2(shot, args.captures / (name + ".png"))
 
@@ -579,8 +581,100 @@ def main():
             wait("qa-prior")
             print("Passed exact command drill-down, combined filters, failure duration, source session, clearing and prior period.")
 
+        def command_triage():
+            nonlocal background_actions
+            english = env.get("AITM_LOCALE") == "en"
+            ax = foreground.accessibility
+
+            def tr(ko, en):
+                return en if english else ko
+
+            def press(identifier):
+                nonlocal background_actions
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    with closing(ax.elements(desktop.pid)) as elements:
+                        for element_id, element in elements:
+                            if element_id == identifier:
+                                foreground.check()
+                                ax.press(element)
+                                background_actions += 1
+                                foreground.check()
+                                return
+                    time.sleep(.15)
+                raise AssertionError(f"Missing AXIdentifier {identifier!r}\n{tree()}")
+
+            ranked = ["git status", "npm run", "cargo build", "cargo check", "git diff"]
+            unfiltered = ranked + ["cargo test", "echo"]
+            command_ids = {f"tc-command-{name}": name for name in unfiltered + ["pytest", "git show", "git log"]}
+
+            def order(expected):
+                deadline = time.monotonic() + 15
+                actual = []
+                while time.monotonic() < deadline:
+                    actual = [command_ids[key] for key, _ in ax.elements(desktop.pid) if key in command_ids]
+                    if actual == expected:
+                        return
+                    time.sleep(.15)
+                raise AssertionError(f"Expected command order {expected}, got {actual}\n{tree()}")
+
+            search = tr("툴콜 검색", "Search tool calls")
+            press(tr("툴콜", "Tool Calls"))
+            press("tc-win-1h")
+            press("tc-layout-stats")
+            press("tc-source-toggle")
+            press("tc-source-opt-Codex")
+            press("tc-stats-tab-model")
+            button("command-model · 14")
+            press("tc-layout-stats")
+            press("tc-stats-tab-command")
+            set_field(search, "exec")
+            order(["cargo test", "git status", "npm run", "cargo build", "cargo check", "echo", "git diff"])
+            press("tc-command-sort-failed")
+            wait(tr("실패 ↓", "Failed ↓"))
+            order(unfiltered)
+            wait("0/8")
+            capture("01-failed-sort")
+            press("tc-command-failures-only")
+            order(ranked)
+            capture("02-failures-only")
+
+            press("tc-win-all")
+            order(["pytest", "npm run", "git status", "cargo build", "cargo check", "git diff"])
+            absent(tr("호출 증감", "Call change"))
+            capture("03-lifetime")
+            press("tc-win-1h")
+            order(ranked)
+            set_field(search, "cargo test")
+            wait(tr("선택한 범위에서 실패가 관측된 명령어가 없습니다.",
+                    "No commands with observed failures match the selected scope."))
+            absent(tr("실패 ↓", "Failed ↓"))
+            capture("04-no-matches")
+            press("tc-command-failures-only")
+            order(["cargo test"])
+            set_field(search, "exec")
+            order(unfiltered)
+            press("tc-command-failures-only")
+            order(ranked)
+
+            press("tc-command-git diff")
+            wait(tr("명령어: git diff · 직전 기간 ✕", "Command: git diff · Prior period ✕"))
+            wait(tr("text 툴콜 로그 (1건)", "Tool Call Log (1)"))
+            wait("git diff qa-prior-failure · QA Command Session · " + tr("중단", "Interrupted"))
+            capture("05-prior-only-log")
+            press("tc-log-status-failed")
+            wait(tr("현재 필터와 일치하는 툴콜이 없습니다.", "No tool calls match the active filters."))
+            press("tc-log-reset")
+            press("tc-layout-stats")
+            order(["git status", "npm run", "cargo build", "cargo check", "git log", "git show", "git diff",
+                   "cargo test", "echo"])
+            print("Passed one-click failure ranking, prior and name tie breaks, observed failures only, lifetime totals, "
+                  "combined source/model/search, empty state, restoring rows, global reset and prior-only drill-down "
+                  "under the existing Log status rules.")
+
         try:
-            if args.local_only or args.doctor_only or args.codex_doctor or args.chrome_transport or args.command_drilldown:
+            if (args.local_only or args.doctor_only or args.codex_doctor or args.chrome_transport
+                    or args.command_drilldown or args.command_triage):
                 env["AITM_SKIP_ONBOARDING"] = "1"
             if args.doctor_only:
                 env.update(AITM_LOCALE="en", GEMINI_CLI_HOME=directory, ORCA_DATA_DIR=directory)
@@ -593,10 +687,13 @@ def main():
                 time.sleep(.05)
             if not key_path.exists():
                 raise RuntimeError("The isolated collector did not start")
-            if args.command_drilldown:
-                seed_command_drilldown(Path(env["AITM_HOME"]), cli)
+            if args.command_drilldown or args.command_triage:
+                seed_command_drilldown(Path(env["AITM_HOME"]), cli, triage=args.command_triage)
             desktop = start("aitm-desktop")
             tree()
+            if args.command_triage:
+                command_triage()
+                return
             if args.command_drilldown:
                 command_drilldown()
                 return

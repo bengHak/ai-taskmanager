@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('Doctor', 'Register', 'Preview', 'Session', 'Unregister', 'Cleanup', 'CommandDrilldown', 'UsageComparison')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Doctor', 'Register', 'Preview', 'Session', 'Unregister', 'Cleanup', 'CommandDrilldown', 'CommandTriage', 'UsageComparison')][string]$Action,
     [Parameter(Mandatory)][string]$Package,
     [string]$ExtensionId,
     [string]$SessionTitle
@@ -206,9 +206,11 @@ function Wait-UI([string]$Label, [switch]$Prefix, [switch]$Editable, [string]$Au
         [System.Windows.Automation.PropertyCondition]::new(
             [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
             [System.Windows.Automation.ControlType]::Button)
-    } else {
+    } elseif ($Label) {
         [System.Windows.Automation.PropertyCondition]::new(
             [System.Windows.Automation.AutomationElement]::NameProperty, $Label)
+    } else {
+        [System.Windows.Automation.Condition]::TrueCondition
     }
     if ($Editable) {
         $valueCondition = [System.Windows.Automation.PropertyCondition]::new(
@@ -259,6 +261,8 @@ function Click-Button([string]$Label, [string]$AutomationId, [switch]$Prefix, [s
     $pattern = $null
     if ($element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
         $pattern.Invoke()
+    } elseif ($element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
+        $pattern.Toggle()
     } else {
         # AccessKit leaves InvokePattern off selected and expandable controls.
         # Target the desktop window directly using the button's UIA bounds.
@@ -288,7 +292,7 @@ if ($Action -eq 'CommandDrilldown') {
     $null = Wait-UI "Command: git status $clear" -AutomationId 'tc-log-pill-command'
     $null = Wait-UI 'Tool Call Log (2)'
     $null = Wait-UI "exec_command $dot git status --porcelain qa-legacy" -Prefix
-    Click-Button 'Failed'
+    Click-Button 'Failed' -AutomationId 'tc-log-status-failed'
     $null = Wait-UI 'Tool Call Log (1)'
     Click-Button (Wait-UI "exec_command $dot git status --short qa-failure" -Prefix).Current.Name
     $null = Wait-UI '2.40s (2400ms)'
@@ -299,9 +303,86 @@ if ($Action -eq 'CommandDrilldown') {
     Click-Button "Command: git status $clear" -AutomationId 'tc-log-pill-command'
     $null = Wait-UI 'Tool Call Log (2)'
     $null = Wait-UI "exec_command $dot echo git status argument-only" -Prefix
-    Click-Button 'Reset'
+    Click-Button 'Reset' -AutomationId 'tc-log-reset'
     $null = Wait-UI 'Tool Call Log (5)'
     Write-Output 'The packaged desktop opened exact command calls with combined source, model and time filters, displayed a failed call duration, opened its originating Session Detail, and cleared the command independently.'
+    return
+}
+
+if ($Action -eq 'CommandTriage') {
+    function Assert-CommandOrder([string[]]$Expected) {
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $button = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::Button)
+        $scope = [System.Windows.Automation.TreeScope]::Descendants
+        do {
+            $process = Get-TestDesktop | Select-Object -First 1
+            $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+            try {
+                $rows = @($window.FindAll($scope, $button) | ForEach-Object { $_.Current } |
+                    Where-Object { $_.AutomationId -eq "tc-command-$($_.Name)" } |
+                    Sort-Object { $_.BoundingRectangle.Y } | ForEach-Object { $_.Name })
+                if (($rows -join '|') -ceq ($Expected -join '|')) { return }
+            } catch [System.Windows.Automation.ElementNotAvailableException] {
+                # Reacquire the rows after the asynchronous command query redraws them.
+            }
+            Start-Sleep -Milliseconds 150
+        } while ($timer.Elapsed.TotalSeconds -lt 15)
+        throw "Expected command rows [$($Expected -join ', ')]; found [$($rows -join ', ')]."
+    }
+
+    function Search-Commands([string]$Value) {
+        $field = Wait-UI -AutomationId 'tc-search' -Editable
+        $valuePattern = $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+        $valuePattern.SetValue($Value)
+    }
+
+    $down = [char]0x2193
+    $dot = [char]0x00B7
+    $clear = [char]0x2715
+    $ranked = @('git status', 'npm run', 'cargo build', 'cargo check', 'git diff')
+    Click-Button -AutomationId 'Tool Calls'
+    Click-Button -AutomationId 'tc-win-1h'
+    Click-Button -AutomationId 'tc-layout-stats'
+    Click-Button -AutomationId 'tc-source-toggle'
+    Click-Button -AutomationId 'tc-source-opt-Codex'
+    Click-Button -AutomationId 'tc-stats-tab-model'
+    Click-Button "command-model $dot 14" -AutomationIdPrefix 'tc-stat-model-'
+    Click-Button -AutomationId 'tc-layout-stats'
+    Click-Button -AutomationId 'tc-stats-tab-command'
+    Search-Commands 'exec'
+    Assert-CommandOrder @('cargo test', 'git status', 'npm run', 'cargo build', 'cargo check', 'echo', 'git diff')
+    Click-Button 'Failed' -AutomationId 'tc-command-sort-failed'
+    $null = Wait-UI "Failed $down" -AutomationId 'tc-command-sort-failed'
+    Assert-CommandOrder ($ranked + @('cargo test', 'echo'))
+    $null = Wait-UI '0/8'
+    Click-Button -AutomationId 'tc-command-failures-only'
+    Assert-CommandOrder $ranked
+
+    Click-Button -AutomationId 'tc-win-all'
+    Assert-CommandOrder @('pytest', 'npm run', 'git status', 'cargo build', 'cargo check', 'git diff')
+    Click-Button -AutomationId 'tc-win-1h'
+    Assert-CommandOrder $ranked
+    Search-Commands 'cargo test'
+    $null = Wait-UI 'No commands with observed failures match the selected scope.'
+    Click-Button -AutomationId 'tc-command-failures-only'
+    Assert-CommandOrder @('cargo test')
+    Search-Commands 'exec'
+    Assert-CommandOrder ($ranked + @('cargo test', 'echo'))
+    Click-Button -AutomationId 'tc-command-failures-only'
+    Assert-CommandOrder $ranked
+
+    Click-Button -AutomationId 'tc-command-git diff'
+    $null = Wait-UI "Command: git diff $dot Prior period $clear" -AutomationId 'tc-log-pill-command'
+    $null = Wait-UI 'Tool Call Log (1)'
+    $null = Wait-UI "exec_command $dot git diff qa-prior-failure $dot QA Command Session $dot Interrupted" -AutomationId 'tc-log-row-0'
+    Click-Button -AutomationId 'tc-log-status-failed'
+    $null = Wait-UI 'No tool calls match the active filters.'
+    Click-Button -AutomationId 'tc-log-reset'
+    Click-Button -AutomationId 'tc-layout-stats'
+    Assert-CommandOrder @('git status', 'npm run', 'cargo build', 'cargo check', 'git log', 'git show', 'git diff', 'cargo test', 'echo')
+    Write-Output 'The packaged desktop sorted by current failures, prior failures and command name after one click. Failures only hid healthy and unknown rows, retained prior-only failures, applied to lifetime totals in All, preserved source, model and search, and cleared through the toggle and Reset. The prior-only row opened its matching call under the existing Log status rules.'
     return
 }
 

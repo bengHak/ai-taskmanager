@@ -1294,6 +1294,9 @@ impl Board {
                         })
                         .prefix(glyph("search", MUTED, 13.))
                         .cleanable(true);
+                    if self.page == Page::ToolCalls {
+                        input = input.accessibility_id("tc-search");
+                    }
                     if !compact && search_empty {
                         input = input.suffix(kbd(if cfg!(target_os = "macos") {
                             "⌘K"

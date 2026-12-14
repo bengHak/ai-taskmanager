@@ -351,6 +351,7 @@ pub(super) struct GlobalState {
     pub layout: LayoutMode,
     pub stats_tab: StatsTab,
     command_sort: commands::Sort,
+    command_failures_only: bool,
     show_command_coverage: bool,
     loaded_command_query: Option<StatsQuery>,
     command_refresh_task: Option<Task<()>>,
@@ -394,6 +395,7 @@ impl GlobalState {
         self.selected_tool = None;
         self.selected_canonical = None;
         self.selected_command = None;
+        self.command_failures_only = false;
         self.selected_source_cross = None;
         self.selected_model = None;
         self.session_filter = None;
@@ -3103,7 +3105,7 @@ impl Board {
             .text_size(px(11.)),
         );
 
-        if has_filters {
+        if has_filters || state.command_failures_only {
             toolbar = toolbar.child(
                 button(
                     "tc-log-reset",

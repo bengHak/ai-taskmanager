@@ -14,6 +14,7 @@ pub(super) enum Sort {
     Calls,
     Change,
     Elapsed,
+    Failed,
 }
 
 impl Sort {
@@ -30,6 +31,9 @@ impl Sort {
                 .then_with(|| b.current.calls.cmp(&a.current.calls)),
             Self::Elapsed => (b.current.total_elapsed_ms, b.previous.total_elapsed_ms)
                 .cmp(&(a.current.total_elapsed_ms, a.previous.total_elapsed_ms)),
+            Self::Failed => {
+                (b.current.failed, b.previous.failed).cmp(&(a.current.failed, a.previous.failed))
+            }
         }
         .then_with(|| a.name.cmp(&b.name))
     }
@@ -113,6 +117,7 @@ impl Board {
 
         let comparing = stats.previous.is_some();
         let coverage_open = state.show_command_coverage;
+        let failures_only = state.command_failures_only;
         let mut coverage = row()
             .px(px(pad_x))
             .py(px(4.))
@@ -140,6 +145,26 @@ impl Board {
                 SUB,
             ))
             .child(div().flex_1())
+            .child(
+                button(
+                    "tc-command-failures-only",
+                    loc.pick("실패만", "Failures only"),
+                    failures_only,
+                    c,
+                    |b, _, _| {
+                        b.tool_calls.global.command_failures_only =
+                            !b.tool_calls.global.command_failures_only;
+                    },
+                )
+                .aria_toggled(if failures_only {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
+                .h(px(20.))
+                .px(px(7.))
+                .text_size(px(11.)),
+            )
             .child(
                 button(
                     "tc-command-coverage",
@@ -208,8 +233,20 @@ impl Board {
                     .whitespace_normal(),
             );
         }
-        if stats.rows.is_empty() {
-            let message = if stats.current.shell_calls
+        let mut rows: Vec<_> = stats
+            .rows
+            .iter()
+            .filter(|row| {
+                !failures_only || row.current.failed > 0 || (comparing && row.previous.failed > 0)
+            })
+            .collect();
+        if rows.is_empty() {
+            let message = if failures_only {
+                loc.pick(
+                    "선택한 범위에서 실패가 관측된 명령어가 없습니다.",
+                    "No commands with observed failures match the selected scope.",
+                )
+            } else if stats.current.shell_calls
                 + stats.previous.as_ref().map_or(0, |prior| prior.shell_calls)
                 == 0
             {
@@ -288,9 +325,13 @@ impl Board {
             ))
             .child(heading_cell(loc.pick("평균 경과", "Mean elapsed"), MEAN_W))
             .child(heading_cell(loc.pick("측정", "Timed"), TIMED_W))
-            .child(heading_cell(loc.pick("실패", "Failed"), FAILED_W));
+            .child(sort_heading(
+                "tc-command-sort-failed",
+                loc.pick("실패", "Failed"),
+                FAILED_W,
+                Sort::Failed,
+            ));
 
-        let mut rows: Vec<_> = stats.rows.iter().collect();
         rows.sort_by(|a, b| sort.compare(a, b));
         for cmd in rows {
             let name = cmd.name.clone();
