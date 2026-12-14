@@ -201,7 +201,7 @@ public static class WindowClick {
 }
 '@
 
-function Wait-UI([string]$Label, [switch]$Prefix) {
+function Wait-UI([string]$Label, [switch]$Prefix, [switch]$Editable) {
     $condition = if ($Prefix) {
         [System.Windows.Automation.PropertyCondition]::new(
             [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
@@ -209,6 +209,12 @@ function Wait-UI([string]$Label, [switch]$Prefix) {
     } else {
         [System.Windows.Automation.PropertyCondition]::new(
             [System.Windows.Automation.AutomationElement]::NameProperty, $Label)
+    }
+    if ($Editable) {
+        $valueCondition = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::IsValuePatternAvailableProperty, $true)
+        $condition = [System.Windows.Automation.AndCondition]::new(
+            [System.Windows.Automation.Condition[]]@($condition, $valueCondition))
     }
     $scope = [System.Windows.Automation.TreeScope]::Descendants
     $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -292,7 +298,7 @@ if ($Action -eq 'UsageComparison') {
     function Set-DateRange([string]$Start, [string]$End) {
         Click-Button 'Custom'
         foreach ($name in 'Start date', 'End date') {
-            $field = Wait-UI $name
+            $field = Wait-UI $name -Editable
             $value = $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
             $value.SetValue($(if ($name -eq 'Start date') { $Start } else { $End }))
         }
