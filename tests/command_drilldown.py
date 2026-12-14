@@ -172,4 +172,6 @@ if __name__ == "__main__":
         macos_package(archive, args.captures)
     else:
         windows_package(archive)
-        windows_package(archive, triage=True)
+        for _ in range(3):
+            windows_package(archive, triage=True)
+        print("Passed Windows packaged failure triage in three fresh profiles.")

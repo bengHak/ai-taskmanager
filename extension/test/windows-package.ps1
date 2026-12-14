@@ -310,31 +310,42 @@ if ($Action -eq 'CommandDrilldown') {
 }
 
 if ($Action -eq 'CommandTriage') {
+    . (Join-Path $PSScriptRoot 'windows-command-qa.ps1')
     $commandPrefix = 'tc-command-'
     $commandIds = @('cargo build', 'cargo check', 'cargo test', 'echo', 'git diff', 'git log', 'git show',
         'git status', 'npm run', 'pytest') | ForEach-Object { "$commandPrefix$_" }
+    $idConditions = $commandIds | ForEach-Object {
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::AutomationIdProperty, $_)
+    }
+    $commandRows = [System.Windows.Automation.OrCondition]::new([System.Windows.Automation.Condition[]]$idConditions)
+    $commandCache = [System.Windows.Automation.CacheRequest]::new()
+    $commandCache.TreeScope = [System.Windows.Automation.TreeScope]::Element
+    $commandCache.AutomationElementMode = [System.Windows.Automation.AutomationElementMode]::None
+    $commandCache.Add([System.Windows.Automation.AutomationElement]::AutomationIdProperty)
+    $commandCache.Add([System.Windows.Automation.AutomationElement]::BoundingRectangleProperty)
 
     function Assert-CommandOrder([string[]]$Expected) {
-        $timer = [Diagnostics.Stopwatch]::StartNew()
-        $button = [System.Windows.Automation.PropertyCondition]::new(
-            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-            [System.Windows.Automation.ControlType]::Button)
-        $scope = [System.Windows.Automation.TreeScope]::Descendants
-        do {
+        Wait-CommandOrder -Expected $Expected -ReadSample {
             $process = Get-TestDesktop | Select-Object -First 1
-            $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
-            try {
-                $rows = @($window.FindAll($scope, $button) | ForEach-Object { $_.Current } |
-                    Where-Object { $commandIds -ccontains $_.AutomationId } |
-                    Sort-Object { $_.BoundingRectangle.Y } |
-                    ForEach-Object { $_.AutomationId.Substring($commandPrefix.Length) })
-                if (($rows -join '|') -ceq ($Expected -join '|')) { return }
-            } catch [System.Windows.Automation.ElementNotAvailableException] {
-                # Reacquire the rows after the asynchronous command query redraws them.
+            $handle = $process.MainWindowHandle
+            if (!$handle -or $handle -eq [IntPtr]::Zero) {
+                return @{ Problem = 'The packaged desktop window is unavailable.' }
             }
-            Start-Sleep -Milliseconds 150
-        } while ($timer.Elapsed.TotalSeconds -lt 15)
-        throw "Expected command rows [$($Expected -join ', ')]; found [$($rows -join ', ')]."
+            try {
+                $window = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+                if ($null -eq $window) { return @{ Problem = 'UI Automation could not find the packaged desktop window.' } }
+                $request = $commandCache.Activate()
+                try {
+                    $elements = @($window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $commandRows))
+                } finally {
+                    $request.Dispose()
+                }
+                Read-CommandOrderSample -Elements $elements -CommandIds $commandIds
+            } catch [System.Windows.Automation.ElementNotAvailableException] {
+                return @{ Problem = 'UI Automation invalidated the command table during capture.' }
+            }
+        }
     }
 
     function Search-Commands([string]$Value) {
@@ -345,16 +356,24 @@ if ($Action -eq 'CommandTriage') {
 
     $down = [char]0x2193
     $dot = [char]0x00B7
+    $arrow = [char]0x25BE
     $clear = [char]0x2715
     $ranked = @('git status', 'npm run', 'cargo build', 'cargo check', 'git diff')
     Click-Button -AutomationId 'Tool Calls'
-    Click-Button -AutomationId 'tc-win-1h'
-    Click-Button -AutomationId 'tc-layout-stats'
-    Click-Button -AutomationId 'tc-source-toggle'
-    Click-Button -AutomationId 'tc-source-opt-Codex'
-    Click-Button -AutomationId 'tc-stats-tab-model'
-    Click-Button "command-model $dot 14" -AutomationIdPrefix 'tc-stat-model-'
-    Click-Button -AutomationId 'tc-layout-stats'
+    Click-Button 'Stats' -AutomationId 'tc-layout-stats'
+    $null = Wait-UI 'By Tool (' -AutomationId 'tc-stats-tab-tool' -Prefix
+    Click-Button 'All' -AutomationId 'tc-win-all'
+    Click-Button "Source: All $arrow" -AutomationId 'tc-source-toggle'
+    Click-Button 'Codex' -AutomationId 'tc-source-opt-Codex'
+    $null = Wait-UI "Source: Codex $arrow" -AutomationId 'tc-source-toggle'
+    # Confirm the Codex model table and then the separate 1h result.
+    Click-Button 'By Model (2)' -AutomationId 'tc-stats-tab-model'
+    $null = Wait-UI "command-model $dot 23" -AutomationId 'tc-stat-model-0'
+    Click-Button '1h' -AutomationId 'tc-win-1h'
+    Click-Button "command-model $dot 14" -AutomationId 'tc-stat-model-0'
+    $null = Wait-UI "Model: command-model $clear" -AutomationId 'tc-log-pill-model'
+    Write-Output 'Confirmed the Codex source and the 14-call model in the 1h window.'
+    Click-Button 'Stats' -AutomationId 'tc-layout-stats'
     Click-Button -AutomationId 'tc-stats-tab-command'
     Search-Commands 'exec'
     Assert-CommandOrder @('cargo test', 'git status', 'npm run', 'cargo build', 'cargo check', 'echo', 'git diff')

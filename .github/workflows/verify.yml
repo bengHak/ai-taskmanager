@@ -17,6 +17,10 @@ jobs:
       - run: npm run build
         working-directory: extension
       - run: git diff --exit-code -- extension/dist
+      - if: runner.os == 'Windows'
+        name: Test Windows By Command snapshot recovery
+        shell: powershell
+        run: ./extension/test/windows-command-qa.test.ps1
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
