@@ -1,4 +1,5 @@
 use super::*;
+use aitm::tool_calls::commands::CommandFilter;
 use aitm::tool_calls::{
     DEFAULT_LIST_LIMIT, ListPage, ListQuery, MAX_LIST_LIMIT, ModelToolRow, SortOrder,
     SourceToolRow, StatsQuery, StatsResponse, TimeWindow, ToolBreakdownRow, ToolCallRecord,
@@ -130,6 +131,7 @@ struct ListScope {
     session_id: Option<String>,
     tool_name: Option<String>,
     canonical_name: Option<String>,
+    command: Option<CommandFilter>,
     status: Option<ToolCallStatus>,
     model: Option<String>,
     search: String,
@@ -173,6 +175,7 @@ fn classify_ipc_error(err: &anyhow::Error) -> FetchError {
 
 pub(super) fn is_unsupported_daemon_error(msg: &str) -> bool {
     msg.contains("unknown variant `tool_calls`")
+        || msg.contains("unknown variant `command_tool_calls`")
         || msg.contains("unknown variant `tool_call_stats`")
         || msg.contains("missing tool_calls")
         || msg.contains("missing tool_call_stats")
@@ -353,6 +356,7 @@ pub(super) struct GlobalState {
     command_refresh_task: Option<Task<()>>,
     pub selected_tool: Option<String>,
     pub selected_canonical: Option<String>,
+    selected_command: Option<CommandFilter>,
     pub selected_source_cross: Option<String>,
     pub selected_model: Option<String>,
     pub session_filter: Option<(Key, String)>,
@@ -366,6 +370,7 @@ pub(super) struct GlobalState {
     list: PagedListCache,
     list_paged: bool,
     error: Option<FetchError>,
+    list_error: Option<FetchError>,
     stats_task: Option<Task<()>>,
     list_task: Option<Task<()>>,
 }
@@ -375,6 +380,7 @@ impl GlobalState {
         self.source_filter.is_some()
             || self.selected_tool.is_some()
             || self.selected_canonical.is_some()
+            || self.selected_command.is_some()
             || self.selected_source_cross.is_some()
             || self.selected_model.is_some()
             || self.session_filter.is_some()
@@ -387,6 +393,7 @@ impl GlobalState {
         self.source_picker_open = false;
         self.selected_tool = None;
         self.selected_canonical = None;
+        self.selected_command = None;
         self.selected_source_cross = None;
         self.selected_model = None;
         self.session_filter = None;
@@ -417,6 +424,7 @@ impl GlobalState {
     }
 
     pub(super) fn click_tool_row(&mut self, name: &str, canonical: &str, compact: bool) {
+        self.clear_command();
         let switched_on = if self.group_by_canonical {
             if self.selected_canonical.as_deref() == Some(canonical) {
                 self.selected_canonical = None;
@@ -436,6 +444,23 @@ impl GlobalState {
         };
         if switched_on && (compact || self.layout == LayoutMode::Stats) {
             self.layout = LayoutMode::Log;
+        }
+    }
+
+    fn select_command(&mut self, name: &str, previous: bool) {
+        self.selected_tool = None;
+        self.selected_canonical = None;
+        self.selected_command = Some(CommandFilter {
+            name: name.to_owned(),
+            previous,
+        });
+        self.expanded_call = None;
+        self.layout = LayoutMode::Log;
+    }
+
+    fn clear_command(&mut self) {
+        if self.selected_command.take().is_some() {
+            self.expanded_call = None;
         }
     }
 
@@ -494,13 +519,21 @@ impl GlobalState {
     }
 
     fn stats_query(&self, search: &str) -> StatsQuery {
+        let include_commands =
+            self.stats_tab == StatsTab::Command && self.layout != LayoutMode::Log;
+        let source = if include_commands {
+            self.effective_list_source()
+        } else {
+            self.effective_stats_source()
+        };
         StatsQuery {
-            source: self.effective_stats_source().map(str::to_owned),
+            source: source.map(str::to_owned),
             session_id: self.session_filter.as_ref().map(|((_, id), _)| id.clone()),
             window: self.window,
             group_by_canonical: self.group_by_canonical,
             search: search.trim().to_owned(),
-            include_commands: self.stats_tab == StatsTab::Command && self.layout != LayoutMode::Log,
+            include_commands,
+            command_model: self.selected_model.clone().filter(|_| include_commands),
         }
     }
 
@@ -510,6 +543,7 @@ impl GlobalState {
             session_id: self.session_filter.as_ref().map(|((_, id), _)| id.clone()),
             tool_name: self.selected_tool.clone(),
             canonical_name: self.selected_canonical.clone(),
+            command: self.selected_command.clone(),
             status: self.status_filter.as_status(),
             model: self.selected_model.clone(),
             search: search.trim().to_owned(),
@@ -570,6 +604,7 @@ impl SessionState {
             group_by_canonical: false,
             search: String::new(),
             include_commands: false,
+            command_model: None,
         }
     }
 
@@ -579,6 +614,7 @@ impl SessionState {
             session_id: Some(key.1.clone()),
             tool_name: self.tool_filter.clone(),
             canonical_name: None,
+            command: None,
             status: self.status_filter.as_status(),
             model: None,
             search: search.trim().to_owned(),
@@ -601,6 +637,7 @@ impl View {
 
     pub(super) fn on_collector_reconnected(&mut self) {
         self.global.error = None;
+        self.global.list_error = None;
         self.global.force_refresh = true;
         self.session.error = None;
         self.session.force_refresh = true;
@@ -1195,6 +1232,7 @@ impl Board {
         {
             state.list_task = None;
             state.last_list_key = None;
+            state.list_error = None;
         }
         if state
             .list
@@ -1212,7 +1250,7 @@ impl Board {
                     &list_scope,
                     rev,
                     force,
-                    had_error,
+                    state.list_error.is_some(),
                 ))
         {
             state.force_refresh = false;
@@ -1241,7 +1279,14 @@ impl Board {
                 .background_executor()
                 .spawn(async move {
                     fetch_global_list(&request_scope, prefix, load_more, force, |query| {
-                        send(Request::ToolCalls { query })
+                        let request = match &request_scope.command {
+                            Some(command) => Request::CommandToolCalls {
+                                query,
+                                command: command.clone(),
+                            },
+                            None => Request::ToolCalls { query },
+                        };
+                        send(request)
                             .map_err(|e| classify_ipc_error(&e))
                             .and_then(|reply| reply.tool_calls.ok_or(FetchError::UnsupportedDaemon))
                     })
@@ -1262,12 +1307,12 @@ impl Board {
                         {
                             let append = page.offset != 0;
                             state.list.apply_page(scope, page, append);
-                            state.error = None;
+                            state.list_error = None;
                         }
                         Ok(_) => state.last_list_key = None,
                         Err(err) => {
                             state.list.loading_more = false;
-                            state.error = Some(err);
+                            state.list_error = Some(err);
                         }
                     }
                 }
@@ -1758,6 +1803,8 @@ impl Board {
         let effective_layout = self.tool_calls.global.layout.effective(narrow_pane);
         let showing_commands = effective_layout != LayoutMode::Log
             && self.tool_calls.global.stats_tab == StatsTab::Command;
+        let command_log = effective_layout == LayoutMode::Log
+            && self.tool_calls.global.selected_command.is_some();
         let search_val = self.tool_calls_search.read(c).value().to_string();
 
         // 1. Subheader (38px)
@@ -1796,6 +1843,11 @@ impl Board {
                     active,
                     c,
                     move |b, _, _| {
+                        if b.tool_calls.global.window != win
+                            && let Some(command) = &mut b.tool_calls.global.selected_command
+                        {
+                            command.previous = false;
+                        }
                         b.tool_calls.global.window = win;
                         b.tool_calls.global.expanded_call = None;
                     },
@@ -1808,7 +1860,11 @@ impl Board {
         }
 
         // Source filter selector
-        let active_source = self.tool_calls.global.effective_stats_source();
+        let active_source = if showing_commands || command_log {
+            self.tool_calls.global.effective_list_source()
+        } else {
+            self.tool_calls.global.effective_stats_source()
+        };
         let source_label_text = match active_source {
             Some(src) => format!(
                 "{}: {} ▾",
@@ -1837,7 +1893,7 @@ impl Board {
             .text_size(px(11.5)),
         );
 
-        if !showing_commands {
+        if !showing_commands && !command_log {
             // Canonical groups toggle
             let canonical_on = self.tool_calls.global.group_by_canonical;
             subheader = subheader.child(
@@ -1961,8 +2017,25 @@ impl Board {
         }
 
         // Daemon unsupported or transport error banner
-        if let Some(err) = &self.tool_calls.global.error {
+        let state = &self.tool_calls.global;
+        let list_error = state
+            .list_error
+            .as_ref()
+            .filter(|_| effective_layout != LayoutMode::Stats);
+        if let Some(err) = list_error.or(state.error.as_ref()) {
             let (msg, show_restart) = match err {
+                FetchError::UnsupportedDaemon
+                    if list_error.is_some() && state.selected_command.is_some() =>
+                {
+                    (
+                        loc.pick(
+                            "명령어로 툴콜을 필터링하려면 수집기를 업데이트하거나 재시작하세요.",
+                            "Update or restart the collector to filter calls by command.",
+                        )
+                        .to_owned(),
+                        true,
+                    )
+                }
                 FetchError::UnsupportedDaemon => (daemon_unsupported_notice(loc).to_owned(), true),
                 FetchError::Transport(e) => (
                     if loc.is_en() {
@@ -1995,7 +2068,7 @@ impl Board {
             );
         }
 
-        if !showing_commands {
+        if !showing_commands && !command_log {
             page = page.child(self.tool_calls_kpi_strip(pad_x, narrow_pane, loc));
         }
 
@@ -2931,12 +3004,21 @@ impl Board {
         loc: Locale,
         c: &Context<Self>,
     ) -> Div {
-        let list = &self.tool_calls.global.list;
-        let has_filters = self.tool_calls.global.has_active_filters(search_val);
-        let log_title = if loc.is_en() {
-            format!("Tool Call Log ({})", exact_tokens(list.total as u64))
+        let state = &self.tool_calls.global;
+        let empty = PagedListCache::default();
+        let list = if state.selected_command.is_some()
+            && state.list.scope.as_ref() != Some(&state.list_scope(search_val))
+        {
+            &empty
         } else {
-            format!("전체 툴콜 로그 ({}건)", exact_tokens(list.total as u64))
+            &state.list
+        };
+        let has_filters = state.has_active_filters(search_val);
+        let count = exact_tokens(list.total as u64);
+        let log_title = match (loc.is_en(), state.selected_command.is_some()) {
+            (true, _) => format!("Tool Call Log ({count})"),
+            (false, true) => format!("툴콜 로그 ({count}건)"),
+            (false, false) => format!("전체 툴콜 로그 ({count}건)"),
         };
 
         // Dense 32px log toolbar
@@ -2954,6 +3036,27 @@ impl Board {
 
         for pill in self.active_filter_pills("log", loc, c) {
             toolbar = toolbar.child(pill);
+        }
+        if let Some(command) = &self.tool_calls.global.selected_command {
+            let label = loc.pick("명령어", "Command");
+            let name = &command.name;
+            let period = if command.previous {
+                loc.pick(" · 직전 기간", " · Prior period")
+            } else {
+                ""
+            };
+            toolbar = toolbar.child(
+                button(
+                    "tc-log-pill-command",
+                    format!("{label}: {name}{period} ✕"),
+                    true,
+                    c,
+                    |b, _, _| b.tool_calls.global.clear_command(),
+                )
+                .h(px(22.))
+                .px(px(7.))
+                .text_size(px(11.)),
+            );
         }
 
         toolbar = toolbar.child(div().flex_1());
@@ -3019,10 +3122,14 @@ impl Board {
             );
         }
 
+        let column_gap = 8.;
+        let session_width = if compact { 120. } else { 156. };
+        let source_width = 144.;
+        let duration_width = 60.;
         // Sticky table header (28px)
         let header = table_heading()
             .px(px(pad_x))
-            .gap(px(8.))
+            .gap(px(column_gap))
             .child(
                 txt(loc.pick("시각", "Time"), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
@@ -3053,26 +3160,31 @@ impl Board {
             .child(
                 txt(loc.pick("세션", "Session"), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(if compact { 120. } else { 156. }))
+                    .w(px(session_width))
                     .flex_none(),
             )
             .when(!compact, |h| {
                 h.child(
                     txt(loc.pick("소스", "Source"), 11., MUTED)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .w(px(144.))
+                        .w(px(source_width))
                         .flex_none(),
                 )
             })
             .child(
                 txt(loc.pick("소요", "Duration"), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(60.))
+                    .w(px(duration_width))
                     .flex_none(),
             );
 
         if list.items.is_empty() {
-            let empty_msg = if self.tool_calls.global.list_task.is_some() {
+            let empty_msg = if self.tool_calls.global.list_error.is_some() {
+                loc.pick(
+                    "툴콜 로그를 불러오지 못했습니다.",
+                    "Could not load tool call log.",
+                )
+            } else if self.tool_calls.global.list_task.is_some() {
                 loc.pick("툴콜 로그를 불러오는 중…", "Loading tool call log…")
             } else if has_filters {
                 loc.pick(
@@ -3132,6 +3244,38 @@ impl Board {
                 ),
             };
 
+            let session_control = raw_control(
+                format!("tc-log-session-{idx}"),
+                format!("{} · {sess_label}", loc.pick("세션 열기", "Open session")),
+                false,
+                c,
+                move |b, _, c| {
+                    b.open_session_from_tool_call(
+                        sess_source.clone(),
+                        sess_id.clone(),
+                        sess_name_for_click.clone(),
+                        c,
+                    );
+                },
+            )
+            .w(px(session_width))
+            .flex_none()
+            .overflow_hidden()
+            .h(px(22.))
+            .px(px(4.))
+            .rounded(px(4.))
+            .border_color(gpui::transparent_black())
+            .bg(gpui::transparent_black())
+            .hover(|s| s.bg(rgb(RAISED)))
+            .tooltip(tip(sess_label.clone()))
+            .child(
+                txt(sess_label, 11.5, TEXT_SOFT)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_ellipsis_middle(),
+            );
+
             let row_el = raw_control(
                 format!("tc-log-row-{idx}"),
                 row_aria,
@@ -3149,7 +3293,7 @@ impl Board {
             .w_full()
             .h(px(32.))
             .px(px(pad_x))
-            .gap(px(8.))
+            .gap(px(column_gap))
             .rounded_none()
             .border_0()
             .border_b_1()
@@ -3198,43 +3342,11 @@ impl Board {
                 )
             })
             .when(!self.show_tool_targets, |r| r.child(div().flex_1()))
-            .child(
-                raw_control(
-                    format!("tc-log-session-{idx}"),
-                    format!("{} · {sess_label}", loc.pick("세션 열기", "Open session")),
-                    false,
-                    c,
-                    move |b, _, c| {
-                        b.open_session_from_tool_call(
-                            sess_source.clone(),
-                            sess_id.clone(),
-                            sess_name_for_click.clone(),
-                            c,
-                        );
-                    },
-                )
-                .w(px(if compact { 120. } else { 156. }))
-                .flex_none()
-                .overflow_hidden()
-                .h(px(22.))
-                .px(px(4.))
-                .rounded(px(4.))
-                .border_0()
-                .bg(gpui::transparent_black())
-                .hover(|s| s.bg(rgb(RAISED)))
-                .tooltip(tip(sess_label.clone()))
-                .child(
-                    txt(sess_label, 11.5, TEXT_SOFT)
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_ellipsis_middle(),
-                ),
-            )
+            .child(div().w(px(session_width)).flex_none())
             .when(!compact, |r| {
                 r.child(
                     row()
-                        .w(px(144.))
+                        .w(px(source_width))
                         .flex_none()
                         .overflow_hidden()
                         .gap(px(5.))
@@ -3249,11 +3361,28 @@ impl Board {
             })
             .child(
                 mono(format_duration_ms(rec.duration_ms), 11., TEXT_SOFT)
-                    .w(px(60.))
+                    .w(px(duration_width))
                     .flex_none(),
             );
 
-            rows_col = rows_col.child(row_el);
+            // Keep the session action separate from the row button in the accessibility tree.
+            let session_right = pad_x
+                + duration_width
+                + column_gap
+                + if compact {
+                    0.
+                } else {
+                    source_width + column_gap
+                };
+            rows_col = rows_col.child(
+                div().relative().child(row_el).child(
+                    div()
+                        .absolute()
+                        .top(px(4.5))
+                        .right(px(session_right))
+                        .child(session_control),
+                ),
+            );
             if expanded {
                 rows_col = rows_col.child(
                     div()
@@ -3710,6 +3839,9 @@ mod tests {
         ));
         assert!(is_unsupported_daemon_error(
             "unknown variant `tool_call_stats`, expected one of `snapshot`"
+        ));
+        assert!(is_unsupported_daemon_error(
+            "unknown variant `command_tool_calls`, expected one of `tool_calls`, `tool_call_stats`"
         ));
         assert!(!is_unsupported_daemon_error("connection refused"));
 

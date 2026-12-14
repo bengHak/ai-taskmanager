@@ -16,6 +16,7 @@ import tempfile
 import uuid
 
 from codex_doctor import rollout_event, start_rollout, stream_start
+from command_drilldown import seed as seed_command_drilldown
 from macos_background import ForegroundCheck
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +30,7 @@ def main():
     parser.add_argument("--local-only", action="store_true", help="Exercise local discovery using synthetic metadata")
     parser.add_argument("--onboarding-only", action="store_true", help="Exercise onboarding flow and empty monitor only")
     parser.add_argument("--chrome-transport", action="store_true", help="Exercise Chrome host transport repair")
+    parser.add_argument("--command-drilldown", action="store_true", help="Exercise By Command with synthetic calls")
     parser.add_argument("--captures", type=Path, help="Save screenshots of the native window")
     args = parser.parse_args()
     binaries = args.bin_dir.resolve()
@@ -190,7 +192,8 @@ def main():
                         time.sleep(.1)
                     assert shot.exists(), "Build aitm-desktop with --features visual-tests for Metal captures"
                 else:
-                    shot = ui("get-app-state", "--screenshot-scale", "1")["screenshot"]["path"]
+                    options = [] if args.command_drilldown else ["--screenshot-scale", "1"]
+                    shot = ui("get-app-state", *options)["screenshot"]["path"]
                 shutil.copy2(shot, args.captures / (name + ".png"))
 
         def cli(*cmd, input=None, stdout=subprocess.PIPE):
@@ -516,8 +519,67 @@ def main():
             print(f"Passed desktop Codex Doctor in {env.get('AITM_LOCALE', 'ko')} "
                   f"at {env.get('AITM_QA_WINDOW', 'default')} with scoped issue and detail refresh.")
 
+        def command_drilldown():
+            def tr(ko, en):
+                return en if env.get("AITM_LOCALE") == "en" else ko
+
+            def log(count, scoped=True):
+                prefix = "" if scoped else "전체 "
+                wait(tr(f"text {prefix}툴콜 로그 ({count}건)", f"Tool Call Log ({count})"))
+
+            stats = tr("통계", "Stats")
+            command_tab = tr("명령어별", "By Command")
+            command_pill = tr("명령어", "Command")
+            search = tr("툴콜 검색", "Search tool calls")
+            button(tr("툴콜", "Tool Calls"))
+            button("1h")
+            button(stats)
+            button(tr("소스: 전체 ▾", "Source: All ▾"))
+            click(r"button Codex$")
+            click(r"button " + tr("모델별", "By Model") + r" \(\d+\)")
+            button("command-model · 3")
+            button(stats)
+            button(command_tab)
+            set_field(search, "exec")
+            wait("button git status")
+            capture("01-command-stats")
+            button("git status")
+            wait(f"{command_pill}: git status ✕")
+            log(2)
+            absent(tr("총 호출", "Total calls"))
+            wait("qa-failure")
+            wait("qa-legacy")
+            for target in ("argument-only", "qa-other-client", "qa-other-model", "qa-older"):
+                absent(target)
+            capture("02-command-log")
+            button(tr("오류", "Failed"))
+            log(1)
+            absent("qa-legacy")
+            button("exec_command · git status --short qa-failure")
+            wait("2.40s (2400ms)")
+            capture("03-failed-call")
+            button(tr("세션 열기", "Open session") + " · QA Command Session")
+            wait(tr("세션 상세", "Session Detail"))
+            wait(tr("이름 편집", "Edit name"))
+            capture("04-originating-session")
+            button(tr("닫기", "Close"))
+            button(f"{command_pill}: git status ✕")
+            log(2, scoped=False)
+            wait("argument-only")
+            absent("qa-older")
+            wait("Value: exec")
+            button(tr("초기화", "Reset"))
+            log(5, scoped=False)
+            button(stats)
+            wait("button git diff")
+            button("git diff")
+            wait(f"{command_pill}: git diff · " + tr("직전 기간", "Prior period") + " ✕")
+            log(1)
+            wait("qa-prior")
+            print("Passed exact command drill-down, combined filters, failure duration, source session, clearing and prior period.")
+
         try:
-            if args.local_only or args.doctor_only or args.codex_doctor or args.chrome_transport:
+            if args.local_only or args.doctor_only or args.codex_doctor or args.chrome_transport or args.command_drilldown:
                 env["AITM_SKIP_ONBOARDING"] = "1"
             if args.doctor_only:
                 env.update(AITM_LOCALE="en", GEMINI_CLI_HOME=directory, ORCA_DATA_DIR=directory)
@@ -530,8 +592,13 @@ def main():
                 time.sleep(.05)
             if not key_path.exists():
                 raise RuntimeError("The isolated collector did not start")
+            if args.command_drilldown:
+                seed_command_drilldown(Path(env["AITM_HOME"]), cli)
             desktop = start("aitm-desktop")
             tree()
+            if args.command_drilldown:
+                command_drilldown()
+                return
             if args.chrome_transport:
                 chrome_transport()
                 return

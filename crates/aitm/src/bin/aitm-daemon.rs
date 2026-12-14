@@ -179,6 +179,14 @@ fn main() -> Result<()> {
                         tool_calls_page = Some(page);
                         return Ok(None);
                     }
+                    Request::CommandToolCalls { query, command } => {
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        let store = db.lock().unwrap();
+                        let page = store.list_command_tool_calls(&query, &command, now_ms)?;
+                        tool_calls_revision = Some(page.revision);
+                        tool_calls_page = Some(page);
+                        return Ok(None);
+                    }
                     Request::ToolCallStats { query } => {
                         let now_ms = chrono::Utc::now().timestamp_millis();
                         let store = db.lock().unwrap();
@@ -337,6 +345,7 @@ fn main() -> Result<()> {
                         | Request::UsageEvents { .. }
                         | Request::Usage { .. }
                         | Request::ToolCalls { .. }
+                        | Request::CommandToolCalls { .. }
                         | Request::ToolCallStats { .. }
                         | Request::RecordToolCalls { .. } => unreachable!(),
                         request @ (Request::Snapshot | Request::Changes { .. }) => {

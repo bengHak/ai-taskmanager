@@ -1,6 +1,6 @@
 [package]
 name = "aitm"
-version = "0.1.63"
+version = "0.1.64"
 edition = "2024"
 license = "MIT"
 
@@ -12,7 +12,7 @@ iana-time-zone = "0.1"
 directories = "6"
 interprocess = "2.4"
 prost = "0.14"
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "functions"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 schemars = { version = "1.2.3", features = ["chrono04"] }
 semver = "1"

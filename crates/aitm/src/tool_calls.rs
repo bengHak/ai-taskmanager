@@ -327,6 +327,10 @@ impl TimeWindow {
         };
         Some(now_ms.saturating_sub(delta))
     }
+
+    pub(crate) const fn previous_start_ms(cutoff_ms: i64, now_ms: i64) -> i64 {
+        cutoff_ms.saturating_sub(now_ms.saturating_sub(cutoff_ms))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -384,6 +388,8 @@ pub struct StatsQuery {
     pub search: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub include_commands: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

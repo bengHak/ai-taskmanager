@@ -23,6 +23,11 @@ pub enum Request {
     ToolCalls {
         query: crate::tool_calls::ListQuery,
     },
+    // A separate operation makes older collectors reject the filter explicitly.
+    CommandToolCalls {
+        query: crate::tool_calls::ListQuery,
+        command: crate::tool_calls::commands::CommandFilter,
+    },
     ToolCallStats {
         query: crate::tool_calls::StatsQuery,
     },

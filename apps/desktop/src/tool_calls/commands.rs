@@ -293,6 +293,8 @@ impl Board {
         let mut rows: Vec<_> = stats.rows.iter().collect();
         rows.sort_by(|a, b| sort.compare(a, b));
         for cmd in rows {
+            let name = cmd.name.clone();
+            let previous = cmd.current.calls == 0;
             body = body.child(
                 row()
                     .px(px(pad_x))
@@ -302,11 +304,24 @@ impl Board {
                     .border_b_1()
                     .border_color(rgb(BORDER_SUBTLE))
                     .child(
-                        mono(cmd.name.clone(), 12., TEXT)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex_1()
-                            .min_w_0()
-                            .truncate(),
+                        raw_control(
+                            format!("tc-command-{name}"),
+                            name.clone(),
+                            false,
+                            c,
+                            move |b, _, _| b.tool_calls.global.select_command(&name, previous),
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(22.))
+                        .border_color(gpui::transparent_black())
+                        .bg(gpui::transparent_black())
+                        .hover(|s| s.bg(rgb(HOVER)))
+                        .child(
+                            mono(cmd.name.clone(), 12., ACCENT)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .truncate(),
+                        ),
                     )
                     .child(metric_cell(cmd, comparing, CALLS_W, |m| {
                         exact_tokens(m.calls)

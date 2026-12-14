@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('Doctor', 'Register', 'Preview', 'Session', 'Unregister', 'Cleanup')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Doctor', 'Register', 'Preview', 'Session', 'Unregister', 'Cleanup', 'CommandDrilldown')][string]$Action,
     [Parameter(Mandatory)][string]$Package,
     [string]$ExtensionId,
     [string]$SessionTitle
@@ -250,6 +250,39 @@ function Click-Button([string]$Label) {
         $process = Get-TestDesktop | Select-Object -First 1
         [WindowClick]::At($process.MainWindowHandle, ($rect.X + $rect.Width / 2), ($rect.Y + $rect.Height / 2))
     }
+}
+
+if ($Action -eq 'CommandDrilldown') {
+    $dot = [char]0x00B7
+    $arrow = [char]0x25BE
+    $clear = [char]0x2715
+    Click-Button 'Tool Calls'
+    Click-Button '1h'
+    Click-Button 'Stats'
+    Click-Button "Source: All $arrow"
+    Click-Button 'Codex'
+    Click-Button (Wait-UI 'By Model (' -Prefix).Current.Name
+    Click-Button "command-model $dot 3"
+    Click-Button 'Stats'
+    Click-Button 'By Command'
+    Click-Button 'git status'
+    $null = Wait-UI 'Tool Call Log (2)'
+    $null = Wait-UI "exec_command $dot git status --porcelain qa-legacy" -Prefix
+    Click-Button 'Failed'
+    $null = Wait-UI 'Tool Call Log (1)'
+    Click-Button (Wait-UI "exec_command $dot git status --short qa-failure" -Prefix).Current.Name
+    $null = Wait-UI '2.40s (2400ms)'
+    Click-Button "Open session $dot QA Command Session"
+    $null = Wait-UI 'Session Detail'
+    $null = Wait-UI 'Edit name'
+    Click-Button 'Close'
+    Click-Button "Command: git status $clear"
+    $null = Wait-UI 'Tool Call Log (2)'
+    $null = Wait-UI "exec_command $dot echo git status argument-only" -Prefix
+    Click-Button 'Reset'
+    $null = Wait-UI 'Tool Call Log (5)'
+    Write-Output 'The packaged desktop opened exact command calls with combined source, model and time filters, displayed a failed call duration, opened its originating Session Detail, and cleared the command independently.'
+    return
 }
 
 if ($Action -eq 'Preview') {

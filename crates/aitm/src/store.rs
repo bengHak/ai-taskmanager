@@ -252,10 +252,33 @@ fn merge_speed_samples(speeds: &mut Vec<(i64, f64)>, samples: Vec<(i64, f64)>) -
     }
 }
 
+const COMMAND_CANDIDATES: &str =
+    "(t.category='shell' OR (t.source='OpenClaw' AND lower(t.tool_name)='exec'))
+     AND lower(t.tool_name) NOT IN ('write_stdin','command_status','send_command_input')";
+
 pub struct Store(Connection, u64);
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let mut db = Connection::open(path)?;
+        db.create_scalar_function(
+            "aitm_matches_command",
+            7,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |args| {
+                use tool_calls::commands::{matches_search, stored_command};
+                let source = args.get_raw(0).as_str()?;
+                let tool = args.get_raw(1).as_str()?;
+                let origin = args.get_raw(2).as_str()?;
+                let label = args.get_raw(3).as_str_or_null()?;
+                let summary = args.get_raw(4).as_str_or_null()?;
+                let name = args.get_raw(5).as_str()?;
+                let search = args.get_raw(6).as_str()?;
+                let command = stored_command(source, tool, origin, label, summary);
+                Ok(command.is_some_and(|command| command.label() == name)
+                    && matches_search(command, source, tool, search))
+            },
+        )?;
         db.execute_batch("PRAGMA journal_mode=WAL;
  PRAGMA synchronous=NORMAL;
  PRAGMA temp_store=MEMORY;
@@ -2081,6 +2104,28 @@ impl Store {
         query: &tool_calls::ListQuery,
         now_ms: i64,
     ) -> Result<tool_calls::ListPage> {
+        self.list_tool_calls_scoped(query, now_ms, None)
+    }
+
+    pub fn list_command_tool_calls(
+        &self,
+        query: &tool_calls::ListQuery,
+        command: &tool_calls::commands::CommandFilter,
+        now_ms: i64,
+    ) -> Result<tool_calls::ListPage> {
+        anyhow::ensure!(
+            tool_calls::commands::parse_label(&command.name).is_some(),
+            "Unknown command label"
+        );
+        self.list_tool_calls_scoped(query, now_ms, Some(command))
+    }
+
+    fn list_tool_calls_scoped(
+        &self,
+        query: &tool_calls::ListQuery,
+        now_ms: i64,
+        command: Option<&tool_calls::commands::CommandFilter>,
+    ) -> Result<tool_calls::ListPage> {
         use rusqlite::types::Value as SqlVal;
 
         let limit = query.effective_limit();
@@ -2116,11 +2161,38 @@ impl Store {
             where_parts.push("t.model=?".into());
             binds.push(SqlVal::Text(model.to_owned()));
         }
-        if let Some(cutoff) = query.window.cutoff_ms(now_ms) {
+        let cutoff = query.window.cutoff_ms(now_ms);
+        if let Some(command) = command {
+            where_parts.push(COMMAND_CANDIDATES.into());
+            if let Some(cutoff) = cutoff {
+                where_parts.push("t.started_at>0 AND t.started_at>=? AND t.started_at<=?".into());
+                let (start, end) = if command.previous {
+                    (
+                        tool_calls::TimeWindow::previous_start_ms(cutoff, now_ms),
+                        cutoff.saturating_sub(1),
+                    )
+                } else {
+                    (cutoff, now_ms)
+                };
+                binds.extend([SqlVal::Integer(start), SqlVal::Integer(end)]);
+            } else {
+                where_parts.push("(t.started_at IS NULL OR t.started_at<=?)".into());
+                binds.push(SqlVal::Integer(now_ms));
+            }
+            where_parts.push(
+                "aitm_matches_command(t.source,t.tool_name,t.origin,t.command_label,
+                    CASE WHEN t.command_label IS NULL THEN t.target_summary END,?,?)"
+                    .into(),
+            );
+            binds.extend([
+                SqlVal::Text(command.name.clone()),
+                SqlVal::Text(search.clone()),
+            ]);
+        } else if let Some(cutoff) = cutoff {
             where_parts.push("t.started_at>=?".into());
             binds.push(SqlVal::Integer(cutoff));
         }
-        let join_for_where = !search.is_empty();
+        let join_for_where = command.is_none() && !search.is_empty();
         if join_for_where {
             let escaped = escape_like(&search);
             let like = format!("%{escaped}%");
@@ -2232,10 +2304,7 @@ impl Store {
         use rusqlite::types::Value as SqlVal;
         use tool_calls::commands::{self, CommandAggregation};
 
-        let mut filters = vec![
-            "(t.category='shell' OR (t.source='OpenClaw' AND lower(t.tool_name)='exec'))",
-            "lower(t.tool_name) NOT IN ('write_stdin','command_status','send_command_input')",
-        ];
+        let mut filters = vec![COMMAND_CANDIDATES];
         let mut binds = Vec::new();
         if let Some(source) = query.source.as_deref().filter(|s| !s.is_empty()) {
             filters.push("t.source=?");
@@ -2245,8 +2314,12 @@ impl Store {
             filters.push("t.session_id=?");
             binds.push(SqlVal::Text(session.to_owned()));
         }
+        if let Some(model) = query.command_model.as_deref().filter(|s| !s.is_empty()) {
+            filters.push("t.model=?");
+            binds.push(SqlVal::Text(model.to_owned()));
+        }
         if let Some(cutoff) = query.window.cutoff_ms(now_ms) {
-            let prior_start = cutoff.saturating_sub(now_ms.saturating_sub(cutoff));
+            let prior_start = tool_calls::TimeWindow::previous_start_ms(cutoff, now_ms);
             filters.push("(t.started_at>=? OR t.started_at IS NULL OR t.started_at<=0)");
             binds.push(SqlVal::Integer(prior_start));
         }
@@ -2268,19 +2341,14 @@ impl Store {
             let status = row.get_ref(3)?.as_str()?;
             let start = row.get::<_, Option<i64>>(4)?.filter(|at| *at > 0);
             let end: Option<i64> = row.get(5)?;
-            let label = row.get_ref(6)?.as_str_or_null()?;
-            let command = match label {
-                Some(label) => commands::parse_label(label),
-                None => row.get_ref(8)?.as_str_or_null()?.and_then(|summary| {
-                    commands::from_legacy_summary(source, tool, origin, summary)
-                }),
-            };
-            if !search.is_empty()
-                && !command.is_some_and(|c| c.label().contains(&search))
-                && ![source, tool]
-                    .iter()
-                    .any(|s| s.to_lowercase().contains(&search))
-            {
+            let command = commands::stored_command(
+                source,
+                tool,
+                origin,
+                row.get_ref(6)?.as_str_or_null()?,
+                row.get_ref(8)?.as_str_or_null()?,
+            );
+            if !commands::matches_search(command, source, tool, &search) {
                 continue;
             }
             let elapsed = match (start, end) {
@@ -2988,6 +3056,7 @@ mod tests {
             &serde_json::json!({"cmd": "KEY=secret git status -- /private/file"}),
             None,
         );
+        status.model = Some("fixture-model".into());
         let mut result = make("Codex", "s", "status", "tool", None);
         result.status = ToolCallStatus::Failed;
         result.command_failed = Some(true);
@@ -2997,6 +3066,10 @@ mod tests {
         invalid_clock.status = ToolCallStatus::Completed;
         invalid_clock.ended_at = Some(now + 60);
         invalid_clock.duration_ms = Some(0);
+        let mut argument = make("Codex", "s", "argument", "exec_command", Some(now));
+        argument.capture_json_input(r#"{"command":"echo git status"}"#, None);
+        argument.status = ToolCallStatus::Failed;
+        argument.model = status.model.clone();
         let mut spoofed = make("Codex", "s", "spoof", "exec_command", Some(now));
         spoofed.command_label = Some("git diff --token=fake-secret".into());
         spoofed.target_summary = Some("git diff -- /private/history".into());
@@ -3027,6 +3100,7 @@ mod tests {
             status,
             result,
             invalid_clock,
+            argument,
             spoofed,
             undated,
             future,
@@ -3063,8 +3137,8 @@ mod tests {
             .commands
             .unwrap();
         let find = |label| commands.rows.iter().find(|row| row.name == label).unwrap();
-        assert_eq!(commands.current.shell_calls, 3);
-        assert_eq!(commands.current.identified_calls, 2);
+        assert_eq!(commands.current.shell_calls, 4);
+        assert_eq!(commands.current.identified_calls, 3);
         assert_eq!(commands.previous.unwrap().identified_calls, 1);
         assert_eq!(commands.undated_calls, 1);
         assert_eq!(commands.future_calls, 1);
@@ -3082,6 +3156,67 @@ mod tests {
         for private_value in ["fake-secret", "KEY=", "/private/"] {
             assert!(!encoded.contains(private_value));
         }
+
+        let mut list = tool_calls::ListQuery {
+            source: query.source.clone(),
+            session_id: query.session_id.clone(),
+            window: query.window,
+            search: "ExEc_ComMand".into(),
+            limit: 1,
+            ..Default::default()
+        };
+        let mut command = tool_calls::commands::CommandFilter {
+            name: "git status".into(),
+            previous: false,
+        };
+        let first = store.list_command_tool_calls(&list, &command, now).unwrap();
+        assert_eq!(first.total, 2);
+        assert_eq!(first.items[0].call_uid, "late");
+        assert!(first.has_more);
+        list.offset = 1;
+        let last = store.list_command_tool_calls(&list, &command, now).unwrap();
+        assert_eq!(last.items[0].call_uid, "status");
+        assert_eq!(last.items[0].duration_ms, Some(380));
+        assert!(!last.has_more);
+
+        list.offset = 0;
+        list.model = Some("fixture-model".into());
+        list.status = Some(ToolCallStatus::Failed);
+        let failed = store.list_command_tool_calls(&list, &command, now).unwrap();
+        assert_eq!(failed.total, 1);
+        assert_eq!(failed.items[0].call_uid, "status");
+        assert_eq!(store.list_tool_calls(&list, now).unwrap().total, 2);
+        assert!(
+            store
+                .list_command_tool_calls(
+                    &tool_calls::ListQuery {
+                        search: "/private/".into(),
+                        ..list.clone()
+                    },
+                    &command,
+                    now,
+                )
+                .unwrap()
+                .items
+                .is_empty()
+        );
+
+        list.status = None;
+        list.model = None;
+        command.name = "git diff".into();
+        command.previous = true;
+        let prior = store.list_command_tool_calls(&list, &command, now).unwrap();
+        assert_eq!(prior.total, 1);
+        assert_eq!(prior.items[0].call_uid, "old-diff");
+        list.window = TimeWindow::All;
+        command.previous = false;
+        assert_eq!(
+            store
+                .list_command_tool_calls(&list, &command, now)
+                .unwrap()
+                .total,
+            2
+        );
 
         query.window = TimeWindow::All;
         query.search = "git diff".into();

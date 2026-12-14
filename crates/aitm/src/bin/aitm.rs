@@ -1373,6 +1373,7 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
             group_by_canonical: canonical,
             search,
             include_commands: false,
+            command_model: None,
         };
         let report = send(Request::ToolCallStats { query })?
             .tool_call_stats

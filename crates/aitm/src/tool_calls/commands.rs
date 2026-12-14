@@ -181,6 +181,32 @@ pub(crate) fn parse_label(label: &str) -> Option<Command> {
     Some(Command::new(exe, Some(sub)))
 }
 
+pub(crate) fn stored_command(
+    source: &str,
+    tool: &str,
+    origin: &str,
+    label: Option<&str>,
+    summary: Option<&str>,
+) -> Option<Command> {
+    match label {
+        Some(label) => parse_label(label),
+        None => from_legacy_summary(source, tool, origin, summary?),
+    }
+}
+
+pub(crate) fn matches_search(
+    command: Option<Command>,
+    source: &str,
+    tool: &str,
+    search: &str,
+) -> bool {
+    search.is_empty()
+        || command.is_some_and(|command| command.label().contains(search))
+        || [source, tool]
+            .iter()
+            .any(|name| name.to_lowercase().contains(search))
+}
+
 pub(crate) fn captures_command(source: &str, tool_name: &str, category: ToolCategory) -> bool {
     (category == ToolCategory::Shell
         || (source == "OpenClaw" && tool_name.eq_ignore_ascii_case("exec")))
@@ -383,6 +409,12 @@ pub struct CommandRow {
     pub name: String,
     pub current: CommandMetrics,
     pub previous: CommandMetrics,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandFilter {
+    pub name: String,
+    pub previous: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
