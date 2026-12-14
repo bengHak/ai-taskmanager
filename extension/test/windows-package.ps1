@@ -310,6 +310,10 @@ if ($Action -eq 'CommandDrilldown') {
 }
 
 if ($Action -eq 'CommandTriage') {
+    $commandPrefix = 'tc-command-'
+    $commandIds = @('cargo build', 'cargo check', 'cargo test', 'echo', 'git diff', 'git log', 'git show',
+        'git status', 'npm run', 'pytest') | ForEach-Object { "$commandPrefix$_" }
+
     function Assert-CommandOrder([string[]]$Expected) {
         $timer = [Diagnostics.Stopwatch]::StartNew()
         $button = [System.Windows.Automation.PropertyCondition]::new(
@@ -321,8 +325,9 @@ if ($Action -eq 'CommandTriage') {
             $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
             try {
                 $rows = @($window.FindAll($scope, $button) | ForEach-Object { $_.Current } |
-                    Where-Object { $_.AutomationId -eq "tc-command-$($_.Name)" } |
-                    Sort-Object { $_.BoundingRectangle.Y } | ForEach-Object { $_.Name })
+                    Where-Object { $commandIds -ccontains $_.AutomationId } |
+                    Sort-Object { $_.BoundingRectangle.Y } |
+                    ForEach-Object { $_.AutomationId.Substring($commandPrefix.Length) })
                 if (($rows -join '|') -ceq ($Expected -join '|')) { return }
             } catch [System.Windows.Automation.ElementNotAvailableException] {
                 # Reacquire the rows after the asynchronous command query redraws them.
