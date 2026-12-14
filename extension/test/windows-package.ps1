@@ -274,15 +274,18 @@ if ($Action -eq 'CommandDrilldown') {
     $arrow = [char]0x25BE
     $clear = [char]0x2715
     Click-Button 'Tool Calls'
-    Click-Button '1h'
-    Click-Button 'Stats'
-    Click-Button "Source: All $arrow"
-    Click-Button 'Codex'
+    Click-Button '1h' -AutomationId 'tc-win-1h'
+    Click-Button 'Stats' -AutomationId 'tc-layout-stats'
+    Click-Button "Source: All $arrow" -AutomationId 'tc-source-toggle'
+    Click-Button 'Codex' -AutomationId 'tc-source-opt-Codex'
+    $null = Wait-UI "Source: Codex $arrow" -AutomationId 'tc-source-toggle'
     Click-Button 'By Model (' -AutomationId 'tc-stats-tab-model' -Prefix
-    Click-Button "command-model $dot 3"
-    Click-Button 'Stats'
-    Click-Button 'By Command'
-    Click-Button 'git status'
+    Click-Button "command-model $dot 3" -AutomationIdPrefix 'tc-stat-model-'
+    $null = Wait-UI "Model: command-model $clear" -AutomationId 'tc-log-pill-model'
+    Click-Button 'Stats' -AutomationId 'tc-layout-stats'
+    Click-Button 'By Command' -AutomationId 'tc-stats-tab-command'
+    Click-Button 'git status' -AutomationId 'tc-command-git status'
+    $null = Wait-UI "Command: git status $clear" -AutomationId 'tc-log-pill-command'
     $null = Wait-UI 'Tool Call Log (2)'
     $null = Wait-UI "exec_command $dot git status --porcelain qa-legacy" -Prefix
     Click-Button 'Failed'
@@ -293,7 +296,7 @@ if ($Action -eq 'CommandDrilldown') {
     $null = Wait-UI 'Session Detail'
     $null = Wait-UI 'Edit name'
     Click-Button 'Close'
-    Click-Button "Command: git status $clear"
+    Click-Button "Command: git status $clear" -AutomationId 'tc-log-pill-command'
     $null = Wait-UI 'Tool Call Log (2)'
     $null = Wait-UI "exec_command $dot echo git status argument-only" -Prefix
     Click-Button 'Reset'
