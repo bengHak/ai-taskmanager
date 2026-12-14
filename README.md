@@ -147,6 +147,8 @@ Both release bundles include Tokscale 4.23.1 and an offline companion built from
 
 For a source build, run `python3 scripts/install_tokscale.py target/debug` to install both helpers. `AITM_TOKSCALE_BIN` selects a matching Tokscale executable with the companion beside it. `aitm usage` retains the original CLI report. `aitm usage dashboard --all` reads the dashboard report from the local daemon. Use `--query '{"period":"All","group":"Agent","clients":["codex"]}'` to report all-time Codex usage. Omitted fields use their defaults. Unknown fields cause the command to exit with an error and no report.
 
+For scripts that need a fresh report, run `aitm usage dashboard --all --refresh --wait 30`. `--wait` requires `--refresh` and accepts 1 to 240 whole seconds for collection and snapshot retrieval. The command prints one complete JSON report with status `ready` after collection succeeds. If collection fails, is unavailable, or exceeds the deadline, the command exits nonzero with a diagnostic on stderr and empty stdout. With a compatible daemon, `--refresh` alone returns immediately with the current status and any cached report.
+
 ## Viewing Already-Running Sessions
 
 Open **AITM → Monitor** to see local sessions and sessions observed through Orca. Select a row and inspect **Local Session Tracking** for the project, model, last action, or token counts reported by the client. You can search by project name, model, or Git branch. Press `⌘K` to search, then `↓` to jump to the first session. Press `Enter` to open the Session Detail sidebar.

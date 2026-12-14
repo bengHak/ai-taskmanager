@@ -12,7 +12,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -350,7 +350,13 @@ fn scan(binary: &Path) -> Result<Data> {
     Data::new(serde_json::from_slice(&run(command)?).context("invalid Tokscale JSON report")?)
 }
 
-fn run(mut command: Command) -> Result<Vec<u8>> {
+fn run(command: Command) -> Result<Vec<u8>> {
+    run_until(command, Instant::now() + TIMEOUT)
+}
+
+fn run_until(mut command: Command, deadline: Instant) -> Result<Vec<u8>> {
+    let deadline = deadline.min(Instant::now() + TIMEOUT);
+    ensure!(Instant::now() < deadline, "Tokscale scan timed out");
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -362,16 +368,22 @@ fn run(mut command: Command) -> Result<Vec<u8>> {
     }
     let mut child = command.spawn().context("cannot start Tokscale")?;
     let stdout = child.stdout.take().expect("piped Tokscale stdout");
-    let output = thread::spawn(move || {
+    let (send, output) = mpsc::channel();
+    thread::spawn(move || {
         let mut bytes = Vec::new();
-        stdout.take(OUTPUT_LIMIT + 1).read_to_end(&mut bytes)?;
-        Ok::<_, std::io::Error>(bytes)
+        let result = stdout.take(OUTPUT_LIMIT + 1).read_to_end(&mut bytes);
+        let _ = send.send(result.map(|_| bytes));
     });
-    let started = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < TIMEOUT => thread::sleep(Duration::from_millis(50)),
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(50)),
+                );
+            }
             result => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -381,8 +393,8 @@ fn run(mut command: Command) -> Result<Vec<u8>> {
         }
     };
     let bytes = output
-        .join()
-        .map_err(|_| anyhow::anyhow!("Tokscale output reader stopped"))??;
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .context("cannot finish reading Tokscale output")??;
     ensure!(
         bytes.len() as u64 <= OUTPUT_LIMIT,
         "Tokscale report exceeds the size limit"

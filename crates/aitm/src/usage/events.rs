@@ -1,11 +1,11 @@
 //! Immutable, revisioned pages from a single asynchronous offline scan.
 use super::{REFRESH, Status};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     process::Command,
-    sync::{Arc, Mutex},
-    time::Instant,
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -138,6 +138,10 @@ fn run_scans(shared: &Mutex<State>, mut collect: impl FnMut() -> Result<Vec<Reco
 }
 
 fn scan(path: &std::path::Path) -> Result<Vec<Record>> {
+    scan_until(path, Instant::now() + super::TIMEOUT)
+}
+
+fn scan_until(path: &std::path::Path, deadline: Instant) -> Result<Vec<Record>> {
     let mut command = Command::new(path);
     if let Some(home) = std::env::var_os("AITM_TOKSCALE_HOME") {
         let config = if cfg!(windows) {
@@ -150,7 +154,7 @@ fn scan(path: &std::path::Path) -> Result<Vec<Record>> {
             std::path::Path::new(&home).join(config),
         );
     }
-    let bytes = super::run(command)?;
+    let bytes = super::run_until(command, deadline)?;
     let mut lines = bytes
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty());
@@ -180,6 +184,13 @@ fn remote_page(offset: usize, known_revision: Option<i64>, refresh: bool) -> Res
     .map(|reply| reply.usage_events)
 }
 
+fn compatible_page(page: Result<Option<Page>>) -> Result<Option<Page>> {
+    match page {
+        Err(err) if err.to_string().contains("unknown variant `usage_events`") => Ok(None),
+        result => result,
+    }
+}
+
 /// A single CLI invocation owns its fallback collector. Keep it alive until the
 /// bounded helper scan completes, then read every page from that generation.
 pub(super) fn cli_snapshot(refresh: bool) -> Result<(Page, bool)> {
@@ -187,11 +198,92 @@ pub(super) fn cli_snapshot(refresh: bool) -> Result<(Page, bool)> {
     collect_pages(None, refresh, remote_page, |offset, known, force| {
         let mut page = local.page(offset, known, force);
         while page.status == Status::Scanning && page.revision.is_none() {
-            std::thread::sleep(std::time::Duration::from_millis(30));
+            std::thread::sleep(Duration::from_millis(30));
             page = local.page(offset, known, false);
         }
         page
     })
+}
+
+pub(super) fn cli_wait_snapshot(wait: Duration) -> Result<(Page, bool)> {
+    let deadline = Instant::now() + wait;
+    // A blocked local socket must not extend the command's wait, including
+    // Windows named pipes, which do not support blocking I/O timeouts.
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(wait_snapshot(deadline, |offset, refresh| {
+            remote_page(offset, None, refresh)
+        }));
+    });
+    let remote = match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(result) => result?,
+        Err(mpsc::RecvTimeoutError::Timeout) => bail!("usage refresh timed out"),
+        Err(mpsc::RecvTimeoutError::Disconnected) => bail!("usage refresh IPC worker stopped"),
+    };
+    let result = match remote {
+        Some(page) => Ok((page, false)),
+        None => local_wait_snapshot(deadline).map(|page| (page, true)),
+    };
+    ensure!(Instant::now() < deadline, "usage refresh timed out");
+    result
+}
+
+fn local_wait_snapshot(deadline: Instant) -> Result<Page> {
+    let path = Collector::default()
+        .binary
+        .context("local usage collection is unavailable")?;
+    // A one-shot fallback has no previous revision and owns the helper.
+    let rows = scan_until(&path, deadline).context("local usage refresh failed")?;
+    Ok(Page {
+        status: Status::Ready,
+        revision: Some(chrono::Utc::now().timestamp_millis()),
+        total: rows.len(),
+        rows,
+    })
+}
+
+fn wait_snapshot(
+    deadline: Instant,
+    mut remote: impl FnMut(usize, bool) -> Result<Option<Page>>,
+) -> Result<Option<Page>> {
+    // An offset beyond the end asks for metadata without transferring any rows.
+    const STATUS_OFFSET: usize = usize::MAX;
+    let mut request = |offset, refresh| {
+        ensure!(Instant::now() < deadline, "usage refresh timed out");
+        remote(offset, refresh)
+    };
+    let Some(mut status) = compatible_page(request(STATUS_OFFSET, true))
+        .context("cannot request usage refresh from the collector")?
+    else {
+        return Ok(None);
+    };
+    let baseline = status.revision;
+    let mut read = |offset| {
+        request(offset, false)
+            .context("cannot read usage collection from the collector")?
+            .context("missing usage events")
+    };
+    loop {
+        match status.status {
+            Status::Failed => bail!("usage refresh failed"),
+            Status::Disabled | Status::Unavailable => bail!("usage collection is unavailable"),
+            Status::Ready if status.revision > baseline => {
+                let mut first = read(0)?;
+                if first.revision == status.revision {
+                    // The status request confirmed this revision before another scan could start.
+                    first.status = Status::Ready;
+                    if let Some(page) = download_pages(first, &mut read)? {
+                        return Ok(Some(page));
+                    }
+                }
+            }
+            Status::Ready | Status::Scanning => {}
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "usage refresh timed out");
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+        status = read(STATUS_OFFSET)?;
+    }
 }
 
 fn collect_pages(
@@ -200,37 +292,42 @@ fn collect_pages(
     mut remote: impl FnMut(usize, Option<i64>, bool) -> Result<Option<Page>>,
     mut local: impl FnMut(usize, Option<i64>, bool) -> Page,
 ) -> Result<(Page, bool)> {
-    let (mut page, fallback) = match remote(0, known, refresh) {
-        Ok(Some(page)) => (page, false),
-        Ok(None) => (local(0, known, refresh), true),
-        Err(err) if err.to_string().contains("unknown variant `usage_events`") => {
-            (local(0, known, refresh), true)
-        }
-        Err(err) => return Err(err),
+    let (page, fallback) = match compatible_page(remote(0, known, refresh))? {
+        Some(page) => (page, false),
+        None => (local(0, known, refresh), true),
     };
-    if page.revision != known {
-        while page.rows.len() < page.total {
-            let offset = page.rows.len();
-            let next = if fallback {
-                local(offset, None, false)
-            } else {
-                remote(offset, None, false)?
-                    .ok_or_else(|| anyhow::anyhow!("missing usage events"))?
-            };
-            ensure!(
-                next.revision == page.revision && next.total == page.total && !next.rows.is_empty(),
-                "usage collection changed during transfer"
-            );
-            page.rows.extend(next.rows);
-        }
+    if page.revision == known {
+        return Ok((page, fallback));
     }
+    let page = download_pages(page, |offset| {
+        if fallback {
+            Ok(local(offset, None, false))
+        } else {
+            remote(offset, None, false)?.context("missing usage events")
+        }
+    })?
+    .context("usage collection changed during transfer")?;
     Ok((page, fallback))
+}
+
+fn download_pages(
+    mut page: Page,
+    mut read: impl FnMut(usize) -> Result<Page>,
+) -> Result<Option<Page>> {
+    while page.rows.len() < page.total {
+        let next = read(page.rows.len())?;
+        if next.revision != page.revision || next.total != page.total || next.rows.is_empty() {
+            return Ok(None);
+        }
+        page.rows.extend(next.rows);
+    }
+    Ok((page.rows.len() == page.total).then_some(page))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::mpsc, time::Duration};
+    use std::sync::mpsc;
 
     #[test]
     fn overlapping_refreshes_coalesce_and_survive_failure() {
@@ -352,5 +449,62 @@ mod tests {
         .unwrap();
         assert!(!local);
         assert_eq!(r.rows.len(), 2);
+    }
+
+    #[test]
+    fn wait_follows_the_queued_scan_and_restarts_a_changed_download() {
+        let status = usize::MAX;
+        let mut first = page(1, 1);
+        first.status = Status::Scanning;
+        let mut handoff = page(2, 1);
+        handoff.status = Status::Scanning;
+        let mut requests = [
+            (status, true, first),
+            (status, false, handoff),
+            (status, false, page(3, 2)),
+            (0, false, page(3, 2)),
+            (1, false, page(4, 2)),
+            (status, false, page(4, 2)),
+            (0, false, page(4, 2)),
+            (1, false, page(4, 2)),
+        ]
+        .into_iter();
+        let snapshot = wait_snapshot(
+            Instant::now() + Duration::from_secs(5),
+            |offset, refresh| {
+                let (expected_offset, expected_refresh, reply) = requests.next().unwrap();
+                assert_eq!((offset, refresh), (expected_offset, expected_refresh));
+                Ok(Some(reply))
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(requests.next().is_none());
+        assert_eq!(snapshot.status, Status::Ready);
+        assert_eq!(snapshot.revision, Some(4));
+        assert_eq!(snapshot.rows.len(), 2);
+    }
+
+    #[test]
+    fn wait_supports_legacy_replies_but_surfaces_unavailable_collection() {
+        for missing in [true, false] {
+            let result = wait_snapshot(Instant::now() + Duration::from_secs(5), |_, refresh| {
+                assert!(refresh);
+                if missing {
+                    Ok(None)
+                } else {
+                    bail!("unknown variant `usage_events`");
+                }
+            })
+            .unwrap();
+            assert!(result.is_none());
+        }
+        let error = wait_snapshot(Instant::now() + Duration::from_secs(5), |_, _| {
+            let mut reply = page(1, 1);
+            reply.status = Status::Unavailable;
+            Ok(Some(reply))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "usage collection is unavailable");
     }
 }

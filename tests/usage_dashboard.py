@@ -192,17 +192,57 @@ def exercise(bins, root):
             with tempfile.TemporaryDirectory(dir="/tmp") as old, socket.socket(socket.AF_UNIX) as server:
                 shutil.copy2(root/"data/ipc.key", Path(old)/"ipc.key")
                 server.bind(str(Path(old)/"aitm.sock"))
-                server.listen(1)
+                server.listen()
                 server.settimeout(15)
-                with subprocess.Popen([*cli, *q], env=dict(env, AITM_HOME=old),
-                                      stdout=subprocess.PIPE) as child:
+                old_env = dict(env, AITM_HOME=old)
+                for extra in [[], ["--refresh", "--wait", "10"]]:
+                    with subprocess.Popen([*cli, *q, *extra], env=old_env,
+                                          stdout=subprocess.PIPE) as child:
+                        with server.accept()[0] as connection:
+                            request = json.loads(connection.makefile("rb").readline())
+                            assert request["request"]["op"] == "usage_events"
+                            assert request["request"]["refresh"] == bool(extra)
+                            connection.sendall(b'{"error":"unknown variant `usage_events`"}\n')
+                        data = json.loads(safe(child.communicate(timeout=15)[0]))
+                        assert child.returncode == 0 and data["local_fallback"] and data["status"] == "ready"
+                        assert data["report"] == good["report"]
+
+                with subprocess.Popen([*cli, *q, "--refresh", "--wait", "1"], env=old_env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
                     with server.accept()[0] as connection:
                         request = json.loads(connection.makefile("rb").readline())
-                        assert request["request"]["op"] == "usage_events"
-                        connection.sendall(b'{"error":"unknown variant `usage_events`"}\n')
-                    data = json.loads(safe(child.communicate(timeout=100)[0]))
-                    assert child.returncode == 0 and data["local_fallback"]
-                    assert data["report"] == good["report"]
+                        assert request["request"]["refresh"] is True
+                        connection.sendall(b'{"usage_events":')  # Never finish the frame.
+                        stdout, stderr = child.communicate(timeout=3)
+                        assert child.returncode != 0 and not stdout and b"usage refresh timed out" in stderr
+
+                # A timed-out compatibility scan must reap its own helper.
+                pid_path = Path(old)/"helper.pid"
+                helper = helpers/"aitm-usage-events"
+                helper.unlink()
+                put(helper, '#!/bin/sh\nprintf "%s" "$$" > "$AITM_TEST_HELPER_PID"\nexec /bin/sleep 30\n')
+                helper.chmod(0o700)
+                with subprocess.Popen([*cli, *q, "--refresh", "--wait", "2"],
+                                      env=dict(old_env, AITM_TEST_HELPER_PID=str(pid_path)),
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                    try:
+                        with server.accept()[0] as connection:
+                            request = json.loads(connection.makefile("rb").readline())
+                            assert request["request"]["refresh"] is True
+                            connection.sendall(b'{"error":"unknown variant `usage_events`"}\n')
+                        stdout, stderr = child.communicate(timeout=4)
+                        assert child.returncode != 0 and not stdout and b"usage refresh timed out" in stderr
+                        pid = int(pid_path.read_text())
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            pass
+                        else:
+                            os.kill(pid, 9)
+                            raise AssertionError("The timed-out fallback left its helper running")
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
         print("Passed pinned graph/models/monthly/hourly, native Codex + Claude reconciliation, UTC offsets, Warp, privacy, dashboard query validation, and retained last-good IPC.")
     finally:
         daemon.terminate()

@@ -8,6 +8,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -596,9 +597,10 @@ pub use export::Export;
 
 /// Scriptable consumer of the same immutable observations as the desktop.
 pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
-    use anyhow::Context;
+    use anyhow::{Context, bail, ensure};
     let mut query = Query::default();
     let mut refresh = false;
+    let mut wait = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--query" => {
@@ -606,16 +608,31 @@ pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()
             }
             "--all" => query.period = Period::All,
             "--refresh" => refresh = true,
-            _ => anyhow::bail!("usage: aitm usage dashboard [--query JSON] [--all] [--refresh]"),
+            "--wait" => {
+                ensure!(wait.is_none(), "--wait can only be specified once");
+                let seconds = args
+                    .next()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .filter(|seconds| (1..=240).contains(seconds))
+                    .context("--wait requires a whole number of seconds from 1 to 240")?;
+                wait = Some(Duration::from_secs(seconds));
+            }
+            _ => bail!(
+                "usage: aitm usage dashboard [--query JSON] [--all] [--refresh [--wait SECONDS]]"
+            ),
         }
     }
+    ensure!(wait.is_none() || refresh, "--wait requires --refresh");
     if let Period::Custom(start, end) = query.period
         && end < start
     {
-        anyhow::bail!("Custom date range end ({end}) must be on or after start ({start})");
+        bail!("Custom date range end ({end}) must be on or after start ({start})");
     }
     let zone = system_zone().context("local time zone unavailable")?;
-    let (page, fallback) = super::events::cli_snapshot(refresh)?;
+    let (page, fallback) = match wait {
+        Some(wait) => super::events::cli_wait_snapshot(wait)?,
+        None => super::events::cli_snapshot(refresh)?,
+    };
     let report = page.revision.map(|_| {
         Index::new(page.rows, zone)
             .report(&query, chrono::Utc::now().with_timezone(&zone).date_naive())
