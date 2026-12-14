@@ -14,13 +14,15 @@ const CANVAS: u32 = 0x151617;
 const CARD: u32 = 0x1d1e20;
 const OUTLINE: u32 = 0x353638;
 const GRID: u32 = 0x2b2c2e;
+const CARD_PAD: f32 = 14.;
+const CARD_CONTENT_INSET: f32 = (CARD_PAD + 1.) * 2.;
 
 fn card() -> Div {
     col()
         .w_full()
         .min_w_0()
         .flex_none()
-        .p(px(14.))
+        .p(px(CARD_PAD))
         .gap(px(9.))
         .rounded(px(12.))
         .bg(rgb(CARD))
@@ -1149,17 +1151,11 @@ impl Board {
                 && !s.id.is_empty()
                 && s.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
         let steps = timeline::steps(s);
-        let chart = Chart::new(&steps, self.inspected_step.as_ref(), width - pad * 2. - 32.);
-        if self.reveal_step {
-            if let Some(step) = steps
-                .iter()
-                .find(|st| Some(&st.id) == self.inspected_step.as_ref())
-            {
-                self.detail_chart_scroll
-                    .set_offset(point(px(-chart.reveal(step.start)), px(0.)));
-            }
-            self.reveal_step = false;
-        }
+        let chart = Chart::new(
+            &steps,
+            self.inspected_step.as_ref(),
+            width - pad * 2. - CARD_CONTENT_INSET,
+        );
         body = body.child(chart.render(self, w, c));
         let prompt = if self.show_prompts && self.status.is_none() && s.connected() && !paused {
             if s.browser_site() == Some("ChatGPT") {
@@ -1431,7 +1427,6 @@ impl Board {
                     move |b, w, c| {
                         b.select(k.clone());
                         b.inspected_step = Some(StepId::Mark(index, observed_at));
-                        b.reveal_step = true;
                         if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
                             b.root.focus(w, c);
                         }

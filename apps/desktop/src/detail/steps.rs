@@ -91,7 +91,6 @@ impl Board {
                     move |b, _, _| {
                         b.inspected_step =
                             (b.inspected_step.as_ref() != Some(&id)).then(|| id.clone());
-                        b.reveal_step = b.inspected_step.is_some();
                     },
                 )
                 .w_full()

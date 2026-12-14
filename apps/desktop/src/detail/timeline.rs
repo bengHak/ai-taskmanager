@@ -1,5 +1,5 @@
 use super::*;
-use gpui::component::scroll::{Scrollbar, ScrollbarMode};
+use std::ops::Range;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum StepId {
@@ -131,18 +131,70 @@ pub(super) struct Chart<'a> {
     origin: i64,
     first: i64,
     last: i64,
-    plot: f32,
     viewport: f32,
 }
 
 struct Lane<'a> {
     name: &'static str,
-    right: f32,
-    bars: Vec<(&'a Step<'a>, f32, f32)>,
+    items: Vec<LaneItem<'a>>,
+}
+
+struct LaneItem<'a> {
+    step: &'a Step<'a>,
+    index: usize,
+    bounds: Range<f32>,
+    is_point: bool,
 }
 
 const LABEL: f32 = 82.;
-const TRAILING: f32 = 52.;
+const EDGE_PAD: f32 = 2.;
+const POINT_SIZE: f32 = 10.;
+const LABEL_GAP: f32 = 4.;
+const POINT_TEXT_SIZE: f32 = 11.;
+const AXIS_TEXT_SIZE: f32 = 10.5;
+
+fn point_labels(
+    items: &[LaneItem<'_>],
+    plot_width: f32,
+    measure: impl Fn(&str) -> f32,
+) -> Vec<Option<Range<f32>>> {
+    let mut occupied_right = EDGE_PAD - LABEL_GAP;
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let next_left = items
+                .get(index + 1)
+                .map_or(plot_width - EDGE_PAD + LABEL_GAP, |next| next.bounds.start);
+            let mut label = None;
+            if item.is_point && !item.step.name.is_empty() && !item.step.name.contains(['\r', '\n'])
+            {
+                let width = measure(item.step.name);
+                let after = item.bounds.end + LABEL_GAP;
+                let before = item.bounds.start - LABEL_GAP;
+                // Each gap is shared by the points on either side. Reserve a
+                // placed label before considering the next point's left side.
+                if after + width <= next_left - LABEL_GAP {
+                    label = Some(after..after + width);
+                } else if before - width >= occupied_right + LABEL_GAP {
+                    label = Some(before - width..before);
+                }
+            }
+            occupied_right = label
+                .as_ref()
+                .map_or(item.bounds.end, |label| item.bounds.end.max(label.end));
+            label
+        })
+        .collect()
+}
+
+fn text_width(w: &Window, style: &TextStyle, size: f32, text: &str) -> f32 {
+    let line = w
+        .text_system()
+        .layout_line(text, px(size), &[style.to_run(text.len())], None);
+    // Allow for pixel rounding at the edge of the element.
+    f32::from(line.width).ceil() + 1.
+}
 
 impl<'a> Chart<'a> {
     pub(super) fn new(all: &'a [Step<'a>], selected: Option<&StepId>, viewport: f32) -> Self {
@@ -166,17 +218,66 @@ impl<'a> Chart<'a> {
             first: steps.first().map_or(origin, |s| s.start),
             last,
             viewport,
-            plot: (viewport.max(540.) - LABEL - TRAILING).max(1.),
         }
     }
 
-    fn x(&self, at: i64) -> f32 {
-        self.plot * ((at - self.first) as f64 / (self.last - self.first).max(1) as f64) as f32
+    fn plot_width(&self) -> f32 {
+        self.viewport - LABEL
     }
 
-    pub(super) fn reveal(&self, at: i64) -> f32 {
-        (self.x(at) - (self.viewport - LABEL) / 2.)
-            .clamp(0., (LABEL + self.plot + TRAILING - self.viewport).max(0.))
+    fn x(&self, at: i64) -> f32 {
+        let inset = EDGE_PAD + POINT_SIZE / 2.;
+        let fraction = (at - self.first) as f64 / (self.last - self.first).max(1) as f64;
+        inset + (self.plot_width() - inset * 2.) * fraction as f32
+    }
+
+    fn lanes(&self) -> Vec<Lane<'_>> {
+        let mut lanes: Vec<Lane<'_>> = Vec::new();
+        for (index, &step) in self.steps.iter().enumerate() {
+            let name = match &step.id {
+                StepId::Mark(_, _) if step.run.is_empty() => t("관측", "Observation"),
+                StepId::Mark(_, _) => t("실행", "Run"),
+                StepId::Span(_, _) if matches!(step.phase, Phase::Tool | Phase::Generating) => {
+                    track(step.phase).0
+                }
+                StepId::Span(_, _) => t("호출", "Calls"),
+            };
+            let x = self.x(step.start);
+            let (bounds, is_point) = match step.end {
+                Some(end) if end > step.start => (x..self.x(end).max(x + 1.), false),
+                _ => (x - POINT_SIZE / 2. ..x + POINT_SIZE / 2., true),
+            };
+            let lane = lanes.iter_mut().find(|lane| {
+                lane.name == name
+                    && lane.items.last().is_some_and(|last| {
+                        let gap = if last.is_point || is_point { 2. } else { 0. };
+                        last.bounds.end + gap <= bounds.start
+                    })
+            });
+            let item = LaneItem {
+                step,
+                index,
+                bounds,
+                is_point,
+            };
+            if let Some(lane) = lane {
+                lane.items.push(item);
+            } else {
+                lanes.push(Lane {
+                    name,
+                    items: vec![item],
+                });
+            }
+        }
+        // Keep parallel tracks adjacent while preserving the order in which kinds first appear.
+        let mut order = Vec::new();
+        for lane in &lanes {
+            if !order.contains(&lane.name) {
+                order.push(lane.name);
+            }
+        }
+        lanes.sort_by_key(|lane| order.iter().position(|n| *n == lane.name));
+        lanes
     }
 
     pub(super) fn render(&self, board: &Board, w: &mut Window, c: &mut Context<Board>) -> Div {
@@ -218,40 +319,7 @@ impl<'a> Chart<'a> {
                 MUTED,
             ));
         }
-        let mut lanes: Vec<Lane<'_>> = Vec::new();
-        for &step in &self.steps {
-            let name = match &step.id {
-                StepId::Mark(_, _) if step.run.is_empty() => t("관측", "Observation"),
-                StepId::Mark(_, _) => t("실행", "Run"),
-                StepId::Span(_, _) if matches!(step.phase, Phase::Tool | Phase::Generating) => {
-                    track(step.phase).0
-                }
-                StepId::Span(_, _) => t("호출", "Calls"),
-            };
-            let x = self.x(step.start);
-            let width = step.end.map_or(0., |end| self.x(end) - x);
-            let lane = lanes
-                .iter()
-                .position(|lane| lane.name == name && lane.right <= x + 0.01);
-            let index = lane.unwrap_or_else(|| {
-                lanes.push(Lane {
-                    name,
-                    right: 0.,
-                    bars: Vec::new(),
-                });
-                lanes.len() - 1
-            });
-            lanes[index].right = x + if width == 0. { 12. } else { width };
-            lanes[index].bars.push((step, x, width));
-        }
-        // Keep parallel tracks adjacent while preserving the order in which kinds first appear.
-        let mut order = Vec::new();
-        for lane in &lanes {
-            if !order.contains(&lane.name) {
-                order.push(lane.name);
-            }
-        }
-        lanes.sort_by_key(|lane| order.iter().position(|n| *n == lane.name));
+        let lanes = self.lanes();
         let lane_height = 31.;
         let height = lane_height * lanes.len() as f32;
         let mut labels = div()
@@ -261,29 +329,58 @@ impl<'a> Chart<'a> {
             .flex_none();
         let mut grid = div()
             .relative()
-            .w(px(self.plot + TRAILING))
+            .flex_1()
+            .min_w_0()
             .h(px(height + 28.))
-            .flex_none();
+            .overflow_hidden();
+        let plot_width = self.plot_width();
+        let axis_style = TextStyle {
+            font_family: mono_font().into(),
+            font_features: tabular(),
+            ..TextStyle::default()
+        };
+        let text_style = TextStyle::default();
         let ticks = if self.last > self.first { 4 } else { 0 };
+        let rightmost_label = plot_width
+            - EDGE_PAD
+            - text_width(
+                w,
+                &axis_style,
+                AXIS_TEXT_SIZE,
+                &short_elapsed(self.last - self.origin),
+            );
+        let mut previous_label_end = 0.;
         for tick in 0..=ticks {
             let delta = (((self.last - self.first) as i128 * tick) / 4) as i64;
             let x = self.x(self.first + delta);
-            grid = grid
-                .child(
-                    div()
+            grid = grid.child(
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top_0()
+                    .h(px(height))
+                    .w(px(1.))
+                    .bg(rgb(GRID)),
+            );
+            let text = short_elapsed(self.first - self.origin + delta);
+            let width = text_width(w, &axis_style, AXIS_TEXT_SIZE, &text);
+            let left = if tick == ticks && ticks > 0 {
+                rightmost_label
+            } else {
+                (x - width / 2.).max(EDGE_PAD)
+            };
+            if left >= previous_label_end
+                && left + width <= plot_width - EDGE_PAD
+                && (tick == ticks || left + width + LABEL_GAP <= rightmost_label)
+            {
+                previous_label_end = left + width + LABEL_GAP;
+                grid = grid.child(
+                    mono(text, AXIS_TEXT_SIZE, MUTED)
                         .absolute()
-                        .left(px(x))
-                        .top_0()
-                        .h(px(height))
-                        .w(px(1.))
-                        .bg(rgb(GRID)),
-                )
-                .child(
-                    mono(short_elapsed(self.first - self.origin + delta), 10.5, MUTED)
-                        .absolute()
-                        .left(px((x - 2.).max(0.)))
+                        .left(px(left))
                         .top(px(height + 5.)),
                 );
+            }
         }
         if let Some(active) = self
             .steps
@@ -301,38 +398,42 @@ impl<'a> Chart<'a> {
             );
         }
         let mut focused_step = None;
-        for (lane, Lane { name, bars, .. }) in lanes.into_iter().enumerate() {
+        for (lane, Lane { name, items }) in lanes.into_iter().enumerate() {
             let top = lane as f32 * lane_height;
             labels = labels.child(txt(name, 11.5, SUB).absolute().left_0().top(px(top + 7.)));
             grid = grid.child(
                 div()
                     .absolute()
                     .left_0()
-                    .right(px(TRAILING))
+                    .right_0()
                     .top(px(top + lane_height - 1.))
                     .h(px(1.))
                     .bg(rgb(GRID)),
             );
-            for (idx, (step, x, width)) in bars.iter().enumerate() {
+            let point_labels = point_labels(&items, plot_width, |name| {
+                text_width(w, &text_style, POINT_TEXT_SIZE, name)
+            });
+            for (item, label) in items.into_iter().zip(point_labels) {
+                let LaneItem {
+                    step,
+                    index,
+                    bounds,
+                    is_point,
+                } = item;
+                let width = bounds.end - bounds.start;
                 let active = board.inspected_step.as_ref() == Some(&step.id);
                 let id = step.id.clone();
                 let description = step.inspection(self.origin);
                 let focus = w
-                    .use_keyed_state(("detail-timeline-focus", lane * 100 + idx), c, |_, c| {
-                        c.focus_handle()
-                    })
+                    .use_keyed_state(("detail-timeline-focus", index), c, |_, c| c.focus_handle())
                     .read(c)
                     .clone();
                 if w.last_input_was_keyboard() && focus.is_focused(w) {
                     focused_step = Some(description.clone());
-                    board
-                        .detail_chart_scroll
-                        .set_offset(point(px(-self.reveal(step.start)), px(0.)));
                 }
                 let color = step_color(step.phase);
-                let point = step.end.is_none_or(|end| end == step.start);
                 let bar = raw_control(
-                    format!("timeline-{lane}-{idx}"),
+                    format!("timeline-{index}"),
                     description.clone(),
                     active,
                     c,
@@ -343,21 +444,21 @@ impl<'a> Chart<'a> {
                 )
                 .track_focus(&focus)
                 .absolute()
-                .left(px(*x))
-                .top(px(top + if point { 10. } else { 5. }))
-                .w(px(if point { 10. } else { width.max(1.) }))
-                .h(px(if point { 10. } else { 20. }))
+                .left(px(bounds.start))
+                .top(px(top + if is_point { 10. } else { 5. }))
+                .w(px(width))
+                .h(px(if is_point { POINT_SIZE } else { 20. }))
                 .gap_0()
                 .justify_start()
                 .overflow_hidden()
-                .rounded(px(if point { 5. } else { 4. }))
+                .rounded(px(if is_point { POINT_SIZE / 2. } else { 4. }))
                 .bg(rgb(color))
                 .border_1()
                 .border_color(rgb(if active { TEXT } else { color }))
                 .hover(|p| p.border_color(rgb(TEXT)))
                 .aria_selected(active)
                 .tooltip(tip(description));
-                grid = grid.child(if *width >= 34. {
+                grid = grid.child(if !is_point && width >= 34. {
                     bar.px(px(5.)).child(
                         txt(step.name.to_owned(), 11.5, 0x15161a)
                             .min_w_0()
@@ -368,72 +469,37 @@ impl<'a> Chart<'a> {
                 } else {
                     bar
                 });
-                if point {
-                    let right = bars
-                        .get(idx + 1)
-                        .map_or(self.plot + TRAILING - 4., |(_, next, _)| *next);
-                    let after = right - x - 14.;
-                    let before = x
-                        - bars
-                            .get(idx.wrapping_sub(1))
-                            .map_or(0., |(_, start, width)| start + width + 6.)
-                        - 5.;
-                    let left_side = after < 72. && before > after;
-                    let room = if left_side { before } else { after };
-                    if room > 22. {
-                        grid = grid.child(
-                            txt(step.name.to_owned(), 11., color)
-                                .absolute()
-                                .left(px(if left_side { x - room - 4. } else { x + 14. }))
-                                .top(px(top + 7.))
-                                .w(px(room))
-                                .when(left_side, |p| p.text_right())
-                                .truncate(),
-                        );
-                    }
+                if let Some(label) = label {
+                    grid = grid.child(
+                        txt(step.name.to_owned(), POINT_TEXT_SIZE, color)
+                            .absolute()
+                            .left(px(label.start))
+                            .top(px(top + 7.))
+                            .w(px(label.end - label.start))
+                            .whitespace_nowrap()
+                            .overflow_hidden(),
+                    );
                 }
                 if active {
                     grid = grid.child(
                         div()
                             .absolute()
-                            .left(px(*x))
+                            .left(px(bounds.start))
                             .top(px(top + lane_height - 3.))
-                            .w(px(width.max(10.)))
+                            .w(px(width))
                             .h(px(2.))
                             .bg(rgb(ACCENT)),
                     );
                 }
             }
         }
-        let overflow = self.viewport < LABEL + self.plot + TRAILING - 1.;
-        let plot = div()
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .child(
-                div()
-                    .id("detail-chart-scroll")
-                    .overflow_x_scroll()
-                    .w_full()
-                    .min_w_0()
-                    .track_scroll(&board.detail_chart_scroll)
-                    .child(grid)
-                    .when(overflow, |p| p.pb(px(9.))),
-            )
-            .when(overflow, |p| {
-                p.child(
-                    Scrollbar::horizontal(&board.detail_chart_scroll)
-                        .id("detail-time-scrollbar")
-                        .mode(ScrollbarMode::Always),
-                )
-            });
         card = card.child(
             row()
                 .w_full()
                 .items_start()
                 .gap_0()
                 .child(labels)
-                .child(plot),
+                .child(grid),
         );
         card.when_some(focused_step, |p, text| {
             p.child(txt(text, 11.5, SUB).whitespace_normal())
@@ -456,7 +522,7 @@ fn legend(label: &'static str, color: u32, span: bool) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{Chart, Phase, Session, steps};
+    use super::{Chart, EDGE_PAD, LABEL_GAP, Phase, Session, point_labels, steps};
 
     fn mark(at: i64, run: &str, call: &str, phase: Phase) -> aitm::Mark {
         aitm::Mark {
@@ -510,6 +576,102 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(chart.steps.len(), 1);
         assert_eq!((chart.origin, chart.last), (12000, 12000));
-        assert_eq!(chart.reveal(12000), 0.);
+        assert_eq!(chart.x(12000), EDGE_PAD + super::POINT_SIZE / 2.);
+    }
+
+    #[test]
+    fn dense_point_labels_share_space_and_sparse_labels_fit_at_both_edges() {
+        const HOUR: i64 = 3_600_000;
+        let session = Session {
+            marks: [0, 1, 6 * HOUR, 8 * HOUR, 10 * HOUR, 20 * HOUR]
+                .into_iter()
+                .enumerate()
+                .map(|(index, offset)| {
+                    mark(
+                        HOUR + offset,
+                        "",
+                        "",
+                        if index == 2 {
+                            Phase::Inactive
+                        } else {
+                            Phase::Active
+                        },
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let all = steps(&session);
+        for (viewport, widths, expected_visible) in [
+            (323., [38., 55.], 4),
+            (323., [41., 62.], 4),
+            (766., [41., 72.], 6),
+            (1238., [41., 72.], 6),
+        ] {
+            let chart = Chart::new(&all, None, viewport);
+            let lanes = chart.lanes();
+            assert_eq!(lanes.len(), 2);
+            assert_eq!(lanes.iter().map(|lane| lane.items.len()).sum::<usize>(), 6);
+            let mut visible = 0;
+            for lane in lanes {
+                let labels = point_labels(&lane.items, chart.plot_width(), |name| {
+                    if name == Phase::Inactive.label() {
+                        widths[1]
+                    } else {
+                        widths[0]
+                    }
+                });
+                let mut last_label_right = EDGE_PAD - LABEL_GAP;
+                for (item, label) in lane.items.iter().zip(labels) {
+                    let center = (item.bounds.start + item.bounds.end) / 2.;
+                    assert!((center - chart.x(item.step.start)).abs() < 0.001);
+                    assert!(item.bounds.start >= EDGE_PAD);
+                    assert!(item.bounds.end <= chart.plot_width() - EDGE_PAD);
+                    if let Some(label) = label {
+                        assert!(label.start >= last_label_right + LABEL_GAP);
+                        assert!(label.end <= chart.plot_width() - EDGE_PAD);
+                        for marker in &lane.items {
+                            assert!(
+                                label.end + LABEL_GAP <= marker.bounds.start
+                                    || label.start >= marker.bounds.end + LABEL_GAP
+                            );
+                        }
+                        last_label_right = label.end;
+                        visible += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                visible, expected_visible,
+                "viewport {viewport}, widths {widths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn point_labels_avoid_spans_and_use_the_free_side_at_the_edge() {
+        let session = Session {
+            marks: vec![
+                mark(1000, "a", "", Phase::Active),
+                mark(7000, "a", "", Phase::Completed),
+                mark(8000, "a", "", Phase::Inactive),
+            ],
+            ..Default::default()
+        };
+        let all = steps(&session);
+        let chart = Chart::new(&all, None, 323.);
+        let lanes = chart.lanes();
+        assert_eq!(lanes.len(), 2);
+        let lane = &lanes[0].items;
+        assert_eq!(lane.len(), 2);
+        assert!(!lane[0].is_point);
+        let labels = point_labels(lane, chart.plot_width(), |_| 18.);
+        let label = labels[1].as_ref().unwrap();
+        assert!(label.start >= lane[0].bounds.end + LABEL_GAP);
+        assert!(label.end <= lane[1].bounds.start - LABEL_GAP);
+        assert_eq!(
+            point_labels(lane, chart.plot_width(), |_| 30.),
+            [None, None]
+        );
     }
 }

@@ -95,8 +95,6 @@ struct Board {
     detail_expanded: bool,
     detail_messages: bool,
     inspected_step: Option<detail::StepId>,
-    reveal_step: bool,
-    detail_chart_scroll: ScrollHandle,
     search: Entity<InputState>,
     usage_search: Entity<InputState>,
     tool_calls_search: Entity<InputState>,
@@ -255,8 +253,6 @@ impl Board {
             detail_expanded: false,
             detail_messages: false,
             inspected_step: None,
-            reveal_step: false,
-            detail_chart_scroll: ScrollHandle::new(),
             search,
             usage_search,
             tool_calls_search,
@@ -918,8 +914,6 @@ impl Board {
         }
         self.detail_messages = false;
         self.inspected_step = None;
-        self.reveal_step = false;
-        self.detail_chart_scroll.set_offset(Point::default());
         self.selected = Some(key);
         if self.chosen().is_some_and(|s| s.browser_site().is_some()) {
             self.refresh_chrome_host();
@@ -1392,8 +1386,9 @@ impl Render for Board {
             center = center.child(if full_detail {
                 self.inspector(&s, viewport_width, compact, w, c).flex_1()
             } else {
-                self.inspector(&s, detail_sidebar_width(viewport_width), compact, w, c)
-                    .w(px(detail_sidebar_width(viewport_width)))
+                let width = detail_sidebar_width(viewport_width);
+                self.inspector(&s, width - 1., compact, w, c)
+                    .w(px(width))
                     .flex_none()
                     .border_l_1()
                     .border_color(rgb(LINE))
