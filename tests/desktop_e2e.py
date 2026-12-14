@@ -340,6 +340,7 @@ def main():
                 "84%",
                 "계정 한도",
                 "마지막 활동",
+                "관측된 툴콜이 없습니다",
                 f"text {codex_label}",
             ]:
                 if label not in inspector:
