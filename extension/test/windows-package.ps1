@@ -249,8 +249,8 @@ function Wait-UI([string]$Label, [switch]$Prefix, [switch]$Editable, [string]$Au
     throw "Could not find '$Label' (AutomationId '$AutomationId') in the packaged desktop via UI Automation (Windows session $session)."
 }
 
-function Click-Button([string]$Label, [string]$AutomationId) {
-    $element = Wait-UI $Label -AutomationId $AutomationId
+function Click-Button([string]$Label, [string]$AutomationId, [switch]$Prefix) {
+    $element = Wait-UI $Label -AutomationId $AutomationId -Prefix:$Prefix
     $pattern = $null
     if ($element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
         $pattern.Invoke()
@@ -273,7 +273,7 @@ if ($Action -eq 'CommandDrilldown') {
     Click-Button 'Stats'
     Click-Button "Source: All $arrow"
     Click-Button 'Codex'
-    Click-Button (Wait-UI 'By Model (' -Prefix).Current.Name
+    Click-Button 'By Model (' -AutomationId 'tc-stats-tab-model' -Prefix
     Click-Button "command-model $dot 3"
     Click-Button 'Stats'
     Click-Button 'By Command'
