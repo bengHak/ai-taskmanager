@@ -133,6 +133,22 @@ fn calendar_inclusive_local_periods_and_timezone_change() {
     }
 }
 #[test]
+fn preceding_period_uses_adjacent_inclusive_calendar_days() {
+    let leap_day = date("2028-02-29");
+    let march = date("2028-03-01");
+    assert_eq!(
+        Period::Custom(leap_day, march).preceding(march),
+        Some(Period::Custom(date("2028-02-27"), date("2028-02-28")))
+    );
+    assert_eq!(
+        Period::Today.preceding(march),
+        Some(Period::Custom(leap_day, leap_day))
+    );
+    assert_eq!(Period::All.preceding(march), None);
+    assert_eq!(Period::Custom(march, leap_day).preceding(march), None);
+    assert_eq!(Period::Today.preceding(NaiveDate::MIN), None);
+}
+#[test]
 fn repeated_hours_profile_and_midnight_distinct_sessions() {
     let today = date("2026-11-01");
     let index = Index::new(fixture(), chrono_tz::America::New_York);

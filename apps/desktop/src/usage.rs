@@ -8,6 +8,7 @@ use chrono::{Datelike, Days, NaiveDate};
 use std::sync::Arc;
 
 mod charts;
+mod comparison;
 mod legacy;
 mod subscriptions;
 mod table;
@@ -55,6 +56,7 @@ struct Location {
     chart_page: usize,
     cost_chart: bool,
     breakdown: bool,
+    compare: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -64,6 +66,7 @@ struct QueryKey {
     revision: i64,
     today: NaiveDate,
     screen: Screen,
+    compare: bool,
 }
 
 struct Results {
@@ -72,6 +75,33 @@ struct Results {
     detail: Option<Report>,
     timeline: Vec<Arc<Row>>,
     projects: Vec<Arc<Row>>,
+    comparison: Option<comparison::State>,
+}
+
+impl Results {
+    fn table_rows(&self) -> impl Iterator<Item = (&Row, Option<Period>)> + '_ {
+        self.main.rows.iter().map(|row| (row.as_ref(), None)).chain(
+            self.comparison
+                .as_ref()
+                .and_then(comparison::State::report)
+                .into_iter()
+                .flat_map(|report| {
+                    report
+                        .prior_only
+                        .iter()
+                        .map(|row| (row.as_ref(), Some(report.period)))
+                }),
+        )
+    }
+
+    fn table_len(&self) -> usize {
+        self.main.rows.len()
+            + self
+                .comparison
+                .as_ref()
+                .and_then(comparison::State::report)
+                .map_or(0, |report| report.prior_only.len())
+    }
 }
 
 #[derive(Default)]
@@ -199,6 +229,7 @@ impl Board {
             revision: *revision,
             today,
             screen: self.usage.location.screen,
+            compare: self.usage.location.screen == Screen::Models && self.usage.location.compare,
         })
     }
     fn update_usage_report(&mut self, c: &mut Context<Self>) -> Option<Arc<Results>> {
@@ -217,6 +248,7 @@ impl Board {
                     && r.key.screen == key.screen
                     && r.key.today == key.today
                     && r.key.query == key.query
+                    && r.key.compare == key.compare
             })
             .cloned();
         if self.usage.calculation.is_none() {
@@ -226,6 +258,9 @@ impl Board {
                     .background_executor()
                     .spawn(async move {
                         let main = index.report(&key.query, key.today);
+                        let comparison = key
+                            .compare
+                            .then(|| comparison::State::calculate(&index, &key, &main));
                         let mut trend = key.query.clone();
                         trend.search.clear();
                         if key.screen == Screen::Models {
@@ -293,6 +328,7 @@ impl Board {
                             detail,
                             timeline,
                             projects,
+                            comparison,
                         })
                     })
                     .await;
@@ -399,6 +435,27 @@ impl Board {
             focus.unwrap_or_else(|| self.root.clone()).focus(w, c);
         }
     }
+    fn open_usage_table_row(
+        &mut self,
+        key: Bucket,
+        period: Option<Period>,
+        trend: bool,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        if trend {
+            self.save_usage_location(w, c);
+            self.usage.location.query.scope.push(key);
+            self.usage.location.screen = Screen::Time;
+            self.set_usage_group(Group::Day);
+            self.usage_search.update(c, |s, c| s.set_value("", w, c));
+        } else {
+            self.open_usage_bucket(key, w, c);
+        }
+        if let Some(period) = period {
+            self.usage.location.query.period = period;
+        }
+    }
     pub(super) fn dismiss_usage_dates(&mut self) {
         if matches!(self.usage.menu, Some(toolbar::Menu::Dates(_))) {
             self.usage.menu = None;
@@ -425,6 +482,13 @@ impl Board {
         self.usage.hint.clear();
     }
 
+    fn toggle_usage_comparison(&mut self) {
+        self.usage.location.compare ^= true;
+        self.usage.location.page = 0;
+        self.usage.location.selected = None;
+        self.usage.scroll.set_offset(Point::default());
+    }
+
     pub(super) fn usage_key(
         &mut self,
         e: &KeyDownEvent,
@@ -448,13 +512,22 @@ impl Board {
             self.back_usage(w, c);
             return true;
         }
-        if editing_dates {
-            return false;
-        }
         if e.keystroke.modifiers.platform
             || e.keystroke.modifiers.control
             || e.keystroke.modifiers.alt
         {
+            return false;
+        }
+        if self.usage.location.screen == Screen::Models && k == "tab" {
+            if e.keystroke.modifiers.shift {
+                w.focus_prev(c);
+            } else {
+                w.focus_next(c);
+            }
+            c.stop_propagation();
+            return true;
+        }
+        if editing_dates {
             return false;
         }
         if !search && k == "t" {
@@ -463,6 +536,16 @@ impl Board {
         }
         if self.usage.detail.is_some() || self.usage.menu.is_some() {
             return false;
+        }
+        if self.usage.location.screen == Screen::Models
+            && !search
+            && k == "c"
+            && !e.keystroke.modifiers.shift
+        {
+            if !e.is_held {
+                self.toggle_usage_comparison();
+            }
+            return true;
         }
         if !search && matches!(k, "left" | "right" | "up" | "down") {
             let handles = self.usage.chart_focus.borrow();
@@ -495,7 +578,8 @@ impl Board {
         else {
             return false;
         };
-        if results.main.rows.is_empty() {
+        let count = results.table_len();
+        if count == 0 {
             return false;
         }
         let loc = &mut self.usage.location;
@@ -507,11 +591,11 @@ impl Board {
             let Some(i) = loc.selected else {
                 return false;
             };
-            if let Some(row) = results.main.rows.get(i) {
-                self.open_usage_bucket(row.key.clone(), w, c);
+            if let Some((row, period)) = results.table_rows().nth(i) {
+                self.open_usage_table_row(row.key.clone(), period, false, w, c);
             }
         } else {
-            let max = results.main.rows.len() - 1;
+            let max = count - 1;
             let idx = loc.selected.map_or(0, |i| {
                 if k == "down" {
                     i.saturating_add(1).min(max)

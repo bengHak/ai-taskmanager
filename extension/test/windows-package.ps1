@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('Doctor', 'Register', 'Preview', 'Session', 'Unregister', 'Cleanup', 'CommandDrilldown')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Doctor', 'Register', 'Preview', 'Session', 'Unregister', 'Cleanup', 'CommandDrilldown', 'UsageComparison')][string]$Action,
     [Parameter(Mandatory)][string]$Package,
     [string]$ExtensionId,
     [string]$SessionTitle
@@ -282,6 +282,64 @@ if ($Action -eq 'CommandDrilldown') {
     Click-Button 'Reset'
     $null = Wait-UI 'Tool Call Log (5)'
     Write-Output 'The packaged desktop opened exact command calls with combined source, model and time filters, displayed a failed call duration, opened its originating Session Detail, and cleared the command independently.'
+    return
+}
+
+if ($Action -eq 'UsageComparison') {
+    $dot = [char]0x00B7
+    $dash = [char]0x2013
+    $clear = [char]0x00D7
+    function Set-DateRange([string]$Start, [string]$End) {
+        Click-Button 'Custom'
+        foreach ($name in 'Start date', 'End date') {
+            $field = Wait-UI $name
+            $value = $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+            $value.SetValue($(if ($name -eq 'Start date') { $Start } else { $End }))
+        }
+        Click-Button 'Apply'
+        $null = Wait-UI "$Start $dash $End"
+    }
+
+    Click-Button 'Usage'
+    Click-Button 'Models'
+    $null = Wait-UI 'CSV'
+    Set-DateRange '2026-12-10' '2026-12-11'
+    Click-Button 'Compare previous'
+    foreach ($label in "2026-12-10 $dash 2026-12-11", "2026-12-08 $dash 2026-12-09", '330', '300', '+30',
+            "gpt-5 $dot openai $dot Token change +80",
+            "gpt-5-mini $dot openai $dot Token change -130",
+            "gpt-5-nano $dot openai $dot Token change +80") {
+        $null = Wait-UI $label
+    }
+    Write-Output 'The selected Dec 10-11 remained active. One comparison action gave 330 vs 300 (+30) and model changes +80, -130 and +80, with zero date edits or manual calculations after activation.'
+
+    Set-DateRange '2026-12-13' '2026-12-13'
+    foreach ($label in "2026-12-12 $dash 2026-12-12", '75', '72', '+3',
+            "qa-shared-model $dot unknown $dot Token change +18",
+            "gpt-5-legacy $dot openai $dot Previous only $dot Token change -40") {
+        $null = Wait-UI $label
+    }
+    Click-Button 'Provider'
+    Click-Button 'openai'
+    Click-Button 'Done'
+    foreach ($label in '45', '60', '-15', "qa-shared-model $dot openai $dot Token change +25") {
+        $null = Wait-UI $label
+    }
+    Click-Button 'Model'
+    Click-Button "qa-shared-model $dot openai"
+    Click-Button 'Done'
+    foreach ($label in '45', '20', '+25', "qa-shared-model $dot openai $dot Token change +25") {
+        $null = Wait-UI $label
+    }
+    Click-Button "qa-shared-model $dot openai  $clear"
+    $null = Wait-UI '-15'
+    Set-DateRange '2026-12-03' '2026-12-03'
+    $null = Wait-UI 'No token counts observed in either period. Undated records are excluded.'
+    Click-Button 'All'
+    $null = Wait-UI 'Choose a period with a start and end date to compare.'
+    Click-Button 'Hide comparison'
+    $null = Wait-UI 'Compare previous'
+    Write-Output 'The same-day comparison retained a prior-only model, separated the same model name across providers, recalculated provider and model filters, and explained both a bounded empty range and All.'
     return
 }
 

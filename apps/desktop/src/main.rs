@@ -160,7 +160,7 @@ impl Board {
             c.new(|c| InputState::new(w, c).placeholder(t("세션 검색", "Search sessions")));
         let rename = c.new(|c| InputState::new(w, c).placeholder(t("세션 이름", "Session name")));
         let usage_search =
-            c.new(|c| InputState::new(w, c).placeholder(t("현재 보기 검색", "Search this view")));
+            c.new(|c| InputState::new(w, c).placeholder(t("사용량 검색", "Search usage")));
         let tool_calls_search =
             c.new(|c| InputState::new(w, c).placeholder(t("툴콜 검색", "Search tool calls")));
         let session_tool_calls_search = c.new(|c| {
@@ -559,7 +559,7 @@ impl Board {
                     input.set_placeholder(t("세션 이름", "Session name"), w, c);
                 });
                 self.usage_search.update(c, |input, c| {
-                    input.set_placeholder(t("현재 보기 검색", "Search this view"), w, c);
+                    input.set_placeholder(t("사용량 검색", "Search usage"), w, c);
                 });
                 self.tool_calls_search.update(c, |input, c| {
                     input.set_placeholder(t("툴콜 검색", "Search tool calls"), w, c);
@@ -1285,7 +1285,7 @@ impl Board {
                 |bar| {
                     let search_w = match (compact, locale().is_en(), self.page) {
                         (false, _, _) => 204.,
-                        (true, true, Page::Monitor | Page::ToolCalls) => 164.,
+                        (true, true, Page::Monitor | Page::ToolCalls | Page::Usage) => 164.,
                         (true, true, _) => 132.,
                         (true, false, _) => 134.,
                     };

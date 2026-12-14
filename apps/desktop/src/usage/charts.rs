@@ -81,11 +81,17 @@ impl Board {
             Screen::Projects => &[Group::Project, Group::Session],
             _ => &[],
         };
+        let compare = r
+            .comparison
+            .as_ref()
+            .is_some_and(|state| state.report().is_some());
         let mut heading = strip().py(px(8.)).gap(px(8.)).child(title(screen.name()));
-        if let Some((a, b)) = r.key.query.period.dates(r.key.today) {
-            heading = heading.child(mono(format!("{a} – {b}"), 11., SUB));
-        } else {
-            heading = heading.child(txt(t("전체 기간", "All time"), 11., SUB));
+        if !compare {
+            if let Some((a, b)) = r.key.query.period.dates(r.key.today) {
+                heading = heading.child(mono(format!("{a} – {b}"), 11., SUB));
+            } else {
+                heading = heading.child(txt(t("전체 기간", "All time"), 11., SUB));
+            }
         }
         heading = heading.child(div().flex_1());
         for g in choices.iter().copied() {
@@ -98,11 +104,14 @@ impl Board {
             ));
         }
         body = body.child(heading);
+        if let Some(comparison) = &r.comparison {
+            body = body.child(comparison.banner(&r.key));
+        }
+        let show_chart = matches!(screen, Screen::Overview | Screen::Time | Screen::Models)
+            && !r.timeline.is_empty();
         if screen == Screen::Activity {
             body = body.child(self.usage_activity(r, c));
-        } else if matches!(screen, Screen::Overview | Screen::Time | Screen::Models)
-            && !r.timeline.is_empty()
-        {
+        } else if show_chart && !compare {
             body = body.child(self.usage_chart(r, width, c));
         }
         if screen == Screen::Overview {
@@ -145,6 +154,9 @@ impl Board {
         }
         let mut items = vec![body];
         items.extend(self.usage_table(r, width, c));
+        if show_chart && compare {
+            items.push(self.usage_chart(r, width, c));
+        }
         items.push(txt(t("Tokscale 4.23.1 · 로컬 기록 및 캐시 가격 · — 미제공 · 재구성된 일별 추정 제외",
             "Tokscale 4.23.1 · local records and cached prices · — unavailable · reconstructed daily estimates excluded"),11.,MUTED).px(px(14.)).py(px(8.)));
         items

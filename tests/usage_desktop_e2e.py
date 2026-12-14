@@ -14,6 +14,7 @@ import tempfile
 import time
 import uuid
 from macos_background import ForegroundCheck
+from usage_comparison import seed as seed_comparison
 from usage_dashboard import logs, put, ROOT, THREAD
 
 
@@ -93,18 +94,22 @@ def connection_log(profile, tokens):
         stream.writelines(json.dumps(row)+"\n" for row in rows)
 
 
-def journey(bins, output, lang, size, custom_dates_only=False, connection_only=False):
+def journey(bins, output, lang, size, custom_dates_only=False, connection_only=False,
+            comparison_only=False, package_capture=False):
     with tempfile.TemporaryDirectory(prefix="aitm-usage-ui-") as tmp, ForegroundCheck() as foreground:
         foreground.track(os.getpid())
         root = Path(tmp)
         home = root/"data"
         profile = root/"profile"
-        fake_clients(root/"bin", bins)
+        if not comparison_only:
+            fake_clients(root/"bin", bins)
         today = datetime.now(timezone.utc).replace(hour=3, minute=25, second=0, microsecond=0)
         days = [190, 124, 91, 52, 15, 7, 6, 5, 4, 3, 2, 2, 1, 0]
         times = [(today-timedelta(days=d)+timedelta(hours=int(i==11)*4)).isoformat() for i,d in enumerate(days)]
         spike = (today-timedelta(days=2)).date().isoformat()
-        if connection_only:
+        if comparison_only:
+            config = seed_comparison(profile)
+        elif connection_only:
             config = profile/".config/tokscale"
             put(config/"settings.json", json.dumps({"scanner": {"bucketTimezone": "Asia/Seoul"}}))
             for name in ["litellm", "models-dev", "openrouter"]:
@@ -129,9 +134,14 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
         pids = root/"pids"
         pids.mkdir()
         env["AITM_TEST_PIDS"] = str(pids)
-        if custom_dates_only or connection_only:
+        if comparison_only:
+            env["AITM_TOKSCALE_BIN"] = str(bins/"tokscale")
+        if package_capture:
+            env.pop("AITM_QA_CAPTURE")
+            env.pop("AITM_QA_WINDOW")
+        if custom_dates_only or connection_only or comparison_only:
             env.update({k: "http://127.0.0.1:1" for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]})
-        slow=not (custom_dates_only or connection_only) and lang=="en" and size=="wide"
+        slow=not (custom_dates_only or connection_only or comparison_only) and lang=="en" and size=="wide"
         if slow:env["AITM_TEST_SCAN_GATE"]=str(root/"allow-scan")
         output.mkdir(parents=True,exist_ok=True)
         processes=[]
@@ -172,18 +182,18 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
                 if error.args[0].get("code") not in {"app_not_found", "window_not_found", "action_timeout"}:
                     raise
                 return ""
-        def find(pattern):
+        def find(pattern, occurrence=1):
             deadline=time.monotonic()+50
             while time.monotonic()<deadline:
                 current=tree()
-                match=re.search(r"^\s*(\d+) "+pattern,current,re.M)
-                if match:return match[1]
+                matches=re.findall(r"^\s*(\d+) "+pattern,current,re.M)
+                if len(matches) >= occurrence:return matches[occurrence-1]
                 time.sleep(.2)
             raise AssertionError(f"Missing {pattern}\n{current}")
-        def button(name,exact=True):
-            return find(r"button "+re.escape(name)+(r"\s*(?:,|$)" if exact else ""))
-        def click(name,exact=True):
-            ui("click","--element-index",button(name,exact),"--no-screenshot")
+        def button(name,exact=True,occurrence=1):
+            return find(r"button "+re.escape(name)+(r"\s*(?:,|$)" if exact else ""), occurrence)
+        def click(name,exact=True,occurrence=1):
+            ui("click","--element-index",button(name,exact,occurrence),"--no-screenshot")
         def key(key):
             ui("press-key","--key",key,"--no-screenshot")
         def custom_dates():
@@ -290,6 +300,12 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
             print(f"Passed custom dates in {lang} at {size}, including Done, Escape, filter/screen navigation and same-day correction.")
 
         def capture(name):
+            dst=output/f"{lang}-{size}-{name}.png"
+            if package_capture:
+                shot = ui("get-app-state")["screenshot"]["path"]
+                shutil.copyfile(shot, dst)
+                print(dst, flush=True)
+                return
             shot=home/"capture.png"
             shot.unlink(missing_ok=True)
             request=home/"capture.request"
@@ -301,9 +317,122 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
                 if not request.exists():request.touch()
                 time.sleep(.4)
             if not shot.exists():raise RuntimeError("Native Metal capture unavailable")
-            dst=output/f"{lang}-{size}-{name}.png"
             shutil.copyfile(shot,dst)
             print(dst,flush=True)
+        def compare_models():
+            compare = loc("Compare previous", "이전 기간 비교")
+            hide = loc("Hide comparison", "비교 숨기기")
+            change = loc("Token change", "토큰 증감")
+            prior = loc("Previous only", "이전 기간에만 있음")
+
+            def enter(field, value):
+                applied = field + r"[^\n]*Value: " + re.escape(value) + r"$"
+                if re.search(applied, tree(), re.M):
+                    return
+                try:
+                    ui("set-value", "--element-index", find(field), "--value", value, "--no-screenshot")
+                except RuntimeError as error:
+                    if error.args[0].get("code") != "verification_failed":
+                        raise
+                    if not re.search(applied, tree(), re.M):
+                        ui("click", "--element-index", find(field), "--no-screenshot")
+                        ui("hotkey", "--key", "cmd+a", "--no-screenshot")
+                        ui("type-text", "--text", value, "--no-screenshot")
+                find(applied)
+
+            def set_dates(first, last):
+                click(loc("Custom", "직접 선택"))
+                for label, value in [(loc("Start date", "시작일"), first), (loc("End date", "종료일"), last)]:
+                    enter(r"text field(?: \(settable\))? " + re.escape(label), value)
+                click(loc("Apply", "적용"))
+                find(r"text " + re.escape(f"{first} – {last}") + "$")
+
+            def has_text(label):
+                find(r"text " + re.escape(label) + "$")
+
+            def evidence(name):
+                (output/f"{lang}-{size}-{name}.txt").write_text(tree(), encoding="utf-8")
+                capture(name)
+
+            click(loc("Models", "모델"))
+            button("CSV")
+            set_dates("2026-12-10", "2026-12-11")
+            has_text("330")
+            button(compare)
+            evidence("selected-period")
+            if not package_capture and size == "compact":
+                key("c")
+                button(hide)
+                print("The C keyboard shortcut opened the comparison.", flush=True)
+            else:
+                click(compare)
+            button(hide)
+            button("CSV")
+            button("JSON")
+            has_text("2026-12-10 – 2026-12-11")
+            has_text("2026-12-08 – 2026-12-09")
+            for text in ["330", "300", "+30"]:
+                has_text(text)
+            for model, value in [("gpt-5", "+80"), ("gpt-5-mini", "-130"), ("gpt-5-nano", "+80")]:
+                button(f"{model} · openai · {change} {value}")
+            evidence("baseline-comparison")
+            print("One toggle gave 330 versus 300 (+30) and +80, -130, +80 with zero date edits or manual calculations after activation.")
+
+            set_dates("2026-12-13", "2026-12-13")
+            has_text("2026-12-12 – 2026-12-12")
+            for text in ["75", "72", "+3"]:
+                has_text(text)
+            legacy = f"gpt-5-legacy · openai · {prior} · {change} -40"
+            button(legacy)
+            button(f"qa-shared-model · unknown · {change} +18")
+            evidence("prior-only")
+            click(legacy)
+            has_text("2026-12-12 – 2026-12-12")
+            click(loc("Back", "뒤로"))
+            button(legacy)
+            click(loc("Client", "클라이언트"))
+            click("Claude Code")
+            click(loc("Done", "닫기"))
+            for text in ["30", "12", "+18"]:
+                has_text(text)
+            assert legacy not in tree()
+            click("Claude Code  ×")
+            has_text("+3")
+            click(loc("Provider", "공급자"))
+            click("openai")
+            click(loc("Done", "닫기"))
+            for text in ["45", "60", "-15"]:
+                has_text(text)
+            assert f"qa-shared-model · unknown · {change}" not in tree()
+            click(loc("Model", "모델"), occurrence=1 if lang == "en" else 2)
+            click("qa-shared-model · openai")
+            click(loc("Done", "닫기"))
+            for text in ["45", "20", "+25"]:
+                has_text(text)
+            assert legacy not in tree()
+            evidence("filtered-comparison")
+            click("qa-shared-model · openai  ×")
+            has_text("-15")
+
+            search = r"text field(?: \(settable\))? " + re.escape(loc("Search usage", "사용량 검색"))
+            enter(search, "gpt-5-legacy")
+            has_text("-40")
+            button(legacy)
+            assert f"qa-shared-model · openai · {change}" not in tree()
+            ui("hotkey", "--key", "cmd+k", "--no-screenshot")
+            ui("hotkey", "--key", "cmd+a", "--no-screenshot")
+            key("Backspace")
+            has_text("-15")
+            set_dates("2026-12-03", "2026-12-03")
+            has_text(loc("No token counts observed in either period. Undated records are excluded.",
+                         "두 기간에 관측된 토큰 수가 없습니다. 날짜 미상 기록은 제외됩니다."))
+            evidence("empty-comparison")
+            click(loc("All", "전체"))
+            has_text(loc("Choose a period with a start and end date to compare.",
+                         "이전 기간과 비교하려면 시작일과 종료일이 있는 기간을 선택하세요."))
+            click(hide)
+            button(compare)
+            print("Prior-only drill-down, client/provider/model and search recalculation, bounded empty, All, and comparison dismissal passed.")
         def connection(daemon):
             waiting = loc("Wait for reconnection or select Restart collector.",
                           "연결을 기다리거나 수집기 재시작을 선택하세요.")
@@ -393,6 +522,9 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
                 daemon.send_signal(signal.SIGSTOP)
             app=start("aitm-desktop")
             click(loc("Usage","사용량"))
+            if comparison_only:
+                compare_models()
+                return
             if connection_only:
                 connection(daemon)
                 return
@@ -468,5 +600,8 @@ if __name__=="__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--custom-dates-only", action="store_true", help="Test date validation and dismissal against Seoul day boundaries")
     mode.add_argument("--connection-only", action="store_true", help="Test held collector IPC, automatic recovery and a connected scan failure")
+    mode.add_argument("--comparison-only", action="store_true", help="Compare two periods with the same filters and search")
+    parser.add_argument("--package-capture", action="store_true", help="Capture the background window of a packaged desktop")
     args=parser.parse_args()
-    journey(args.bin_dir.resolve(),args.captures.resolve(),args.locale,args.size,args.custom_dates_only,args.connection_only)
+    journey(args.bin_dir.resolve(),args.captures.resolve(),args.locale,args.size,args.custom_dates_only,
+            args.connection_only,args.comparison_only,args.package_capture)

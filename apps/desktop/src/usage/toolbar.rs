@@ -268,6 +268,24 @@ impl Board {
                 .child(glyph("chevron-down", SUB, 10.)),
             );
         }
+        if self.usage.location.screen == Screen::Models {
+            let compare = self.usage.location.compare;
+            bar = bar.child(
+                compact_button(
+                    "usage-compare",
+                    if compare {
+                        t("비교 숨기기", "Hide comparison")
+                    } else {
+                        t("이전 기간 비교", "Compare previous")
+                    },
+                    compare,
+                    c,
+                    |b, _, _| b.toggle_usage_comparison(),
+                )
+                .aria_keyshortcuts("C")
+                .tooltip(tip(t("키보드 단축키 C", "Keyboard shortcut C"))),
+            );
+        }
         let mut result = col().flex_none().child(bar);
         if let Some(menu) = &self.usage.menu {
             result = result.child(self.usage_menu(menu, c));
@@ -286,6 +304,7 @@ impl Board {
                     b.dismiss_usage_dates();
                     b.usage.location.query.scope.remove(i);
                     b.usage.location.page = 0;
+                    b.usage.location.selected = None;
                 },
             ));
         }

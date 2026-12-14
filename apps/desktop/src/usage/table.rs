@@ -42,7 +42,8 @@ impl Board {
     pub(super) fn usage_table(&self, r: &Results, width: f32, c: &Context<Self>) -> Vec<Div> {
         let loc = &self.usage.location;
         let q = &r.key.query;
-        let count = r.main.rows.len();
+        let count = r.table_len();
+        let comparison = r.comparison.as_ref().and_then(comparison::State::report);
         let page = loc.page.min(count.saturating_sub(1) / PAGE);
         let mut out = col().w_full();
         let search = if q.search.is_empty() {
@@ -110,7 +111,7 @@ impl Board {
         ];
         let show_col = |sort: Sort| match sort {
             Sort::CacheHit => r.key.screen == Screen::Models || loc.breakdown,
-            Sort::Sessions => width >= 700.,
+            Sort::Sessions => width >= if comparison.is_some() { 900. } else { 700. },
             _ => true,
         };
         let heading = |sort: Sort, text: &'static str| {
@@ -142,6 +143,14 @@ impl Board {
             if show_col(sort) {
                 header = header.child(heading(sort, name).w(px(width)).justify_end());
             }
+        }
+        let change_width = px(94.);
+        if comparison.is_some() {
+            header = header.child(
+                txt(t("토큰 증감", "Token change"), 11.5, SUB)
+                    .w(change_width)
+                    .text_right(),
+            );
         }
         let trend_col = r.key.screen == Screen::Models;
         out = out
@@ -217,10 +226,31 @@ impl Board {
             );
         }
         let mut rows = vec![out];
-        for (idx, item) in r.main.rows.iter().enumerate().skip(page * PAGE).take(PAGE) {
+        let unobserved = Metrics::default();
+        for (idx, (item, prior)) in r.table_rows().enumerate().skip(page * PAGE).take(PAGE) {
             let key = item.key.clone();
             let name = label(&key);
-            let v = &item.values;
+            let v = if prior.is_some() {
+                &unobserved
+            } else {
+                &item.values
+            };
+            let change = comparison.map(|report| report.change(&key, v.tokens));
+            let accessible_name = if let Some(change) = &change {
+                let mut name = name.clone();
+                if prior.is_some() {
+                    name.push_str(t(" · 이전 기간에만 있음", " · Previous only"));
+                }
+                if change == "—" {
+                    name.push_str(t(" · 토큰 증감 미제공", " · Token change unavailable"));
+                } else {
+                    name.push_str(t(" · 토큰 증감 ", " · Token change "));
+                    name.push_str(change);
+                }
+                name
+            } else {
+                name.clone()
+            };
             let mut name_cell = col()
                 .flex_1()
                 .min_w_0()
@@ -243,12 +273,12 @@ impl Board {
             let selected = loc.selected == Some(idx);
             let mut item_button = raw_control(
                 format!("usage-row-{idx}"),
-                name,
+                accessible_name,
                 selected,
                 c,
                 move |b, w, c| {
                     b.usage.location.selected = Some(idx);
-                    b.open_usage_bucket(key.clone(), w, c);
+                    b.open_usage_table_row(key.clone(), prior, false, w, c);
                 },
             )
             .flex_1()
@@ -259,7 +289,8 @@ impl Board {
             .h(px(if q.group == Group::Agent { 36. } else { 28. }))
             .gap(px(8.))
             .child(icon(&item.key))
-            .child(name_cell);
+            .child(name_cell)
+            .when(comparison.is_some(), |button| button.tooltip(tip(name)));
             let records = match (v.messages, v.requests) {
                 (Some(n), Some(a)) => format!("{n} + {a}r"),
                 (Some(n), None) => n.to_string(),
@@ -295,8 +326,16 @@ impl Board {
                     );
                 }
             }
+            if let Some(change) = change {
+                item_button = item_button.child(
+                    mono(change, 11.5, TEXT)
+                        .w(change_width)
+                        .text_right()
+                        .truncate(),
+                );
+            }
             let trend_key = item.key.clone();
-            let copy = serde_json::to_string(item.as_ref()).unwrap_or_default();
+            let copy = serde_json::to_string(item).unwrap_or_default();
             let mut table_row = col().child(
                 row()
                     .w_full()
@@ -312,11 +351,7 @@ impl Board {
                                 false,
                                 c,
                                 move |b, w, c| {
-                                    b.save_usage_location(w, c);
-                                    b.usage.location.query.scope.push(trend_key.clone());
-                                    b.usage.location.screen = Screen::Time;
-                                    b.set_usage_group(Group::Day);
-                                    b.usage_search.update(c, |s, c| s.set_value("", w, c));
+                                    b.open_usage_table_row(trend_key.clone(), prior, true, w, c);
                                 },
                             )
                             .w(px(47.))

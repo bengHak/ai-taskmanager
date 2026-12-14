@@ -34,6 +34,18 @@ impl Period {
         };
         Some((start, today))
     }
+
+    pub fn preceding(self, today: NaiveDate) -> Option<Self> {
+        let (start, end) = self.dates(today)?;
+        let length = u64::try_from((end - start).num_days() + 1).ok()?;
+        if length == 0 {
+            return None;
+        }
+        Some(Self::Custom(
+            start.checked_sub_days(Days::new(length))?,
+            start.pred_opt()?,
+        ))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

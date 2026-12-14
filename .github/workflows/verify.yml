@@ -66,6 +66,9 @@ jobs:
         name: Verify By Command drill-down from the Windows ZIP
         run: python tests/command_drilldown.py target/AITM-windows-x64.zip
       - if: runner.os == 'Windows'
+        name: Verify Usage Models comparison from the Windows ZIP
+        run: python tests/usage_comparison.py target/AITM-windows-x64.zip
+      - if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: AITM-windows-x64
