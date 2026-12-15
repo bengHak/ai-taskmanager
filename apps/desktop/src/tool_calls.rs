@@ -558,6 +558,7 @@ impl GlobalState {
 #[derive(Default)]
 pub(super) struct SessionState {
     pub key: Option<Key>,
+    section_expanded: bool,
     pub tool_filter: Option<String>,
     pub status_filter: StatusFilter,
     pub order: SortOrder,
@@ -578,6 +579,7 @@ impl SessionState {
             return;
         }
         self.key = key;
+        self.section_expanded = false;
         self.tool_filter = None;
         self.status_filter = StatusFilter::All;
         self.order = SortOrder::NewestFirst;
@@ -635,6 +637,7 @@ pub(super) struct View {
 impl View {
     pub(super) fn on_session_selected(&mut self, key: Option<Key>) {
         self.session.reset_for_session(key);
+        self.session.section_expanded = false;
     }
 
     pub(super) fn on_collector_reconnected(&mut self) {
@@ -1026,7 +1029,6 @@ impl Board {
 
     pub(super) fn sync_session_tool_calls(&mut self, w: &mut Window, c: &mut Context<Self>) {
         let Some(s) = self.chosen() else {
-            self.tool_calls.session.reset_for_session(None);
             return;
         };
         let key = (s.source.clone(), s.id.clone());
@@ -1342,8 +1344,7 @@ impl Board {
         }
     }
 
-    /// Self-contained, reusable per-session Tool Calls section mounted inside the
-    /// right-side Session Detail sidebar.
+    /// Per-session Tool Calls section shared by all Session Detail layouts.
     pub(super) fn session_tool_calls_section(&self, s: &Session, c: &Context<Self>) -> Div {
         let loc = locale();
         if is_unsupported_source(s) {
@@ -1389,23 +1390,49 @@ impl Board {
 
         let open_key = (s.source.clone(), s.id.clone());
         let open_label = session_label(s);
+        let expanded = state.section_expanded;
+        let title = format!(
+            "{} {}",
+            loc.pick("툴콜", "Tool Calls"),
+            exact_tokens(total_calls)
+        );
+        let toggle = raw_control(
+            "session-tool-calls-toggle",
+            title.clone(),
+            false,
+            c,
+            |b, _, _| {
+                b.tool_calls.session.section_expanded = !b.tool_calls.session.section_expanded
+            },
+        )
+        .debug_selector(|| "session-tool-calls-toggle".into())
+        .aria_expanded(expanded)
+        .h(px(28.))
+        .gap(px(5.))
+        .px(px(4.))
+        .bg(gpui::transparent_black())
+        .border_color(gpui::transparent_black())
+        .hover(|r| r.bg(rgb(HOVER)))
+        .child(glyph(
+            if expanded {
+                "chevron-down"
+            } else {
+                "chevron-right"
+            },
+            SUB,
+            12.,
+        ))
+        .child(txt(title, 12., TEXT).font_weight(FontWeight::SEMIBOLD))
+        .tooltip(tip(if expanded {
+            loc.pick("툴콜 접기", "Collapse tool calls")
+        } else {
+            loc.pick("툴콜 펼치기", "Expand tool calls")
+        }));
         let header = row()
             .min_h(px(28.))
             .flex_wrap()
             .gap(px(5.))
-            .child(glyph("wrench", VIOLET, 13.))
-            .child(
-                txt(
-                    format!(
-                        "{} {}",
-                        loc.pick("툴콜", "Tool Calls"),
-                        exact_tokens(total_calls)
-                    ),
-                    12.,
-                    TEXT,
-                )
-                .font_weight(FontWeight::SEMIBOLD),
-            )
+            .child(toggle)
             .when(failed_calls > 0, |r| {
                 r.child(tag(
                     format!("{} {}", loc.pick("실패", "Failed"), failed_calls),
@@ -1451,6 +1478,10 @@ impl Board {
             .border_1()
             .border_color(rgb(BORDER_CARD))
             .child(header);
+
+        if !expanded {
+            return card;
+        }
 
         if let Some(FetchError::UnsupportedDaemon) = &state.error {
             return card.child(
@@ -3463,11 +3494,9 @@ mod tests {
     }
 
     #[cfg(debug_assertions)]
-    #[core::prelude::v1::test]
-    fn session_tool_calls_scroll_without_moving_the_inspector() {
-        let mut app = TestAppContext::single();
+    fn open_session_fixture(app: &mut TestAppContext) -> WindowHandle<Board> {
         app.update(gpui::init);
-        let window = app.open_window(size(px(820.), px(540.)), |w, c| {
+        app.open_window(size(px(820.), px(540.)), |w, c| {
             let feed = c.new(|_| Feed::new());
             let updater = c.new(|_| update::Updater::new());
             let mut board = Board::new(w, c, &feed, &updater);
@@ -3477,24 +3506,108 @@ mod tests {
                 title: Some("Tool call scroll fixture".into()),
                 ..Default::default()
             };
+            let other = Session {
+                id: "sess-2".into(),
+                title: Some("Another session".into()),
+                ..session.clone()
+            };
             board.data = Rc::new(feed::FeedSnapshot::from_snapshot(Snapshot {
-                sessions: vec![session],
+                sessions: vec![session, other],
                 ..Default::default()
             }));
             board.page = Page::Monitor;
             let key = ("Codex".into(), "sess-1".into());
-            board.select(key.clone());
+            board.select(key);
             board.status = Some("Fixture collector is disconnected".into());
-            board.tool_calls.session.key = Some(key);
             board.tool_calls.session.list.items = (0..30)
                 .map(|i| make_record(&format!("call-{i}"), "exec_command", Some("git status")))
                 .collect();
             board
-        });
+        })
+    }
+
+    #[cfg(debug_assertions)]
+    fn draw(cx: &mut VisualTestContext) {
+        cx.update(|w, c| w.draw(c).clear(c));
+    }
+
+    #[cfg(debug_assertions)]
+    fn toggle_section(cx: &mut VisualTestContext, outer: &ScrollHandle) {
+        let toggle = cx.debug_bounds("session-tool-calls-toggle").unwrap();
+        if !outer.bounds().contains(&toggle.center()) {
+            let offset = outer.offset().y + outer.bounds().center().y - toggle.center().y;
+            outer.set_offset(point(px(0.), offset.clamp(-outer.max_offset().y, px(0.))));
+            draw(cx);
+        }
+        let toggle = cx.debug_bounds("session-tool-calls-toggle").unwrap();
+        assert!(outer.bounds().contains(&toggle.center()));
+        cx.simulate_click(toggle.center(), Modifiers::default());
+        draw(cx);
+    }
+
+    #[cfg(debug_assertions)]
+    #[core::prelude::v1::test]
+    fn session_tool_calls_disclosure_follows_the_open_detail() {
+        let mut app = TestAppContext::single();
+        let window = open_session_fixture(&mut app);
         let board = window.root(&mut app).unwrap();
         let outer = app.read(|c| board.read(c).inspector_scroll.clone());
         let mut cx = VisualTestContext::from_window(window.into(), &app);
-        let draw = |cx: &mut VisualTestContext| cx.update(|w, c| w.draw(c).clear(c));
+        let list = "session-tool-calls-list";
+        draw(&mut cx);
+        assert!(cx.debug_bounds(list).is_none());
+        let collapsed_scroll = outer.max_offset().y;
+        toggle_section(&mut cx, &outer);
+        assert!(cx.debug_bounds("session-tc-row-0").is_some());
+        assert!(outer.max_offset().y > collapsed_scroll);
+
+        // A revision refresh redraws this same detail with the choice intact.
+        cx.update(|_, c| {
+            board.update(c, |b, c| {
+                b.tool_calls_revision = Some(1);
+                b.tool_calls.on_collector_reconnected();
+                c.notify();
+            });
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("session-tc-row-0").is_some());
+        toggle_section(&mut cx, &outer);
+        assert!(cx.debug_bounds(list).is_none());
+        assert_eq!(outer.max_offset().y, collapsed_scroll);
+
+        toggle_section(&mut cx, &outer);
+        cx.update(|_, c| {
+            board.update(c, |b, c| {
+                b.select(("Codex".into(), "sess-2".into()));
+                c.notify();
+            });
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds(list).is_none());
+        toggle_section(&mut cx, &outer);
+        assert!(cx.debug_bounds(list).is_some());
+        cx.update(|w, c| {
+            board.update(c, |b, c| {
+                b.close_detail(w, c);
+                b.select(("Codex".into(), "sess-2".into()));
+                c.notify();
+            });
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds(list).is_none());
+    }
+
+    #[cfg(debug_assertions)]
+    #[core::prelude::v1::test]
+    fn session_tool_calls_scroll_without_moving_the_inspector() {
+        let mut app = TestAppContext::single();
+        let window = open_session_fixture(&mut app);
+        let board = window.root(&mut app).unwrap();
+        let outer = app.read(|c| board.read(c).inspector_scroll.clone());
+        let mut cx = VisualTestContext::from_window(window.into(), &app);
+        draw(&mut cx);
+        toggle_section(&mut cx, &outer);
+        outer.set_offset(Point::default());
         draw(&mut cx);
         let list = cx.debug_bounds("session-tool-calls-list").unwrap();
         let show_list = outer.bounds().top() + px(80.) - list.top();

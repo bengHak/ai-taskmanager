@@ -905,8 +905,11 @@ impl Board {
         self.prompts.get(&s.source)?.get(&s.id)
     }
     fn select(&mut self, key: Key) {
-        if self.selected.as_ref() != Some(&key) {
+        let session_changed = self.selected.as_ref() != Some(&key);
+        if session_changed {
             self.chrome_prompt = None;
+        }
+        if session_changed || !self.detail {
             self.tool_calls.on_session_selected(Some(key.clone()));
         }
         if !self.detail {

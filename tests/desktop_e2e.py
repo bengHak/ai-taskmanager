@@ -33,6 +33,7 @@ def main():
     parser.add_argument("--chrome-transport", action="store_true", help="Exercise Chrome host transport repair")
     parser.add_argument("--command-drilldown", action="store_true", help="Exercise By Command with synthetic calls")
     parser.add_argument("--command-triage", action="store_true", help="Exercise By Command failure triage")
+    parser.add_argument("--session-tool-calls", action="store_true", help="Exercise Session Detail tool call disclosure")
     parser.add_argument("--captures", type=Path, help="Save screenshots of the native window")
     args = parser.parse_args()
     binaries = args.bin_dir.resolve()
@@ -672,9 +673,68 @@ def main():
                   "combined source/model/search, empty state, restoring rows, global reset and prior-only drill-down "
                   "under the existing Log status rules.")
 
+        def session_tool_calls():
+            english = env.get("AITM_LOCALE") == "en"
+
+            def tr(ko, en):
+                return en if english else ko
+
+            def heading(count):
+                return tr("툴콜", "Tool Calls") + f" {count}"
+
+            def ingest(uid, target):
+                call = dict(source="Codex", session_id="qa-command-main", call_uid=uid,
+                            tool_name="exec_command", target_summary=target, status="completed",
+                            started_at=int(time.time() * 1000) - 1000, origin="observer")
+                cli("tool-calls", "--ingest", input=json.dumps(call) + "\n")
+
+            close = tr("닫기", "Close")
+            open_log = tr("전체 보기 ↗", "Open in Tool Calls ↗")
+            compact = env.get("AITM_QA_WINDOW") == "compact"
+            button("QA Command Session")
+            wait("button " + heading(5))
+            wait("button " + open_log)
+            absent("qa-failure")
+            capture("01-default-collapsed")
+            button(heading(5))
+            wait("qa-failure")
+            capture("02-expanded")
+            ingest("qa-open-update", "qa-visible-refresh")
+            wait("button " + heading(6))
+            wait("qa-visible-refresh")
+            if not compact:
+                button(tr("상세 확장", "Expand detail"))
+                wait("qa-visible-refresh")
+                capture("03-expanded-detail")
+            button(heading(6))
+            absent("qa-visible-refresh")
+            ingest("qa-closed-update", "qa-hidden-refresh")
+            wait("button " + heading(7))
+            absent("qa-hidden-refresh")
+            button(heading(7))
+            wait("qa-hidden-refresh")
+            if compact:
+                button(close)
+            else:
+                button(tr("상세 축소", "Collapse detail"))
+                wait("qa-hidden-refresh")
+            button("QA Other Model")
+            wait("button " + heading(1))
+            absent("qa-other-model")
+            button(heading(1))
+            wait("qa-other-model")
+            button(close)
+            button("QA Other Model")
+            wait("button " + heading(1))
+            absent("qa-other-model")
+            button(open_log)
+            wait(tr("툴콜 로그 (1건)", "Tool Call Log (1)"))
+            wait("qa-other-model")
+            print("Passed session Tool Calls default, toggle, live refresh, session switch, reopen, and full log.")
+
         try:
             if (args.local_only or args.doctor_only or args.codex_doctor or args.chrome_transport
-                    or args.command_drilldown or args.command_triage):
+                    or args.command_drilldown or args.command_triage or args.session_tool_calls):
                 env["AITM_SKIP_ONBOARDING"] = "1"
             if args.doctor_only:
                 env.update(AITM_LOCALE="en", GEMINI_CLI_HOME=directory, ORCA_DATA_DIR=directory)
@@ -687,7 +747,7 @@ def main():
                 time.sleep(.05)
             if not key_path.exists():
                 raise RuntimeError("The isolated collector did not start")
-            if args.command_drilldown or args.command_triage:
+            if args.command_drilldown or args.command_triage or args.session_tool_calls:
                 seed_command_drilldown(Path(env["AITM_HOME"]), cli, triage=args.command_triage)
             desktop = start("aitm-desktop")
             tree()
@@ -696,6 +756,9 @@ def main():
                 return
             if args.command_drilldown:
                 command_drilldown()
+                return
+            if args.session_tool_calls:
+                session_tool_calls()
                 return
             if args.chrome_transport:
                 chrome_transport()
@@ -1019,6 +1082,8 @@ def main():
             wait("툴콜 18")
             wait("실패 1")
             wait("전체 보기 ↗")
+            absent("cargo test -p aitm --test lifecycle")
+            button("툴콜 18")
             # Filter inside per-session Tool Calls section via top-tool chip.
             click(r"button exec_command \d+")
             wait("cargo test -p aitm --test lifecycle")
@@ -1027,7 +1092,9 @@ def main():
             wait("exit code 101")
             wait("호출 ID")
             click(r"button exec_command \d+")
-            # Jump 1-click from session sidebar to global Tool Calls tab pre-filtered to this session.
+            # Jump straight to the filtered full log with the section collapsed.
+            button("툴콜 18")
+            absent("cargo test -p aitm --test lifecycle")
             button("전체 보기 ↗")
             wait("전체 툴콜 로그 (18건)")
             click(r"button 세션: [^\n]+ ✕")
