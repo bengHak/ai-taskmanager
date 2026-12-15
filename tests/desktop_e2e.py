@@ -721,7 +721,7 @@ def main():
             command_pill = tr("명령어", "Command")
             search = tr("툴콜 검색", "Search tool calls")
             button(tr("툴콜", "Tool Calls"))
-            button("1h")
+            button(tr("1시간", "1h"))
             button(stats)
             button(tr("소스: 전체 ▾", "Source: All ▾"))
             click(r"button Codex$")
@@ -1128,6 +1128,12 @@ def main():
                 env.update(GEMINI_CLI_HOME=directory, ORCA_DATA_DIR=directory)
                 provider = Path(directory) / "antigravity-cli"
                 provider.mkdir()
+            elif (args.codex_doctor or args.doctor_fix_gui or args.chrome_transport
+                    or args.command_drilldown or args.command_triage or args.command_mean
+                    or args.session_tool_calls or args.slowest_tool_calls):
+                env.setdefault("AITM_LOCALE", "ko")
+            else:
+                env["AITM_LOCALE"] = "ko"
             collector = start("aitm-daemon")
             key_path = Path(env["AITM_HOME"]) / "ipc.key"
             deadline = time.monotonic() + 10
@@ -1510,11 +1516,11 @@ def main():
             click(r"button 세션: [^\n]+ ✕")
             wait("전체 툴콜 로그 (51건)")
             wait("총 호출")
-            # Time window pills (1h / 24h / 7d / 전체) all work cleanly.
-            button("1h")
+            # Time window pills (1시간 / 24시간 / 7일 / 전체) all work cleanly.
+            button("1시간")
             wait("전체 툴콜 로그 (51건)")
-            button("24h")
-            button("7d")
+            button("24시간")
+            button("7일")
             button("전체")
             # Raw vs Canonical grouping toggle merges exec_command + Bash into shell (13).
             wait("button exec_command · 9")

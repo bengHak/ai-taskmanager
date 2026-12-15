@@ -179,7 +179,8 @@ pub(super) fn supplement(
             && let Some(tool) = entry.tool_calls.last()
         {
             d.last_operation = Some(format!(
-                "도구 호출 · {}",
+                "{}{}",
+                super::TOOL_CALL_OP_PREFIX,
                 tool.name
                     .chars()
                     .filter(|c| c.is_ascii_alphanumeric() || *c == '_')

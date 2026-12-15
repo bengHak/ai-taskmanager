@@ -604,7 +604,7 @@ impl Board {
             tr(Msg::ConnectionsNoticeResumed),
         ) {
             self.set_feed_paused(c, &source, false);
-            self.notice = format!("{source} · {}", self.notice);
+            self.notice = format!("{} · {}", display_service_name(&source), self.notice);
             self.poll_collector(c);
         }
     }
@@ -1203,6 +1203,7 @@ impl Board {
         }
         let search_empty = self.active_search().read(c).value().is_empty();
         let loc = locale();
+        let compact_latin_euro = compact && matches!(loc, Locale::Es | Locale::De | Locale::Fr);
         // Search stays last so Cmd/Ctrl+K followed by Tab reaches the first page control.
         bar.child(div().flex_1())
             .child(self.doctor_status_button(compact, c))
@@ -1219,7 +1220,7 @@ impl Board {
                     let search_w = match (compact, loc.is_cjk(), compact_latin_euro, self.page) {
                         (false, _, _, _) => 204.,
                         (true, true, _, _) => 148.,
-                        (true, false, true, _) => 162.,
+                        (true, false, true, _) => 152.,
                         (true, false, false, Page::Monitor | Page::ToolCalls | Page::Usage) => 140.,
                         (true, false, false, _) => 124.,
                     };
@@ -1259,7 +1260,6 @@ impl Board {
                     )
                 },
             )
-
     }
 }
 impl Render for Board {

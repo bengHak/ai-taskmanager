@@ -717,10 +717,11 @@ impl Render for Attention {
             let branch = branch_label(s);
             let phase = s.phase();
             let state = match group {
-                Group::Result => {
-                    let count = unread_count(s).to_string();
-                    fmt(Msg::CommonUnreadCount, &[("count", &count)])
-                }
+                Group::Result => plural(
+                    Msg::CommonUnreadCountOne,
+                    Msg::CommonUnreadCountOther,
+                    unread_count(s),
+                ),
                 Group::Recovery if s.observation_lost() => tr(Msg::CommonObservationLost).into(),
                 Group::Recovery => phase.label().into(),
                 Group::Response => monitor::waiting_reason(s)

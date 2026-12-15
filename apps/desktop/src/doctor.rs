@@ -8,7 +8,7 @@ pub(super) struct Doctor {
     generation: u64,
     busy: bool,
     report: Option<Report>,
-    status: Option<&'static str>,
+    status: Option<Msg>,
 }
 
 fn check_tone(finding: Finding) -> u32 {
@@ -49,17 +49,18 @@ fn check_tone(finding: Finding) -> u32 {
     }
 }
 
-fn component_label(component: &'static str) -> &'static str {
+fn component_label(component: &'static str, loc: Locale) -> &'static str {
     match component {
-        "Build" => t("빌드", "Build"),
-        "History" => t("기록", "History"),
-        "Run" => t("실행", "Run"),
-        "Session" => t("세션", "Session"),
-        "Sessions" => t("세션 상태", "Sessions"),
-        "Chrome host" => t("Chrome 호스트", "Chrome host"),
-        "Chrome bridge" => t("Chrome 브리지", "Chrome bridge"),
-        "Provider record" => t("원본 기록", "Provider record"),
-        "Chrome tab" => t("Chrome 탭", "Chrome tab"),
+        "Build" => tr_for(loc, Msg::DoctorComponentBuild),
+        "History" => tr_for(loc, Msg::DoctorComponentHistory),
+        "Run" => tr_for(loc, Msg::DoctorComponentRun),
+        "Session" => tr_for(loc, Msg::DoctorComponentSession),
+        "Sessions" => tr_for(loc, Msg::DoctorComponentSessions),
+        "Chrome host" => tr_for(loc, Msg::DoctorComponentChromeHost),
+        "Chrome bridge" => tr_for(loc, Msg::DoctorComponentChromeBridge),
+        "Provider record" => tr_for(loc, Msg::DoctorComponentProviderRecord),
+        "Chrome tab" => tr_for(loc, Msg::DoctorComponentChromeTab),
+        "Source" => tr_for(loc, Msg::CommonSource),
         s => s,
     }
 }
@@ -105,67 +106,69 @@ impl Board {
     }
 
     pub(super) fn doctor_status_button(&self, compact: bool, c: &Context<Self>) -> Control {
+        let loc = locale();
+        let compact_latin_euro = compact && matches!(loc, Locale::Es | Locale::De | Locale::Fr);
         let status_label = if self.status.is_none() {
             if compact {
-                t("로컬 연결 정상", "Connected")
+                tr_for(loc, Msg::NavStatusConnectedCompact)
             } else {
-                t("로컬 연결 정상", "Local connected")
+                tr_for(loc, Msg::NavStatusConnected)
             }
         } else if compact {
-            t("수집기 연결 대기", "Connecting")
+            tr_for(loc, Msg::NavStatusWaitingCompact)
         } else {
-            t("수집기 연결 대기", "Waiting for collector")
+            tr_for(loc, Msg::NavStatusWaiting)
         };
-        raw_control(
+        let tooltip_text = if compact_latin_euro {
+            format!("{status_label} · {}", tr_for(loc, Msg::DoctorHeaderTooltip))
+        } else {
+            tr_for(loc, Msg::DoctorHeaderTooltip).to_owned()
+        };
+        let mut ctrl = raw_control(
             "top-open-doctor",
             format!("{status_label} · Doctor"),
             false,
             c,
             |b, _, c| b.open_global_doctor(c),
         )
+        .debug_selector(|| "nav-doctor-status".into())
         .mr(px(if compact { 4. } else { 6. }))
         .h(px(26.))
-        .px(px(7.))
-        .gap(px(6.))
+        .px(px(if compact_latin_euro { 6. } else { 7. }))
+        .gap(px(if compact_latin_euro { 5. } else { 6. }))
         .bg(gpui::transparent_black())
         .border_color(gpui::transparent_black())
         .hover(|s| s.bg(rgb(RAISED)).border_color(rgb(LINE)))
-        .tooltip(tip(t("관측 진단 · Doctor 열기", "Open Observation Doctor")))
+        .tooltip(tip(tooltip_text))
         .child(
             div()
                 .flex_none()
                 .size(px(7.))
                 .rounded_full()
                 .bg(rgb(if self.status.is_none() { GREEN } else { AMBER })),
-        )
-        .child(
-            txt(status_label, if compact { 11. } else { 12. }, SUB).font_weight(FontWeight::MEDIUM),
-        )
-        .child(txt("Doctor", if compact { 11. } else { 12. }, ACCENT))
+        );
+        if !compact_latin_euro {
+            ctrl = ctrl.child(
+                txt(status_label, if compact { 11. } else { 12. }, SUB)
+                    .font_weight(FontWeight::MEDIUM),
+            );
+        }
+        ctrl.child(txt("Doctor", if compact { 11. } else { 12. }, ACCENT))
     }
 
     pub(super) fn issue_doctor_button(&self, id: &'static str, c: &Context<Self>) -> Control {
         let source = self.source.clone();
-        button(
-            id,
-            t("진단 실행 · Doctor", "Run Doctor"),
-            true,
-            c,
-            move |b, _, c| {
-                if let Some(source) = &source {
-                    b.open_doctor(source.clone(), None, c);
-                } else {
-                    b.open_global_doctor(c);
-                }
-            },
-        )
+        button(id, tr(Msg::DoctorIssueCta), true, c, move |b, _, c| {
+            if let Some(source) = &source {
+                b.open_doctor(source.clone(), None, c);
+            } else {
+                b.open_global_doctor(c);
+            }
+        })
         .h(px(22.))
         .px(px(7.))
         .text_size(px(11.))
-        .tooltip(tip(t(
-            "관측 문제를 진단하고 자동 복구 가능한 항목을 확인합니다.",
-            "Check observation issues and see what Doctor Fix can repair.",
-        )))
+        .tooltip(tip(tr(Msg::DoctorIssueCtaTooltip)))
     }
 
     pub(super) fn run_doctor(&mut self, action: Option<Action>, c: &mut Context<Self>) {
@@ -177,9 +180,9 @@ impl Board {
         self.doctor.generation += 1;
         let generation = self.doctor.generation;
         self.doctor.status = Some(match action {
-            Some(Action::Fix) => t("자동 복구(Doctor Fix) 실행 중…", "Running Doctor Fix…"),
-            Some(_) => t("복구 요청 중…", "Running selected repair…"),
-            None => t("관측 근거 확인 중…", "Checking observation evidence…"),
+            Some(Action::Fix) => Msg::DoctorStatusRunningFix,
+            Some(_) => Msg::DoctorStatusRunningRepair,
+            None => Msg::DoctorStatusChecking,
         });
         let target = self.doctor.target.clone();
         c.notify();
@@ -208,10 +211,7 @@ impl Board {
                     Ok(r) => b.doctor.report = Some(r),
                     Err(_) => {
                         b.doctor.report = None;
-                        b.doctor.status = Some(t(
-                            "진단 근거를 읽을 수 없습니다.",
-                            "Diagnostic evidence unavailable.",
-                        ));
+                        b.doctor.status = Some(Msg::DoctorStatusUnavailable);
                     }
                 }
                 c.notify();
@@ -260,6 +260,7 @@ impl Board {
         };
 
         let mut panel = col()
+            .debug_selector(|| "doctor-panel".into())
             .gap(px(8.))
             .bg(rgb(SURFACE))
             .border_1()
@@ -273,10 +274,7 @@ impl Board {
             .gap(px(7.))
             .flex_wrap()
             .child(icon_badge("shield-check", badge_color, 24., 13.))
-            .child(
-                txt(t("관측 진단 · Doctor", "Observation Doctor"), 14., TEXT)
-                    .font_weight(FontWeight::SEMIBOLD),
-            );
+            .child(txt(tr_for(loc, Msg::DoctorTitle), 14., TEXT).font_weight(FontWeight::SEMIBOLD));
         if let Some(session) = d
             .target
             .source
@@ -290,9 +288,13 @@ impl Board {
                     .truncate(),
             );
         } else if let Some(source) = &d.target.source {
-            title_group = title_group.child(tag(source.clone(), BLUE).max_w_full().truncate());
+            title_group = title_group.child(
+                tag(display_service_name_for(source, loc).into_owned(), BLUE)
+                    .max_w_full()
+                    .truncate(),
+            );
         } else {
-            title_group = title_group.child(tag(t("전체 소스", "All sources"), SUB));
+            title_group = title_group.child(tag(tr_for(loc, Msg::DoctorScopeAllSources), SUB));
         }
 
         let mut top_actions = row().flex_none().gap(px(6.)).flex_wrap();
@@ -308,7 +310,7 @@ impl Board {
             }
             top_actions = top_actions.child(button(
                 "doctor-check",
-                t("진단 실행", "Run Doctor"),
+                tr_for(loc, Msg::DoctorActionRun),
                 !has_fix,
                 c,
                 |b, _, c| b.run_doctor(None, c),
@@ -316,7 +318,7 @@ impl Board {
             if d.report.is_some() {
                 top_actions = top_actions.child(button(
                     "doctor-copy",
-                    t("진단 복사", "Copy report"),
+                    tr_for(loc, Msg::DoctorActionCopyReport),
                     false,
                     c,
                     |b, _, c| {
@@ -324,11 +326,7 @@ impl Board {
                             && let Ok(text) = serde_json::to_string_pretty(r)
                         {
                             c.write_to_clipboard(ClipboardItem::new_string(text));
-                            b.notice = t(
-                                "진단 리포트를 클립보드에 복사했습니다.",
-                                "Copied Doctor report to clipboard.",
-                            )
-                            .into();
+                            b.notice = tr(Msg::DoctorNoticeCopied).into();
                         }
                     },
                 ));
@@ -343,12 +341,11 @@ impl Board {
         );
 
         if let Some(status) = d.status {
-            panel = panel.child(
-                row()
-                    .gap(px(6.))
-                    .child(dot(ACCENT))
-                    .child(txt(status, 12., SUB)),
-            );
+            panel = panel.child(row().gap(px(6.)).child(dot(ACCENT)).child(txt(
+                tr_for(loc, status),
+                12.,
+                SUB,
+            )));
         }
 
         let Some(r) = &d.report else {
@@ -388,25 +385,39 @@ impl Board {
                 );
             if let Some(rs) = &r.repair_summary {
                 let mut parts = Vec::new();
-                if loc.is_en() {
-                    parts.push(format!("Fixed {} of {}", rs.fixed, rs.attempted));
-                    if rs.unchanged > 0 {
-                        parts.push(format!("{} unchanged", rs.unchanged));
-                    }
-                    if rs.failed > 0 {
-                        parts.push(format!("{} failed", rs.failed));
-                    }
-                    parts.push(format!("{} remaining", rs.remaining_issues));
-                } else {
-                    parts.push(format!("복구 {}/{}건", rs.fixed, rs.attempted));
-                    if rs.unchanged > 0 {
-                        parts.push(format!("변경 없음 {}건", rs.unchanged));
-                    }
-                    if rs.failed > 0 {
-                        parts.push(format!("복구 불가 {}건", rs.failed));
-                    }
-                    parts.push(format!("남은 관측 문제 {}건", rs.remaining_issues));
+                let fixed_s = rs.fixed.to_string();
+                let attempted_s = rs.attempted.to_string();
+                parts.push(fmt_for(
+                    loc,
+                    if loc.is_singular(rs.fixed) {
+                        Msg::DoctorRepairFixedOfOne
+                    } else {
+                        Msg::DoctorRepairFixedOfOther
+                    },
+                    &[("fixed", &fixed_s), ("attempted", &attempted_s)],
+                ));
+                if rs.unchanged > 0 {
+                    parts.push(plural_for(
+                        loc,
+                        Msg::DoctorRepairUnchangedOne,
+                        Msg::DoctorRepairUnchangedOther,
+                        rs.unchanged,
+                    ));
                 }
+                if rs.failed > 0 {
+                    parts.push(plural_for(
+                        loc,
+                        Msg::DoctorRepairFailedOne,
+                        Msg::DoctorRepairFailedOther,
+                        rs.failed,
+                    ));
+                }
+                parts.push(plural_for(
+                    loc,
+                    Msg::DoctorRepairRemainingOne,
+                    Msg::DoctorRepairRemainingOther,
+                    rs.remaining_issues,
+                ));
                 banner = banner.child(txt(parts.join(" · "), 11.5, SUB).whitespace_normal());
                 for item in &rs.items {
                     let item_color = match item.status {
@@ -414,23 +425,17 @@ impl Board {
                         RepairStatus::Unchanged => AMBER,
                         RepairStatus::Failed => RED,
                     };
-                    let detail = if loc.is_en() {
-                        format!(
-                            "{} · {} · {} ({})",
-                            component_label(item.component),
-                            item.status.label(loc),
-                            item.finding.label(loc),
-                            item.count
-                        )
-                    } else {
-                        format!(
-                            "{} · {} · {} ({}건)",
-                            component_label(item.component),
-                            item.status.label(loc),
-                            item.finding.label(loc),
-                            item.count
-                        )
-                    };
+                    let count_s = item.count.to_string();
+                    let detail = fmt_for(
+                        loc,
+                        Msg::DoctorRepairItemDetail,
+                        &[
+                            ("component", component_label(item.component, loc)),
+                            ("status", item.status.label(loc)),
+                            ("finding", item.finding.label(loc)),
+                            ("count", &count_s),
+                        ],
+                    );
                     banner = banner.child(
                         row().gap(px(6.)).child(dot(item_color)).child(
                             txt(detail, 11.5, TEXT_SOFT)
@@ -450,53 +455,50 @@ impl Board {
             let mut pills = row().gap(px(6.)).flex_wrap();
             if summary.issue_sessions == 0 && summary.fixable_total == 0 {
                 pills = pills.child(status_pill(
-                    t("관측 문제 없음", "No observation issues"),
+                    tr_for(loc, Msg::DoctorSummaryNoIssues),
                     GREEN,
                     true,
                 ));
             } else {
                 if summary.issue_sessions > 0 {
-                    let label = if loc.is_en() {
-                        if summary.issue_sessions == 1 {
-                            "1 observation issue".to_owned()
-                        } else {
-                            format!("{} observation issues", summary.issue_sessions)
-                        }
-                    } else {
-                        format!("관측 문제 {}건", summary.issue_sessions)
-                    };
+                    let label = plural_for(
+                        loc,
+                        Msg::DoctorSummaryIssuesOne,
+                        Msg::DoctorSummaryIssuesOther,
+                        summary.issue_sessions,
+                    );
                     pills = pills.child(status_pill(label, RED, true));
                 }
                 if summary.fixable_total > 0 {
-                    let label = if loc.is_en() {
-                        format!("{} fixable", summary.fixable_total)
-                    } else {
-                        format!("자동 복구 가능 {}건", summary.fixable_total)
-                    };
+                    let label = plural_for(
+                        loc,
+                        Msg::DoctorSummaryFixableOne,
+                        Msg::DoctorSummaryFixableOther,
+                        summary.fixable_total,
+                    );
                     pills = pills.child(status_pill(label, ACCENT, true));
                 }
                 if summary.manual_sessions > 0 {
-                    let label = if loc.is_en() {
-                        format!("{} manual", summary.manual_sessions)
-                    } else {
-                        format!("수동 확인 {}건", summary.manual_sessions)
-                    };
+                    let label = plural_for(
+                        loc,
+                        Msg::DoctorSummaryManualOne,
+                        Msg::DoctorSummaryManualOther,
+                        summary.manual_sessions,
+                    );
                     pills = pills.child(status_pill(label, AMBER, false));
                 }
                 if summary.paused_sessions > 0 {
-                    let label = if loc.is_en() {
-                        format!("{} paused", summary.paused_sessions)
-                    } else {
-                        format!("일시 정지 {}건", summary.paused_sessions)
-                    };
+                    let count_s = summary.paused_sessions.to_string();
+                    let label = fmt_for(loc, Msg::DoctorSummaryPaused, &[("count", &count_s)]);
                     pills = pills.child(status_pill(label, SUB, false));
                 }
                 if summary.failed_sessions > 0 {
-                    let label = if loc.is_en() {
-                        format!("{} failed", summary.failed_sessions)
-                    } else {
-                        format!("실행 실패 {}건", summary.failed_sessions)
-                    };
+                    let label = plural_for(
+                        loc,
+                        Msg::DoctorSummaryFailedOne,
+                        Msg::DoctorSummaryFailedOther,
+                        summary.failed_sessions,
+                    );
                     pills = pills.child(status_pill(label, RED, false));
                 }
             }
@@ -512,21 +514,21 @@ impl Board {
                     .px(px(9.))
                     .py(px(7.));
                 for item in &summary.items {
-                    let count_str = if loc.is_en() {
-                        format!("{}", item.count)
-                    } else {
-                        format!("{}건", item.count)
-                    };
+                    let count_s = item.count.to_string();
                     let mut line_row = row()
                         .gap(px(6.))
                         .flex_wrap()
                         .child(dot(check_tone(item.finding)))
                         .child(
                             txt(
-                                format!(
-                                    "{} · {} · {count_str}",
-                                    component_label(item.component),
-                                    item.finding.label(loc)
+                                fmt_for(
+                                    loc,
+                                    Msg::DoctorBreakdownItem,
+                                    &[
+                                        ("component", component_label(item.component, loc)),
+                                        ("finding", item.finding.label(loc)),
+                                        ("count", &count_s),
+                                    ],
                                 ),
                                 12.,
                                 TEXT_SOFT,
@@ -536,22 +538,15 @@ impl Board {
                             .whitespace_normal(),
                         );
                     if item.fixable > 0 {
-                        line_row = line_row.child(tag(
-                            if loc.is_en() {
-                                "Fixable"
-                            } else {
-                                "자동 복구 가능"
-                            },
-                            ACCENT,
-                        ));
+                        line_row = line_row.child(tag(tr_for(loc, Msg::DoctorTagFixable), ACCENT));
                     } else {
                         line_row = line_row.child(tag(
                             if item.finding == Finding::Paused {
-                                t("일시 정지", "Paused")
+                                tr_for(loc, Msg::DoctorTagPaused)
                             } else if item.finding == Finding::Failed {
-                                t("실행 실패", "Failed")
+                                tr_for(loc, Msg::DoctorTagFailed)
                             } else {
-                                t("수동 확인", "Manual")
+                                tr_for(loc, Msg::DoctorTagManual)
                             },
                             MUTED,
                         ));
@@ -585,21 +580,17 @@ impl Board {
                     .px(px(9.))
                     .py(px(7.))
                     .child(
-                        txt(
-                            t("관측 문제 세션 빠른 점검", "Inspect issue sessions"),
-                            11.5,
-                            SUB,
-                        )
-                        .font_weight(FontWeight::SEMIBOLD),
+                        txt(tr_for(loc, Msg::DoctorSessionsHeading), 11.5, SUB)
+                            .font_weight(FontWeight::SEMIBOLD),
                     );
                 for s in scoped_issues.iter().take(6) {
                     let paused = self.data.is_paused(&s.source);
                     let (state_label, state_color) = if paused {
-                        (t("일시 정지", "Paused"), AMBER)
+                        (tr_for(loc, Msg::DoctorTagPaused), AMBER)
                     } else if s.phase() == Phase::Failed {
-                        (t("실행 실패", "Failed"), RED)
+                        (tr_for(loc, Msg::DoctorTagFailed), RED)
                     } else {
-                        (t("관측 연결 끊김", "Disconnected"), RED_SOFT)
+                        (tr_for(loc, Msg::DoctorSessionsDisconnected), RED_SOFT)
                     };
                     let src = s.source.clone();
                     let sid = s.id.clone();
@@ -618,7 +609,10 @@ impl Board {
                                 row.child(
                                     button(
                                         format!("doctor-source-{}-{}", s.source, s.id),
-                                        format!("{} · Doctor", display_service_name(&s.source)),
+                                        format!(
+                                            "{} · Doctor",
+                                            display_service_name_for(&s.source, loc)
+                                        ),
                                         false,
                                         c,
                                         move |b, _, c| b.open_doctor(source.clone(), None, c),
@@ -634,7 +628,7 @@ impl Board {
                             .child(
                                 button(
                                     format!("doctor-inspect-{}-{}", s.source, s.id),
-                                    t("세션 진단", "Inspect"),
+                                    tr_for(loc, Msg::DoctorSessionsInspect),
                                     false,
                                     c,
                                     move |b, _, c| b.open_doctor(src.clone(), Some(sid.clone()), c),
@@ -648,11 +642,12 @@ impl Board {
                 if scoped_issues.len() > 6 {
                     let extra = scoped_issues.len() - 6;
                     sessions_box = sessions_box.child(txt(
-                        if loc.is_en() {
-                            format!("+{extra} more issue sessions")
-                        } else {
-                            format!("외 {extra}개 문제 세션")
-                        },
+                        plural_for(
+                            loc,
+                            Msg::DoctorSessionsMoreOne,
+                            Msg::DoctorSessionsMoreOther,
+                            extra,
+                        ),
                         11.,
                         MUTED,
                     ));
@@ -675,7 +670,7 @@ impl Board {
             fmt(r.checked_at),
             r.app_version,
             &r.app_build[..8],
-            t("수집기", "Collector"),
+            tr_for(loc, Msg::DoctorMetaCollector),
             r.collector_version.as_deref().unwrap_or("—"),
             r.collector_build.as_deref().map_or("—", |v| &v[..8])
         );
@@ -683,7 +678,7 @@ impl Board {
 
         let mut checks_col = col().gap(px(3.));
         for check in &r.checks {
-            let label = component_label(check.component);
+            let label = component_label(check.component, loc);
             let value = format!(
                 "{label} · {}{}",
                 check.label(loc),
@@ -727,5 +722,157 @@ impl Board {
             }
         }
         panel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Doctor, component_label};
+    use crate::i18n::{Locale, Msg, tr_for};
+
+    #[test]
+    fn doctor_components_and_status_localize_live_across_all_eight_locales() {
+        let has_hangul = |s: &str| s.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+        let components = [
+            "Build",
+            "History",
+            "Run",
+            "Session",
+            "Sessions",
+            "Chrome host",
+            "Chrome bridge",
+            "Provider record",
+            "Chrome tab",
+            "Source",
+        ];
+        for loc in Locale::ALL {
+            for comp in components {
+                let label = component_label(comp, loc);
+                assert!(!label.trim().is_empty(), "empty {comp} in {loc:?}");
+                if loc != Locale::Ko {
+                    assert!(
+                        !has_hangul(label),
+                        "Hangul leaked in {comp} for {loc:?}: {label:?}"
+                    );
+                }
+            }
+        }
+
+        // Doctor.status stores a Msg key so switching locale refreshes rendered text immediately.
+        let doctor = Doctor {
+            status: Some(Msg::DoctorStatusChecking),
+            ..Default::default()
+        };
+        let key = doctor.status.unwrap();
+        let ko = aitm::locale::with_thread_locale(Locale::Ko, || tr_for(Locale::Ko, key));
+        let de = aitm::locale::with_thread_locale(Locale::De, || tr_for(Locale::De, key));
+        let ja = aitm::locale::with_thread_locale(Locale::Ja, || tr_for(Locale::Ja, key));
+        let fr = aitm::locale::with_thread_locale(Locale::Fr, || tr_for(Locale::Fr, key));
+        assert_ne!(ko, de);
+        assert_ne!(de, ja);
+        assert_ne!(ja, fr);
+        assert!(!has_hangul(de) && !has_hangul(ja) && !has_hangul(fr));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn observation_doctor_panel_fits_without_overflow_across_all_eight_locales() {
+        use crate::{Board, feed::Feed, settings::SettingsSection, update};
+        use aitm::doctor::{
+            Action, Check, Finding, IssueGroup, RepairItem, RepairStatus, RepairSummary, Report,
+            Scope, Summary,
+        };
+        use gpui::{AppContext as _, TestAppContext, VisualTestContext, px, size};
+
+        let sample_report = Report {
+            checked_at: 1_700_000_000_000,
+            app_version: env!("CARGO_PKG_VERSION"),
+            app_build: aitm::COLLECTOR_BUILD_ID,
+            collector_version: Some(env!("CARGO_PKG_VERSION").into()),
+            collector_build: Some(aitm::COLLECTOR_BUILD_ID.into()),
+            checks: vec![
+                Check::new("IPC", Finding::Responsive, Some(1_700_000_000_000)),
+                Check::new("Sessions", Finding::IssuesDetected, None),
+            ],
+            actions: vec![Action::Fix, Action::Rescan],
+            guidance: vec![Finding::CheckAccess],
+            repair: Some(Finding::PartiallyRepaired),
+            summary: Some(Summary {
+                scope: Scope::Global,
+                issue_sessions: 3,
+                fixable_sessions: 2,
+                fixable_system: 0,
+                fixable_total: 2,
+                paused_sessions: 0,
+                failed_sessions: 0,
+                manual_sessions: 1,
+                items: vec![
+                    IssueGroup {
+                        component: "Codex",
+                        finding: Finding::Completed,
+                        count: 1,
+                        fixable: 1,
+                    },
+                    IssueGroup {
+                        component: "Antigravity",
+                        finding: Finding::SessionIdle,
+                        count: 1,
+                        fixable: 1,
+                    },
+                    IssueGroup {
+                        component: "Codex",
+                        finding: Finding::Disconnected,
+                        count: 1,
+                        fixable: 0,
+                    },
+                ],
+            }),
+            repair_summary: Some(RepairSummary {
+                attempted: 2,
+                fixed: 2,
+                unchanged: 0,
+                failed: 0,
+                remaining_issues: 1,
+                items: vec![RepairItem {
+                    component: "Codex",
+                    status: RepairStatus::Fixed,
+                    finding: Finding::ConfirmedEnd,
+                    count: 1,
+                }],
+            }),
+        };
+
+        for loc in Locale::ALL {
+            aitm::locale::with_thread_locale(loc, || {
+                for (vw, vh) in [(1440., 900.), (820., 540.)] {
+                    let mut app = TestAppContext::single();
+                    app.update(gpui::init);
+                    let report = sample_report.clone();
+                    let window = app.open_window(size(px(vw), px(vh)), |w, c| {
+                        let feed = c.new(|_| Feed::new());
+                        let updater = c.new(|_| update::Updater::new());
+                        let mut board = Board::new(w, c, &feed, &updater);
+                        board.open_settings(SettingsSection::Observation);
+                        board.doctor.report = Some(report);
+                        board.doctor.status = Some(Msg::DoctorStatusChecking);
+                        board
+                    });
+                    let mut cx = VisualTestContext::from_window(window.into(), &app);
+                    cx.update(|w, c| w.draw(c).clear(c));
+
+                    let bounds = cx
+                        .debug_bounds("doctor-panel")
+                        .unwrap_or_else(|| panic!("missing doctor-panel for {loc:?} at {vw}x{vh}"));
+                    assert!(
+                        bounds.size.width > px(0.) && bounds.size.height > px(0.),
+                        "collapsed doctor-panel for {loc:?} at {vw}x{vh}: {bounds:?}"
+                    );
+                    assert!(
+                        bounds.left() >= px(0.) && bounds.right() <= px(vw + 0.5),
+                        "doctor-panel overflowed {vw}px for {loc:?}: {bounds:?}"
+                    );
+                }
+            });
+        }
     }
 }

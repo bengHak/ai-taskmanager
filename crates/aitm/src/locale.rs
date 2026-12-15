@@ -109,11 +109,6 @@ impl Locale {
     }
 
     #[inline]
-    pub const fn is_en(self) -> bool {
-        matches!(self, Self::En)
-    }
-
-    #[inline]
     pub const fn is_cjk(self) -> bool {
         matches!(self, Self::Ko | Self::Ja | Self::ZhCn | Self::ZhTw)
     }
@@ -128,17 +123,6 @@ impl Locale {
             Self::En | Self::Es | Self::De => n == 1,
             Self::Fr => n <= 1,
             Self::Ko | Self::Ja | Self::ZhCn | Self::ZhTw => false,
-        }
-    }
-
-    /// Temporary compatibility bridge for deferred bilingual modules (e.g. `doctor.rs`):
-    /// returns `ko` only for `Locale::Ko`, and `en` for all other 7 locales so Korean
-    /// never leaks into non-Korean locales.
-    #[inline]
-    pub fn pick<T>(self, ko: T, en: T) -> T {
-        match self {
-            Self::Ko => ko,
-            _ => en,
         }
     }
 
@@ -476,11 +460,6 @@ pub fn save_and_apply(locale: Locale) -> io::Result<()> {
     save_and_apply_preference(LocalePreference::Explicit(locale)).map(|_| ())
 }
 
-#[inline]
-pub fn t(ko: &'static str, en: &'static str) -> &'static str {
-    current().pick(ko, en)
-}
-
 pub fn format_template(template: &str, args: &[(&str, &str)]) -> String {
     fn push_unescaped_close(out: &mut String, s: &str) {
         let mut rest = s;
@@ -646,14 +625,6 @@ mod tests {
             for n in [0, 1, 2, 5] {
                 assert!(!loc.is_singular(n), "{loc:?} n={n}");
             }
-        }
-    }
-
-    #[test]
-    fn compatibility_pick_returns_ko_only_for_korean_and_en_for_all_others() {
-        assert_eq!(Locale::Ko.pick("한글", "English"), "한글");
-        for loc in Locale::ALL.into_iter().filter(|&l| l != Locale::Ko) {
-            assert_eq!(loc.pick("한글", "English"), "English", "{loc:?}");
         }
     }
 

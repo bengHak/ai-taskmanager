@@ -659,7 +659,11 @@ impl Board {
             card = card.child(
                 pair(
                     tr(Msg::DetailConnection),
-                    format!("{} · {}", s.source, display_evidence(&mark.evidence)),
+                    format!(
+                        "{} · {}",
+                        display_service_name(&s.source),
+                        display_evidence(&mark.evidence)
+                    ),
                 )
                 .whitespace_normal(),
             );
@@ -1035,7 +1039,7 @@ impl Board {
                 .child(
                     button(
                         "detail-doctor",
-                        t("Doctor 진단", "Doctor"),
+                        tr(Msg::DetailDoctorButton),
                         false,
                         c,
                         move |b, _, c| {
@@ -1043,10 +1047,7 @@ impl Board {
                         },
                     )
                     .h(px(density::CONTROL_H))
-                    .tooltip(tip(t(
-                        "이 세션의 관측 진단(Doctor)을 실행합니다.",
-                        "Open Observation Doctor for this session.",
-                    ))),
+                    .tooltip(tip(tr(Msg::DetailDoctorTooltip))),
                 )
                 .children(self.parent_link(s, c))
                 .children(chrome.take());
@@ -1375,7 +1376,7 @@ impl Board {
                         n,
                         time,
                         m.phase.label(),
-                        s.source,
+                        display_service_name(&s.source),
                         ev_text
                     ),
                     false,

@@ -29,6 +29,24 @@ mod abtop;
 #[path = "discovery_files.rs"]
 mod files;
 const SOURCES: [&str; 5] = ["Codex", "Antigravity", "Hermes", "Claude Code", "OpenCode"];
+
+/// Canonical storage suffix and evidence tokens persisted by local discovery and
+/// translated into all 8 UI locales at render time by desktop `style.rs`.
+pub const AUTO_DISCOVERED_SERVICE_SUFFIX: &str = " · 자동 감지";
+pub const EVIDENCE_LOCAL_AUTO: &str = "로컬 세션 자동 감지";
+pub const EVIDENCE_LOCAL_AUTO_HELPER: &str = "로컬 세션 자동 감지 · 보조 수집기";
+pub const EVIDENCE_LOCAL_AUTO_GATEWAY_ORCA: &str = "로컬 세션 자동 감지 · Gateway / Orca";
+pub const EVIDENCE_LOCAL_AUTO_CODEX_ORCA: &str = "로컬 세션 자동 감지 · Codex / Orca";
+pub const EVIDENCE_LOCAL_AUTO_ANTIGRAVITY_ORCA: &str = "로컬 세션 자동 감지 · Antigravity / Orca";
+pub const TOOL_CALL_OP_PREFIX: &str = "도구 호출 · ";
+pub const CANONICAL_EVIDENCE_TOKENS: &[&str] = &[
+    EVIDENCE_LOCAL_AUTO,
+    EVIDENCE_LOCAL_AUTO_HELPER,
+    EVIDENCE_LOCAL_AUTO_GATEWAY_ORCA,
+    EVIDENCE_LOCAL_AUTO_CODEX_ORCA,
+    EVIDENCE_LOCAL_AUTO_ANTIGRAVITY_ORCA,
+];
+
 type Rows = BTreeMap<String, InventoryRow>;
 type OrcaSessions = BTreeSet<(&'static str, String)>;
 
@@ -1955,13 +1973,13 @@ pub fn start(
                 known.insert(source);
                 let online = group.present && !(group.failed && group.rows.is_empty());
                 let evidence = if group.abtop {
-                    "로컬 세션 자동 감지 · 보조 수집기"
+                    EVIDENCE_LOCAL_AUTO_HELPER
                 } else {
                     match source {
-                        "Hermes" => "로컬 세션 자동 감지 · Gateway / Orca",
-                        "Codex" => "로컬 세션 자동 감지 · Codex / Orca",
-                        "Antigravity" => "로컬 세션 자동 감지 · Antigravity / Orca",
-                        _ => "로컬 세션 자동 감지",
+                        "Hermes" => EVIDENCE_LOCAL_AUTO_GATEWAY_ORCA,
+                        "Codex" => EVIDENCE_LOCAL_AUTO_CODEX_ORCA,
+                        "Antigravity" => EVIDENCE_LOCAL_AUTO_ANTIGRAVITY_ORCA,
+                        _ => EVIDENCE_LOCAL_AUTO,
                     }
                 };
                 let row_prompts: Vec<_> = if online {
@@ -1992,7 +2010,7 @@ pub fn start(
                 let report = Inventory {
                     source: source.into(),
                     observer: "local-discovery".into(),
-                    service: format!("{source} · 자동 감지"),
+                    service: format!("{source}{AUTO_DISCOVERED_SERVICE_SUFFIX}"),
                     evidence: evidence.into(),
                     epoch,
                     complete: !group.partial,

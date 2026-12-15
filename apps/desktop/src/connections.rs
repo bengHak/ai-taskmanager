@@ -212,11 +212,11 @@ impl ObservedSource<'_> {
         {
             return ObservationState::Connected;
         }
-        if self
-            .services
-            .iter()
-            .any(|s| !s.name.ends_with(" · 자동 감지") && !s.name.ends_with(" · Auto-discovered"))
-        {
+        if self.services.iter().any(|s| {
+            !s.name
+                .ends_with(aitm::discovery::AUTO_DISCOVERED_SERVICE_SUFFIX)
+                && !s.name.ends_with(" · Auto-discovered")
+        }) {
             return ObservationState::Lost;
         }
         ObservationState::History

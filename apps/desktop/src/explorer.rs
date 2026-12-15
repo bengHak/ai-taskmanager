@@ -233,7 +233,7 @@ impl Columns {
             source: if dense {
                 (width * 0.21).clamp(116., 180.)
             } else {
-                (width * 0.18).clamp(144., 224.)
+                (width * 0.17).clamp(138., 224.)
             },
             state: if dense {
                 (width * 0.17).clamp(96., 136.)
@@ -241,7 +241,21 @@ impl Columns {
                 (width * 0.13).clamp(112., 156.)
             },
             metrics: if show_metrics { 124. } else { 0. },
-            activity: if dense { 74. } else { 90. },
+            activity: if dense {
+                if loc == Locale::Fr {
+                    92.
+                } else if loc.is_cjk() {
+                    74.
+                } else {
+                    86.
+                }
+            } else if loc == Locale::Fr {
+                104.
+            } else if loc.is_cjk() {
+                90.
+            } else {
+                96.
+            },
             action: if show_action {
                 if loc.is_cjk() { 84. } else { 96. }
             } else {
@@ -417,22 +431,24 @@ impl Board {
                 )
                 .child(div().flex_1())
                 .child(self.issue_doctor_button("explorer-open-doctor", c))
-                .when(!issue_keys.is_empty(), |bar| bar.child(
-                    button(
-                        "explorer-ack-all-issues",
-                        tr(Msg::CommonAcknowledgeAll),
-                        false,
-                        c,
-                        move |b, _, c| b.ack_all_issues(issue_keys.clone(), c),
+                .when(!issue_keys.is_empty(), |bar| {
+                    bar.child(
+                        button(
+                            "explorer-ack-all-issues",
+                            tr(Msg::CommonAcknowledgeAll),
+                            false,
+                            c,
+                            move |b, _, c| b.ack_all_issues(issue_keys.clone(), c),
+                        )
+                        .h(px(20.))
+                        .px(px(7.))
+                        .text_size(px(11.))
+                        .tooltip(tip({
+                            let count_s = count.to_string();
+                            fmt(Msg::MonitorAckAllIssuesTooltip, &[("count", &count_s)])
+                        })),
                     )
-                    .h(px(20.))
-                    .px(px(7.))
-                    .text_size(px(11.))
-                    .tooltip(tip({
-                        let count_s = count.to_string();
-                        fmt(Msg::MonitorAckAllIssuesTooltip, &[("count", &count_s)])
-                    })),
-                ))
+                })
         });
         board
             .children(issue_bar)
@@ -473,8 +489,14 @@ impl Board {
         } else if let Some(reason) = reason {
             (reason.to_owned(), AMBER)
         } else if unread > 0 && category(s) == 2 {
-            let unread_s = unread.to_string();
-            (fmt(Msg::CommonUnreadCount, &[("count", &unread_s)]), BLUE)
+            (
+                plural(
+                    Msg::CommonUnreadCountOne,
+                    Msg::CommonUnreadCountOther,
+                    unread,
+                ),
+                BLUE,
+            )
         } else {
             (s.phase().label().to_owned(), tone(s.phase()))
         };
@@ -723,7 +745,7 @@ impl Board {
                 .w(px(columns.activity))
                 .flex_none()
                 .items_end()
-                .child(mono(time, 11.5, SUB))
+                .child(mono(time, 11.5, SUB).whitespace_nowrap())
                 .when(!columns.show_metrics && tps != unmeasured, |p| {
                     p.child(mono(tps, 10.5, DIM).truncate())
                 }),
@@ -1000,7 +1022,7 @@ mod tests {
         use super::Columns;
         use crate::{COMPACT_BREAKPOINT, Locale, board_available_width};
 
-        for loc in [Locale::Ko, Locale::En] {
+        for loc in Locale::ALL {
             for (
                 viewport,
                 detail_open,

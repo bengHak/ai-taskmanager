@@ -3,7 +3,7 @@
 use crate::{
     AgentState, DiscoveryState, Phase, Session, Snapshot, discovery,
     ipc::{self, Reply, Request},
-    locale::Locale,
+    locale::{CoreMsg, Locale, core_tr_for},
     navigation::{BrowserCoverage, TabCoverage},
     setup::ChromeHostBinaryStatus,
 };
@@ -31,72 +31,74 @@ pub struct Target {
 }
 
 macro_rules! labels {
-    ($name:ident { $($key:ident => ($ko:literal, $en:literal)),* $(,)? }) => {
+    ($name:ident { $($key:ident => $msg:ident),* $(,)? }) => {
         #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
         #[serde(rename_all = "snake_case")]
         pub enum $name { $($key),* }
         impl $name {
+            pub const ALL: &'static [Self] = &[ $(Self::$key),* ];
+
             pub fn label(self, locale: Locale) -> &'static str {
-                match self { $(Self::$key => locale.pick($ko, $en)),* }
+                match self { $(Self::$key => core_tr_for(locale, CoreMsg::$msg)),* }
             }
         }
     };
 }
 labels!(Finding {
-    Responsive => ("수집기 응답 확인", "Collector responded with a snapshot"),
-    Offline => ("수집기 오프라인", "Collector offline"),
-    Unresponsive => ("수집기 응답 미확인", "Collector response unavailable"),
-    Compatible => ("버전 및 빌드 일치", "Version and build match"),
-    Mismatch => ("버전 또는 빌드 불일치", "Version or build differs"),
-    OpenFilesUnsupported => ("Windows에서는 열린 세션 파일 탐색을 지원하지 않음", "Open session file discovery is unavailable on Windows"),
-    Unsupported => ("이 버전에서는 확인할 수 없음", "Unsupported by this version"),
-    Permission => ("읽기 권한 필요", "Read permission required"),
-    Missing => ("기록 없음", "No evidence found"),
-    Unreadable => ("기록을 읽을 수 없음", "Evidence unreadable"),
-    Cached => ("저장된 마지막 기록", "Last saved history"),
-    FileReadable => ("로컬 데이터 파일 읽기 가능", "Local data file readable"),
-    Registered => ("Chrome 호스트 등록 확인", "Chrome host registration verified"),
-    InvalidHost => ("Chrome 호스트 등록 확인 필요", "Chrome host registration incomplete"),
-    NoProfile => ("연결된 Chrome 프로필 없음", "No matching Chrome profile connected"),
-    Bridge => ("Chrome 프로필 응답 확인", "Chrome profile answered"),
-    NoBridge => ("Chrome 프로필 응답 없음", "Chrome profile did not respond"),
-    MatchingTab => ("열린 대화 탭 확인", "Matching conversation tab is open"),
-    MissingTab => ("해당 대화 탭 없음", "Matching conversation tab is absent"),
-    DiscardedTab => ("대화 탭 절전 상태", "Matching conversation tab is discarded"),
-    Paused => ("사용자가 관측을 일시 정지함", "Observation paused by user"),
-    Idle => ("활성 세션 없음", "Discovery found no active sessions"),
-    Partial => ("일부 탐색 결과만 수신", "Discovery returned partial results"),
-    AdapterError => ("어댑터 수집 실패", "Adapter reported a collection failure"),
-    Observing => ("최근 관측 신호 수신", "Recent observer signal"),
-    Inventory => ("최근 세션 목록 수신", "Recent source inventory"),
-    EventDriven => ("다음 CLI 이벤트 대기", "Event-driven CLI, awaiting activity"),
-    HistoryOnly => ("이전 관측만 확인됨", "Only historical observations available"),
-    Disconnected => ("진행 중 작업의 관측 연결 끊김", "Observer disconnected with work outstanding"),
-    StaleRecord => ("이전 실행의 기록 또는 시각 불일치", "Record predates active work or has an invalid timestamp"),
-    NoCoverage => ("선택한 세션의 관측 신호 없음", "No observer evidence for selected session"),
-    GapUnknown => ("관측 공백 · 당시 활동 확인 불가", "Recorded gap · activity during gap unknown"),
-    Failed => ("실행 실패 · 원본 실행 기록 확인", "Upstream run failed · inspect the original run"),
-    Completed => ("완료 근거 확인", "Completion recorded"),
-    Interrupted => ("중단 근거 확인", "Interruption recorded"),
-    SessionIdle => ("유휴 · 활성 실행 없음", "Idle · no active run"),
-    NoChange => ("복구 확인 불가 · 새 근거 없음", "Could not verify recovery · no new evidence"),
-    NewSignal => ("복구 확인 · 새 관측 신호", "Verified fresh observation for this session"),
-    RestoredIdle => ("유휴 상태 복원 확인", "Verified idle state and cleared observation issue"),
-    ConfirmedEnd => ("세션 종료 상태 확인", "Verified terminal state for this session"),
-    Resumed => ("관측 설정 재개 확인", "Observation preference verified as resumed"),
-    FreshCollector => ("수집기 새 스냅샷 확인", "Verified a fresh compatible collector snapshot"),
-    ActionFailed => ("작업 실패 · 연결 및 권한 확인", "Action failed · check connection and permissions"),
-    NotApplicable => ("선택한 작업을 적용할 수 없음", "Selected action unavailable for this target"),
-    SelectSession => ("해당 소스의 세션을 선택하세요", "Select a session from this source"),
-    CheckAccess => ("로컬 어댑터의 데이터 및 읽기 권한 확인", "Check the source data and its read permissions"),
-    OpenOriginal => ("원래 대화 탭을 직접 여세요", "Open the original conversation in its Chrome profile"),
-    UpdateCollector => ("실행 중인 수집기와 앱의 설치 버전 확인", "Use the app and collector from the same installation"),
-    SetupChrome => ("연결 설정에서 Chrome 확장 및 호스트 확인", "Check the extension and host in Connections"),
-    WaitForEvent => ("다음 실제 소스 이벤트 대기", "Wait for the next source event"),
-    IssuesDetected => ("관측 문제 세션 감지", "Observation issues detected"),
-    NoIssues => ("관측 문제 세션 없음", "No observation issues detected"),
-    Repaired => ("자동 복구 확인", "Verified automatic repairs"),
-    PartiallyRepaired => ("일부 항목 자동 복구 확인 · 남은 항목은 수동 확인 필요", "Verified partial repairs · remaining issues need manual review"),
+    Responsive => DoctorFindingResponsive,
+    Offline => DoctorFindingOffline,
+    Unresponsive => DoctorFindingUnresponsive,
+    Compatible => DoctorFindingCompatible,
+    Mismatch => DoctorFindingMismatch,
+    OpenFilesUnsupported => DoctorFindingOpenFilesUnsupported,
+    Unsupported => DoctorFindingUnsupported,
+    Permission => DoctorFindingPermission,
+    Missing => DoctorFindingMissing,
+    Unreadable => DoctorFindingUnreadable,
+    Cached => DoctorFindingCached,
+    FileReadable => DoctorFindingFileReadable,
+    Registered => DoctorFindingRegistered,
+    InvalidHost => DoctorFindingInvalidHost,
+    NoProfile => DoctorFindingNoProfile,
+    Bridge => DoctorFindingBridge,
+    NoBridge => DoctorFindingNoBridge,
+    MatchingTab => DoctorFindingMatchingTab,
+    MissingTab => DoctorFindingMissingTab,
+    DiscardedTab => DoctorFindingDiscardedTab,
+    Paused => DoctorFindingPaused,
+    Idle => DoctorFindingIdle,
+    Partial => DoctorFindingPartial,
+    AdapterError => DoctorFindingAdapterError,
+    Observing => DoctorFindingObserving,
+    Inventory => DoctorFindingInventory,
+    EventDriven => DoctorFindingEventDriven,
+    HistoryOnly => DoctorFindingHistoryOnly,
+    Disconnected => DoctorFindingDisconnected,
+    StaleRecord => DoctorFindingStaleRecord,
+    NoCoverage => DoctorFindingNoCoverage,
+    GapUnknown => DoctorFindingGapUnknown,
+    Failed => DoctorFindingFailed,
+    Completed => DoctorFindingCompleted,
+    Interrupted => DoctorFindingInterrupted,
+    SessionIdle => DoctorFindingSessionIdle,
+    NoChange => DoctorFindingNoChange,
+    NewSignal => DoctorFindingNewSignal,
+    RestoredIdle => DoctorFindingRestoredIdle,
+    ConfirmedEnd => DoctorFindingConfirmedEnd,
+    Resumed => DoctorFindingResumed,
+    FreshCollector => DoctorFindingFreshCollector,
+    ActionFailed => DoctorFindingActionFailed,
+    NotApplicable => DoctorFindingNotApplicable,
+    SelectSession => DoctorFindingSelectSession,
+    CheckAccess => DoctorFindingCheckAccess,
+    OpenOriginal => DoctorFindingOpenOriginal,
+    UpdateCollector => DoctorFindingUpdateCollector,
+    SetupChrome => DoctorFindingSetupChrome,
+    WaitForEvent => DoctorFindingWaitForEvent,
+    IssuesDetected => DoctorFindingIssuesDetected,
+    NoIssues => DoctorFindingNoIssues,
+    Repaired => DoctorFindingRepaired,
+    PartiallyRepaired => DoctorFindingPartiallyRepaired,
 });
 
 impl Finding {
@@ -153,11 +155,13 @@ pub enum RepairStatus {
 }
 
 impl RepairStatus {
+    pub const ALL: [Self; 3] = [Self::Fixed, Self::Unchanged, Self::Failed];
+
     pub fn label(self, loc: Locale) -> &'static str {
         match self {
-            Self::Fixed => loc.pick("복구 완료", "Fixed"),
-            Self::Unchanged => loc.pick("변경 없음", "Unchanged"),
-            Self::Failed => loc.pick("복구 불가", "Failed"),
+            Self::Fixed => core_tr_for(loc, CoreMsg::DoctorRepairStatusFixed),
+            Self::Unchanged => core_tr_for(loc, CoreMsg::DoctorRepairStatusUnchanged),
+            Self::Failed => core_tr_for(loc, CoreMsg::DoctorRepairStatusFailed),
         }
     }
 }
@@ -211,22 +215,19 @@ impl Action {
     }
     pub fn label(self, loc: Locale) -> &'static str {
         match self {
-            Self::Restart => loc.pick("수집기 재연결", "Restart / reconnect collector"),
-            Self::Resume => loc.pick("관측 재개", "Resume observation"),
-            Self::Rescan => loc.pick("로컬 다시 스캔", "Rescan local sources"),
-            Self::Resync => loc.pick("탭 스냅샷 요청", "Request tab snapshot"),
-            Self::RegisterHost => loc.pick("브리지 다시 등록", "Re-register Chrome host"),
-            Self::Fix => loc.pick("이 세션 복구", "Repair this session"),
+            Self::Restart => core_tr_for(loc, CoreMsg::DoctorActionRestart),
+            Self::Resume => core_tr_for(loc, CoreMsg::DoctorActionResume),
+            Self::Rescan => core_tr_for(loc, CoreMsg::DoctorActionRescan),
+            Self::Resync => core_tr_for(loc, CoreMsg::DoctorActionResync),
+            Self::RegisterHost => core_tr_for(loc, CoreMsg::DoctorActionRegisterHost),
+            Self::Fix => core_tr_for(loc, CoreMsg::DoctorActionFix),
         }
     }
     pub fn label_for_scope(self, scope: Scope, loc: Locale) -> &'static str {
         match (self, scope) {
-            (Self::Fix, Scope::Session) => loc.pick(
-                "이 세션 복구 (Doctor Fix)",
-                "Repair this session (Doctor Fix)",
-            ),
+            (Self::Fix, Scope::Session) => core_tr_for(loc, CoreMsg::DoctorActionFixSession),
             (Self::Fix, Scope::Source | Scope::Global) => {
-                loc.pick("자동 복구 (Doctor Fix)", "Doctor Fix")
+                core_tr_for(loc, CoreMsg::DoctorActionFixBatch)
             }
             _ => self.label(loc),
         }
@@ -242,9 +243,18 @@ pub struct Check {
     data_file: bool,
 }
 impl Check {
+    pub fn new(component: &'static str, finding: Finding, at: Option<i64>) -> Self {
+        Self {
+            component,
+            finding,
+            at,
+            data_file: false,
+        }
+    }
+
     pub fn label(&self, loc: Locale) -> &'static str {
         if self.data_file && self.finding == Finding::Missing {
-            loc.pick("로컬 데이터 파일 없음", "Local data file not found")
+            core_tr_for(loc, CoreMsg::DoctorFindingDataFileMissing)
         } else {
             self.finding.label(loc)
         }
@@ -523,7 +533,9 @@ fn source_check(
             Some(DiscoveryState::Idle) => Finding::Idle,
             _ if s.connected && s.sessions == 0 => Finding::Idle,
             _ if s.connected => Finding::Inventory,
-            _ if !s.name.ends_with(" · 자동 감지") && !s.name.ends_with(" · Auto-discovered") => {
+            _ if !s.name.ends_with(discovery::AUTO_DISCOVERED_SERVICE_SUFFIX)
+                && !s.name.ends_with(" · Auto-discovered") =>
+            {
                 Finding::AdapterError
             }
             _ => Finding::HistoryOnly,
@@ -1731,6 +1743,76 @@ mod tests {
         assert_eq!(
             Action::Fix.label_for_scope(Scope::Source, Locale::En),
             "Doctor Fix"
+        );
+    }
+
+    #[test]
+    fn doctor_labels_cover_all_eight_locales_without_hangul_leaks() {
+        let contains_hangul = |s: &str| s.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+        let data_file_missing = Check {
+            component: "Codex",
+            finding: Finding::Missing,
+            at: None,
+            data_file: true,
+        };
+        for loc in Locale::ALL {
+            for &finding in Finding::ALL {
+                let text = finding.label(loc);
+                assert!(!text.trim().is_empty(), "{finding:?} empty in {loc:?}");
+                if loc != Locale::Ko {
+                    assert!(
+                        !contains_hangul(text),
+                        "Hangul leaked into {loc:?} for {finding:?}: {text:?}"
+                    );
+                }
+            }
+            let df = data_file_missing.label(loc);
+            assert!(!df.trim().is_empty());
+            if loc != Locale::Ko {
+                assert!(!contains_hangul(df), "Hangul leaked into {loc:?}: {df:?}");
+            }
+            for status in RepairStatus::ALL {
+                let text = status.label(loc);
+                assert!(!text.trim().is_empty(), "{status:?} empty in {loc:?}");
+                if loc != Locale::Ko {
+                    assert!(
+                        !contains_hangul(text),
+                        "Hangul leaked into {loc:?} for {status:?}: {text:?}"
+                    );
+                }
+            }
+            for action in Action::ALL {
+                for scope in [Scope::Global, Scope::Source, Scope::Session] {
+                    let text = action.label_for_scope(scope, loc);
+                    assert!(
+                        !text.trim().is_empty(),
+                        "{action:?}/{scope:?} empty in {loc:?}"
+                    );
+                    if loc != Locale::Ko {
+                        assert!(
+                            !contains_hangul(text),
+                            "Hangul leaked into {loc:?} for {action:?}/{scope:?}: {text:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // Verify distinct localized Doctor outputs across non-En/Ko languages
+        assert_ne!(
+            Finding::Disconnected.label(Locale::Ja),
+            Finding::Disconnected.label(Locale::En)
+        );
+        assert_ne!(
+            Finding::Disconnected.label(Locale::ZhCn),
+            Finding::Disconnected.label(Locale::ZhTw)
+        );
+        assert_ne!(
+            Finding::Disconnected.label(Locale::De),
+            Finding::Disconnected.label(Locale::Fr)
+        );
+        assert_ne!(
+            Action::Restart.label(Locale::Es),
+            Action::Restart.label(Locale::En)
         );
     }
 

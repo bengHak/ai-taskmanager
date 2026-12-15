@@ -26,7 +26,7 @@ impl SettingsSection {
             #[cfg(target_os = "macos")]
             Self::TopBar => tr(Msg::SettingsNavTopBar),
             Self::Connections => tr(Msg::SettingsNavConnections),
-            Self::Observation => t("관측 · Doctor", "Observation · Doctor"),
+            Self::Observation => tr(Msg::SettingsNavObservation),
         }
     }
 
@@ -225,10 +225,10 @@ impl Board {
             row().p(px(6.)).gap(px(4.)).border_b_1()
         } else {
             col()
-                .w(px(if locale().is_en() {
-                    204.
-                } else {
+                .w(px(if locale().is_cjk() {
                     density::SETTINGS_NAV_W
+                } else {
+                    222.
                 }))
                 .p(px(8.))
                 .gap(px(2.))
@@ -297,7 +297,9 @@ impl Board {
                     .min_w_0()
                     .truncate(),
                 )
-                .when(nav_dot.is_some() && !compact, |tab| tab.child(div().flex_1()))
+                .when(nav_dot.is_some() && !compact, |tab| {
+                    tab.child(div().flex_1())
+                })
                 .when_some(nav_dot, |tab, color| tab.child(dot(color))),
             );
         }

@@ -1,6 +1,6 @@
 pub use crate::i18n::{
     Locale, LocalePreference, Msg, current_preference, fmt, fmt_for, locale, plural, plural_for,
-    plural_with, t, tr, tr_for,
+    plural_with, tr, tr_for,
 };
 
 pub fn with_font_fallbacks<E: Styled>(mut el: E, loc: Locale) -> E {
@@ -97,7 +97,7 @@ pub fn display_service_name(name: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub fn display_service_name_for(name: &str, loc: Locale) -> std::borrow::Cow<'_, str> {
-    if let Some(prefix) = name.strip_suffix(" · 자동 감지") {
+    if let Some(prefix) = name.strip_suffix(aitm::discovery::AUTO_DISCOVERED_SERVICE_SUFFIX) {
         if loc == Locale::Ko {
             return std::borrow::Cow::Borrowed(name);
         }
@@ -164,15 +164,15 @@ pub fn display_evidence_for(text: &str, loc: Locale) -> std::borrow::Cow<'_, str
         "화면 관측" => Some(Msg::StyleEvidenceDom),
         "구조화 이벤트" => Some(Msg::StyleEvidenceStructuredEvent),
         "관측 세대 변경 또는 이벤트 누락" => Some(Msg::StyleEvidenceEpochChanged),
-        "로컬 세션 자동 감지" => Some(Msg::StyleEvidenceLocalAuto),
-        "로컬 세션 자동 감지 · 보조 수집기" => {
-            Some(Msg::StyleEvidenceLocalAutoHelper)
-        }
-        "로컬 세션 자동 감지 · Gateway / Orca" => {
+        aitm::discovery::EVIDENCE_LOCAL_AUTO => Some(Msg::StyleEvidenceLocalAuto),
+        aitm::discovery::EVIDENCE_LOCAL_AUTO_HELPER => Some(Msg::StyleEvidenceLocalAutoHelper),
+        aitm::discovery::EVIDENCE_LOCAL_AUTO_GATEWAY_ORCA => {
             Some(Msg::StyleEvidenceLocalAutoGatewayOrca)
         }
-        "로컬 세션 자동 감지 · Codex / Orca" => Some(Msg::StyleEvidenceLocalAutoCodexOrca),
-        "로컬 세션 자동 감지 · Antigravity / Orca" => {
+        aitm::discovery::EVIDENCE_LOCAL_AUTO_CODEX_ORCA => {
+            Some(Msg::StyleEvidenceLocalAutoCodexOrca)
+        }
+        aitm::discovery::EVIDENCE_LOCAL_AUTO_ANTIGRAVITY_ORCA => {
             Some(Msg::StyleEvidenceLocalAutoAntigravityOrca)
         }
         "Orca 상태 목록에서 완료 확인" => Some(Msg::StyleEvidenceOrcaCompleted),
@@ -208,7 +208,7 @@ pub fn display_operation_for(text: &str, loc: Locale) -> std::borrow::Cow<'_, st
     if loc == Locale::Ko {
         return std::borrow::Cow::Borrowed(text);
     }
-    if let Some(tool) = text.strip_prefix("도구 호출 · ") {
+    if let Some(tool) = text.strip_prefix(aitm::discovery::TOOL_CALL_OP_PREFIX) {
         return std::borrow::Cow::Owned(fmt_for(loc, Msg::StyleOpToolCall, &[("tool", tool)]));
     }
     match text {
@@ -891,6 +891,19 @@ mod tests {
                 display_operation_for("도구 호출 · read_file", loc).into_owned(),
                 display_operation_for("턴 실행 중", loc).into_owned(),
             ];
+            for &token in aitm::discovery::CANONICAL_EVIDENCE_TOKENS {
+                let translated = display_evidence_for(token, loc);
+                assert!(
+                    !translated.trim().is_empty(),
+                    "empty discovery evidence for {loc:?}: {token:?}"
+                );
+                if loc != Locale::Ko {
+                    assert!(
+                        !has_hangul(&translated),
+                        "Hangul leaked in discovery evidence for {loc:?}: {token:?} -> {translated:?}"
+                    );
+                }
+            }
             for s in &samples {
                 assert!(!s.trim().is_empty(), "empty helper text for {loc:?}");
                 if loc != Locale::Ko {

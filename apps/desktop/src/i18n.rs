@@ -1,4 +1,4 @@
-pub use aitm::locale::{Locale, LocalePreference, current as locale, current_preference, t};
+pub use aitm::locale::{Locale, LocalePreference, current as locale, current_preference};
 
 include!(concat!(env!("OUT_DIR"), "/desktop_i18n.rs"));
 
@@ -201,6 +201,53 @@ mod tests {
             ),
             "2個工作階段"
         );
+        // French unread badge CLDR pluralization: 0/1 singular ("non lu"), 2+ plural ("non lus")
+        assert_eq!(
+            plural_for(
+                Locale::Fr,
+                Msg::CommonUnreadCountOne,
+                Msg::CommonUnreadCountOther,
+                0
+            ),
+            "0 non lu"
+        );
+        assert_eq!(
+            plural_for(
+                Locale::Fr,
+                Msg::CommonUnreadCountOne,
+                Msg::CommonUnreadCountOther,
+                1
+            ),
+            "1 non lu"
+        );
+        assert_eq!(
+            plural_for(
+                Locale::Fr,
+                Msg::CommonUnreadCountOne,
+                Msg::CommonUnreadCountOther,
+                2
+            ),
+            "2 non lus"
+        );
+        // French Doctor summary pluralization
+        assert_eq!(
+            plural_for(
+                Locale::Fr,
+                Msg::DoctorSummaryIssuesOne,
+                Msg::DoctorSummaryIssuesOther,
+                1
+            ),
+            "1 problème d'observation"
+        );
+        assert_eq!(
+            plural_for(
+                Locale::Fr,
+                Msg::DoctorSummaryIssuesOne,
+                Msg::DoctorSummaryIssuesOther,
+                2
+            ),
+            "2 problèmes d'observation"
+        );
     }
 
     #[cfg(debug_assertions)]
@@ -216,8 +263,8 @@ mod tests {
             "nav-tab-tool-calls",
             "nav-tab-history",
             "nav-tab-settings",
+            "nav-doctor-status",
             "nav-search-box",
-            "nav-connection-status",
         ];
 
         for loc in Locale::ALL {
