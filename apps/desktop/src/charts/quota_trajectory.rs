@@ -181,6 +181,8 @@ fn traj_hash(provider: Provider, window_key: &str, traj: &QuotaTrajectory) -> u6
         Provider::Codex => 1,
         Provider::Claude => 2,
         Provider::Antigravity => 3,
+        Provider::Grok => 4,
+        Provider::Copilot => 5,
     });
     h.push_str(window_key);
     h.push_u64(traj.window_start_sec as u64);

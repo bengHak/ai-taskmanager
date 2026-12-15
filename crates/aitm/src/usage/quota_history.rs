@@ -26,7 +26,7 @@ const SALT_FILE: &str = "quota.salt";
 const RETENTION_SECONDS: i64 = 90 * 86_400;
 const CYCLE_MATCH_TOLERANCE_SEC: i64 = 120;
 const DEDUP_WINDOW_SEC: i64 = 60;
-const MAX_ROLLOUT_FILES: usize = 48;
+const MAX_ROLLOUT_FILES: usize = 256;
 const MAX_ROLLOUT_READ_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -667,17 +667,19 @@ pub fn scan_codex_rollout_quotas(
 
     let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
     collect_jsonl_files(&sessions_dir, 0, &mut files);
+    // Filter out files unmodified since well before this window started BEFORE
+    // sorting and capping so busy 7-day weekly cycles backfill completely.
+    files.retain(|(mtime, _)| {
+        mtime
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|dur| (dur.as_secs() as i64) >= window_start_sec - 3600)
+            .unwrap_or(true)
+    });
     files.sort_by_key(|a| std::cmp::Reverse(a.0));
     files.truncate(MAX_ROLLOUT_FILES);
 
     let mut by_minute: BTreeMap<i64, QuotaSnapshot> = BTreeMap::new();
-    for (mtime, path) in files {
-        // Skip files unmodified since well before this window started.
-        if let Ok(dur) = mtime.duration_since(SystemTime::UNIX_EPOCH)
-            && (dur.as_secs() as i64) < window_start_sec - 3600
-        {
-            continue;
-        }
+    for (_, path) in files {
         extract_codex_rollout_file(
             &path,
             account_key,
@@ -711,6 +713,36 @@ fn collect_jsonl_files(dir: &Path, depth: usize, out: &mut Vec<(SystemTime, Path
     }
 }
 
+fn is_default_codex_bucket(s: &str) -> bool {
+    s.is_empty()
+        || matches!(
+            s,
+            "codex" | "default" | "all" | "chatgpt" | "weekly" | "5h" | "session"
+        )
+}
+
+fn rollout_limit_matches_scope(
+    scope: &str,
+    limit_id: Option<&str>,
+    limit_name: Option<&str>,
+) -> bool {
+    let target = scope.trim().to_ascii_lowercase();
+    let lid = limit_id.map(|s| s.trim().to_ascii_lowercase());
+    let lname = limit_name.map(|s| s.trim().to_ascii_lowercase());
+
+    if lid.as_deref().is_none_or(str::is_empty) && lname.as_deref().is_none_or(str::is_empty) {
+        // Legacy Codex rollout frames omitted `limit_id`; they correspond to the default bucket.
+        return is_default_codex_bucket(&target);
+    }
+    if is_default_codex_bucket(&target) {
+        return lid
+            .as_deref()
+            .is_none_or(|id| id.is_empty() || id == "codex" || id == "default");
+    }
+    lid.as_deref().is_some_and(|id| id == target)
+        || lname.as_deref().is_some_and(|name| name == target)
+}
+
 fn extract_codex_rollout_file(
     path: &Path,
     account_key: &str,
@@ -728,6 +760,8 @@ fn extract_codex_rollout_file(
     }
     #[derive(Deserialize)]
     struct Limits {
+        limit_id: Option<String>,
+        limit_name: Option<String>,
         primary: Option<Window>,
         secondary: Option<Window>,
     }
@@ -794,6 +828,13 @@ fn extract_codex_rollout_file(
         let Some(limits) = payload.rate_limits else {
             continue;
         };
+        if !rollout_limit_matches_scope(
+            scope,
+            limits.limit_id.as_deref(),
+            limits.limit_name.as_deref(),
+        ) {
+            continue;
+        }
         for win in [limits.primary, limits.secondary].into_iter().flatten() {
             let (Some(mins), Some(used), Some(reset)) =
                 (win.window_minutes, win.used_percent, win.resets_at)
@@ -1088,5 +1129,43 @@ mod tests {
             rows.iter()
                 .all(|r| r.provenance == QuotaProvenance::CodexRollout)
         );
+    }
+
+    #[test]
+    fn codex_rollout_filters_limit_id_to_prevent_cross_bucket_contamination() {
+        let dir = tempfile::tempdir().unwrap();
+        let sess_dir = dir
+            .path()
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("16");
+        fs::create_dir_all(&sess_dir).unwrap();
+        let reset = chrono::Utc::now().timestamp() + 7200;
+        let t1 = chrono::DateTime::from_timestamp(reset - 7200, 0)
+            .unwrap()
+            .to_rfc3339();
+        let t2 = chrono::DateTime::from_timestamp(reset - 3600, 0)
+            .unwrap()
+            .to_rfc3339();
+        let content = format!(
+            concat!(
+                "{{\"type\":\"event_msg\",\"timestamp\":\"{t1}\",\"payload\":{{\"type\":\"token_count\",\"rate_limits\":{{\"limit_id\":\"codex\",\"secondary\":{{\"window_minutes\":10080,\"used_percent\":42.0,\"resets_at\":{reset}}}}}}}}}\n",
+                "{{\"type\":\"event_msg\",\"timestamp\":\"{t2}\",\"payload\":{{\"type\":\"token_count\",\"rate_limits\":{{\"limit_id\":\"codex_bengalfox\",\"limit_name\":\"GPT-5.3-Codex-Spark\",\"secondary\":{{\"window_minutes\":10080,\"used_percent\":95.0,\"resets_at\":{reset}}}}}}}}}\n"
+            ),
+            t1 = t1,
+            t2 = t2,
+            reset = reset,
+        );
+        fs::write(sess_dir.join("rollout-mixed.jsonl"), content).unwrap();
+
+        let default_rows = scan_codex_rollout_quotas(dir.path(), "acct-k", "codex", 10080, reset);
+        assert_eq!(default_rows.len(), 1);
+        assert_eq!(default_rows[0].used_percent, 42.0);
+
+        let spark_rows =
+            scan_codex_rollout_quotas(dir.path(), "acct-k", "GPT-5.3-Codex-Spark", 10080, reset);
+        assert_eq!(spark_rows.len(), 1);
+        assert_eq!(spark_rows[0].used_percent, 95.0);
     }
 }

@@ -130,6 +130,13 @@ pub struct ReportedCreditSummary {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReportedExtraCreditsSummary {
+    pub has_credits: bool,
+    pub unlimited: bool,
+    pub balance: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReportedSampleSummary {
     pub account_short: Option<String>,
     pub plan: Option<String>,
@@ -138,6 +145,8 @@ pub struct ReportedSampleSummary {
     pub windows: Vec<ReportedWindowSummary>,
     pub banked_resets: Option<u64>,
     pub credits: Option<Vec<ReportedCreditSummary>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_credits: Option<ReportedExtraCreditsSummary>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +273,8 @@ pub fn provider_id(provider: Provider) -> &'static str {
         Provider::Codex => "codex",
         Provider::Claude => "claude",
         Provider::Antigravity => "antigravity",
+        Provider::Grok => "grok",
+        Provider::Copilot => "copilot",
     }
 }
 
@@ -272,6 +283,8 @@ pub fn provider_label(provider: Provider) -> &'static str {
         Provider::Codex => "OpenAI · Codex",
         Provider::Claude => "Claude",
         Provider::Antigravity => "Antigravity",
+        Provider::Grok => "Grok",
+        Provider::Copilot => "GitHub Copilot",
     }
 }
 
@@ -280,11 +293,25 @@ pub fn provider_client_ids(provider: Provider) -> &'static [&'static str] {
         Provider::Codex => &["codex"],
         Provider::Claude => &["claude"],
         Provider::Antigravity => &["antigravity", "antigravity-cli", "antigravity-extension"],
+        Provider::Grok => &["grok"],
+        Provider::Copilot => &["copilot"],
     }
 }
 
 pub fn matches_provider_client(provider: Provider, client: &str) -> bool {
     provider_client_ids(provider).contains(&client)
+}
+
+/// Match whether a local usage record belongs to a subscription provider's client(s)
+/// or shared subscription OAuth transport (e.g. SuperGrok `xai_oauth` used via Hermes).
+pub fn matches_provider_record(provider: Provider, client: &str, record_provider: &str) -> bool {
+    match provider {
+        Provider::Grok => {
+            matches_provider_client(provider, client)
+                || record_provider.trim().eq_ignore_ascii_case("xai_oauth")
+        }
+        _ => matches_provider_client(provider, client),
+    }
 }
 
 pub fn summarize_reported_window(
@@ -337,6 +364,14 @@ pub fn summarize_reported_sample(
             })
             .collect()
     });
+    let extra_credits = sample
+        .extra_credits
+        .as_ref()
+        .map(|ec| ReportedExtraCreditsSummary {
+            has_credits: ec.has_credits,
+            unlimited: ec.unlimited,
+            balance: ec.balance,
+        });
     ReportedSampleSummary {
         account_short: sample
             .account
@@ -348,6 +383,7 @@ pub fn summarize_reported_sample(
         windows,
         banked_resets: sample.banked,
         credits,
+        extra_credits,
     }
 }
 
@@ -477,7 +513,7 @@ pub fn analyze_window_local_activity(
     let mut all_sessions: HashSet<(&str, &str)> = HashSet::new();
 
     for rec in records {
-        if rec.aggregate || !matches_provider_client(provider, &rec.client) {
+        if rec.aggregate || !matches_provider_record(provider, &rec.client, &rec.provider) {
             continue;
         }
         let Some(at_ms) = rec.at else {
@@ -1038,6 +1074,21 @@ fn is_native_billing_provider(provider: Provider, record_provider: &str) -> bool
             p.as_str(),
             "antigravity" | "google" | "anthropic" | "openai" | "unknown" | ""
         ),
+        // Grok / SuperGrok covers native `grok` CLI records and shared `xai_oauth` sessions.
+        Provider::Grok => matches!(p.as_str(), "xai" | "xai_oauth" | "x-ai" | "unknown" | ""),
+        // GitHub Copilot bills multiple upstream model families under the Copilot client.
+        Provider::Copilot => matches!(
+            p.as_str(),
+            "github"
+                | "github-copilot"
+                | "copilot"
+                | "openai"
+                | "anthropic"
+                | "google"
+                | "xai"
+                | "unknown"
+                | ""
+        ),
     }
 }
 
@@ -1047,6 +1098,10 @@ struct AntigravityScopeSpec {
     gemini_pro: bool,
     gemini_flash: bool,
     gemini_neon: bool,
+    gemini_carbon: bool,
+    gemini_hydrogen: bool,
+    gemini_argon: bool,
+    orchestrator: bool,
     claude_any: bool,
     claude_opus: bool,
     claude_sonnet: bool,
@@ -1060,6 +1115,10 @@ impl AntigravityScopeSpec {
             || self.gemini_pro
             || self.gemini_flash
             || self.gemini_neon
+            || self.gemini_carbon
+            || self.gemini_hydrogen
+            || self.gemini_argon
+            || self.orchestrator
             || self.claude_any
             || self.claude_opus
             || self.claude_sonnet
@@ -1068,10 +1127,15 @@ impl AntigravityScopeSpec {
     }
 
     fn matches(self, model_norm: &str) -> bool {
-        if (self.gemini_any && model_norm.contains("gemini"))
+        let is_gemini_family = model_norm.contains("gemini") || model_norm.contains("orchestrator");
+        if (self.gemini_any && is_gemini_family)
             || (self.gemini_pro && model_norm.contains("gemini") && model_norm.contains("pro"))
             || (self.gemini_flash && model_norm.contains("gemini") && model_norm.contains("flash"))
-            || (self.gemini_neon && model_norm.contains("gemini") && model_norm.contains("neon"))
+            || (self.gemini_neon && is_gemini_family && model_norm.contains("neon"))
+            || (self.gemini_carbon && is_gemini_family && model_norm.contains("carbon"))
+            || (self.gemini_hydrogen && is_gemini_family && model_norm.contains("hydrogen"))
+            || (self.gemini_argon && is_gemini_family && model_norm.contains("argon"))
+            || (self.orchestrator && model_norm.contains("orchestrator"))
         {
             return true;
         }
@@ -1116,6 +1180,10 @@ fn parse_antigravity_scope(raw: &str) -> Option<AntigravityScopeSpec> {
     let has_pro = has("pro");
     let has_flash = has("flash");
     let has_neon = has("neon");
+    let has_carbon = has("carbon");
+    let has_hydrogen = has("hydrogen");
+    let has_argon = has("argon");
+    let has_orchestrator = has("orchestrator");
     let has_claude = has("claude");
     let has_opus = has("opus");
     let has_sonnet = has("sonnet");
@@ -1148,6 +1216,10 @@ fn parse_antigravity_scope(raw: &str) -> Option<AntigravityScopeSpec> {
         "pro",
         "flash",
         "neon",
+        "carbon",
+        "hydrogen",
+        "argon",
+        "orchestrator",
         "claude",
         "opus",
         "sonnet",
@@ -1167,12 +1239,22 @@ fn parse_antigravity_scope(raw: &str) -> Option<AntigravityScopeSpec> {
     }
 
     let mut spec = AntigravityScopeSpec::default();
-    if has_gemini || has_neon {
-        let sub_count = usize::from(has_pro) + usize::from(has_flash) + usize::from(has_neon);
+    let sub_count = usize::from(has_pro)
+        + usize::from(has_flash)
+        + usize::from(has_neon)
+        + usize::from(has_carbon)
+        + usize::from(has_hydrogen)
+        + usize::from(has_argon);
+    if has_orchestrator && !has_gemini && sub_count == 0 {
+        spec.orchestrator = true;
+    } else if has_gemini || has_orchestrator || sub_count > 0 {
         if sub_count == 1 {
             spec.gemini_pro = has_pro;
             spec.gemini_flash = has_flash;
             spec.gemini_neon = has_neon;
+            spec.gemini_carbon = has_carbon;
+            spec.gemini_hydrogen = has_hydrogen;
+            spec.gemini_argon = has_argon;
         } else {
             spec.gemini_any = true;
         }
@@ -1276,6 +1358,56 @@ fn classify_scope(provider: Provider, scope: Option<&str>) -> ScopeMatchStatus {
                 }
             }
         }
+        Provider::Grok => {
+            if matches!(
+                lower.as_str(),
+                "all"
+                    | "all models"
+                    | "all-models"
+                    | "all_models"
+                    | "default"
+                    | "weekly"
+                    | "week"
+                    | "monthly"
+                    | "month"
+                    | "5h"
+                    | "session"
+                    | "daily"
+                    | "credits"
+                    | "grok"
+            ) {
+                ScopeMatchStatus::AccountWide
+            } else if lower.contains("grok") {
+                ScopeMatchStatus::ModelScoped {
+                    scope_label: raw.to_owned(),
+                }
+            } else {
+                ScopeMatchStatus::UnmappableScope {
+                    scope_label: raw.to_owned(),
+                }
+            }
+        }
+        Provider::Copilot => {
+            if matches!(
+                lower.as_str(),
+                "all"
+                    | "all models"
+                    | "all-models"
+                    | "all_models"
+                    | "default"
+                    | "monthly"
+                    | "month"
+                    | "copilot"
+            ) {
+                ScopeMatchStatus::AccountWide
+            } else {
+                // Named Copilot buckets ("Chat", "Completions", "Premium") do not have
+                // an authoritative mapping from local token logs; report truthfully.
+                ScopeMatchStatus::UnmappableScope {
+                    scope_label: raw.to_owned(),
+                }
+            }
+        }
     }
 }
 
@@ -1303,6 +1435,14 @@ fn matches_model_scope(provider: Provider, scope: &ScopeMatchStatus, model: &str
         }
         Provider::Antigravity => {
             parse_antigravity_scope(scope_label).is_some_and(|spec| spec.matches(&model_norm))
+        }
+        Provider::Grok => {
+            model_norm == scope_norm
+                || model_norm.starts_with(&format!("{scope_norm}-"))
+                || model_norm.contains(&scope_norm)
+        }
+        Provider::Copilot => {
+            model_norm == scope_norm || model_norm.starts_with(&format!("{scope_norm}-"))
         }
     }
 }
@@ -1354,7 +1494,7 @@ fn failure_code(f: Failure) -> &'static str {
 pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     use anyhow::{Context, bail, ensure};
 
-    let mut providers = vec![Provider::Codex, Provider::Claude, Provider::Antigravity];
+    let mut providers = Provider::ALL.to_vec();
     let mut provider_set = false;
     let mut window_filter = WindowFilter::All;
     let mut group = BreakdownGroup::Repo;
@@ -1367,7 +1507,7 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
         match arg.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: aitm usage subscriptions [--provider codex|claude|antigravity|agy|all] [--window 5h|weekly|all] [--by repo|worktree|folder] [--basis cost|tokens] [--refresh [--wait SECONDS]] [--json]"
+                    "Usage: aitm usage subscriptions [--provider codex|claude|antigravity|agy|grok|copilot|all] [--window 5h|weekly|all] [--by repo|worktree|folder] [--basis cost|tokens] [--refresh [--wait SECONDS]] [--json]"
                 );
                 return Ok(());
             }
@@ -1379,9 +1519,11 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
                     "codex" => vec![Provider::Codex],
                     "claude" => vec![Provider::Claude],
                     "antigravity" | "agy" => vec![Provider::Antigravity],
-                    "all" => vec![Provider::Codex, Provider::Claude, Provider::Antigravity],
+                    "grok" => vec![Provider::Grok],
+                    "copilot" => vec![Provider::Copilot],
+                    "all" => Provider::ALL.to_vec(),
                     _ => bail!(
-                        "invalid --provider `{value}`; expected codex, claude, antigravity, agy, or all"
+                        "invalid --provider `{value}`; expected codex, claude, antigravity, agy, grok, copilot, or all"
                     ),
                 };
             }
@@ -1423,7 +1565,7 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
             }
             "--json" => json_output = true,
             other => bail!(
-                "unknown option `{other}`; usage: aitm usage subscriptions [--provider codex|claude|antigravity|agy|all] [--window 5h|weekly|all] [--by repo|worktree|folder] [--basis cost|tokens] [--refresh [--wait SECONDS]] [--json]"
+                "unknown option `{other}`; usage: aitm usage subscriptions [--provider codex|claude|antigravity|agy|grok|copilot|all] [--window 5h|weekly|all] [--by repo|worktree|folder] [--basis cost|tokens] [--refresh [--wait SECONDS]] [--json]"
             ),
         }
     }
@@ -1528,6 +1670,7 @@ fn format_window_name(minutes: Option<i64>) -> String {
     match minutes {
         Some(300) => "5h".into(),
         Some(10080) => "weekly".into(),
+        Some(40_320..=44_640) => "monthly".into(),
         Some(n) if n % 60 == 0 => format!("{}h", n / 60),
         Some(n) => format!("{n}m"),
         None => "unknown".into(),
@@ -1545,6 +1688,15 @@ fn print_human_report(doc: &CliSubscriptionsDocument) {
         };
         if let Some(plan) = &reported.plan {
             println!("  plan: {plan}");
+        }
+        if let Some(ec) = &reported.extra_credits {
+            if ec.unlimited {
+                println!("  extra credits: unlimited");
+            } else if let Some(bal) = ec.balance {
+                println!("  extra credits: {bal:.2}");
+            } else if ec.has_credits {
+                println!("  extra credits: available");
+            }
         }
         if let Some(banked) = reported.banked_resets {
             println!("  banked resets: {banked}");
@@ -1839,6 +1991,11 @@ mod tests {
             }],
             banked: Some(2),
             credits: None,
+            extra_credits: Some(subscriptions::ExtraCredits {
+                has_credits: true,
+                unlimited: false,
+                balance: Some(58980.14),
+            }),
         };
 
         let report = analyze_provider(
@@ -1853,6 +2010,14 @@ mod tests {
 
         // Section A: provider-reported 40.0% used / 60.0% remaining.
         assert_eq!(report.reported.windows.len(), 1);
+        assert_eq!(
+            report.reported.extra_credits,
+            Some(ReportedExtraCreditsSummary {
+                has_credits: true,
+                unlimited: false,
+                balance: Some(58980.14),
+            })
+        );
         let rwin = &report.reported.windows[0];
         assert_eq!(rwin.used_percent, Some(40.0));
         assert_eq!(rwin.remaining_percent, Some(60.0));
@@ -1918,6 +2083,7 @@ mod tests {
             ],
             banked: Some(0),
             credits: None,
+            extra_credits: None,
         };
         let live_summary = summarize_reported_sample(&sample_live, WindowFilter::All, now_sec);
         assert_eq!(
@@ -2272,5 +2438,208 @@ mod tests {
         );
         assert_eq!(empty.status, LocalActivityStatus::NoLocalActivity);
         assert!(empty.repos.is_empty());
+    }
+
+    #[test]
+    fn antigravity_maps_carbon_hydrogen_argon_and_orchestrator_scopes() {
+        let now_sec = 1_765_800_000i64;
+        let in_win_ms = (now_sec - 600) * 1000;
+        let lookup = WorkspaceLookup::default();
+        let records = vec![
+            make_record(
+                "antigravity-cli",
+                "google",
+                "gemini-4-carbon",
+                Some("s-carbon"),
+                Some(("h1", "proj")),
+                Some(in_win_ms),
+                1000,
+                0,
+                Some(1.0),
+            ),
+            make_record(
+                "antigravity-cli",
+                "google",
+                "gemini-4-hydrogen",
+                Some("s-hydro"),
+                Some(("h1", "proj")),
+                Some(in_win_ms),
+                2000,
+                0,
+                Some(2.0),
+            ),
+            make_record(
+                "antigravity-cli",
+                "google",
+                "gemini-4-argon",
+                Some("s-argon"),
+                Some(("h1", "proj")),
+                Some(in_win_ms),
+                3000,
+                0,
+                Some(3.0),
+            ),
+            make_record(
+                "antigravity-cli",
+                "google",
+                "orchestrator-neon",
+                Some("s-orch"),
+                Some(("h1", "proj")),
+                Some(in_win_ms),
+                4000,
+                0,
+                Some(4.0),
+            ),
+        ];
+
+        for (scope, expected_tokens) in [
+            ("Gemini 4 Carbon", 1000),
+            ("Gemini 4 Hydrogen", 2000),
+            ("Gemini 4 Argon", 3000),
+            ("Orchestrator", 4000),
+            ("Gemini Models", 10_000),
+        ] {
+            let act = analyze_window_local_activity(
+                &records,
+                &lookup,
+                Provider::Antigravity,
+                &Window {
+                    scope: Some(scope.into()),
+                    duration_minutes: Some(300),
+                    used_percent: Some(25.0),
+                    resets_at: Some(now_sec + 3600),
+                },
+                now_sec,
+                false,
+                AttributionBasis::Tokens,
+                now_sec,
+            );
+            assert_eq!(act.status, LocalActivityStatus::Observed, "{scope}");
+            assert_eq!(act.local_totals.tokens, expected_tokens, "{scope}");
+            assert!(!act.direct_quota_attribution);
+        }
+    }
+
+    #[test]
+    fn grok_matches_native_and_hermes_xai_oauth_and_copilot_handles_monthly_buckets_truthfully() {
+        let now_sec = 1_765_800_000i64;
+        let in_win_ms = (now_sec - 1200) * 1000;
+        let lookup = WorkspaceLookup::default();
+        let records = vec![
+            make_record(
+                "grok",
+                "xai",
+                "grok-4",
+                Some("g1"),
+                Some(("h1", "repo-a")),
+                Some(in_win_ms),
+                600,
+                0,
+                Some(3.0),
+            ),
+            make_record(
+                "hermes",
+                "xai_oauth",
+                "grok-4.20",
+                Some("h-xai"),
+                Some(("h2", "repo-b")),
+                Some(in_win_ms),
+                400,
+                0,
+                Some(1.0),
+            ),
+            // Hermes using OpenAI must NEVER bleed into Grok!
+            make_record(
+                "hermes",
+                "openai",
+                "gpt-5",
+                Some("h-openai"),
+                Some(("h2", "repo-b")),
+                Some(in_win_ms),
+                9000,
+                0,
+                Some(90.0),
+            ),
+            make_record(
+                "copilot",
+                "github",
+                "gpt-5",
+                Some("cp-1"),
+                Some(("h1", "repo-a")),
+                Some(in_win_ms),
+                500,
+                0,
+                Some(2.0),
+            ),
+        ];
+
+        // Grok Weekly matches grok/xai ($3) + hermes/xai_oauth ($1) = $4 (75% / 25%), excluding hermes/openai.
+        let grok_act = analyze_window_local_activity(
+            &records,
+            &lookup,
+            Provider::Grok,
+            &Window {
+                scope: Some("Weekly".into()),
+                duration_minutes: Some(10080),
+                used_percent: Some(13.0),
+                resets_at: Some(now_sec + 86_400),
+            },
+            now_sec,
+            false,
+            AttributionBasis::EstimatedCost,
+            now_sec,
+        );
+        assert!(!grok_act.direct_quota_attribution);
+        assert_eq!(grok_act.status, LocalActivityStatus::Observed);
+        assert_eq!(grok_act.local_totals.tokens, 1000);
+        assert_eq!(grok_act.local_totals.cost_usd, Some(4.0));
+        assert_eq!(grok_act.excluded_non_native_records, 0);
+        assert!((grok_act.folders[0].local_share_percent - 75.0).abs() < 1e-6);
+
+        // Copilot account-wide monthly window observes copilot client rows.
+        let copilot_all = analyze_window_local_activity(
+            &records,
+            &lookup,
+            Provider::Copilot,
+            &Window {
+                scope: Some("Monthly".into()),
+                duration_minutes: Some(44_640),
+                used_percent: Some(50.0),
+                resets_at: Some(now_sec + 10 * 86_400),
+            },
+            now_sec,
+            false,
+            AttributionBasis::EstimatedCost,
+            now_sec,
+        );
+        assert!(!copilot_all.direct_quota_attribution);
+        assert_eq!(copilot_all.status, LocalActivityStatus::Observed);
+        assert_eq!(copilot_all.local_totals.tokens, 500);
+
+        // Copilot named buckets ("Chat", "Completions", "Premium") report ScopeUnmappable truthfully.
+        for bucket in ["Chat", "Completions", "Premium"] {
+            let copilot_bucket = analyze_window_local_activity(
+                &records,
+                &lookup,
+                Provider::Copilot,
+                &Window {
+                    scope: Some(bucket.into()),
+                    duration_minutes: Some(44_640),
+                    used_percent: Some(100.0),
+                    resets_at: Some(now_sec + 10 * 86_400),
+                },
+                now_sec,
+                false,
+                AttributionBasis::EstimatedCost,
+                now_sec,
+            );
+            assert!(!copilot_bucket.direct_quota_attribution);
+            assert_eq!(
+                copilot_bucket.status,
+                LocalActivityStatus::ScopeUnmappable,
+                "{bucket}"
+            );
+        }
+        assert_eq!(format_window_name(Some(44_640)), "monthly");
     }
 }

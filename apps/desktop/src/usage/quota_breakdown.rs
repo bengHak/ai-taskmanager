@@ -123,6 +123,8 @@ mod copy {
             Provider::Codex => "codex (openai)",
             Provider::Claude => "claude (anthropic)",
             Provider::Antigravity => "antigravity / antigravity-cli / antigravity-extension",
+            Provider::Grok => "grok / hermes (xai_oauth)",
+            Provider::Copilot => "copilot",
         };
         let basis_desc = match act.basis.effective {
             AttributionBasis::EstimatedCost => tr(Msg::UsageQuotaBasisDescCost),
@@ -238,6 +240,7 @@ mod copy {
         match minutes {
             Some(300) => tr(Msg::UsageQuotaBadge5h).into(),
             Some(10080) => tr(Msg::UsageQuotaBadgeWeekly).into(),
+            Some(40_320..=44_640) => tr(Msg::UsageQuotaBadgeMonthly).into(),
             Some(n) if n > 0 && n % 60 == 0 => {
                 let h = (n / 60).to_string();
                 fmt(Msg::UsageQuotaBadgeHours, &[("n", &h)])
@@ -317,6 +320,8 @@ fn pill_header_parts(
         .and_then(|s| {
             let redundant = s.eq_ignore_ascii_case(&dur_badge)
                 || (s.eq_ignore_ascii_case("weekly") && duration_minutes == Some(10080))
+                || (s.eq_ignore_ascii_case("monthly")
+                    && duration_minutes.is_some_and(|m| (40_320..=44_640).contains(&m)))
                 || ((s.eq_ignore_ascii_case("5h") || s.eq_ignore_ascii_case("5 hours"))
                     && duration_minutes == Some(300));
             if redundant { None } else { Some(s.to_owned()) }
@@ -408,9 +413,7 @@ fn folder_display_label(folder: &FolderBreakdown) -> String {
 impl Board {
     pub(super) fn quota_controls(&self, c: &Context<Self>) -> Div {
         let q = &self.usage.quota;
-        let checking_any = q.is_checking(Provider::Codex)
-            || q.is_checking(Provider::Claude)
-            || q.is_checking(Provider::Antigravity);
+        let checking_any = Provider::ALL.into_iter().any(|p| q.is_checking(p));
         let mut bar = strip().bg(rgb(SURFACE_DIM)).gap(px(5.));
 
         for (id, filter, label) in [
@@ -484,9 +487,9 @@ impl Board {
             false,
             c,
             |b, _, c| {
-                b.check_subscription(Provider::Codex, c);
-                b.check_subscription(Provider::Claude, c);
-                b.check_subscription(Provider::Antigravity, c);
+                for p in Provider::ALL {
+                    b.check_subscription(p, c);
+                }
             },
         ));
         bar
@@ -1565,8 +1568,14 @@ impl Board {
             sort: Sort::Tokens,
             ..Query::default()
         };
-        for cid in quota_attribution::provider_client_ids(provider) {
-            query.clients.insert((*cid).to_owned());
+        if provider == Provider::Grok {
+            for prov in ["xai_oauth", "xai", "x-ai"] {
+                query.providers.insert(prov.to_owned());
+            }
+        } else {
+            for cid in quota_attribution::provider_client_ids(provider) {
+                query.clients.insert((*cid).to_owned());
+            }
         }
         if let Some(bounds) = bounds {
             let zone = self
@@ -1756,11 +1765,25 @@ mod tests {
                 provider: "google".into(),
                 model: "gemini-3-pro".into(),
                 session: Some("agy-1".into()),
-                project: Some((main_hash, "repo-a".into())),
+                project: Some((main_hash.clone(), "repo-a".into())),
                 input: 150_000,
                 output: 40_000,
                 messages: 4,
                 cost: Some(1.8),
+                price: "estimated".into(),
+                ..Default::default()
+            },
+            events::Record {
+                at: Some((now - 1200) * 1000),
+                client: "hermes".into(),
+                provider: "xai_oauth".into(),
+                model: "grok-4.20".into(),
+                session: Some("grok-1".into()),
+                project: Some((main_hash, "repo-a".into())),
+                input: 80_000,
+                output: 20_000,
+                messages: 3,
+                cost: Some(0.9),
                 price: "estimated".into(),
                 ..Default::default()
             },
@@ -1806,6 +1829,11 @@ mod tests {
                     ],
                     banked: Some(2),
                     credits: None,
+                    extra_credits: Some(aitm::usage::subscriptions::ExtraCredits {
+                        has_credits: true,
+                        unlimited: false,
+                        balance: Some(58_980.14),
+                    }),
                 }),
                 failure: None,
             },
@@ -1842,6 +1870,7 @@ mod tests {
                     ],
                     banked: None,
                     credits: None,
+                    extra_credits: None,
                 }),
                 failure: None,
             },
@@ -1878,6 +1907,67 @@ mod tests {
                     ],
                     banked: None,
                     credits: None,
+                    extra_credits: None,
+                }),
+                failure: None,
+            },
+            now,
+        );
+        b.usage.quota.seed_sample_for_test(
+            Provider::Grok,
+            Outcome {
+                sample: Some(Sample {
+                    account: Some("grokacct1234".into()),
+                    account_key: None,
+                    plan: Some("SuperGrok".into()),
+                    checked_at: now,
+                    stale: false,
+                    windows: vec![QuotaWindow {
+                        scope: Some("Weekly".into()),
+                        duration_minutes: Some(10080),
+                        used_percent: Some(13.0),
+                        resets_at: Some(now + 86_400),
+                    }],
+                    banked: None,
+                    credits: None,
+                    extra_credits: None,
+                }),
+                failure: None,
+            },
+            now,
+        );
+        b.usage.quota.seed_sample_for_test(
+            Provider::Copilot,
+            Outcome {
+                sample: Some(Sample {
+                    account: None,
+                    account_key: None,
+                    plan: Some("Individual".into()),
+                    checked_at: now,
+                    stale: false,
+                    windows: vec![
+                        QuotaWindow {
+                            scope: Some("Chat".into()),
+                            duration_minutes: Some(44_640),
+                            used_percent: Some(0.0),
+                            resets_at: Some(now + 15 * 86_400),
+                        },
+                        QuotaWindow {
+                            scope: Some("Completions".into()),
+                            duration_minutes: Some(44_640),
+                            used_percent: Some(0.0),
+                            resets_at: Some(now + 15 * 86_400),
+                        },
+                        QuotaWindow {
+                            scope: Some("Premium".into()),
+                            duration_minutes: Some(44_640),
+                            used_percent: Some(100.0),
+                            resets_at: Some(now + 15 * 86_400),
+                        },
+                    ],
+                    banked: None,
+                    credits: None,
+                    extra_credits: None,
                 }),
                 failure: None,
             },
@@ -1983,6 +2073,34 @@ mod tests {
                     ),
                 ],
             ),
+            (
+                "Grok",
+                &[(
+                    "quota-win-Grok-0",
+                    "quota-win-dur-Grok-0",
+                    "quota-win-reset-Grok-0",
+                )],
+            ),
+            (
+                "Copilot",
+                &[
+                    (
+                        "quota-win-Copilot-0",
+                        "quota-win-dur-Copilot-0",
+                        "quota-win-reset-Copilot-0",
+                    ),
+                    (
+                        "quota-win-Copilot-1",
+                        "quota-win-dur-Copilot-1",
+                        "quota-win-reset-Copilot-1",
+                    ),
+                    (
+                        "quota-win-Copilot-2",
+                        "quota-win-dur-Copilot-2",
+                        "quota-win-reset-Copilot-2",
+                    ),
+                ],
+            ),
         ];
         for (provider, triplets) in provider_pills {
             let mut pill_bounds = Vec::new();
@@ -2032,12 +2150,14 @@ mod tests {
             }
 
             // Pills 0 and 1 sit side-by-side without horizontal overlap.
-            assert!(
-                pill_bounds[1].left() >= pill_bounds[0].right(),
-                "{provider} pills 0 and 1 overlapped at {width}x{height}: {:?} vs {:?}",
-                pill_bounds[0],
-                pill_bounds[1]
-            );
+            if pill_bounds.len() >= 2 {
+                assert!(
+                    pill_bounds[1].left() >= pill_bounds[0].right(),
+                    "{provider} pills 0 and 1 overlapped at {width}x{height}: {:?} vs {:?}",
+                    pill_bounds[0],
+                    pill_bounds[1]
+                );
+            }
             if pill_bounds.len() >= 3 {
                 if width < 960. {
                     // At 820px compact width, 3 pills wrap cleanly onto a second row instead of crushing titles.
@@ -2076,10 +2196,21 @@ mod tests {
             agy_dur_1.size.width
         );
 
+        // Codex Extra credits badge stays within window width.
+        let extra_b = cx
+            .debug_bounds("quota-extra-credits-Codex")
+            .unwrap_or_else(|| panic!("missing quota-extra-credits-Codex at {width}x{height}"));
+        assert!(
+            extra_b.right() <= px(width + 1.),
+            "quota-extra-credits-Codex overflowed right edge ({:?} > {width})",
+            extra_b.right()
+        );
+
         for id in [
             "quota-repo-Codex-0",
             "quota-wt-Codex-0-0",
             "quota-wt-Codex-0-1",
+            "quota-repo-Grok-0",
         ] {
             let bounds = cx
                 .debug_bounds(id)
@@ -2180,6 +2311,14 @@ mod tests {
                 u.quota.has_sample(Provider::Antigravity),
                 "returning to Subscriptions must preserve Antigravity sample"
             );
+            assert!(
+                u.quota.has_sample(Provider::Grok),
+                "returning to Subscriptions must preserve Grok sample"
+            );
+            assert!(
+                u.quota.has_sample(Provider::Copilot),
+                "returning to Subscriptions must preserve Copilot sample"
+            );
         });
     }
 
@@ -2196,10 +2335,18 @@ mod tests {
         assert_eq!(scope.as_deref(), Some("Claude / GPT Models"));
         assert_eq!(dur, tr(Msg::UsageQuotaBadgeWeekly));
 
-        // Redundant Weekly scope collapses into the non-shrinking duration label.
+        // Redundant Weekly / Monthly scope collapses into the non-shrinking duration label.
         let (scope, dur) = pill_header_parts(Some("Weekly"), Some(10080));
         assert_eq!(scope, None);
         assert_eq!(dur, tr(Msg::UsageQuotaBadgeWeekly));
+
+        let (scope, dur) = pill_header_parts(Some("Monthly"), Some(44_640));
+        assert_eq!(scope, None);
+        assert_eq!(dur, tr(Msg::UsageQuotaBadgeMonthly));
+
+        let (scope, dur) = pill_header_parts(Some("Premium"), Some(44_640));
+        assert_eq!(scope.as_deref(), Some("Premium"));
+        assert_eq!(dur, tr(Msg::UsageQuotaBadgeMonthly));
 
         // Active future reset includes both countdown and local YYYY-MM-DD HH:MM ±HH:MM timestamp.
         let future = now + 7200;
@@ -2239,6 +2386,10 @@ mod tests {
         for loc in Locale::ALL {
             let b5 = crate::i18n::tr_for(loc, Msg::UsageQuotaBadge5h);
             let bw = crate::i18n::tr_for(loc, Msg::UsageQuotaBadgeWeekly);
+            let bm = crate::i18n::tr_for(loc, Msg::UsageQuotaBadgeMonthly);
+            let ec = crate::i18n::tr_for(loc, Msg::UsageSubExtraCredits);
+            let ecu = crate::i18n::tr_for(loc, Msg::UsageSubCreditsUnlimited);
+            let eca = crate::i18n::tr_for(loc, Msg::UsageSubCreditsAvailable);
             let heading = crate::i18n::tr_for(loc, Msg::UsageQuotaLocalHeading);
             let caveat = crate::i18n::tr_for(loc, Msg::UsageQuotaLocalCaveat);
             let share = crate::i18n::tr_for(loc, Msg::UsageQuotaColLocalShare);
@@ -2247,7 +2398,18 @@ mod tests {
                 Msg::UsageQuotaResetAtLine,
                 &[("ts", "2026-12-16 04:00 +09:00")],
             );
-            for s in [b5, bw, heading, caveat, share, reset_line.as_str()] {
+            for s in [
+                b5,
+                bw,
+                bm,
+                ec,
+                ecu,
+                eca,
+                heading,
+                caveat,
+                share,
+                reset_line.as_str(),
+            ] {
                 assert!(!s.trim().is_empty(), "empty quota string for {loc:?}");
                 assert!(
                     !s.contains('≈'),
@@ -2348,11 +2510,17 @@ mod tests {
                     pills[1].1.size.width
                 );
 
-                // Codex repo + worktree rows stay inside 820px width.
+                // Codex extra credits + repo/worktree + Grok + Copilot stay inside 820px width.
                 for id in [
+                    "quota-extra-credits-Codex",
                     "quota-repo-Codex-0",
                     "quota-wt-Codex-0-0",
                     "quota-wt-Codex-0-1",
+                    "quota-win-Grok-0",
+                    "quota-repo-Grok-0",
+                    "quota-win-Copilot-0",
+                    "quota-win-Copilot-1",
+                    "quota-win-Copilot-2",
                 ] {
                     let b = cx
                         .debug_bounds(id)

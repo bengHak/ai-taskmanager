@@ -28,17 +28,19 @@ if pids := os.environ.get('AITM_TEST_PIDS'):
 """ + code)
         path.chmod(0o755)
     executable("codex", """import sys,json,time
-assert sys.argv[1:] == ['app-server']
+assert sys.argv[1:] in (['-s', 'read-only', '-a', 'never', 'app-server'], ['app-server']), sys.argv[1:]
 now=int(time.time())
 for line in sys.stdin:
     r=json.loads(line)
-    if r['method']=='initialized':continue
+    if r['method']=='initialized':
+        print(json.dumps({'method':'account/updated','params':{'authMode':'chatgpt','planType':'pro','reason':'workspaceRoutingReady'}}),flush=True)
+        continue
     if r['method']=='initialize':out={}
     elif r['method']=='account/read':
         assert r['params']=={'refreshToken':False}
-        out={'account':{'type':'chatgpt','email':'fixture@example.test','planType':'plus'}}
+        out={'account':{'type':'chatgpt','email':'fixture@example.test','planType':'pro'}}
     elif r['method']=='account/rateLimits/read':
-        out={'rateLimits':{'limitId':'codex','primary':{'windowDurationMins':300,'usedPercent':26,'resetsAt':now+7200},'secondary':{'windowDurationMins':10080,'usedPercent':61,'resetsAt':now+172800}},'rateLimitResetCredits':{'availableCount':2,'credits':[{'status':'available','resetType':'codexRateLimits','expiresAt':now+432000},{'status':'available','resetType':'codexRateLimits','expiresAt':None}]}}
+        out={'rateLimits':{'limitId':'codex','primary':{'windowDurationMins':300,'usedPercent':26,'resetsAt':now+7200},'secondary':{'windowDurationMins':10080,'usedPercent':61,'resetsAt':now+172800},'credits':{'hasCredits':True,'unlimited':False,'balance':'58980.14'}},'rateLimitResetCredits':{'availableCount':2,'credits':[{'status':'available','resetType':'codexRateLimits','expiresAt':now+432000},{'status':'available','resetType':'codexRateLimits','expiresAt':None}]}}
     else: raise RuntimeError('unexpected method')
     print(json.dumps({'id':r['id'],'result':out}),flush=True)
 """)
@@ -46,13 +48,38 @@ for line in sys.stdin:
 assert sys.argv[1:]==['auth','status']
 print(json.dumps({'loggedIn':True,'authMethod':'claude.ai','email':'fixture@example.test','orgId':'demo'}))
 """)
+    executable("agy", """import sys,json,datetime
+assert sys.argv[1:]==['usage','--json']
+now=datetime.datetime.now(datetime.timezone.utc)
+r5=(now+datetime.timedelta(hours=3)).isoformat().replace('+00:00','Z')
+r7=(now+datetime.timedelta(days=4)).isoformat().replace('+00:00','Z')
+print(json.dumps({'status':'SUCCESS','plan':'Google AI Ultra','command':{'name':'usage','data':{'groups':[{'name':'Gemini Models','buckets':[{'id':'g-5h','window':'5h','remaining_fraction':0.95,'reset_time':r5},{'id':'g-7d','window':'weekly','remaining_fraction':0.61,'reset_time':r7}]},{'name':'Claude and GPT models','buckets':[{'id':'c-7d','window':'weekly','remaining_fraction':1.0}]}]}}}))
+""")
     executable("tokscale", """import os,sys,json,time,pathlib,datetime
 if sys.argv[1:]==['--version']:print('tokscale 4.23.1')
 else:
     assert sys.argv[1:]==['usage','--json']
     v=json.loads((pathlib.Path(os.environ['TOKSCALE_CONFIG_DIR'])/'settings.json').read_text())
-    assert len(v['usage']['disabledProviders'])==14 and 'claude' not in v['usage']['disabledProviders']
-    print(json.dumps([{'provider':'Claude','plan':'Max','freshness':{'fetched_at':int(time.time()),'stale':False},'metrics':[{'label':'Session','used_percent':18},{'label':'Opus','used_percent':49}]}]))
+    disabled=set(v['usage']['disabledProviders'])
+    assert len(disabled)==14
+    now=int(time.time())
+    now_dt=datetime.datetime.now(datetime.timezone.utc)
+    if 'claude' not in disabled:
+        print(json.dumps([{'provider':'Claude','plan':'Max','freshness':{'fetched_at':now,'stale':False},'metrics':[{'label':'Session','used_percent':18},{'label':'Opus','used_percent':49}]}]))
+    elif 'antigravity' not in disabled:
+        r5=(now_dt+datetime.timedelta(hours=3)).isoformat().replace('+00:00','Z')
+        r7=(now_dt+datetime.timedelta(days=4)).isoformat().replace('+00:00','Z')
+        print(json.dumps([
+            {'provider':'Antigravity','account':{'id':'gemini-models','label':'Gemini Models','is_active':True},'plan':'Google AI Ultra','email':None,'freshness':{'fetched_at':now,'stale':False},'metrics':[{'label':'5h','used_percent':5.0,'remaining_percent':95.0,'resets_at':r5},{'label':'weekly','used_percent':39.0,'remaining_percent':61.0,'resets_at':r7}]},
+            {'provider':'Antigravity','account':{'id':'claude-gpt','label':'Claude and GPT models','is_active':True},'plan':'Google AI Ultra','email':None,'freshness':{'fetched_at':now,'stale':False},'metrics':[{'label':'weekly','used_percent':0.0,'remaining_percent':100.0}]}
+        ]))
+    elif 'grok' not in disabled:
+        r7=(now_dt+datetime.timedelta(days=2)).isoformat().replace('+00:00','Z')
+        print(json.dumps([{'provider':'Grok','plan':'SuperGrok','email':'grok@example.test','freshness':{'fetched_at':now,'stale':False},'metrics':[{'label':'Weekly','used_percent':13.0,'remaining_percent':87.0,'resets_at':r7}]}]))
+    elif 'copilot' not in disabled:
+        print(json.dumps([{'provider':'Copilot','plan':'Individual','email':None,'freshness':{'fetched_at':now,'stale':False},'metrics':[{'label':'Chat','used_percent':0.0,'remaining_percent':100.0,'resets_at':'2027-01-01'},{'label':'Completions','used_percent':0.0,'remaining_percent':100.0,'resets_at':'2027-01-01'},{'label':'Premium','used_percent':100.0,'remaining_percent':0.0,'resets_at':'2027-01-01'}]}]))
+    else:
+        print('[]')
 """)
     executable("aitm-usage-events", """import os,sys,time,pathlib
 gate=os.environ.get('AITM_TEST_SCAN_GATE')
@@ -95,7 +122,7 @@ def connection_log(profile, tokens):
 
 
 def journey(bins, output, lang, size, custom_dates_only=False, connection_only=False,
-            comparison_only=False, package_capture=False):
+            comparison_only=False, package_capture=False, subscriptions_only=False):
     with tempfile.TemporaryDirectory(prefix="aitm-usage-ui-") as tmp, ForegroundCheck() as foreground:
         foreground.track(os.getpid())
         root = Path(tmp)
@@ -141,7 +168,7 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
             env.pop("AITM_QA_WINDOW")
         if custom_dates_only or connection_only or comparison_only:
             env.update({k: "http://127.0.0.1:1" for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]})
-        slow=not (custom_dates_only or connection_only or comparison_only) and lang=="en" and size=="wide"
+        slow=not (custom_dates_only or connection_only or comparison_only or subscriptions_only) and lang=="en" and size=="wide"
         if slow:env["AITM_TEST_SCAN_GATE"]=str(root/"allow-scan")
         output.mkdir(parents=True,exist_ok=True)
         processes=[]
@@ -156,7 +183,10 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
             processes.append(proc)
             foreground.track(proc.pid)
             return proc
-        def loc(en,ko):return en if lang=="en" else ko
+        def loc(en,ko,de=None):
+            if lang=="ko": return ko
+            if lang=="de" and de is not None: return de
+            return en
         def ui(action,*args):
             nonlocal background_actions
             cmd=[os.environ.get("ORCA_CLI_COMMAND") or "orca","computer",action,"--app",f"pid:{app.pid}",
@@ -521,7 +551,21 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
             if connection_only:
                 daemon.send_signal(signal.SIGSTOP)
             app=start("aitm-desktop")
-            click(loc("Usage","사용량"))
+            click(loc("Usage","사용량","Nutzung"))
+            if subscriptions_only:
+                click(loc("Subscriptions","구독","Abos"))
+                click(loc("Check all","전체 확인","Alle prüfen"))
+                ui("wait","--text","58,980.14","--timeout","25000")
+                ui("wait","--text","SuperGrok","--timeout","25000")
+                ui("wait","--text","Premium","--timeout","25000")
+                capture("subscriptions-top")
+                # Scroll down inside Usage -> Subscriptions to inspect Antigravity, Grok, and GitHub Copilot.
+                ui("scroll", "--x", "400", "--y", "350", "--direction", "down", "--pages", "3", "--no-screenshot")
+                capture("subscriptions-mid")
+                ui("scroll", "--x", "400", "--y", "350", "--direction", "down", "--pages", "8", "--no-screenshot")
+                capture("subscriptions-bottom")
+                print(f"Passed subscriptions visual capture in {lang} at {size} (5 providers + extra credits).", flush=True)
+                return
             if comparison_only:
                 compare_models()
                 return
@@ -595,13 +639,14 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir",type=Path,default=ROOT/"target/debug")
     parser.add_argument("--captures",type=Path,required=True)
-    parser.add_argument("--locale",choices=["en","ko"],default="en")
+    parser.add_argument("--locale",choices=["en","ko","de"],default="en")
     parser.add_argument("--size",choices=["wide","medium","compact"],default="wide")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--custom-dates-only", action="store_true", help="Test date validation and dismissal against Seoul day boundaries")
     mode.add_argument("--connection-only", action="store_true", help="Test held collector IPC, automatic recovery and a connected scan failure")
     mode.add_argument("--comparison-only", action="store_true", help="Compare two periods with the same filters and search")
+    mode.add_argument("--subscriptions-only", action="store_true", help="Check all 5 subscription providers and capture top/lower Retina views")
     parser.add_argument("--package-capture", action="store_true", help="Capture the background window of a packaged desktop")
     args=parser.parse_args()
     journey(args.bin_dir.resolve(),args.captures.resolve(),args.locale,args.size,args.custom_dates_only,
-            args.connection_only,args.comparison_only,args.package_capture)
+            args.connection_only,args.comparison_only,args.package_capture,args.subscriptions_only)

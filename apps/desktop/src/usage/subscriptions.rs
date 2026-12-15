@@ -17,6 +17,8 @@ fn provider_key(p: Provider) -> &'static str {
         Provider::Codex => "codex",
         Provider::Claude => "claude",
         Provider::Antigravity => "antigravity",
+        Provider::Grok => "grok",
+        Provider::Copilot => "copilot",
     }
 }
 
@@ -49,6 +51,8 @@ pub(super) struct State {
     codex: Card,
     claude: Card,
     antigravity: Card,
+    grok: Card,
+    copilot: Card,
     pub(super) window_filter: WindowFilter,
     pub(super) breakdown_group: BreakdownGroup,
     pub(super) basis: AttributionBasis,
@@ -60,6 +64,8 @@ impl State {
             Provider::Codex => &self.codex,
             Provider::Claude => &self.claude,
             Provider::Antigravity => &self.antigravity,
+            Provider::Grok => &self.grok,
+            Provider::Copilot => &self.copilot,
         }
     }
     fn card_mut(&mut self, p: Provider) -> &mut Card {
@@ -67,6 +73,8 @@ impl State {
             Provider::Codex => &mut self.codex,
             Provider::Claude => &mut self.claude,
             Provider::Antigravity => &mut self.antigravity,
+            Provider::Grok => &mut self.grok,
+            Provider::Copilot => &mut self.copilot,
         }
     }
     pub(super) fn is_checking(&self, p: Provider) -> bool {
@@ -79,7 +87,13 @@ impl State {
         self.card_mut(p).selected_window = Some(key);
     }
     pub(super) fn cancel_pending(&mut self) {
-        for card in [&mut self.codex, &mut self.claude, &mut self.antigravity] {
+        for card in [
+            &mut self.codex,
+            &mut self.claude,
+            &mut self.antigravity,
+            &mut self.grok,
+            &mut self.copilot,
+        ] {
             card.cancel.cancel();
             card.cancel = Cancel::default();
             card.task = None;
@@ -125,6 +139,11 @@ impl State {
             stale: false,
             banked: Some(1),
             credits: None,
+            extra_credits: Some(api::ExtraCredits {
+                has_credits: true,
+                unlimited: false,
+                balance: Some(58_980.14),
+            }),
         };
         let win_start = resets_5h - 300 * 60;
         let snaps = [
@@ -179,6 +198,26 @@ fn local_time(ts: i64) -> String {
                 .to_string()
         })
         .unwrap_or_else(|| "—".into())
+}
+
+fn fmt_credits_balance(val: f64) -> String {
+    let rounded = (val * 100.0).round() / 100.0;
+    let whole = rounded.trunc().max(0.0) as u64;
+    let frac = ((rounded.fract().abs()) * 100.0).round() as u64;
+    let whole_str = whole.to_string();
+    let mut rev = String::with_capacity(whole_str.len() + whole_str.len() / 3);
+    for (i, ch) in whole_str.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            rev.push(',');
+        }
+        rev.push(ch);
+    }
+    let grouped: String = rev.chars().rev().collect();
+    if frac == 0 {
+        grouped
+    } else {
+        format!("{grouped}.{frac:02}")
+    }
 }
 
 impl Board {
@@ -299,7 +338,7 @@ impl Board {
     /// Opt-in 15-minute background refresh strictly for providers explicitly checked
     /// at least once by the user AND toggled ON via `15m auto-track`.
     fn maybe_auto_refresh_subscriptions(&mut self, now: i64, c: &mut Context<Self>) {
-        for p in [Provider::Codex, Provider::Claude, Provider::Antigravity] {
+        for p in Provider::ALL {
             let auto_on = self.usage.quota_chart_mut(p).bg_auto_track;
             let card = self.usage.quota.card(p);
             if auto_on
@@ -344,6 +383,11 @@ impl Board {
                         || rec.client.eq_ignore_ascii_case("antigravity-cli")
                         || rec.client.eq_ignore_ascii_case("antigravity-extension")
                 }
+                Provider::Grok => {
+                    rec.client.eq_ignore_ascii_case("grok")
+                        || rec.provider.eq_ignore_ascii_case("xai_oauth")
+                }
+                Provider::Copilot => rec.client.eq_ignore_ascii_case("copilot"),
             };
             if !client_ok {
                 continue;
@@ -451,6 +495,8 @@ impl Board {
             (Provider::Codex, "OpenAI · Codex"),
             (Provider::Claude, "Claude"),
             (Provider::Antigravity, "Antigravity"),
+            (Provider::Grok, "Grok"),
+            (Provider::Copilot, "GitHub Copilot"),
         ] {
             let (matches_filter, checked_at, has_no_sample, checking, failure, sample) = {
                 let card = self.usage.quota.card(provider);
@@ -616,6 +662,29 @@ impl Board {
             }
         } else if s.banked.is_some() {
             meta = meta.child(txt(tr(Msg::UsageSubExpiryDetailsUnavailable), 11., SUB));
+        }
+        if let Some(ec) = &s.extra_credits {
+            let val = if ec.unlimited {
+                tr(Msg::UsageSubCreditsUnlimited).to_owned()
+            } else if let Some(bal) = ec.balance {
+                fmt_credits_balance(bal)
+            } else {
+                tr(Msg::UsageSubCreditsAvailable).to_owned()
+            };
+            meta = meta.child(
+                row()
+                    .flex_none()
+                    .gap(px(5.))
+                    .px(px(7.))
+                    .py(px(1.))
+                    .rounded(px(5.))
+                    .bg(rgb(SURFACE_DIM))
+                    .border_1()
+                    .border_color(rgb(BORDER_CARD))
+                    .debug_selector(move || format!("quota-extra-credits-{p:?}"))
+                    .child(txt(tr(Msg::UsageSubExtraCredits), 11., SUB))
+                    .child(mono(val, 11.5, TEXT).font_weight(FontWeight::SEMIBOLD)),
+            );
         }
 
         let mut out = col().w_full().min_w_0().child(meta);

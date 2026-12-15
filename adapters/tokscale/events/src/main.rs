@@ -3,6 +3,7 @@ mod warp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     fs::File,
     io::{self, BufRead, BufReader, Read, Write},
@@ -67,7 +68,7 @@ struct Record<'a> {
     unknown_requests: bool,
 }
 
-fn record<'a>(m: &'a UnifiedMessage, file_times: &std::collections::HashSet<i64>) -> Record<'a> {
+fn record<'a>(m: &'a UnifiedMessage, undated_guard: &UndatedFileGuard) -> Record<'a> {
     let aggregate = m.client.as_str() == "warp";
     let price = match m.estimate_status {
         EstimateStatus::Authoritative => "reported",
@@ -133,8 +134,7 @@ fn record<'a>(m: &'a UnifiedMessage, file_times: &std::collections::HashSet<i64>
             && !undated
             && m.timestamp > 0
             && !m.date.is_empty()
-            && !(matches!(m.client.as_str(), "codex" | "claude")
-                && file_times.contains(&m.timestamp)))
+            && !undated_guard.is_substituted_mtime(m))
         .then_some(m.timestamp),
         input: m.tokens.input,
         output: m.tokens.output,
@@ -168,6 +168,68 @@ fn orca_data_dirs(home: &str, use_env_roots: bool) -> Vec<PathBuf> {
     ]
 }
 
+fn push_unique_scan_path(options: &mut LocalParseOptions, client: &str, path: PathBuf) {
+    if !path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
+    let entry = options
+        .scanner_settings
+        .extra_scan_paths
+        .entry(client.to_owned())
+        .or_default();
+    if !entry.contains(&path) {
+        entry.push(path);
+    }
+}
+
+fn add_claude_swap_sessions(sessions_root: &Path, options: &mut LocalParseOptions) {
+    let Ok(sessions) = sessions_root.read_dir() else {
+        return;
+    };
+    for session in sessions.flatten() {
+        if !session.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        push_unique_scan_path(options, "claude", session.path().join("projects"));
+    }
+}
+
+fn add_extra_provider_paths(home: &str, options: &mut LocalParseOptions) {
+    let home_path = PathBuf::from(home);
+
+    // XDG / alternate Claude Code project roots (mirrors CodexBar discovery).
+    push_unique_scan_path(options, "claude", home_path.join(".config/claude/projects"));
+    if options.use_env_roots
+        && let Some(xdg_cfg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty())
+    {
+        push_unique_scan_path(
+            options,
+            "claude",
+            PathBuf::from(xdg_cfg).join("claude/projects"),
+        );
+    }
+
+    // claude-swap backup and XDG data session roots.
+    add_claude_swap_sessions(&home_path.join(".claude-swap-backup/sessions"), options);
+    let xdg_data =
+        PathBuf::from(PathRoot::XdgData.resolve_with_env_strategy(home, options.use_env_roots));
+    add_claude_swap_sessions(&xdg_data.join("claude-swap/sessions"), options);
+
+    // Antigravity ACP conversation DBs under GEMINI_CLI_HOME (or ~/.gemini).
+    let gemini_home = if options.use_env_roots
+        && let Some(dir) = std::env::var_os("GEMINI_CLI_HOME").filter(|v| !v.is_empty())
+    {
+        PathBuf::from(dir)
+    } else {
+        home_path.join(".gemini")
+    };
+    push_unique_scan_path(
+        options,
+        "antigravity-cli",
+        gemini_home.join("antigravity-acp/conversations"),
+    );
+}
+
 // Orca gives each Antigravity CLI session its own app-data directory. Include
 // historical sessions in the same scan as the standard CLI and IDE stores so
 // Tokscale applies its usual file and response ID deduplication and pricing.
@@ -180,44 +242,148 @@ fn add_orca_conversations(home: &str, options: &mut LocalParseOptions) {
             if !session.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
-            let path = session.path().join("conversations");
-            if path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
-                options
-                    .scanner_settings
-                    .extra_scan_paths
-                    .entry("antigravity-cli".into())
-                    .or_default()
-                    .push(path);
-            }
+            push_unique_scan_path(
+                options,
+                "antigravity-cli",
+                session.path().join("conversations"),
+            );
         }
     }
 }
 
-fn filesystem_timestamps(
-    home: &str,
-    options: &LocalParseOptions,
-) -> std::collections::HashSet<i64> {
-    let clients = vec!["codex".into(), "claude".into()];
-    let scan = tokscale_core::scan_all_clients_with_scanner_settings(
-        home,
-        &clients,
-        options.use_env_roots,
-        &options.scanner_settings,
-    );
-    scan.files
-        .iter()
-        .flatten()
-        .filter_map(|file| {
-            let modified = file
-                .metadata()
-                .ok()?
-                .modified()
-                .ok()?
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()?;
-            i64::try_from(modified.as_millis()).ok()
+/// Guards against Tokscale substituting a file's `mtime` when a Codex or Claude
+/// JSONL usage line has no `"timestamp"` field, without nulling genuine JSONL
+/// timestamps that happen to match the file's `mtime` to the millisecond.
+#[derive(Default)]
+struct UndatedFileGuard {
+    by_mtime: HashMap<i64, Vec<(Option<String>, PathBuf)>>,
+    has_undated_cache: RefCell<HashMap<PathBuf, bool>>,
+}
+
+impl UndatedFileGuard {
+    fn from_scan(home: &str, options: &LocalParseOptions) -> Self {
+        let clients = vec!["codex".into(), "claude".into()];
+        let scan = tokscale_core::scan_all_clients_with_scanner_settings(
+            home,
+            &clients,
+            options.use_env_roots,
+            &options.scanner_settings,
+        );
+        let mut by_mtime: HashMap<i64, Vec<(Option<String>, PathBuf)>> = HashMap::new();
+        for file in scan.files.into_iter().flatten() {
+            let Ok(modified) = file.metadata().and_then(|m| m.modified()).and_then(|t| {
+                t.duration_since(std::time::UNIX_EPOCH)
+                    .map_err(io::Error::other)
+            }) else {
+                continue;
+            };
+            let Ok(ms) = i64::try_from(modified.as_millis()) else {
+                continue;
+            };
+            let stem = file.file_stem().and_then(|s| s.to_str()).map(str::to_owned);
+            by_mtime.entry(ms).or_default().push((stem, file));
+        }
+        Self {
+            by_mtime,
+            has_undated_cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn is_substituted_mtime(&self, m: &UnifiedMessage) -> bool {
+        if !matches!(m.client.as_str(), "codex" | "claude") {
+            return false;
+        }
+        let Some(candidates) = self.by_mtime.get(&m.timestamp) else {
+            return false;
+        };
+        let exact_stem: Vec<&PathBuf> = candidates
+            .iter()
+            .filter(|(stem, _)| stem.as_deref() == Some(m.session_id.as_str()))
+            .map(|(_, p)| p)
+            .collect();
+        let to_check: Vec<&PathBuf> = if !exact_stem.is_empty() {
+            exact_stem
+        } else {
+            candidates.iter().map(|(_, p)| p).collect()
+        };
+        to_check.into_iter().any(|path| self.file_has_undated(path))
+    }
+
+    fn file_has_undated(&self, path: &Path) -> bool {
+        if let Some(&cached) = self.has_undated_cache.borrow().get(path) {
+            return cached;
+        }
+        let result = inspect_file_for_undated_usage(path);
+        self.has_undated_cache
+            .borrow_mut()
+            .insert(path.to_path_buf(), result);
+        result
+    }
+}
+
+fn json_has_timestamp(v: &serde_json::Value) -> bool {
+    let check = |field: Option<&serde_json::Value>| match field {
+        Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+        Some(serde_json::Value::Number(n)) => {
+            n.as_i64().is_some_and(|t| t > 0) || n.as_f64().is_some_and(|t| t > 0.0)
+        }
+        _ => false,
+    };
+    check(v.get("timestamp"))
+        || check(v.pointer("/message/timestamp"))
+        || check(v.pointer("/payload/timestamp"))
+}
+
+fn is_usage_jsonl_entry(v: &serde_json::Value) -> bool {
+    // Codex token_count event
+    if v.get("type").and_then(serde_json::Value::as_str) == Some("event_msg")
+        && v.pointer("/payload/type")
+            .and_then(serde_json::Value::as_str)
+            == Some("token_count")
+    {
+        return true;
+    }
+    if v.pointer("/payload/info/last_token_usage")
+        .is_some_and(serde_json::Value::is_object)
+        || v.pointer("/payload/info/total_token_usage")
+            .is_some_and(serde_json::Value::is_object)
+    {
+        return true;
+    }
+    // Claude assistant usage entry
+    v.pointer("/message/usage")
+        .or_else(|| v.get("usage"))
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|u| {
+            u.contains_key("input_tokens")
+                || u.contains_key("output_tokens")
+                || u.contains_key("cache_read_input_tokens")
         })
-        .collect()
+}
+
+fn inspect_file_for_undated_usage(path: &Path) -> bool {
+    if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+        return false;
+    }
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let reader = BufReader::new(file);
+    for line in reader.lines().map_while(Result::ok) {
+        if !line.contains("token_count")
+            && !line.contains("token_usage")
+            && !line.contains("\"usage\"")
+        {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if is_usage_jsonl_entry(&v) && !json_has_timestamp(&v) {
+            return true;
+        }
+    }
+    false
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -239,8 +405,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // observation has no timestamp. Never assign those ambiguous instants to
     // a local day or hour, even if a genuine event coincides with the mtime.
     let home = tokscale_core::get_home_dir_string(&options.home_dir)?;
-    let timestamps = filesystem_timestamps(&home, &options);
+    add_extra_provider_paths(&home, &mut options);
     add_orca_conversations(&home, &mut options);
+    let undated_guard = UndatedFileGuard::from_scan(&home, &options);
     let rows = tokio::runtime::Runtime::new()?
         .block_on(tokscale_core::parse_local_unified_messages(options.clone()))?;
     if let Some(sidecar) = sidecar_path {
@@ -252,7 +419,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .filter(|row| row.client.as_str() != "warp" && !tokscale_core::recovery::is_daily(row))
     {
-        serde_json::to_writer(&mut output, &record(row, &timestamps))?;
+        serde_json::to_writer(&mut output, &record(row, &undated_guard))?;
         writeln!(output)?;
     }
     warp::write(
@@ -301,13 +468,7 @@ fn write_workspace_sidecar(
         };
         if seen_keys.insert(raw_key) {
             let key_hash = format!("{:x}", Sha256::digest(raw_key.as_bytes()));
-            serde_json::to_writer(
-                &mut out,
-                &SidecarLine::Workspace {
-                    key_hash,
-                    raw_key,
-                },
-            )?;
+            serde_json::to_writer(&mut out, &SidecarLine::Workspace { key_hash, raw_key })?;
             writeln!(out)?;
         }
         let client = identifier(&m.client, false).unwrap_or("unknown");
@@ -340,9 +501,12 @@ fn write_workspace_sidecar(
             options.use_env_roots,
             &options.scanner_settings,
         );
-        let mut seen_claude_sessions = HashMap::<String, (String, Option<String>, Option<String>)>::new();
+        let mut seen_claude_sessions =
+            HashMap::<String, (String, Option<String>, Option<String>)>::new();
         for file_path in scan.files.iter().flatten() {
-            if let Some((session_id, cwd, branch, slug_hash)) = read_claude_jsonl_workspace(file_path) {
+            if let Some((session_id, cwd, branch, slug_hash)) =
+                read_claude_jsonl_workspace(file_path)
+            {
                 seen_claude_sessions
                     .entry(session_id)
                     .or_insert((cwd, branch, slug_hash));
@@ -403,7 +567,8 @@ fn read_claude_jsonl_workspace(
     const MAX_PREFIX_BYTES: u64 = 64 * 1024;
     let file = File::open(path).ok()?;
     let reader = BufReader::new(file.take(MAX_PREFIX_BYTES));
-    let slug_hash = claude_slug_from_path(path).map(|slug| format!("{:x}", Sha256::digest(slug.as_bytes())));
+    let slug_hash =
+        claude_slug_from_path(path).map(|slug| format!("{:x}", Sha256::digest(slug.as_bytes())));
     let file_stem = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -537,9 +702,7 @@ mod tests {
         let mut gen_blob = Vec::new();
         ld_field(1, &chat, &mut gen_blob);
 
-        let hex = |b: &[u8]| -> String {
-            b.iter().map(|byte| format!("{byte:02x}")).collect()
-        };
+        let hex = |b: &[u8]| -> String { b.iter().map(|byte| format!("{byte:02x}")).collect() };
         let sql = format!(
             "CREATE TABLE trajectory_metadata_blob (data BLOB); \
              CREATE TABLE gen_metadata (idx INTEGER, data BLOB); \
@@ -656,11 +819,184 @@ mod tests {
         assert!(sidecar_text.contains("/Users/dev/orca/workspaces/ai-taskmanager/feat-agy"));
         assert!(sidecar_text.contains("conv-orca-only"));
 
-        let empty_ts = HashSet::new();
+        let empty_guard = UndatedFileGuard::default();
         for m in &all {
-            let rec = serde_json::to_string(&record(m, &empty_ts)).unwrap();
+            let rec = serde_json::to_string(&record(m, &empty_guard)).unwrap();
             assert!(!rec.contains("/Users/dev"), "path leaked to stdout: {rec}");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scans_xdg_claude_claude_swap_and_antigravity_acp_without_path_leaks() {
+        tokscale_core::network::go_offline();
+        let dir = std::env::temp_dir().join(format!(
+            "aitm-extra-paths-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.to_string_lossy().into_owned();
+
+        let xdg_claude = dir.join(".config/claude/projects/-Users-dev-xdg/sess-xdg.jsonl");
+        std::fs::create_dir_all(xdg_claude.parent().unwrap()).unwrap();
+        std::fs::write(
+            &xdg_claude,
+            concat!(
+                "{\"type\":\"assistant\",\"sessionId\":\"sess-xdg\",\"cwd\":\"/Users/dev/xdg\",",
+                "\"timestamp\":\"2026-12-15T10:00:00.000Z\",\"message\":{\"id\":\"m-xdg\",",
+                "\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":25}}}\n"
+            ),
+        )
+        .unwrap();
+
+        let swap_claude = dir
+            .join(".claude-swap-backup/sessions/slot-1/projects/-Users-dev-swap/sess-swap.jsonl");
+        std::fs::create_dir_all(swap_claude.parent().unwrap()).unwrap();
+        std::fs::write(
+            &swap_claude,
+            concat!(
+                "{\"type\":\"assistant\",\"sessionId\":\"sess-swap\",\"cwd\":\"/Users/dev/swap\",",
+                "\"timestamp\":\"2026-12-15T11:00:00.000Z\",\"message\":{\"id\":\"m-swap\",",
+                "\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":50}}}\n"
+            ),
+        )
+        .unwrap();
+
+        let acp_db = dir.join(".gemini/antigravity-acp/conversations/conv-acp.db");
+        create_agy_db(
+            &acp_db,
+            "file:///Users/dev/acp-repo",
+            1_765_800_600,
+            "gemini-4-carbon",
+            "resp-acp-1",
+            300,
+            75,
+        );
+
+        let mut options = LocalParseOptions {
+            use_env_roots: false,
+            home_dir: Some(home.clone()),
+            ..Default::default()
+        };
+        add_extra_provider_paths(&home, &mut options);
+        let all = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(tokscale_core::parse_local_unified_messages(options.clone()))
+            .unwrap();
+        let guard = UndatedFileGuard::from_scan(&home, &options);
+
+        assert!(
+            all.iter()
+                .any(|m| m.client.as_str() == "claude" && m.session_id.as_str() == "sess-xdg"),
+            "missing ~/.config/claude/projects session: {all:?}"
+        );
+        assert!(
+            all.iter()
+                .any(|m| m.client.as_str() == "claude" && m.session_id.as_str() == "sess-swap"),
+            "missing ~/.claude-swap-backup session: {all:?}"
+        );
+        assert!(
+            all.iter()
+                .any(|m| m.client.as_str() == "antigravity-cli"
+                    && m.session_id.as_str() == "conv-acp"),
+            "missing ~/.gemini/antigravity-acp session: {all:?}"
+        );
+
+        for m in &all {
+            let rec = serde_json::to_string(&record(m, &guard)).unwrap();
+            assert!(!rec.contains("/Users/dev"), "path leaked to stdout: {rec}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undated_guard_preserves_genuine_timestamps_matching_mtime_and_nulls_undated_files() {
+        tokscale_core::network::go_offline();
+        let dir = std::env::temp_dir().join(format!(
+            "aitm-mtime-guard-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.to_string_lossy().into_owned();
+        let sessions = dir.join(".codex/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+
+        // 1. Dated Codex file whose explicit JSONL timestamp matches its file mtime to the ms.
+        let dated = sessions.join("dated-matching-mtime.jsonl");
+        let ts_sec = 1_765_800_000i64;
+        std::fs::write(
+            &dated,
+            concat!(
+                "{\"type\":\"turn_context\",\"timestamp\":\"2025-12-15T12:00:00.000Z\",\"payload\":{\"model\":\"gpt-5\"}}\n",
+                "{\"type\":\"event_msg\",\"timestamp\":\"2025-12-15T12:00:00.000Z\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":50,\"output_tokens\":10}}}}\n"
+            ),
+        )
+        .unwrap();
+        let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(ts_sec as u64);
+        let file_dated = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&dated)
+            .unwrap();
+        file_dated.set_modified(mtime).unwrap();
+
+        // 2. Undated Codex file with no timestamp field (tokscale substitutes file mtime).
+        let undated = sessions.join("no-event-date.jsonl");
+        std::fs::write(
+            &undated,
+            concat!(
+                "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5\"}}\n",
+                "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":17,\"output_tokens\":5}}}}\n"
+            ),
+        )
+        .unwrap();
+        let file_undated = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&undated)
+            .unwrap();
+        file_undated.set_modified(mtime).unwrap();
+
+        let options = LocalParseOptions {
+            use_env_roots: false,
+            home_dir: Some(home.clone()),
+            ..Default::default()
+        };
+        let guard = UndatedFileGuard::from_scan(&home, &options);
+        let all = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(tokscale_core::parse_local_unified_messages(options))
+            .unwrap();
+
+        let dated_msg = all
+            .iter()
+            .find(|m| m.session_id.as_str() == "dated-matching-mtime")
+            .expect("dated message parsed");
+        let undated_msg = all
+            .iter()
+            .find(|m| m.session_id.as_str() == "no-event-date")
+            .expect("undated message parsed");
+
+        // Ensure mtime really matched the dated event timestamp!
+        assert_eq!(dated_msg.timestamp, ts_sec * 1000);
+        assert_eq!(undated_msg.timestamp, ts_sec * 1000);
+
+        let dated_rec = record(dated_msg, &guard);
+        let undated_rec = record(undated_msg, &guard);
+        assert_eq!(
+            dated_rec.at,
+            Some(ts_sec * 1000),
+            "genuine timestamp equal to mtime must NOT be dropped"
+        );
+        assert_eq!(
+            undated_rec.at, None,
+            "undated file substituted from mtime must stay None"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

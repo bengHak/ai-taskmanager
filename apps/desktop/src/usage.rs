@@ -167,7 +167,7 @@ pub(super) struct View {
     pub(crate) skyline: crate::charts::skyline3d::SkylineState,
     pub(crate) scatter: crate::charts::session_scatter3d::SessionScatterState,
     pub(crate) trend_morph: crate::charts::morph::ParticleMorphEngine,
-    pub(crate) quota_charts: [crate::charts::quota_trajectory::QuotaChartState; 3],
+    pub(crate) quota_charts: [crate::charts::quota_trajectory::QuotaChartState; 5],
     tool_rollups: Option<Arc<SessionToolRollupsReply>>,
     tool_rollups_rev: Option<u64>,
     tool_rollups_polled: Option<Instant>,
@@ -190,6 +190,8 @@ impl View {
             aitm::usage::subscriptions::Provider::Codex => &mut self.quota_charts[0],
             aitm::usage::subscriptions::Provider::Claude => &mut self.quota_charts[1],
             aitm::usage::subscriptions::Provider::Antigravity => &mut self.quota_charts[2],
+            aitm::usage::subscriptions::Provider::Grok => &mut self.quota_charts[3],
+            aitm::usage::subscriptions::Provider::Copilot => &mut self.quota_charts[4],
         }
     }
 }

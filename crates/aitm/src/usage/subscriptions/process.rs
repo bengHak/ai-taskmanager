@@ -91,16 +91,32 @@ impl Rpc {
             .and_then(|_| pipe.flush())
             .map_err(|_| Failure::Request)
     }
-    pub fn response(&self, id: i32, budget: &Budget) -> Result<Value, Failure> {
+    pub fn response(
+        &self,
+        id: i32,
+        budget: &Budget,
+        abort_on_account_switch: bool,
+    ) -> Result<Value, Failure> {
         loop {
             budget.check()?;
             match self.lines.recv_timeout(Duration::from_millis(40)) {
-                Ok(v) if v["method"] == "account/updated" => return Err(Failure::AccountChanged),
                 Ok(v) if v["id"] == id => {
                     if v["error"]["code"] == -32601 {
                         return Err(Failure::Unsupported);
                     }
                     return v.get("result").cloned().ok_or(Failure::Request);
+                }
+                Ok(v) if v.get("id").is_none() => {
+                    // Asynchronous JSON-RPC notifications: ignore during initialize/initial
+                    // account/read, and ignore startup hydration (`workspaceRoutingReady`)
+                    // emitted by codex-cli 0.177+. Genuine mid-flight account switches are
+                    // caught both here and by the post-read `account/read` identity check.
+                    if abort_on_account_switch
+                        && v["method"] == "account/updated"
+                        && v["params"]["reason"].as_str() != Some("workspaceRoutingReady")
+                    {
+                        return Err(Failure::AccountChanged);
+                    }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Failure::Request),
                 _ => {}

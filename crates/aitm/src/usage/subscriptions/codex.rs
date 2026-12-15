@@ -34,11 +34,81 @@ fn account_info(v: &Value) -> Result<CodexAccountInfo, Failure> {
     })
 }
 
+fn has_local_codex_auth() -> bool {
+    let home = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().join(".codex")));
+    home.is_some_and(|dir| dir.join("auth.json").is_file())
+}
+
 pub(super) fn fetch(budget: &Budget, account: &mut Option<String>) -> Result<Sample, Failure> {
-    let path = executable("codex").ok_or(Failure::MissingCli)?;
-    let mut cmd = Command::new(path);
-    cmd.arg("app-server");
-    fetch_with(cmd, budget, account)
+    if let Some(path) = executable("codex") {
+        let mut cmd = Command::new(&path);
+        cmd.args(["-s", "read-only", "-a", "never", "app-server"]);
+        match fetch_with(cmd, budget, account) {
+            Ok(sample) => return Ok(sample),
+            Err(Failure::Request) if account.is_none() && budget.check().is_ok() => {
+                // Fallback for older Codex CLI releases that do not accept `-s`/`-a`
+                // before `app-server`.
+                let mut legacy = Command::new(path);
+                legacy.arg("app-server");
+                return fetch_with(legacy, budget, account);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    if has_local_codex_auth() {
+        return fetch_via_tokscale(budget, account);
+    }
+    Err(Failure::MissingCli)
+}
+
+fn fetch_via_tokscale(budget: &Budget, account: &mut Option<String>) -> Result<Sample, Failure> {
+    let rows = run_tokscale_usage("codex", budget)?;
+    let row = rows
+        .iter()
+        .find(|v| {
+            v["provider"]
+                .as_str()
+                .is_some_and(|p| p.eq_ignore_ascii_case("codex"))
+        })
+        .ok_or(Failure::Unavailable)?;
+    let sample = parse_tokscale(row)?;
+    *account = sample.account.clone();
+    Ok(sample)
+}
+
+pub(super) fn parse_tokscale(v: &Value) -> Result<Sample, Failure> {
+    let metrics = v["metrics"].as_array().ok_or(Failure::Unsupported)?;
+    let mut windows = Vec::with_capacity(metrics.len());
+    for metric in metrics {
+        let raw_label = metric["label"].as_str().unwrap_or("");
+        windows.push(Window {
+            scope: label(metric.get("label")),
+            duration_minutes: parse_duration_minutes(raw_label),
+            used_percent: parse_used_percent(metric),
+            resets_at: parse_resets_at(metric),
+        });
+    }
+    let email = v["email"].as_str();
+    let account = identity(&[email]);
+    let account_key = super::super::quota_history::persistent_account_key("codex", &[email]);
+    let (banked, credits) = parse_reset_credits(&v["reset_credits"]);
+    let extra_credits = parse_extra_credits(&v["credit_status"]);
+
+    Ok(Sample {
+        account,
+        account_key,
+        plan: label(v.get("plan")),
+        checked_at: instant(&v["freshness"]["fetched_at"])
+            .unwrap_or_else(|| chrono::Utc::now().timestamp()),
+        stale: v["freshness"]["stale"].as_bool().unwrap_or(false),
+        windows,
+        banked,
+        credits,
+        extra_credits,
+    })
 }
 
 pub(super) fn fetch_with(
@@ -56,17 +126,17 @@ pub(super) fn fetch_rpc(
     account: &mut Option<String>,
 ) -> Result<Sample, Failure> {
     rpc.send(json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"aitm","version":env!("CARGO_PKG_VERSION")},"capabilities":{}}}))?;
-    rpc.response(1, budget)?;
+    rpc.response(1, budget, false)?;
     rpc.send(json!({"method":"initialized"}))?;
     let account_request =
         |id| json!({"id":id,"method":"account/read","params":{"refreshToken":false}});
     rpc.send(account_request(2))?;
-    let info = account_info(&rpc.response(2, budget)?)?;
+    let info = account_info(&rpc.response(2, budget, false)?)?;
     account.clone_from(&info.ephemeral_key);
     rpc.send(json!({"id":3,"method":"account/rateLimits/read"}))?;
-    let response = rpc.response(3, budget)?;
+    let response = rpc.response(3, budget, true)?;
     rpc.send(account_request(4))?;
-    let after = account_info(&rpc.response(4, budget)?)?;
+    let after = account_info(&rpc.response(4, budget, true)?)?;
     if after.ephemeral_key != info.ephemeral_key {
         return Err(Failure::AccountChanged);
     }
@@ -99,7 +169,11 @@ pub(super) fn parse(
         }
     }
     let mut windows = vec![];
+    let mut extra_credits = parse_extra_credits(&v["rateLimits"]["credits"]);
     for (id, b) in buckets {
+        if extra_credits.is_none() {
+            extra_credits = parse_extra_credits(&b["credits"]);
+        }
         let scope = label(b.get("normalModelSlug"))
             .or_else(|| label(b.get("limitName")))
             .or_else(|| label(Some(&json!(id))));
@@ -123,6 +197,7 @@ pub(super) fn parse(
     {
         return Err(Failure::Unsupported);
     }
+    let (banked, credits) = parse_reset_credits(bank);
     Ok(Sample {
         account,
         account_key,
@@ -130,16 +205,8 @@ pub(super) fn parse(
         windows,
         checked_at: chrono::Utc::now().timestamp(),
         stale: false,
-        banked: bank["availableCount"].as_u64(),
-        credits: bank["credits"].as_array().map(|rows| {
-            rows.iter()
-                .filter(|r| r["status"] == "available" || r["status"] == "expired")
-                .map(|r| Credit {
-                    expired: r["status"] == "expired",
-                    kind: label(r.get("resetType")),
-                    expires_at: instant(&r["expiresAt"]),
-                })
-                .collect()
-        }),
+        banked,
+        credits,
+        extra_credits,
     })
 }

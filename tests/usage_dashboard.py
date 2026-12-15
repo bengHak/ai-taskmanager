@@ -1,7 +1,7 @@
 """Check the pinned CLI and the richer offline event contract on synthetic logs."""
 import argparse
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -208,10 +208,20 @@ def exercise(bins, root):
     put(missing, json.dumps({"type":"turn_context","payload":{"model":"gpt-5"}})+"\n"+
         json.dumps({"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":17,"output_tokens":5}}}})+"\n")
     os.utime(missing, (1680000000, 1680000000))
+    # Genuine Codex JSONL timestamp matching the file's mtime to the exact ms must NOT be nulled.
+    dated_mtime = profile/".codex/sessions/dated-exact-mtime.jsonl"
+    put(dated_mtime, json.dumps({"type":"turn_context","timestamp":"2026-11-01T00:00:00.000Z","payload":{"model":"gpt-5"}})+"\n"+
+        json.dumps({"type":"event_msg","timestamp":"2026-11-01T00:00:00.000Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":19,"output_tokens":7}}}})+"\n")
+    exact_sec = int(datetime(2026, 11, 1, 0, 0, 0, tzinfo=timezone.utc).timestamp())
+    os.utime(dated_mtime, (exact_sec, exact_sec))
     projected = run([*deny, helpers/("aitm-usage-events"+EXE)]).splitlines()[1:]
-    undated = [v for v in map(json.loads, projected) if v["session"] == "no-event-date"]
+    parsed_projected = [json.loads(line) for line in projected]
+    undated = [v for v in parsed_projected if v["session"] == "no-event-date"]
     assert len(undated) == 1 and undated[0]["at"] is None
+    dated_rows = [v for v in parsed_projected if v["session"] == "dated-exact-mtime"]
+    assert len(dated_rows) == 1 and dated_rows[0]["at"] == exact_sec * 1000, dated_rows
     missing.unlink()
+    dated_mtime.unlink()
     warp_cache.unlink()
     daemon = subprocess.Popen([bins/("aitm-daemon"+EXE)], env=env, stderr=subprocess.DEVNULL)
     try:
@@ -385,7 +395,7 @@ def _write_agy_db(path, workspace_uri, created_sec, turns):
 def exercise_subscriptions_quota_breakdown(bins, root):
     """Verify aitm usage subscriptions --json: strict separation (40% quota / 75% local share != 30%),
     worktree deletion survival, Antigravity (agy) Orca agy-sessions coverage, and zero path leaks."""
-    from datetime import datetime, timedelta, timezone
+    from datetime import timedelta
 
     sub_root = root / "sub-quota"
     profile = sub_root / "profile"
@@ -475,12 +485,17 @@ def exercise_subscriptions_quota_breakdown(bins, root):
         return p
 
     make_exec("codex", f"""import sys, json
-assert sys.argv[1:] == ['app-server']
+assert sys.argv[1:] in (['-s', 'read-only', '-a', 'never', 'app-server'], ['app-server']), sys.argv[1:]
 now = {now_sec}
 for line in sys.stdin:
     r = json.loads(line)
     m = r['method']
-    if m == 'initialized': continue
+    if m == 'initialized':
+        # Simulate codex-cli 0.177.4 startup hydration notifications before account/read.
+        print(json.dumps({{'method': 'remoteControl/status/changed', 'params': {{'enabled': False}}}}), flush=True)
+        print(json.dumps({{'method': 'skills/changed', 'params': {{}}}}), flush=True)
+        print(json.dumps({{'method': 'account/updated', 'params': {{'authMode': 'chatgpt', 'planType': 'plus', 'reason': 'workspaceRoutingReady'}}}}), flush=True)
+        continue
     if m == 'initialize': out = {{}}
     elif m == 'account/read':
         out = {{'account': {{'type': 'chatgpt', 'email': 'owner@example.test', 'planType': 'plus'}}}}
@@ -490,6 +505,7 @@ for line in sys.stdin:
                 'limitId': 'codex',
                 'primary': {{'windowDurationMins': 300, 'usedPercent': 40, 'resetsAt': now + 7200}},
                 'secondary': {{'windowDurationMins': 10080, 'usedPercent': 0, 'resetsAt': now + 172800}},
+                'credits': {{'hasCredits': True, 'unlimited': False, 'balance': '58980.14'}},
             }},
             'rateLimitResetCredits': {{'availableCount': 0, 'credits': []}},
         }}
@@ -497,18 +513,48 @@ for line in sys.stdin:
         raise RuntimeError(m)
     print(json.dumps({{'id': r['id'], 'result': out}}), flush=True)
 """)
+    make_exec("agy", f"""import os, sys, json
+if os.environ.get('AITM_TEST_AGY_DOWN') == '1':
+    sys.exit(1)
+assert sys.argv[1:] == ['usage', '--json'], sys.argv[1:]
+assert os.environ.get('AGY_CLI_DISABLE_AUTO_UPDATE') == 'true'
+print(json.dumps({{
+    'status': 'SUCCESS',
+    'email': 'agy-owner@example.test',
+    'plan': 'Google AI Ultra',
+    'command': {{
+        'name': 'usage',
+        'data': {{
+            'groups': [
+                {{
+                    'name': 'Gemini Models',
+                    'buckets': [
+                        {{'id': 'gemini-5h', 'window': '5h', 'remaining_fraction': 0.85, 'reset_time': '{(now_dt + timedelta(hours=3)).isoformat().replace("+00:00", "Z")}'}},
+                    ],
+                }},
+                {{
+                    'name': 'Claude and GPT models',
+                    'buckets': [
+                        {{'id': '3p-weekly', 'window': 'weekly', 'remaining_fraction': 0.45, 'reset_time': '{(now_dt - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")}'}},
+                    ],
+                }},
+            ],
+        }},
+    }},
+}}))
+""")
     tokscale_fake = make_exec("tokscale", f"""import os, sys, json, pathlib
 if sys.argv[1:] == ['--version']:
     print('tokscale 4.23.1')
     sys.exit(0)
 assert sys.argv[1:] == ['usage', '--json']
-if os.environ.get('AITM_TEST_AGY_DOWN') == '1':
-    print('[]')
-    sys.exit(0)
 cfg = json.loads((pathlib.Path(os.environ['TOKSCALE_CONFIG_DIR']) / 'settings.json').read_text())
 disabled = set(cfg['usage']['disabledProviders'])
 assert len(disabled) == 14
 if 'antigravity' not in disabled:
+    if os.environ.get('AITM_TEST_AGY_DOWN') == '1' or os.environ.get('AITM_TEST_AGY_FALLBACK') == '1':
+        print('[]')
+        sys.exit(0)
     print(json.dumps([
         {{
             'provider': 'Antigravity',
@@ -530,6 +576,32 @@ if 'antigravity' not in disabled:
                 {{'label': 'weekly', 'used_percent': 55.0, 'remaining_percent': 45.0, 'resets_at': '{(now_dt - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")}'}},
             ],
         }},
+    ]))
+elif 'grok' not in disabled:
+    print(json.dumps([
+        {{
+            'provider': 'Grok',
+            'plan': 'SuperGrok',
+            'email': 'grok-owner@example.test',
+            'freshness': {{'fetched_at': {now_sec}, 'stale': False}},
+            'metrics': [
+                {{'label': 'Weekly', 'used_percent': 13.0, 'remaining_percent': 87.0, 'resets_at': '{(now_dt + timedelta(days=2)).isoformat().replace("+00:00", "Z")}'}},
+            ],
+        }}
+    ]))
+elif 'copilot' not in disabled:
+    print(json.dumps([
+        {{
+            'provider': 'Copilot',
+            'plan': 'Individual',
+            'email': None,
+            'freshness': {{'fetched_at': {now_sec}, 'stale': False}},
+            'metrics': [
+                {{'label': 'Chat', 'used_percent': 0.0, 'remaining_percent': 100.0, 'resets_at': '2027-01-01'}},
+                {{'label': 'Completions', 'used_percent': 0.0, 'remaining_percent': 100.0, 'resets_at': '2027-01-01'}},
+                {{'label': 'Premium', 'used_percent': 100.0, 'remaining_percent': 0.0, 'resets_at': '2027-01-01'}},
+            ],
+        }}
     ]))
 else:
     print(json.dumps([
@@ -593,6 +665,9 @@ else:
         assert sec["reported"]["windows"][1]["remaining_percent"] == 100.0
         assert sec["reported"]["windows"][1]["status"] == "measured"
         assert sec["reported"]["banked_resets"] == 0
+        assert sec["reported"]["extra_credits"]["has_credits"] is True
+        assert sec["reported"]["extra_credits"]["unlimited"] is False
+        assert abs(sec["reported"]["extra_credits"]["balance"] - 58980.14) < 1e-6
 
         act_5h = sec["local_window_activity"][0]
         assert act_5h["direct_quota_attribution"] is False
@@ -629,14 +704,66 @@ else:
             assert agy_sec["local_window_activity"][1]["local_totals"]["tokens"] == 70_000
             assert agy_sec["local_window_activity"][0]["repos"][0]["repo_name"] == "demo-repo"
 
-        # Step 5: Antigravity server unavailable reports explicit server_unavailable, never 0%.
+        # Step 5: Antigravity CLI (`agy usage --json`) fallback succeeds when tokscale returns empty!
+        agy_fb_raw = subprocess.check_output(
+            [bins / ("aitm" + EXE), "usage", "subscriptions", "--provider", "antigravity", "--json"],
+            env=dict(env, AITM_TEST_AGY_FALLBACK="1"), timeout=30,
+        )
+        assert b"agy-owner@example.test" not in agy_fb_raw
+        agy_fb_doc = json.loads(agy_fb_raw)
+        agy_fb_sec = agy_fb_doc["providers"][0]
+        assert agy_fb_sec["failure"] is None
+        assert agy_fb_sec["reported"]["plan"] == "Google AI Ultra"
+        assert agy_fb_sec["reported"]["account_short"] is not None
+        assert len(agy_fb_sec["reported"]["windows"]) == 2
+        assert abs(agy_fb_sec["reported"]["windows"][0]["used_percent"] - 15.0) < 1e-6
+
+        # Step 6: Antigravity server unavailable reports explicit server_unavailable, never 0%.
         down_doc = json.loads(subprocess.check_output(
             [bins / ("aitm" + EXE), "usage", "subscriptions", "--provider", "antigravity", "--json"],
             env=dict(env, AITM_TEST_AGY_DOWN="1"), timeout=30,
         ))
         assert down_doc["providers"][0]["failure"] == "server_unavailable"
         assert down_doc["providers"][0]["reported"] is None
-        print("Passed subscriptions quota separation, deleted-worktree survival, Antigravity (agy) Orca coverage, and privacy checks.")
+
+        # Step 7: Grok & GitHub Copilot providers + `--provider all` covering all 5 providers.
+        grok_raw = subprocess.check_output(
+            [bins / ("aitm" + EXE), "usage", "subscriptions", "--provider", "grok", "--json"],
+            env=env, timeout=30,
+        )
+        assert b"grok-owner@example.test" not in grok_raw
+        assert b"estimated_quota_percent" not in grok_raw
+        grok_sec = json.loads(grok_raw)["providers"][0]
+        assert grok_sec["provider"] == "grok"
+        assert grok_sec["reported"]["plan"] == "SuperGrok"
+        assert grok_sec["reported"]["account_short"] is not None
+        assert grok_sec["reported"]["windows"][0]["used_percent"] == 13.0
+        assert grok_sec["reported"]["windows"][0]["duration_minutes"] == 10080
+        assert grok_sec["local_window_activity"][0]["direct_quota_attribution"] is False
+
+        copilot_raw = subprocess.check_output(
+            [bins / ("aitm" + EXE), "usage", "subscriptions", "--provider", "copilot", "--json"],
+            env=env, timeout=30,
+        )
+        assert b"estimated_quota_percent" not in copilot_raw
+        copilot_sec = json.loads(copilot_raw)["providers"][0]
+        assert copilot_sec["provider"] == "copilot"
+        assert copilot_sec["reported"]["plan"] == "Individual"
+        assert len(copilot_sec["reported"]["windows"]) == 3
+        assert copilot_sec["reported"]["windows"][0]["duration_minutes"] == 44640
+        assert copilot_sec["reported"]["windows"][2]["scope"] == "Premium"
+        assert copilot_sec["reported"]["windows"][2]["used_percent"] == 100.0
+        assert copilot_sec["local_window_activity"][0]["status"] == "scope_unmappable"
+        assert copilot_sec["local_window_activity"][0]["direct_quota_attribution"] is False
+
+        all_doc = json.loads(subprocess.check_output(
+            [bins / ("aitm" + EXE), "usage", "subscriptions", "--provider", "all", "--json"],
+            env=env, timeout=30,
+        ))
+        assert [p["provider"] for p in all_doc["providers"]] == [
+            "codex", "claude", "antigravity", "grok", "copilot"
+        ]
+        print("Passed subscriptions quota separation, Codex extra credits, Antigravity CLI fallback, Grok/Copilot parity, deleted-worktree survival, and privacy checks.")
     finally:
         daemon.terminate()
         daemon.wait(timeout=10)
