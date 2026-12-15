@@ -8,6 +8,29 @@ static BOOL neverBecomeActive(id self, SEL _cmd) {
     return NO;
 }
 
+// Without a key window AppKit has no default destination for the test
+// driver's process-directed keyboard events. Forward only events delivered
+// to this inactive QA application, never events from other applications.
+static void routeBackgroundKeys(NSView *view) {
+    static id monitor;
+    if (monitor) [NSEvent removeMonitor:monitor];
+    __weak NSView *target = view;
+    monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp
+        handler:^NSEvent *(NSEvent *event) {
+            NSView *receiver = target;
+            NSWindow *window = receiver.window;
+            // AppKit can report active during delivery to a background PID.
+            // Require that another process is actually in front.
+            NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+            if (!window || NSApp.keyWindow || (event.window && event.window != window)
+                || !front || front.processIdentifier == NSProcessInfo.processInfo.processIdentifier)
+                return event;
+            if (event.type == NSEventTypeKeyDown) [receiver keyDown:event];
+            else [receiver keyUp:event];
+            return nil;
+        }];
+}
+
 // GPUI's focus=false only affects initial ordering. Keep the native window
 // ineligible for keyboard/main status for its entire lifetime, including AX
 // drill-downs. Subclass just this instance, leaving other windows untouched.
@@ -39,5 +62,6 @@ bool aitm_show_passive_window(void *nativeView) {
     if (window.canBecomeKeyWindow || window.canBecomeMainWindow || !window.ignoresMouseEvents)
         return false;
     [window orderBack:nil];
+    routeBackgroundKeys((__bridge NSView *)nativeView);
     return !window.keyWindow && !window.mainWindow && !NSApp.active;
 }
