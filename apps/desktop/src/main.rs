@@ -4,6 +4,7 @@ extern crate gpui_kit as gpui;
 use gpui_macos as _;
 #[cfg(target_os = "macos")]
 mod attention;
+mod charts;
 mod collector;
 mod connections;
 mod detail;
@@ -834,6 +835,7 @@ impl Board {
         self.prompts.get(&s.source)?.get(&s.id)
     }
     fn select(&mut self, key: Key) {
+        self.usage.detail = None;
         let session_changed = self.selected.as_ref() != Some(&key);
         if session_changed {
             self.chrome_prompt = None;
@@ -857,6 +859,12 @@ impl Board {
         self.editing = false;
         self.notice.clear();
         self.fallback = false;
+    }
+    pub(crate) fn open_session_detail_from_usage(&mut self, key: Key) {
+        if self.data.get_session(&key.0, &key.1).is_some() {
+            self.usage.detail = None;
+            self.select(key);
+        }
     }
     fn go(&mut self, page: Page) {
         if self.page == Page::Usage && page != Page::Usage {
@@ -1296,6 +1304,7 @@ impl Render for Board {
             center = center.child(content);
         }
         if self.detail
+            && self.usage.detail.is_none()
             && self.page != Page::Onboarding
             && let Some(s) = self.chosen_rc()
         {

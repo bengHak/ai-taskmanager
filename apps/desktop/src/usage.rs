@@ -1,11 +1,17 @@
 use super::*;
-use aitm::usage::{
-    Status,
-    dashboard::{self, Group, Index, Key as Bucket, Metrics, Period, Query, Report, Row, Sort},
-    events,
+use aitm::{
+    session_clusters::{SessionToolRollupsReply, SessionUsageMetrics, usage_session_map},
+    usage::{
+        Status,
+        dashboard::{
+            self, Group, Index, Key as Bucket, Metrics, Period, Query, Report, Row, SkylineGrid,
+            SkylineHorizon, Sort, WeekdayHourGrid,
+        },
+        events,
+    },
 };
 use chrono::{Datelike, Days, NaiveDate};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 mod charts;
 mod comparison;
@@ -50,6 +56,14 @@ impl Screen {
         }
     }
 }
+#[derive(Copy, Clone, Default, Eq, PartialEq, Debug)]
+pub(super) enum TimeView {
+    #[default]
+    Trend,
+    Heatmap,
+    Skyline,
+}
+
 #[derive(Default, Clone)]
 struct Location {
     screen: Screen,
@@ -60,6 +74,9 @@ struct Location {
     cost_chart: bool,
     breakdown: bool,
     compare: bool,
+    time_view: TimeView,
+    activity_3d: bool,
+    projects_3d: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -71,6 +88,10 @@ struct QueryKey {
     today: NaiveDate,
     screen: Screen,
     compare: bool,
+    time_view: TimeView,
+    activity_3d: bool,
+    projects_3d: bool,
+    skyline_horizon: SkylineHorizon,
 }
 
 struct Results {
@@ -81,6 +102,9 @@ struct Results {
     chart: Option<timeline::Timeline>,
     projects: Vec<Arc<Row>>,
     comparison: Option<comparison::State>,
+    heatmap: Option<WeekdayHourGrid>,
+    skyline: Option<SkylineGrid>,
+    usage_sessions: Arc<HashMap<(String, String), SessionUsageMetrics>>,
 }
 
 impl Results {
@@ -118,9 +142,10 @@ pub(super) struct View {
     fallback: bool,
     location: Location,
     history: Vec<(Location, Point<Pixels>, Option<FocusHandle>)>,
-    detail: Option<Bucket>,
+    pub(crate) detail: Option<Bucket>,
     return_focus: Option<FocusHandle>,
     scroll: ScrollHandle,
+    sub_scroll: ScrollHandle,
     table_focus: Option<FocusHandle>,
     chart_focus: std::cell::RefCell<Vec<FocusHandle>>,
     chart_count: std::cell::Cell<usize>,
@@ -138,6 +163,15 @@ pub(super) struct View {
     index: Option<(i64, Arc<Index>)>,
     results: Option<Arc<Results>>,
     calculation: Option<Task<()>>,
+    pub(crate) heatmap: crate::charts::heatmap::HeatmapState,
+    pub(crate) skyline: crate::charts::skyline3d::SkylineState,
+    pub(crate) scatter: crate::charts::session_scatter3d::SessionScatterState,
+    pub(crate) trend_morph: crate::charts::morph::ParticleMorphEngine,
+    pub(crate) quota_charts: [crate::charts::quota_trajectory::QuotaChartState; 3],
+    tool_rollups: Option<Arc<SessionToolRollupsReply>>,
+    tool_rollups_rev: Option<u64>,
+    tool_rollups_polled: Option<Instant>,
+    tool_rollups_task: Option<Task<()>>,
 }
 
 impl View {
@@ -145,6 +179,18 @@ impl View {
         self.polled = None;
         self.workspace_polled = None;
         self.status = None;
+        self.tool_rollups_polled = None;
+    }
+
+    pub(crate) fn quota_chart_mut(
+        &mut self,
+        provider: aitm::usage::subscriptions::Provider,
+    ) -> &mut crate::charts::quota_trajectory::QuotaChartState {
+        match provider {
+            aitm::usage::subscriptions::Provider::Codex => &mut self.quota_charts[0],
+            aitm::usage::subscriptions::Provider::Claude => &mut self.quota_charts[1],
+            aitm::usage::subscriptions::Provider::Antigravity => &mut self.quota_charts[2],
+        }
     }
 }
 
@@ -290,7 +336,43 @@ impl Board {
             today,
             screen: self.usage.location.screen,
             compare: self.usage.location.screen == Screen::Models && self.usage.location.compare,
+            time_view: self.usage.location.time_view,
+            activity_3d: self.usage.location.activity_3d,
+            projects_3d: self.usage.location.projects_3d,
+            skyline_horizon: self.usage.skyline.horizon,
         })
+    }
+
+    fn poll_session_tool_rollups(&mut self, c: &mut Context<Self>) {
+        if self.status.is_some() || self.usage.tool_rollups_task.is_some() {
+            return;
+        }
+        let rev_matches = self.tool_calls_revision.is_some()
+            && self.usage.tool_rollups_rev == self.tool_calls_revision;
+        let recently_polled = self
+            .usage
+            .tool_rollups_polled
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(15));
+        if rev_matches || (self.usage.tool_rollups.is_some() && recently_polled) {
+            return;
+        }
+        self.usage.tool_rollups_polled = Some(Instant::now());
+        self.usage.tool_rollups_task = Some(c.spawn(async move |this, c| {
+            let res = c
+                .background_executor()
+                .spawn(async move {
+                    send(Request::SessionToolRollups).map(|reply| reply.session_tool_rollups)
+                })
+                .await;
+            let _ = this.update(c, |b, c| {
+                b.usage.tool_rollups_task = None;
+                if let Ok(Some(rollups)) = res {
+                    b.usage.tool_rollups_rev = Some(rollups.revision);
+                    b.usage.tool_rollups = Some(Arc::new(rollups));
+                    c.notify();
+                }
+            });
+        }));
     }
     fn update_usage_report(&mut self, c: &mut Context<Self>) -> Option<Arc<Results>> {
         let key = self.usage_query_key(c)?;
@@ -309,6 +391,10 @@ impl Board {
                     && r.key.today == key.today
                     && r.key.query == key.query
                     && r.key.compare == key.compare
+                    && r.key.time_view == key.time_view
+                    && r.key.activity_3d == key.activity_3d
+                    && r.key.projects_3d == key.projects_3d
+                    && r.key.skyline_horizon == key.skyline_horizon
             })
             .cloned();
         if self.usage.calculation.is_none() {
@@ -397,6 +483,18 @@ impl Board {
                                 index.report(&q, key.today).rows.to_vec()
                             })
                             .unwrap_or_default();
+                        let heatmap = (key.screen == Screen::Time
+                            && key.time_view == TimeView::Heatmap)
+                            .then(|| index.weekday_hour_matrix(&key.query, key.today));
+                        let skyline = ((key.screen == Screen::Time
+                            && key.time_view == TimeView::Skyline)
+                            || (key.screen == Screen::Activity && key.activity_3d))
+                            .then(|| index.skyline(&key.query, key.today, key.skyline_horizon));
+                        let usage_sessions = if key.screen == Screen::Projects && key.projects_3d {
+                            Arc::new(usage_session_map(&index, &key.query, key.today))
+                        } else {
+                            Arc::new(HashMap::new())
+                        };
                         Arc::new(Results {
                             key,
                             main,
@@ -405,6 +503,9 @@ impl Board {
                             chart,
                             projects,
                             comparison,
+                            heatmap,
+                            skyline,
+                            usage_sessions,
                         })
                     })
                     .await;
@@ -455,9 +556,10 @@ impl Board {
         self.usage.detail = None;
         self.usage_search.update(c, |s, c| s.set_value("", w, c));
     }
-    fn open_usage_bucket(&mut self, key: Bucket, w: &mut Window, c: &mut Context<Self>) {
+    pub(crate) fn open_usage_bucket(&mut self, key: Bucket, w: &mut Window, c: &mut Context<Self>) {
         self.usage.menu = None;
         if matches!(key, Bucket::Session(..) | Bucket::Account(..)) {
+            self.detail = false;
             self.usage.return_focus = w.focused(c);
             self.usage.detail = Some(key);
             self.root.focus(w, c);
@@ -467,7 +569,9 @@ impl Board {
         let (screen, group) = match &key {
             Bucket::Week(_) | Bucket::Month(_) => (Screen::Time, Group::Day),
             Bucket::Day(_) => (Screen::Time, Group::Hour),
-            Bucket::Hour(..) | Bucket::Profile(_) => (Screen::Models, Group::ClientModel),
+            Bucket::Hour(..) | Bucket::Profile(_) | Bucket::WeekdayHour(..) => {
+                (Screen::Models, Group::ClientModel)
+            }
             Bucket::Repo(Some((id, _)))
                 if id != aitm::usage::quota_attribution::NON_GIT_REPO_ID =>
             {
@@ -553,6 +657,7 @@ impl Board {
                     | Bucket::Week(_)
                     | Bucket::Hour(..)
                     | Bucket::Profile(_)
+                    | Bucket::WeekdayHour(..)
                     | Bucket::Month(_)
                     | Bucket::UnknownDate
             )
@@ -733,7 +838,10 @@ impl Board {
         self.poll_dashboard(c);
         self.poll_workspace_catalog(c);
         if self.usage.location.screen == Screen::Subscriptions {
-            return self.subscriptions(width, c);
+            return self.subscriptions(width, w, c);
+        }
+        if self.usage.location.screen == Screen::Projects && self.usage.location.projects_3d {
+            self.poll_session_tool_rollups(c);
         }
         let results = self.update_usage_report(c);
         let detail = self.usage.detail.is_some();
@@ -794,6 +902,21 @@ impl Board {
                         .overflow_y_scroll()
                         .track_scroll(&self.usage.scroll)
                         .children(body),
+                );
+            } else if self.usage.location.screen == Screen::Projects
+                && self.usage.location.projects_3d
+            {
+                // Render Session 3D Cluster immediately from live SQLite sessions + tool_calls
+                // even before the offline Tokscale usage scan finishes!
+                let body = self.usage_scatter_only(remaining, w, c);
+                panel = panel.child(
+                    div()
+                        .id("usage-content")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.usage.scroll)
+                        .child(body),
                 );
             } else if self.usage.calculation.is_some() {
                 panel = panel.child(

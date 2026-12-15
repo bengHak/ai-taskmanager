@@ -493,19 +493,21 @@ impl Board {
     }
 
     pub(super) fn quota_windows_and_breakdown(
-        &self,
+        &mut self,
         provider: Provider,
         sample: &Sample,
         now: i64,
         width: f32,
+        w: &Window,
         c: &Context<Self>,
     ) -> Div {
-        let q = &self.usage.quota;
+        let window_filter = self.usage.quota.window_filter;
+        let basis = self.usage.quota.basis;
         let matching: Vec<(usize, &QuotaWindow)> = sample
             .windows
             .iter()
             .enumerate()
-            .filter(|(_, w)| q.window_filter.matches(w.duration_minutes))
+            .filter(|(_, w)| window_filter.matches(w.duration_minutes))
             .collect();
 
         let mut out = col().w_full().min_w_0();
@@ -515,7 +517,7 @@ impl Board {
                 out = out.child(
                     strip()
                         .py(px(6.))
-                        .child(txt(copy::no_matching_window(q.window_filter), 11.5, SUB))
+                        .child(txt(copy::no_matching_window(window_filter), 11.5, SUB))
                         .child(compact_button(
                             format!("quota-show-all-{provider:?}"),
                             copy::show_all_windows(),
@@ -529,7 +531,7 @@ impl Board {
         }
 
         // Resolve active window key (honoring user selection if it matches current filter).
-        let stored_key = q.selected_window(provider);
+        let stored_key = self.usage.quota.selected_window(provider);
         let active_pair = stored_key
             .and_then(|key| {
                 matching
@@ -539,12 +541,19 @@ impl Board {
             })
             .unwrap_or(matching[0]);
         let active_key = quota_attribution::window_key(active_pair.1);
+        let active_win = active_pair.1.clone();
         let active_reported = quota_attribution::summarize_reported_window(
-            active_pair.1,
+            &active_win,
             sample.checked_at,
             sample.stale,
             now,
         );
+        let (active_scope, active_dur_badge) =
+            pill_header_parts(active_win.scope.as_deref(), active_win.duration_minutes);
+        let active_window_label = match active_scope {
+            Some(scope) => format!("{scope} · {active_dur_badge}"),
+            None => active_dur_badge,
+        };
 
         // ── Section A: Provider-reported quota window cards ──
         // Size pills so 2 fit comfortably per row at 820px compact width (wrapping 3+ long
@@ -728,6 +737,17 @@ impl Board {
         }
         out = out.child(pills);
 
+        // ── Chart 1-3: Subscription Quota 2D Trajectory (synced to selected window pill) ──
+        out = out.child(self.quota_trajectory_section(
+            provider,
+            &active_win,
+            &active_window_label,
+            now,
+            width,
+            w,
+            c,
+        ));
+
         // ── Section B: Strictly separated local activity during this window ──
         let Some((_, index)) = &self.usage.index else {
             if matches!(self.usage.status, Some(Status::Scanning) | None) {
@@ -744,10 +764,10 @@ impl Board {
             index.records(),
             &self.usage.workspace_lookup,
             provider,
-            active_pair.1,
+            &active_win,
             sample.checked_at,
             sample.stale,
-            q.basis,
+            basis,
             now,
         );
 
@@ -1766,6 +1786,7 @@ mod tests {
             Outcome {
                 sample: Some(Sample {
                     account: Some("abcdef123456".into()),
+                    account_key: None,
                     plan: Some("plus".into()),
                     checked_at: now,
                     stale: false,
@@ -1795,6 +1816,7 @@ mod tests {
             Outcome {
                 sample: Some(Sample {
                     account: Some("41a850deadbeef".into()),
+                    account_key: None,
                     plan: Some("Max".into()),
                     checked_at: now,
                     stale: false,
@@ -1830,6 +1852,7 @@ mod tests {
             Outcome {
                 sample: Some(Sample {
                     account: None,
+                    account_key: None,
                     plan: None,
                     checked_at: now,
                     stale: false,
@@ -2068,19 +2091,41 @@ mod tests {
             );
         }
 
+        let click_in_sub = |cx: &mut VisualTestContext,
+                            app: &mut TestAppContext,
+                            board: &Entity<Board>,
+                            id: &'static str| {
+            let mut target = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("missing {id} at {width}x{height}"));
+            if target.bottom() > px(height - 4.) || target.top() < px(110.) {
+                let desired_y = (height * 0.55).max(160.);
+                let cur_offset = f32::from(app.read(|c| board.read(c).usage.sub_scroll.offset().y));
+                let delta = f32::from(target.center().y) - desired_y;
+                let next_y = (cur_offset - delta).min(0.);
+                cx.update(|_, c| {
+                    board.update(c, |b, c| {
+                        b.usage.sub_scroll.set_offset(point(px(0.), px(next_y)));
+                        c.notify();
+                    });
+                });
+                draw(cx);
+                target = cx
+                    .debug_bounds(id)
+                    .unwrap_or_else(|| panic!("missing {id} after scroll at {width}x{height}"));
+            }
+            cx.simulate_click(target.center(), Modifiers::default());
+            draw(cx);
+        };
+
         // Collapse repo 0 and confirm child worktree disappears, then re-expand.
-        let chev = cx.debug_bounds("quota-expand-Codex-0").unwrap();
-        cx.simulate_click(chev.center(), Modifiers::default());
-        draw(&mut cx);
+        click_in_sub(&mut cx, &mut app, &board, "quota-expand-Codex-0");
         assert!(cx.debug_bounds("quota-wt-Codex-0-0").is_none());
-        cx.simulate_click(chev.center(), Modifiers::default());
-        draw(&mut cx);
+        click_in_sub(&mut cx, &mut app, &board, "quota-expand-Codex-0");
         assert!(cx.debug_bounds("quota-wt-Codex-0-1").is_some());
 
         // Switch window pill to Weekly.
-        let weekly = cx.debug_bounds("quota-win-Codex-1").unwrap();
-        cx.simulate_click(weekly.center(), Modifiers::default());
-        draw(&mut cx);
+        click_in_sub(&mut cx, &mut app, &board, "quota-win-Codex-1");
         assert_eq!(
             app.read(|c| {
                 board
@@ -2114,9 +2159,7 @@ mod tests {
 
         // Click Repo row to drill down into Projects & Sessions (Worktrees view),
         // then press Escape to return to Subscriptions with fetched cards preserved!
-        let repo0 = cx.debug_bounds("quota-repo-Codex-0").unwrap();
-        cx.simulate_click(repo0.center(), Modifiers::default());
-        draw(&mut cx);
+        click_in_sub(&mut cx, &mut app, &board, "quota-repo-Codex-0");
         draw(&mut cx);
         app.read(|c| {
             let u = &board.read(c).usage;

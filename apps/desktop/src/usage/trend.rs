@@ -101,6 +101,7 @@ fn rect(origin: Point<Pixels>, x: f32, y: f32, width: f32, height: f32) -> Bound
     Bounds::new(origin + point(px(x), px(y)), size(px(width), px(height)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_mark(
     w: &mut Window,
     origin: Point<Pixels>,
@@ -109,13 +110,18 @@ fn paint_mark(
     bar: f32,
     mark: Mark,
     color: u32,
+    opacity: f32,
 ) {
+    if opacity <= 0.01 {
+        return;
+    }
     let marker = bar.clamp(2., 6.);
+    let rgba_col = |hex: u32| crate::charts::morph::rgba_with_alpha(hex, opacity);
     match mark {
         Mark::NoRecords => {
             w.paint_quad(fill(
                 rect(origin, x - marker / 2., base + 4., marker, 1.),
-                rgb(MUTED),
+                rgba_col(MUTED),
             ));
         }
         Mark::Unavailable => {
@@ -126,16 +132,16 @@ fn paint_mark(
             path.move_to(origin + point(px(x + r), px(base + 2.)));
             path.line_to(origin + point(px(x - r), px(base + 2. + marker)));
             if let Ok(path) = path.build() {
-                w.paint_path(path, rgb(SUB));
+                w.paint_path(path, rgba_col(SUB));
             }
         }
         Mark::Zero => {
             w.paint_quad(quad(
                 rect(origin, x - marker / 2., base - marker / 2., marker, marker),
                 px(marker / 2.),
-                rgb(SURFACE),
+                rgba_col(SURFACE),
                 px(1.),
-                rgb(color),
+                rgba_col(color),
                 BorderStyle::default(),
             ));
         }
@@ -144,7 +150,7 @@ fn paint_mark(
             if h > 0. {
                 w.paint_quad(fill(
                     rect(origin, x - bar / 2., base - h, bar, h),
-                    rgb(color),
+                    rgba_col(color),
                 ));
             }
             if h < 1. {
@@ -156,7 +162,7 @@ fn paint_mark(
                 path.line_to(origin + point(px(x - marker / 2.), px(base + 7.)));
                 path.close();
                 if let Ok(path) = path.build() {
-                    w.paint_path(path, rgb(color));
+                    w.paint_path(path, rgba_col(color));
                 }
             }
         }
@@ -196,7 +202,7 @@ fn bar_width(unit: f32, budget: usize, width: f32, compressed: bool) -> f32 {
 
 impl Board {
     pub(super) fn usage_chart(
-        &self,
+        &mut self,
         chart: &Timeline,
         screen: Screen,
         width: f32,
@@ -268,6 +274,65 @@ impl Board {
         let cadence = chart.unit() as f32 / (shown.end - shown.start) as f32;
         let divisions = scale.divisions;
         let bars = positions.clone();
+
+        // Phase 4: Reusable Particle-Morph transitions on Tokens <-> Cost & Daily/Hourly/Monthly switches.
+        let now_morph = Instant::now();
+        let morph_budget = crate::charts::morph::ParticleMorphEngine::budget_for_width(plot_width);
+        let mut morph_key = crate::charts::KeyHasher::default();
+        morph_key.push_u64(screen as u64);
+        morph_key.push_u64(chart.group as u64);
+        morph_key.push_u64(u64::from(metric == Metric::Cost));
+        morph_key.push_u64(shown.start as u64);
+        morph_key.push_u64(shown.end as u64);
+        morph_key.push_u64(max.to_bits());
+        morph_key.push_u64(positions.len() as u64);
+        let peak_x = peak.map(|p| chart.center(&shown, p.at));
+        self.usage.trend_morph.sync(
+            morph_key.finish(),
+            |out| {
+                for (i, p) in positions.iter().enumerate() {
+                    if let Mark::Value(ratio) = p.mark {
+                        let y_top = (1.0 - ratio).clamp(0.02, 0.96);
+                        let is_peak = peak_x.is_some_and(|px_x| (px_x - p.x).abs() < 0.01);
+                        let layers: &[f32] = if ratio > 0.35 {
+                            &[y_top, y_top + (1.0 - y_top) * 0.45, 0.92]
+                        } else {
+                            &[y_top]
+                        };
+                        for (l, &y) in layers.iter().enumerate() {
+                            let mut s = crate::charts::morph::MorphSample::new(
+                                p.x,
+                                y * (PLOT_HEIGHT / (PLOT_HEIGHT + MARKER_GUTTER + 18.)),
+                                if is_peak && l == 0 {
+                                    2.5
+                                } else if l == 0 {
+                                    1.6
+                                } else {
+                                    1.05
+                                },
+                                color,
+                                if l == 0 { 0.96 } else { 0.65 },
+                                i as u32,
+                            );
+                            if is_peak && l == 0 {
+                                s = s.hero();
+                            }
+                            out.push(s);
+                        }
+                    }
+                }
+            },
+            morph_budget,
+            now_morph,
+            self.reduced,
+        );
+        let mframe = self.usage.trend_morph.frame(now_morph, self.reduced);
+        if mframe.needs_frame {
+            w.request_animation_frame();
+        }
+        let target_opacity = mframe.target_opacity;
+        let morph_payload = self.usage.trend_morph.paint_payload(mframe);
+
         let graph = canvas(
             |_, _, _| (),
             move |bounds, _, w, _| {
@@ -305,8 +370,10 @@ impl Board {
                         bar.min(gap * 0.8),
                         p.mark,
                         color,
+                        target_opacity,
                     );
                 }
+                morph_payload.paint(bounds, w);
             },
         )
         .absolute()

@@ -95,6 +95,9 @@ pub(super) fn label(key: &Bucket) -> String {
                 .map_or(tr(Msg::UsageToolbarAccountAggregate), |(_, name)| name
                     .as_str())
         ),
+        Bucket::WeekdayHour(wd, h) => {
+            format!("{} {h:02}:00", crate::charts::copy::weekday_name(*wd))
+        }
         _ => key.label(),
     }
 }
@@ -123,7 +126,10 @@ pub(super) fn compact_button(
     c: &Context<Board>,
     f: impl Fn(&mut Board, &mut Window, &mut Context<Board>) + 'static,
 ) -> Control {
+    let id = id.into();
+    let dbg = id.clone();
     button(id, name, active, c, f)
+        .debug_selector(move || dbg.to_string())
         .h(px(24.))
         .px(px(8.))
         .text_size(px(11.5))
