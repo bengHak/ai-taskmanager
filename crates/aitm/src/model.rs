@@ -180,40 +180,24 @@ impl Phase {
         self.label_for(crate::locale::current())
     }
     pub fn label_for(self, locale: crate::locale::Locale) -> &'static str {
-        match locale {
-            crate::locale::Locale::Ko => match self {
-                Self::Active => "실행 중",
-                Self::Inactive => "활성 실행 없음",
-                Self::AgentWaiting => "에이전트 대기",
-                Self::Blocked => "진행 차단",
-                Self::Discovered => "관측됨",
-                Self::Submitted => "요청 제출",
-                Self::Generating => "응답 생성",
-                Self::Tool => "도구 실행",
-                Self::Waiting => "확인 대기",
-                Self::Ready => "결과 준비",
-                Self::Completed => "완료",
-                Self::Failed => "실패",
-                Self::Interrupted => "중단",
-                Self::Gap => "관측 공백",
-            },
-            crate::locale::Locale::En => match self {
-                Self::Active => "Running",
-                Self::Inactive => "No active run",
-                Self::AgentWaiting => "Agent waiting",
-                Self::Blocked => "Blocked",
-                Self::Discovered => "Observed",
-                Self::Submitted => "Submitted",
-                Self::Generating => "Generating",
-                Self::Tool => "Running tool",
-                Self::Waiting => "Waiting",
-                Self::Ready => "Result ready",
-                Self::Completed => "Completed",
-                Self::Failed => "Failed",
-                Self::Interrupted => "Interrupted",
-                Self::Gap => "Observation gap",
-            },
-        }
+        use crate::locale::{CoreMsg, core_tr_for};
+        let msg = match self {
+            Self::Active => CoreMsg::PhaseActive,
+            Self::Inactive => CoreMsg::PhaseInactive,
+            Self::AgentWaiting => CoreMsg::PhaseAgentWaiting,
+            Self::Blocked => CoreMsg::PhaseBlocked,
+            Self::Discovered => CoreMsg::PhaseDiscovered,
+            Self::Submitted => CoreMsg::PhaseSubmitted,
+            Self::Generating => CoreMsg::PhaseGenerating,
+            Self::Tool => CoreMsg::PhaseTool,
+            Self::Waiting => CoreMsg::PhaseWaiting,
+            Self::Ready => CoreMsg::PhaseReady,
+            Self::Completed => CoreMsg::PhaseCompleted,
+            Self::Failed => CoreMsg::PhaseFailed,
+            Self::Interrupted => CoreMsg::PhaseInterrupted,
+            Self::Gap => CoreMsg::PhaseGap,
+        };
+        core_tr_for(locale, msg)
     }
     pub fn ended(self) -> bool {
         matches!(
@@ -986,10 +970,18 @@ mod tests {
         for (phase, ko, en) in all {
             assert_eq!(phase.label_for(Locale::Ko), ko);
             assert_eq!(phase.label_for(Locale::En), en);
-            assert!(
-                !en.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
-                "hangul in English phase label: {en}"
-            );
+            for loc in Locale::ALL {
+                let label = phase.label_for(loc);
+                assert!(!label.is_empty(), "empty phase label for {loc:?}");
+                if loc != Locale::Ko {
+                    assert!(
+                        !label
+                            .chars()
+                            .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                        "hangul in {loc:?} phase label: {label}"
+                    );
+                }
+            }
         }
     }
 

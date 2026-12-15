@@ -62,9 +62,9 @@ fn format_cost(v: &Metrics, exact: bool) -> String {
         format!("${n:.5}")
     };
     if v.unpriced + v.partial > 0 {
-        format!("{value} · {}", t("일부", "partial"))
+        format!("{value} · {}", tr(Msg::UsageChartsPartial))
     } else if v.stale > 0 {
-        format!("{value} · {}", t("캐시", "cached"))
+        format!("{value} · {}", tr(Msg::UsageChartsCached))
     } else {
         value
     }
@@ -72,15 +72,9 @@ fn format_cost(v: &Metrics, exact: bool) -> String {
 pub(super) fn measures(v: &Metrics) -> Div {
     let mut bar = strip().bg(rgb(SURFACE)).gap(px(24.)).py(px(9.));
     for (name, value) in [
-        (t("총 토큰", "Total tokens"), exact_amount(v.tokens)),
-        (
-            t("추정 비용 (USD)", "Estimated cost (USD)"),
-            detailed_cost(v),
-        ),
-        (
-            t("기간 내 관측 세션", "Observed sessions in period"),
-            sessions(v),
-        ),
+        (tr(Msg::UsageChartsTotalTokens), exact_amount(v.tokens)),
+        (tr(Msg::UsageChartsEstimatedCost), detailed_cost(v)),
+        (tr(Msg::UsageChartsObservedSessionsPeriod), sessions(v)),
     ] {
         bar = bar.child(
             row()
@@ -94,20 +88,16 @@ pub(super) fn measures(v: &Metrics) -> Div {
             format!(
                 "{} {} · {} {}",
                 v.estimated + v.reported + v.stale,
-                t("가격 확인", "priced"),
+                tr(Msg::UsageChartsPriced),
                 v.unpriced + v.partial,
-                t("산정 불가 또는 일부", "unpriced or partial")
+                tr(Msg::UsageChartsUnpricedOrPartial)
             ),
             11.,
             AMBER,
         ));
     }
     if v.unidentified_session {
-        bar = bar.child(txt(
-            t("일부 기록에 세션 ID 없음", "Some records lack a session ID"),
-            11.,
-            SUB,
-        ));
+        bar = bar.child(txt(tr(Msg::UsageChartsSomeLackSessionId), 11., SUB));
     }
     bar
 }
@@ -141,7 +131,7 @@ impl Board {
             if let Some((a, b)) = r.key.query.period.dates(r.key.today) {
                 heading = heading.child(mono(format!("{a} – {b}"), 11., SUB));
             } else {
-                heading = heading.child(txt(t("전체 기간", "All time"), 11., SUB));
+                heading = heading.child(txt(tr(Msg::UsageChartsAllTime), 11., SUB));
             }
         }
         heading = heading.child(div().flex_1());
@@ -156,7 +146,7 @@ impl Board {
         }
         heading = heading.child(compact_button(
             "usage-jump-table",
-            t("표로 이동", "Jump to table"),
+            tr(Msg::UsageChartsJumpToTable),
             false,
             c,
             |b, w, c| {
@@ -176,11 +166,16 @@ impl Board {
             body = body.child(self.usage_chart(chart, screen, width, w, c));
         }
         if screen == Screen::Overview {
-            let a =
-                self.usage_ranking(&r.main.models, t("상위 모델", "Top models"), "models", r, c);
+            let a = self.usage_ranking(
+                &r.main.models,
+                tr(Msg::UsageChartsTopModels),
+                "models",
+                r,
+                c,
+            );
             let b = self.usage_ranking(
                 &r.main.agents,
-                t("상위 에이전트", "Top agents"),
+                tr(Msg::UsageChartsTopAgents),
                 "agents",
                 r,
                 c,
@@ -201,11 +196,11 @@ impl Board {
                 txt(
                     format!(
                         "{}  {} · {} · {} {}",
-                        t("날짜 미상", "Unknown date"),
+                        tr(Msg::UsageChartsUnknownDate),
                         amount(r.main.unknown_date.tokens),
                         cost(&r.main.unknown_date),
                         r.main.unknown_date.requests.unwrap_or(0),
-                        t("요청", "requests")
+                        tr(Msg::UsageChartsRequests)
                     ),
                     11.5,
                     AMBER,
@@ -220,8 +215,11 @@ impl Board {
         {
             items.push(self.usage_chart(chart, screen, width, w, c));
         }
-        items.push(txt(t("Tokscale 4.23.1 · 로컬 기록 및 캐시 가격 · — 미제공 · 재구성된 일별 추정 제외",
-            "Tokscale 4.23.1 · local records and cached prices · — unavailable · reconstructed daily estimates excluded"),11.,MUTED).px(px(14.)).py(px(8.)));
+        items.push(
+            txt(tr(Msg::UsageChartsTokscaleFooter), 11., MUTED)
+                .px(px(14.))
+                .py(px(8.)),
+        );
         items
     }
     fn usage_ranking(
@@ -332,17 +330,20 @@ impl Board {
         }
         let mut stats = row().gap(px(15.)).flex_wrap();
         for (name, val) in [
-            (t("활동일", "Active days"), r.main.active_days.to_string()),
             (
-                t("현재 연속", "Current streak"),
+                tr(Msg::UsageChartsActiveDays),
+                r.main.active_days.to_string(),
+            ),
+            (
+                tr(Msg::UsageChartsCurrentStreak),
                 r.main.current_streak.to_string(),
             ),
             (
-                t("최장 연속", "Longest streak"),
+                tr(Msg::UsageChartsLongestStreak),
                 r.main.longest_streak.to_string(),
             ),
             (
-                t("상위 모델", "Top model"),
+                tr(Msg::UsageChartsTopModel),
                 r.main
                     .models
                     .first()
@@ -366,14 +367,7 @@ impl Board {
                 row()
                     .child(mono(start.to_string(), 11., SUB))
                     .child(div().flex_1())
-                    .child(txt(
-                        t(
-                            "빈 칸 · 관측 기록 없음",
-                            "Empty cell · no observed activity",
-                        ),
-                        11.,
-                        SUB,
-                    ))
+                    .child(txt(tr(Msg::UsageChartsEmptyCell), 11., SUB))
                     .child(div().flex_1())
                     .child(mono(end.to_string(), 11., SUB)),
             )

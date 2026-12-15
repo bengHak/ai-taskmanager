@@ -1,0 +1,8 @@
+{
+  "extName": {
+    "message": "AITM · AI 工作階段觀測器"
+  },
+  "extDescription": {
+    "message": "在 AITM 中本機觀測 ChatGPT、Gemini、Claude 與 Grok 瀏覽器工作階段。"
+  }
+}

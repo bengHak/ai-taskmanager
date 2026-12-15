@@ -1,6 +1,6 @@
 use crate::{
     settings,
-    style::{Locale, locale, now, t},
+    style::{Locale, Msg, fmt_for, locale, now, tr, tr_for},
 };
 pub(super) use aitm::update::{
     AvailableUpdate, CheckOutcome, DISABLE_UPDATE_CHECK_ENV, InstallTarget, Platform,
@@ -12,7 +12,7 @@ pub(super) use aitm::update::{
 use aitm::update::{
     ChecksumMismatch, PackageDownloadHttpError, PackageDownloadReadError,
     PackageDownloadRequestError, ReleaseCheckHttpError, ReleaseCheckParseError,
-    ReleaseCheckReadError, ReleaseCheckRequestError,
+    ReleaseCheckReadError, ReleaseCheckRequestError, UpdateDetailError,
 };
 use anyhow::Result;
 use gpui::{App, Entity};
@@ -115,6 +115,7 @@ pub(super) enum UpdateError {
     PackageDownloadHttp(PackageDownloadHttpError),
     PackageDownloadRequest,
     PackageDownloadInterrupted,
+    Detail(UpdateDetailError),
     Other(String),
 }
 
@@ -136,6 +137,8 @@ impl From<anyhow::Error> for UpdateError {
             Self::PackageDownloadRequest
         } else if error.is::<PackageDownloadReadError>() {
             Self::PackageDownloadInterrupted
+        } else if let Some(detail) = error.downcast_ref::<UpdateDetailError>() {
+            Self::Detail(detail.clone())
         } else {
             Self::Other(format!("{error:#}"))
         }
@@ -145,64 +148,28 @@ impl From<anyhow::Error> for UpdateError {
 impl UpdateError {
     pub(super) fn message_for(&self, loc: Locale) -> String {
         match self {
-            Self::ChecksumMismatch(_) if loc.is_en() => {
-                "SHA-256 verification failed. Installation stopped.".into()
-            }
-            Self::ChecksumMismatch(mismatch) => mismatch.to_string(),
-            Self::ReleaseCheckRequest => loc
-                .pick(
-                    "네트워크 오류로 업데이트를 확인하지 못했습니다. ‘업데이트 확인’을 눌러 다시 시도해 주세요.",
-                    "Network error checking for updates. Select “Check for updates” to retry.",
-                )
-                .into(),
-            Self::ReleaseCheckRead => loc
-                .pick(
-                    "업데이트 확인 응답을 끝까지 받지 못했습니다. ‘업데이트 확인’을 눌러 다시 시도해 주세요.",
-                    "The update check received an incomplete response. Select “Check for updates” to retry.",
-                )
-                .into(),
-            Self::ReleaseCheckParse => loc
-                .pick(
-                    "업데이트 확인 응답의 릴리즈 정보가 올바르지 않습니다. ‘업데이트 확인’을 눌러 다시 시도해 주세요.",
-                    "The update check received invalid release information. Select “Check for updates” to retry.",
-                )
-                .into(),
+            Self::ChecksumMismatch(_) => tr_for(loc, Msg::UpdateErrorChecksum).into(),
+            Self::ReleaseCheckRequest => tr_for(loc, Msg::UpdateErrorCheckRequest).into(),
+            Self::ReleaseCheckRead => tr_for(loc, Msg::UpdateErrorCheckRead).into(),
+            Self::ReleaseCheckParse => tr_for(loc, Msg::UpdateErrorCheckParse).into(),
             Self::PackageDownloadHttp(PackageDownloadHttpError(status)) => {
-                let reason = loc.pick("패키지 다운로드 실패", "Package download failed");
-                format!("{reason} (HTTP {status}).")
+                let status_s = status.to_string();
+                fmt_for(loc, Msg::UpdateErrorDownloadHttp, &[("status", &status_s)])
             }
-            Self::PackageDownloadRequest => loc
-                .pick(
-                    "네트워크 오류로 패키지 다운로드를 시작하지 못했습니다.",
-                    "Network error starting the package download.",
-                )
-                .into(),
-            Self::PackageDownloadInterrupted => loc
-                .pick(
-                    "패키지 다운로드가 중단되었습니다.",
-                    "Package download was interrupted.",
-                )
-                .into(),
-            Self::ReleaseCheckHttp(ReleaseCheckHttpError(status)) => match (loc.is_en(), status) {
-                (true, 404) => {
-                    format!("No public GitHub release found (HTTP {status}). Try again later.")
-                }
-                (false, 404) => format!(
-                    "공개된 GitHub 릴리즈를 아직 찾을 수 없습니다 (HTTP {status}). 잠시 후 다시 시도해 주세요."
-                ),
-                (true, 403 | 429) => format!(
-                    "GitHub API rate limit reached (HTTP {status}). Try again later or open the release page."
-                ),
-                (false, 403 | 429) => format!(
-                    "GitHub API 요청 한도에 도달했습니다 (HTTP {status}). 잠시 후 다시 시도하거나 릴리즈 페이지를 열어 주세요."
-                ),
-                (true, _) => format!(
-                    "Could not check GitHub releases (HTTP {status}). Try again in a moment."
-                ),
-                (false, _) => format!(
-                    "GitHub 릴리즈 조회에 실패했습니다 (HTTP {status}). 잠시 후 다시 시도해 주세요."
-                ),
-            },
+            Self::PackageDownloadRequest => tr_for(loc, Msg::UpdateErrorDownloadRequest).into(),
+            Self::PackageDownloadInterrupted => {
+                tr_for(loc, Msg::UpdateErrorDownloadInterrupted).into()
+            }
+            Self::ReleaseCheckHttp(ReleaseCheckHttpError(status)) => {
+                let status_s = status.to_string();
+                let msg = match status {
+                    404 => Msg::UpdateErrorCheckHttp404,
+                    403 | 429 => Msg::UpdateErrorCheckHttpRateLimit,
+                    _ => Msg::UpdateErrorCheckHttpOther,
+                };
+                fmt_for(loc, msg, &[("status", &status_s)])
+            }
+            Self::Detail(detail) => detail.message_for(loc),
             Self::Other(message) => message.clone(),
         }
     }
@@ -284,12 +251,9 @@ pub(super) fn display_install_path_with(
 
 pub(super) fn settings_install_cta_for(target: &InstallTarget, loc: Locale) -> &'static str {
     if target.is_applications_install() {
-        loc.pick(
-            "응용 프로그램에 설치 및 업데이트",
-            "Install to Applications & update",
-        )
+        tr_for(loc, Msg::UpdateCtaInstallAppsUpdate)
     } else {
-        loc.pick("지금 업데이트", "Update now")
+        tr_for(loc, Msg::UpdateCtaUpdateNow)
     }
 }
 
@@ -299,11 +263,9 @@ pub(super) fn settings_install_cta(target: &InstallTarget) -> &'static str {
 
 pub(super) fn banner_primary_cta_for(action: &BannerPrimaryAction, loc: Locale) -> &'static str {
     match action {
-        BannerPrimaryAction::Install => loc.pick("지금 업데이트", "Update now"),
-        BannerPrimaryAction::InstallToApplications => {
-            loc.pick("설치 및 업데이트", "Install & update")
-        }
-        BannerPrimaryAction::OpenRelease(_) => loc.pick("릴리즈 페이지 열기", "Open release"),
+        BannerPrimaryAction::Install => tr_for(loc, Msg::UpdateCtaUpdateNow),
+        BannerPrimaryAction::InstallToApplications => tr_for(loc, Msg::UpdateCtaInstallUpdate),
+        BannerPrimaryAction::OpenRelease(_) => tr_for(loc, Msg::UpdateCtaOpenRelease),
     }
 }
 
@@ -323,39 +285,22 @@ pub(super) fn settings_install_caption_for(
         .is_some();
     if let InstallTarget::MacosApplicationsInstall { app_path } = &update.install_target {
         let dest = display_install_path_with(app_path, home);
-        return match (loc.is_en(), has_sha) {
-            (true, true) => format!(
-                "Downloads the GitHub package, verifies SHA-256 integrity, installs to {dest}, and launches the updated app."
-            ),
-            (true, false) => format!(
-                "Downloads the GitHub package, verifies archive structure, installs to {dest}, and launches the updated app."
-            ),
-            (false, true) => format!(
-                "GitHub 패키지를 받아 SHA-256 무결성을 검증한 뒤 {dest}에 설치하고 새 버전으로 실행합니다."
-            ),
-            (false, false) => format!(
-                "GitHub 패키지를 받아 압축 구조를 검증한 뒤 {dest}에 설치하고 새 버전으로 실행합니다."
-            ),
+        let msg = if has_sha {
+            Msg::UpdateCaptionAppsSha
+        } else {
+            Msg::UpdateCaptionAppsArchive
         };
+        return fmt_for(loc, msg, &[("dest", &dest)]);
     }
-    match (loc.is_en(), has_sha) {
-        (true, true) => {
-            "Clicking Update now downloads the GitHub package, verifies SHA-256 integrity, and restarts the app."
-                .into()
-        }
-        (true, false) => {
-            "Clicking Update now downloads the GitHub package, verifies archive structure, and restarts the app."
-                .into()
-        }
-        (false, true) => {
-            "지금 업데이트를 누르면 GitHub 패키지를 받아 SHA-256 무결성을 검증한 뒤 앱을 다시 시작합니다."
-                .into()
-        }
-        (false, false) => {
-            "지금 업데이트를 누르면 GitHub 패키지를 받아 압축 구조를 검증한 뒤 앱을 다시 시작합니다."
-                .into()
-        }
-    }
+    tr_for(
+        loc,
+        if has_sha {
+            Msg::UpdateCaptionInplaceSha
+        } else {
+            Msg::UpdateCaptionInplaceArchive
+        },
+    )
+    .into()
 }
 
 pub(super) fn settings_install_caption(update: &AvailableUpdate) -> String {
@@ -370,17 +315,9 @@ pub(super) fn settings_installing_label_for(
 ) -> String {
     if let InstallTarget::MacosApplicationsInstall { app_path } = target {
         let dest = display_install_path_with(app_path, home);
-        return if loc.is_en() {
-            format!("Installing update to {dest} and launching AITM…")
-        } else {
-            format!("{dest}에 업데이트를 설치하고 AITM을 실행하는 중입니다…")
-        };
+        return fmt_for(loc, Msg::UpdateInstallingApps, &[("dest", &dest)]);
     }
-    loc.pick(
-        "업데이트를 적용하고 AITM을 다시 시작하는 중입니다…",
-        "Applying update and restarting AITM…",
-    )
-    .into()
+    tr_for(loc, Msg::UpdateInstallingInplace).into()
 }
 
 pub(super) fn settings_installing_label(target: &InstallTarget) -> String {
@@ -444,7 +381,6 @@ pub(super) fn home_banner_model_for_with_home(
     loc: Locale,
     home: Option<&std::path::Path>,
 ) -> Option<HomeBannerModel> {
-    let en = loc.is_en();
     match status {
         Status::Available(u) => {
             if is_version_dismissed(&u.tag_name, dismissed_version) {
@@ -454,11 +390,11 @@ pub(super) fn home_banner_model_for_with_home(
                 match &u.install_target {
                     InstallTarget::MacosApplicationsInstall { app_path } => {
                         let dest = display_install_path_with(app_path, home);
-                        let detail = if en {
-                            format!("Current v{} · Install to {dest}", u.current_version)
-                        } else {
-                            format!("현재 v{} · {dest}에 설치", u.current_version)
-                        };
+                        let detail = fmt_for(
+                            loc,
+                            Msg::UpdateBannerCurrentInstallTo,
+                            &[("cur", &u.current_version), ("dest", &dest)],
+                        );
                         (
                             Some(detail),
                             Some(BannerPrimaryAction::InstallToApplications),
@@ -466,38 +402,33 @@ pub(super) fn home_banner_model_for_with_home(
                     }
                     _ => {
                         let detail = match &u.published_at {
-                            Some(date) if en => {
-                                format!("Current v{} · {date}", u.current_version)
-                            }
-                            Some(date) => format!("현재 v{} · {date}", u.current_version),
-                            None if en => format!("Current v{}", u.current_version),
-                            None => format!("현재 v{}", u.current_version),
+                            Some(date) => fmt_for(
+                                loc,
+                                Msg::UpdateBannerCurrentDate,
+                                &[("cur", &u.current_version), ("date", date)],
+                            ),
+                            None => fmt_for(
+                                loc,
+                                Msg::UpdateBannerCurrentOnly,
+                                &[("cur", &u.current_version)],
+                            ),
                         };
                         (Some(detail), Some(BannerPrimaryAction::Install))
                     }
                 }
             } else {
                 let detail = match u.install_target.unsupported_reason() {
-                    Some(UnsupportedReason::DevelopmentBuild) => loc.pick(
-                        "개발 빌드 경로 · 릴리즈 페이지에서 확인",
-                        "Dev build path · check release page",
-                    ),
-                    Some(UnsupportedReason::AppTranslocated) => loc.pick(
-                        "임시 격리 경로 · 릴리즈 페이지에서 확인",
-                        "App Translocation · check release page",
-                    ),
-                    Some(UnsupportedReason::ReadOnlyLocation) => loc.pick(
-                        "읽기 전용 경로 · 릴리즈 페이지에서 확인",
-                        "Read-only path · check release page",
-                    ),
-                    Some(_) => loc.pick(
-                        "수동 업데이트 필요 · 릴리즈 페이지에서 확인",
-                        "Manual update required · check release page",
-                    ),
-                    None => loc.pick(
-                        "현재 플랫폼 패키지 없음 · 릴리즈 페이지에서 확인",
-                        "No asset for this platform · check release page",
-                    ),
+                    Some(UnsupportedReason::DevelopmentBuild) => {
+                        tr_for(loc, Msg::UpdateBannerDevBuild)
+                    }
+                    Some(UnsupportedReason::AppTranslocated) => {
+                        tr_for(loc, Msg::UpdateBannerTranslocated)
+                    }
+                    Some(UnsupportedReason::ReadOnlyLocation) => {
+                        tr_for(loc, Msg::UpdateBannerReadonly)
+                    }
+                    Some(_) => tr_for(loc, Msg::UpdateBannerManual),
+                    None => tr_for(loc, Msg::UpdateBannerNoAsset),
                 }
                 .into();
                 (
@@ -509,11 +440,11 @@ pub(super) fn home_banner_model_for_with_home(
                 tag_name: u.tag_name.clone(),
                 icon: "download",
                 tone: BannerTone::Accent,
-                headline: if en {
-                    format!("Version v{} available", u.latest_version)
-                } else {
-                    format!("새 버전 v{} 사용 가능", u.latest_version)
-                },
+                headline: fmt_for(
+                    loc,
+                    Msg::UpdateBannerVersionAvailable,
+                    &[("ver", &u.latest_version)],
+                ),
                 detail,
                 progress_pct: None,
                 primary_action,
@@ -556,11 +487,11 @@ pub(super) fn home_banner_model_for_with_home(
                 tag_name: u.tag_name.clone(),
                 icon: "shield-check",
                 tone: BannerTone::Progress,
-                headline: if en {
-                    format!("Verifying v{} SHA-256…", u.latest_version)
-                } else {
-                    format!("v{} SHA-256 무결성 검증 중…", u.latest_version)
-                },
+                headline: fmt_for(
+                    loc,
+                    Msg::UpdateBannerVerifying,
+                    &[("ver", &u.latest_version)],
+                ),
                 detail: None,
                 progress_pct: None,
                 primary_action: None,
@@ -575,11 +506,11 @@ pub(super) fn home_banner_model_for_with_home(
                 tag_name: u.tag_name.clone(),
                 icon: "package",
                 tone: BannerTone::Progress,
-                headline: if en {
-                    format!("Preparing v{} update…", u.latest_version)
-                } else {
-                    format!("v{} 업데이트 준비 중…", u.latest_version)
-                },
+                headline: fmt_for(
+                    loc,
+                    Msg::UpdateBannerPreparing,
+                    &[("ver", &u.latest_version)],
+                ),
                 detail: None,
                 progress_pct: None,
                 primary_action: None,
@@ -594,17 +525,15 @@ pub(super) fn home_banner_model_for_with_home(
                 tag_name: u.tag_name.clone(),
                 icon: "download",
                 tone: BannerTone::Success,
-                headline: if u.install_target.is_applications_install() {
-                    if en {
-                        format!("Installing v{} to Applications…", u.latest_version)
+                headline: fmt_for(
+                    loc,
+                    if u.install_target.is_applications_install() {
+                        Msg::UpdateBannerInstallingApps
                     } else {
-                        format!("v{} 응용 프로그램에 설치 중…", u.latest_version)
-                    }
-                } else if en {
-                    format!("Applying v{} and restarting…", u.latest_version)
-                } else {
-                    format!("v{} 업데이트 적용 및 재시작 중…", u.latest_version)
-                },
+                        Msg::UpdateBannerApplyingRestarting
+                    },
+                    &[("ver", &u.latest_version)],
+                ),
                 detail: None,
                 progress_pct: None,
                 primary_action: None,
@@ -627,7 +556,7 @@ pub(super) fn home_banner_model_for_with_home(
                         | UpdateError::PackageDownloadRequest
                         | UpdateError::PackageDownloadInterrupted
                 ) {
-                    detail.push_str(loc.pick(" 다시 시도해 주세요.", " Try again."));
+                    detail.push_str(tr_for(loc, Msg::UpdateTryAgainSuffix));
                 }
                 if u.install_target.is_applications_install() {
                     Some(BannerPrimaryAction::InstallToApplications)
@@ -641,11 +570,7 @@ pub(super) fn home_banner_model_for_with_home(
                 tag_name: u.tag_name.clone(),
                 icon: "circle-alert",
                 tone: BannerTone::Warning,
-                headline: if en {
-                    format!("v{} update failed", u.latest_version)
-                } else {
-                    format!("v{} 업데이트 실패", u.latest_version)
-                },
+                headline: fmt_for(loc, Msg::UpdateBannerFailed, &[("ver", &u.latest_version)]),
                 detail: Some(detail),
                 progress_pct: None,
                 primary_action,
@@ -849,13 +774,7 @@ impl Updater {
                         let u = update.clone();
                         entity.update(c, |updater, c| {
                             updater.status = Status::Error {
-                                error: UpdateError::Other(
-                                    t(
-                                        "업데이트 작업이 예기치 않게 중단되었습니다.",
-                                        "Update task stopped unexpectedly.",
-                                    )
-                                    .into(),
-                                ),
+                                error: UpdateError::Other(tr(Msg::UpdateErrorTaskStopped).into()),
                                 release_url: u.html_url.clone(),
                                 available: Some(u),
                             };
@@ -884,7 +803,7 @@ pub(super) fn download_progress_label_for(
     total: Option<u64>,
     loc: Locale,
 ) -> String {
-    let prefix = loc.pick("다운로드 중…", "Downloading…");
+    let prefix = tr_for(loc, Msg::UpdateDownloading);
     match total.filter(|&t| t > 0) {
         Some(total) => {
             let pct = ((downloaded.min(total) as f64 / total as f64) * 100.0).round() as u32;
@@ -1525,5 +1444,57 @@ mod tests {
             retry_banner.primary_action,
             Some(BannerPrimaryAction::InstallToApplications)
         );
+    }
+
+    #[test]
+    fn all_eight_locales_localize_update_errors_and_banners_without_hangul() {
+        let has_hangul = |s: &str| s.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+        let update = sample_update(
+            "0.2.0",
+            InstallTarget::MacosAppBundle {
+                app_path: PathBuf::from("/Applications/AITM.app"),
+            },
+        );
+        let checksum_err = UpdateError::from(
+            aitm::update::verify_sha256(&"a".repeat(64), &"b".repeat(64)).unwrap_err(),
+        );
+        let errors = [
+            UpdateError::ReleaseCheckRequest,
+            UpdateError::ReleaseCheckRead,
+            UpdateError::ReleaseCheckParse,
+            UpdateError::ReleaseCheckHttp(ReleaseCheckHttpError(403)),
+            UpdateError::ReleaseCheckHttp(ReleaseCheckHttpError(404)),
+            UpdateError::ReleaseCheckHttp(ReleaseCheckHttpError(503)),
+            UpdateError::PackageDownloadRequest,
+            UpdateError::PackageDownloadHttp(PackageDownloadHttpError(502)),
+            UpdateError::PackageDownloadInterrupted,
+            checksum_err,
+            UpdateError::Detail(UpdateDetailError::new(
+                aitm::update::UpdateFailureCode::ArchiveInvalidZip,
+            )),
+        ];
+
+        for loc in Locale::ALL {
+            for err in &errors {
+                let msg = err.message_for(loc);
+                assert!(!msg.trim().is_empty(), "empty error for {loc:?}");
+                if loc != Locale::Ko {
+                    assert!(
+                        !has_hangul(&msg),
+                        "unexpected Hangul in update error for {loc:?}: {msg}"
+                    );
+                }
+            }
+            let banner = home_banner_model_for(&Status::Available(update.clone()), None, loc)
+                .expect("available banner");
+            assert!(!banner.headline.trim().is_empty());
+            if loc != Locale::Ko {
+                assert!(
+                    !has_hangul(&banner.headline),
+                    "unexpected Hangul in update banner for {loc:?}: {}",
+                    banner.headline
+                );
+            }
+        }
     }
 }

@@ -30,13 +30,13 @@ enum Screen {
 impl Screen {
     fn name(self) -> &'static str {
         match self {
-            Self::Overview => t("개요", "Overview"),
-            Self::Time => t("시간·일·월", "Hourly / Daily / Monthly"),
-            Self::Models => t("모델", "Models"),
-            Self::Agents => t("에이전트", "Agents"),
-            Self::Projects => t("프로젝트·세션", "Projects & Sessions"),
-            Self::Subscriptions => t("구독", "Subscriptions"),
-            Self::Activity => t("활동", "Activity"),
+            Self::Overview => tr(Msg::UsageScreenOverview),
+            Self::Time => tr(Msg::UsageScreenHourlyDailyMonthly),
+            Self::Models => tr(Msg::UsageScreenModels),
+            Self::Agents => tr(Msg::UsageScreenAgents),
+            Self::Projects => tr(Msg::UsageScreenProjectsSessions),
+            Self::Subscriptions => tr(Msg::UsageScreenSubscriptions),
+            Self::Activity => tr(Msg::UsageScreenActivity),
         }
     }
     fn group(self) -> Group {
@@ -187,7 +187,7 @@ impl Board {
                 .background_executor()
                 .spawn(async move {
                     let zone = dashboard::system_zone()
-                        .ok_or_else(|| anyhow::anyhow!("unavailable time zone"))?;
+                        .ok_or_else(|| anyhow::anyhow!(tr(Msg::UsageErrorUnavailableTimezone)))?;
                     let known = known.filter(|(_, z)| *z == zone).map(|(r, _)| r);
                     let (page, fallback) = events::read_snapshot(known, force, &local)?;
                     let index = page
@@ -649,7 +649,7 @@ impl Board {
                 .flex_1()
                 .child(button(
                     "usage-modern",
-                    t("대시보드로 돌아가기", "Back to dashboard"),
+                    tr(Msg::UsageBackToDashboard),
                     false,
                     c,
                     |b, _, _| b.usage.show_legacy = false,
@@ -694,7 +694,7 @@ impl Board {
                             |r| {
                                 r.child(button(
                                     "usage-legacy",
-                                    t("기존 보고서", "Legacy report"),
+                                    tr(Msg::UsageLegacyReport),
                                     false,
                                     c,
                                     |b, _, _| {
@@ -722,7 +722,7 @@ impl Board {
                 );
             } else if self.usage.calculation.is_some() {
                 panel = panel.child(
-                    txt(t("사용량 계산 중…", "Calculating usage…"), 12., SUB)
+                    txt(tr(Msg::UsageCalculating), 12., SUB)
                         .px(px(14.))
                         .py(px(9.)),
                 );
@@ -754,55 +754,19 @@ impl Board {
         if self.status.is_some() {
             return Some((
                 if self.usage.index.is_some() {
-                    t(
-                        "마지막 수집 결과입니다. 연결을 기다리거나 수집기 재시작을 선택하세요.",
-                        "Showing the last report. Wait for reconnection or select Restart collector.",
-                    )
+                    tr(Msg::UsageShowingLastReport)
                 } else {
-                    t(
-                        "아직 수집 결과가 없습니다. 연결을 기다리거나 수집기 재시작을 선택하세요.",
-                        "No report yet. Wait for reconnection or select Restart collector.",
-                    )
+                    tr(Msg::UsageNoReportYet)
                 },
                 AMBER,
             ));
         }
         Some(match self.usage.status {
-            Some(Status::Disabled) => (
-                t(
-                    "로컬 사용량 수집이 꺼져 있습니다",
-                    "Local usage collection is disabled",
-                ),
-                SUB,
-            ),
-            Some(Status::Unavailable) => (
-                t(
-                    "배포 번들의 사용량 헬퍼를 설치하세요",
-                    "Install the usage helper from the release bundle",
-                ),
-                AMBER,
-            ),
-            Some(Status::Failed) => (
-                t(
-                    "수집 실패 · 새로 수집으로 다시 시도하세요",
-                    "Collection failed · select Recollect to retry",
-                ),
-                AMBER,
-            ),
-            Some(Status::Scanning) | None => (
-                t(
-                    "로컬 사용 기록을 읽고 있습니다…",
-                    "Reading local usage history…",
-                ),
-                SUB,
-            ),
-            Some(Status::Ready) if self.usage.fallback => (
-                t(
-                    "이전 데몬 · 로컬 사용량 헬퍼 사용 중",
-                    "Older daemon · using local usage helper",
-                ),
-                SUB,
-            ),
+            Some(Status::Disabled) => (tr(Msg::UsageLocalDisabled), SUB),
+            Some(Status::Unavailable) => (tr(Msg::UsageInstallHelper), AMBER),
+            Some(Status::Failed) => (tr(Msg::UsageCollectionFailed), AMBER),
+            Some(Status::Scanning) | None => (tr(Msg::UsageReadingHistory), SUB),
+            Some(Status::Ready) if self.usage.fallback => (tr(Msg::UsageOlderDaemonHelper), SUB),
             _ => return None,
         })
     }

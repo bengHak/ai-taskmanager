@@ -1,4 +1,5 @@
 //! Chrome Native Messaging host inspection, registration, and removal.
+use crate::locale::{CoreMsg, Locale, core_tr_for};
 use anyhow::{Context, Result, ensure};
 #[cfg(not(windows))]
 use directories::BaseDirs;
@@ -12,6 +13,49 @@ pub const CHROME_HOST: &str = "org.aitm.bridge";
 #[cfg(windows)]
 const CHROME_REGISTRY_KEY: &str = r"Software\Google\Chrome\NativeMessagingHosts\org.aitm.bridge";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChromeHostError {
+    ManifestUnreadable,
+    ManifestInvalidJson,
+    WrongNativeHost,
+    EmptyBridgePath,
+    ManifestPathUnavailable,
+    WindowsRegistryExecFailed,
+    WindowsRegistryFailed,
+    InvalidExtensionId,
+    BinaryNotFound,
+    InvalidBinaryPath,
+}
+
+impl ChromeHostError {
+    pub const fn core_msg(self) -> CoreMsg {
+        match self {
+            Self::ManifestUnreadable => CoreMsg::SetupChromeManifestUnreadable,
+            Self::ManifestInvalidJson => CoreMsg::SetupChromeManifestInvalidJson,
+            Self::WrongNativeHost => CoreMsg::SetupChromeWrongNativeHost,
+            Self::EmptyBridgePath => CoreMsg::SetupChromeEmptyBridgePath,
+            Self::ManifestPathUnavailable => CoreMsg::SetupChromeManifestPathUnavailable,
+            Self::WindowsRegistryExecFailed => CoreMsg::SetupChromeWindowsRegistryExecFailed,
+            Self::WindowsRegistryFailed => CoreMsg::SetupChromeWindowsRegistryFailed,
+            Self::InvalidExtensionId => CoreMsg::SetupChromeInvalidExtensionId,
+            Self::BinaryNotFound => CoreMsg::SetupChromeBinaryNotFound,
+            Self::InvalidBinaryPath => CoreMsg::SetupChromeInvalidBinaryPath,
+        }
+    }
+
+    pub fn message_for(self, loc: Locale) -> &'static str {
+        core_tr_for(loc, self.core_msg())
+    }
+}
+
+impl std::fmt::Display for ChromeHostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message_for(Locale::En))
+    }
+}
+
+impl std::error::Error for ChromeHostError {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChromeHostStatus {
     NotRegistered,
@@ -23,7 +67,7 @@ pub enum ChromeHostStatus {
     InvalidTransport {
         extension_id: Option<String>,
     },
-    Invalid(String),
+    Invalid(ChromeHostError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,20 +181,20 @@ pub fn chrome_host_status_at(manifest: &Path) -> ChromeHostStatus {
         return ChromeHostStatus::NotRegistered;
     }
     let Ok(raw) = fs::read_to_string(manifest) else {
-        return ChromeHostStatus::Invalid("매니페스트 파일을 읽을 수 없습니다".into());
+        return ChromeHostStatus::Invalid(ChromeHostError::ManifestUnreadable);
     };
     chrome_host_status_from_manifest(&raw)
 }
 
 pub(crate) fn chrome_host_status_from_manifest(raw: &str) -> ChromeHostStatus {
     let Ok(data) = serde_json::from_str::<Value>(raw) else {
-        return ChromeHostStatus::Invalid("매니페스트 JSON 형식이 올바르지 않습니다".into());
+        return ChromeHostStatus::Invalid(ChromeHostError::ManifestInvalidJson);
     };
     if data.get("name").and_then(Value::as_str) != Some(CHROME_HOST) {
-        return ChromeHostStatus::Invalid("다른 native host가 등록되어 있습니다".into());
+        return ChromeHostStatus::Invalid(ChromeHostError::WrongNativeHost);
     }
     let Some(path_str) = data.get("path").and_then(Value::as_str) else {
-        return ChromeHostStatus::Invalid("브리지 실행 경로가 비어 있습니다".into());
+        return ChromeHostStatus::Invalid(ChromeHostError::EmptyBridgePath);
     };
     let extension_id = data
         .get("allowed_origins")
@@ -180,8 +224,7 @@ pub(crate) fn chrome_host_status_from_manifest(raw: &str) -> ChromeHostStatus {
 }
 
 pub fn register_chrome_host(binary: &Path, extension_id: &str) -> Result<PathBuf> {
-    let manifest =
-        chrome_manifest_path().context("Chrome native host 경로를 확인할 수 없습니다")?;
+    let manifest = chrome_manifest_path().ok_or(ChromeHostError::ManifestPathUnavailable)?;
     #[cfg(target_os = "macos")]
     let stage = mac_host_binary_path();
     #[cfg(not(target_os = "macos"))]
@@ -205,8 +248,12 @@ pub fn register_chrome_host(binary: &Path, extension_id: &str) -> Result<PathBuf
             ])
             .creation_flags(0x08000000)
             .status()
-            .context("Windows 레지스트리 등록 명령을 실행할 수 없습니다")?;
-        ensure!(status.success(), "Windows 레지스트리 등록에 실패했습니다");
+            .map_err(|e| {
+                anyhow::Error::new(e).context(ChromeHostError::WindowsRegistryExecFailed)
+            })?;
+        if !status.success() {
+            return Err(ChromeHostError::WindowsRegistryFailed.into());
+        }
     }
 
     Ok(path)
@@ -388,21 +435,20 @@ pub fn register_chrome_host_at(
     stage_binary_to: Option<&Path>,
 ) -> Result<PathBuf> {
     let id = extension_id.trim();
-    ensure!(
-        valid_chrome_extension_id(id),
-        "확장 ID는 a부터 p까지의 소문자 32자입니다."
-    );
+    if !valid_chrome_extension_id(id) {
+        return Err(ChromeHostError::InvalidExtensionId.into());
+    }
     // Chrome can launch the Windows host through cmd.exe, which expects a
     // conventional path when the executable fits in the Win32 path format.
     #[cfg(windows)]
     let canonicalize = dunce::canonicalize;
     #[cfg(not(windows))]
     let canonicalize = fs::canonicalize;
-    let source_bin = canonicalize(binary).context("aitm 실행 파일을 찾을 수 없습니다")?;
-    ensure!(
-        source_bin.is_file(),
-        "aitm 실행 파일 경로가 올바르지 않습니다"
-    );
+    let source_bin = canonicalize(binary)
+        .map_err(|e| anyhow::Error::new(e).context(ChromeHostError::BinaryNotFound))?;
+    if !source_bin.is_file() {
+        return Err(ChromeHostError::InvalidBinaryPath.into());
+    }
 
     let effective_bin = if let Some(dest) = stage_binary_to {
         atomic_copy(&source_bin, dest)?;

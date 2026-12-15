@@ -3,7 +3,7 @@ use crate::ipc::Request;
 #[cfg(not(target_os = "macos"))]
 use crate::ipc::send;
 #[cfg(target_os = "macos")]
-use crate::locale::t;
+use crate::locale::{CoreMsg, core_tr};
 use std::thread;
 fn collector_path() -> std::io::Result<std::path::PathBuf> {
     Ok(std::env::current_exe()?
@@ -92,13 +92,7 @@ fn replace_outdated_collector(
         return Ok(false);
     }
     let bundled = collector_path()?;
-    ensure!(
-        bundled.is_file(),
-        t(
-            "새 수집기 실행 파일을 찾을 수 없습니다.",
-            "Could not find the bundled collector binary."
-        )
-    );
+    ensure!(bundled.is_file(), core_tr(CoreMsg::CollectorBinaryMissing));
     let pid = Pid::from_u32(peer_pid?);
     let mut system = System::new();
     system.refresh_processes_specifics(
@@ -111,10 +105,7 @@ fn replace_outdated_collector(
     };
     ensure!(
         process.exe().and_then(|p| p.file_name()) == bundled.file_name(),
-        t(
-            "기존 수집기 프로세스를 확인할 수 없습니다.",
-            "Could not verify the existing collector process."
-        )
+        core_tr(CoreMsg::CollectorProcessUnverified)
     );
     if std::env::var_os("AITM_HOME").is_none()
         && let Err(error) =
@@ -122,20 +113,14 @@ fn replace_outdated_collector(
     {
         eprintln!(
             "{} {error:#}",
-            t(
-                "Chrome 브리지를 업데이트할 수 없습니다. 연결 설정에서 다시 등록해 주세요.",
-                "Could not update Chrome bridge. Re-register in Settings → Connections."
-            )
+            core_tr(CoreMsg::CollectorChromeBridgeUpdateFailed)
         );
     }
     // The old daemon holds the collector lock until it exits. SQLite rolls back
     // an interrupted transaction before the new daemon reopens the database.
     ensure!(
         process.kill_with(Signal::Term) == Some(true),
-        t(
-            "기존 수집기를 종료할 수 없습니다.",
-            "Could not terminate the existing collector."
-        )
+        core_tr(CoreMsg::CollectorTerminateFailed)
     );
     Ok(true)
 }
@@ -148,15 +133,9 @@ pub fn changes(
     #[cfg(target_os = "macos")]
     {
         let (reply, peer_pid) = crate::ipc::send_with_collector_pid(request)?;
-        if replace_outdated_collector(peer_pid, &reply, allow_replace).map_err(|e| {
-            anyhow::anyhow!(
-                "{} {e:#}",
-                t(
-                    "수집기를 업데이트하지 못했습니다.",
-                    "Could not update the collector."
-                )
-            )
-        })? {
+        if replace_outdated_collector(peer_pid, &reply, allow_replace)
+            .map_err(|e| anyhow::anyhow!("{} {e:#}", core_tr(CoreMsg::CollectorUpdateFailed)))?
+        {
             return Ok(None);
         }
         Ok(Some(reply))

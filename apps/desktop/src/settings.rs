@@ -22,10 +22,10 @@ impl SettingsSection {
 
     fn name(self) -> &'static str {
         match self {
-            Self::General => t("일반", "General"),
+            Self::General => tr(Msg::SettingsNavGeneral),
             #[cfg(target_os = "macos")]
-            Self::TopBar => t("상단 바", "Top Bar"),
-            Self::Connections => t("연결", "Connections"),
+            Self::TopBar => tr(Msg::SettingsNavTopBar),
+            Self::Connections => tr(Msg::SettingsNavConnections),
             Self::Observation => t("관측 · Doctor", "Observation · Doctor"),
         }
     }
@@ -81,7 +81,11 @@ pub(super) fn setting_switch(
         .gap(px(6.))
         .px(px(7.))
         .child(txt(
-            if on { t("켬", "On") } else { t("끔", "Off") },
+            if on {
+                tr(Msg::CommonOn)
+            } else {
+                tr(Msg::CommonOff)
+            },
             11.5,
             SUB,
         ))
@@ -157,11 +161,8 @@ impl Board {
                 let _ = c;
             }
             Err(e) => {
-                self.notice = if locale().is_en() {
-                    format!("Could not save motion setting. {e}")
-                } else {
-                    format!("움직임 설정을 저장하지 못했습니다. {e}")
-                }
+                let err_s = e.to_string();
+                self.notice = fmt(Msg::SettingsSaveMotionFailed, &[("err", &err_s)]);
             }
         }
     }
@@ -176,11 +177,8 @@ impl Board {
                 self.notice.clear();
             }
             Err(e) => {
-                self.notice = if locale().is_en() {
-                    format!("Could not save timeline setting. {e}")
-                } else {
-                    format!("타임라인 설정을 저장하지 못했습니다. {e}")
-                }
+                let err_s = e.to_string();
+                self.notice = fmt(Msg::SettingsSaveTimelineFailed, &[("err", &err_s)]);
             }
         }
     }
@@ -195,11 +193,8 @@ impl Board {
                 self.notice.clear();
             }
             Err(e) => {
-                self.notice = if locale().is_en() {
-                    format!("Could not save prompt preview setting. {e}")
-                } else {
-                    format!("프롬프트 표시 설정을 저장하지 못했습니다. {e}")
-                }
+                let err_s = e.to_string();
+                self.notice = fmt(Msg::SettingsSavePromptFailed, &[("err", &err_s)]);
             }
         }
     }
@@ -211,11 +206,8 @@ impl Board {
                 self.notice.clear();
             }
             Err(e) => {
-                self.notice = if locale().is_en() {
-                    format!("Could not save tool argument summary setting. {e}")
-                } else {
-                    format!("도구 인자 요약 표시 설정을 저장하지 못했습니다. {e}")
-                }
+                let err_s = e.to_string();
+                self.notice = fmt(Msg::SettingsSaveToolTargetsFailed, &[("err", &err_s)]);
             }
         }
     }
@@ -282,8 +274,8 @@ impl Board {
                     },
                 )
                 .aria_selected(selected)
-                .when(compact, |tab| tab.flex_1().justify_center())
-                .when(!compact, |tab| tab.w_full())
+                .when(compact, |tab| tab.flex_1().min_w_0().justify_center())
+                .when(!compact, |tab| tab.w_full().min_w_0())
                 .h(px(density::SETTINGS_NAV_ITEM_H))
                 .px(px(10.))
                 .gap(px(5.))
@@ -295,10 +287,17 @@ impl Board {
                     if selected { VIOLET } else { SUB },
                     14.5,
                 ))
-                .child(section.name())
-                .when(nav_dot.is_some() && !compact, |tab| {
-                    tab.child(div().flex_1())
-                })
+                .child(
+                    txt(
+                        section.name(),
+                        12.5,
+                        if selected { ACCENT } else { TEXT_SOFT },
+                    )
+                    .flex_shrink_1()
+                    .min_w_0()
+                    .truncate(),
+                )
+                .when(nav_dot.is_some() && !compact, |tab| tab.child(div().flex_1()))
                 .when_some(nav_dot, |tab, color| tab.child(dot(color))),
             );
         }
@@ -324,7 +323,7 @@ impl Board {
         if self.settings_section == SettingsSection::Observation {
             route = route.child(button(
                 "all",
-                t("모든 소스 보기", "Show all sources"),
+                tr(Msg::SettingsShowAllSources),
                 false,
                 c,
                 |b, w, c| {
@@ -339,7 +338,7 @@ impl Board {
             if let Some(guide) = source_guide(src) {
                 route = route.child(button(
                     "show-connection-guide",
-                    t("연결 방법 보기", "View connection guide"),
+                    tr(Msg::SettingsViewConnGuide),
                     false,
                     c,
                     move |b, _, _| {
@@ -432,38 +431,48 @@ impl Board {
         } else {
             body
         };
-        let active_locale = locale();
-        let mut locale_choices = row().flex_wrap().gap(px(5.));
+        let pref = current_preference();
+        let auto_selected = pref == LocalePreference::Auto;
+        let mut locale_choices = row().w_full().flex_wrap().gap(px(5.)).child(
+            button(
+                "locale-auto",
+                tr(Msg::SettingsLanguageAuto),
+                auto_selected,
+                c,
+                |b, w, c| b.set_locale_preference(LocalePreference::Auto, w, c),
+            )
+            .debug_selector(|| "locale-auto".into())
+            .h(px(density::CONTROL_H))
+            .aria_selected(auto_selected),
+        );
         for candidate in Locale::ALL {
-            let label = match candidate {
-                Locale::Ko => active_locale.pick("한국어", "Korean"),
-                Locale::En => "English",
-            };
+            let selected = pref == LocalePreference::Explicit(candidate);
             locale_choices = locale_choices.child(
                 button(
                     format!("locale-{}", candidate.code()),
-                    label,
-                    active_locale == candidate,
+                    candidate.native_label(),
+                    selected,
                     c,
-                    move |b, w, c| b.set_locale(candidate, w, c),
+                    move |b, w, c| {
+                        b.set_locale_preference(LocalePreference::Explicit(candidate), w, c)
+                    },
                 )
+                .debug_selector(move || format!("locale-{}", candidate.code()))
                 .h(px(density::CONTROL_H))
-                .aria_selected(active_locale == candidate),
+                .aria_selected(selected),
             );
         }
         let body = body
             .child(
-                row()
+                col()
+                    .w_full()
                     .py(px(9.))
-                    .gap(px(16.))
+                    .gap(px(8.))
                     .border_b_1()
                     .border_color(rgb(BORDER_SUBTLE))
                     .child(preference_title(
-                        t("언어", "Language"),
-                        t(
-                            "앱 표시 언어를 선택합니다. AITM_LOCALE 환경 변수가 설정된 경우 시작 시 해당 언어가 우선 적용됩니다.",
-                            "Choose the display language. AITM_LOCALE takes precedence at startup when set.",
-                        ),
+                        tr(Msg::SettingsLanguage),
+                        tr(Msg::SettingsLanguageDesc),
                     ))
                     .child(locale_choices),
             )
@@ -474,15 +483,12 @@ impl Board {
                     .border_b_1()
                     .border_color(rgb(BORDER_SUBTLE))
                     .child(preference_title(
-                        t("타임라인 표시", "Show Timeline"),
-                        t(
-                            "모니터에 세션별 활동 막대와 시간 탐색 도구를 표시합니다.",
-                            "Display per-session activity bars and time navigation controls in Explorer.",
-                        ),
+                        tr(Msg::SettingsShowTimeline),
+                        tr(Msg::SettingsShowTimelineDesc),
                     ))
                     .child(setting_switch(
                         "show-timeline",
-                        t("타임라인 표시", "Show Timeline"),
+                        tr(Msg::SettingsShowTimeline),
                         self.timeline,
                         c,
                         |b, _, _| b.set_timeline(!b.timeline),
@@ -495,15 +501,12 @@ impl Board {
                     .border_b_1()
                     .border_color(rgb(BORDER_SUBTLE))
                     .child(preference_title(
-                        t("마지막 프롬프트 표시", "Show Last Prompt"),
-                        t(
-                            "세션 목록과 상세에 각 세션의 마지막 사용자 프롬프트를 작게 표시합니다. 본문은 메모리에만 유지합니다.",
-                            "Show each session's latest user prompt in the list and detail panel. Prompt text stays in memory only.",
-                        ),
+                        tr(Msg::SettingsShowLastPrompt),
+                        tr(Msg::SettingsShowLastPromptDesc),
                     ))
                     .child(setting_switch(
                         "show-prompts",
-                        t("마지막 프롬프트 표시", "Show Last Prompt"),
+                        tr(Msg::SettingsShowLastPrompt),
                         self.show_prompts,
                         c,
                         |b, _, _| b.set_show_prompts(!b.show_prompts),
@@ -516,15 +519,12 @@ impl Board {
                     .border_b_1()
                     .border_color(rgb(BORDER_SUBTLE))
                     .child(preference_title(
-                        t("도구 인자 요약 표시", "Show tool argument summaries"),
-                        t(
-                            "툴콜 목록과 상세에 민감 정보가 마스킹된 1줄 대상 요약을 표시합니다. 끄면 도구 이름·상태·소요 시간만 표시합니다.",
-                            "Show secret-redacted 1-line target summaries in tool call lists and details. Turn off to show tool names, statuses, and durations only.",
-                        ),
+                        tr(Msg::SettingsShowToolTargets),
+                        tr(Msg::SettingsShowToolTargetsDesc),
                     ))
                     .child(setting_switch(
                         "show-tool-targets",
-                        t("도구 인자 요약 표시", "Show tool argument summaries"),
+                        tr(Msg::SettingsShowToolTargets),
                         self.show_tool_targets,
                         c,
                         |b, _, _| b.set_show_tool_targets(!b.show_tool_targets),
@@ -537,15 +537,12 @@ impl Board {
                     .border_b_1()
                     .border_color(rgb(BORDER_SUBTLE))
                     .child(preference_title(
-                        t("움직임 줄이기", "Reduce Motion"),
-                        t(
-                            "시간축의 이동과 패널 전환 효과를 줄입니다.",
-                            "Reduce timeline camera motion and panel transitions.",
-                        ),
+                        tr(Msg::OnboardingReduceMotion),
+                        tr(Msg::SettingsReduceMotionShortDesc),
                     ))
                     .child(setting_switch(
                         "reduced",
-                        t("움직임 줄이기", "Reduce Motion"),
+                        tr(Msg::OnboardingReduceMotion),
                         self.reduced,
                         c,
                         |b, _, c| {
@@ -563,19 +560,14 @@ impl Board {
                 .border_color(rgb(BORDER_SUBTLE))
                 .child(
                     preference_title(
-                        t("확인 필요 전역 단축키", "Global Attention Shortcut"),
-                        t(
-                            "⌃⌥⌘A로 확인이 필요한 세션을 엽니다. 창을 닫아도 사용할 수 있습니다.",
-                            "Press ⌃⌥⌘A to open sessions needing attention, even when the window is closed.",
-                        ),
+                        tr(Msg::SettingsGlobalAttentionShortcut),
+                        tr(Msg::SettingsGlobalAttentionDesc),
                     )
-                    .children(
-                        attention::registration_error().map(|error| txt(error, 11.5, AMBER)),
-                    ),
+                    .children(attention::registration_error().map(|error| txt(error, 11.5, AMBER))),
                 )
                 .child(setting_switch(
                     "attention-hotkey",
-                    t("확인 필요 전역 단축키", "Global Attention Shortcut"),
+                    tr(Msg::SettingsGlobalAttentionShortcut),
                     attention::registered(),
                     c,
                     |b, _, _| {
@@ -586,7 +578,7 @@ impl Board {
                 ))
                 .child(button(
                     "open-attention",
-                    t("목록 열기", "Open list"),
+                    tr(Msg::SettingsOpenList),
                     false,
                     c,
                     |_, _, c| {
@@ -602,27 +594,25 @@ impl Board {
                     r.border_b_1().border_color(rgb(BORDER_SUBTLE))
                 })
                 .child(preference_title(
-                    t("시작 가이드", "Getting Started"),
-                    t(
-                        "상태 그룹 안내, 연결 절차, 상단 표시 방식과 핵심 단축키를 다시 확인합니다.",
-                        "Revisit status groups, connection guides, top-bar modes, and key shortcuts.",
-                    ),
+                    tr(Msg::NavOnboarding),
+                    tr(Msg::SettingsGuideDesc),
                 ))
                 .child(button(
                     "reopen-onboarding",
-                    t("시작 가이드 열기", "Open guide"),
+                    tr(Msg::SettingsOpenGuide),
                     false,
                     c,
                     |b, _, _| b.open_onboarding(true),
                 )),
         )
-        .when(!prioritize_update, |body| body.child(self.update_settings(c)))
+        .when(!prioritize_update, |body| {
+            body.child(self.update_settings(c))
+        })
     }
 
     fn update_settings(&self, c: &Context<Self>) -> Div {
         use update::Status;
 
-        let en = locale().is_en();
         let status = &self.update_status;
         let busy = status.is_busy();
         let has_update = status.has_available_update();
@@ -634,22 +624,21 @@ impl Board {
             Status::Checking { .. } => (
                 "refresh-cw",
                 BLUE,
-                Some((t("확인 중", "Checking").into(), BLUE)),
+                Some((tr(Msg::SettingsUpdatesChecking).into(), BLUE)),
             ),
             Status::UpToDate { .. } => (
                 "circle-check",
                 GREEN,
-                Some((t("최신 버전", "Up to date").into(), GREEN)),
+                Some((tr(Msg::SettingsUpdatesUpToDate).into(), GREEN)),
             ),
             Status::Available(u) => (
                 "download",
                 ACCENT,
                 Some((
-                    if en {
-                        format!("v{} available", u.latest_version)
-                    } else {
-                        format!("v{} 사용 가능", u.latest_version)
-                    },
+                    fmt(
+                        Msg::SettingsUpdatesBadgeAvailable,
+                        &[("ver", &u.latest_version)],
+                    ),
                     ACCENT,
                 )),
             ),
@@ -657,11 +646,10 @@ impl Board {
                 "download",
                 ACCENT,
                 Some((
-                    if en {
-                        format!("Downloading v{}", u.latest_version)
-                    } else {
-                        format!("v{} 다운로드 중", u.latest_version)
-                    },
+                    fmt(
+                        Msg::SettingsUpdatesBadgeDownloading,
+                        &[("ver", &u.latest_version)],
+                    ),
                     BLUE,
                 )),
             ),
@@ -669,11 +657,10 @@ impl Board {
                 "shield-check",
                 BLUE,
                 Some((
-                    if en {
-                        format!("Verifying v{}", u.latest_version)
-                    } else {
-                        format!("v{} 검증 중", u.latest_version)
-                    },
+                    fmt(
+                        Msg::SettingsUpdatesBadgeVerifying,
+                        &[("ver", &u.latest_version)],
+                    ),
                     BLUE,
                 )),
             ),
@@ -681,11 +668,10 @@ impl Board {
                 "package",
                 BLUE,
                 Some((
-                    if en {
-                        format!("Preparing v{}", u.latest_version)
-                    } else {
-                        format!("v{} 준비 중", u.latest_version)
-                    },
+                    fmt(
+                        Msg::SettingsUpdatesBadgePreparing,
+                        &[("ver", &u.latest_version)],
+                    ),
                     BLUE,
                 )),
             ),
@@ -693,11 +679,10 @@ impl Board {
                 "download",
                 GREEN,
                 Some((
-                    if en {
-                        format!("Applying v{}", u.latest_version)
-                    } else {
-                        format!("v{} 적용 중", u.latest_version)
-                    },
+                    fmt(
+                        Msg::SettingsUpdatesBadgeApplying,
+                        &[("ver", &u.latest_version)],
+                    ),
                     GREEN,
                 )),
             ),
@@ -707,11 +692,10 @@ impl Board {
                 "circle-alert",
                 AMBER,
                 Some((
-                    if en {
-                        format!("v{} available", u.latest_version)
-                    } else {
-                        format!("v{} 사용 가능", u.latest_version)
-                    },
+                    fmt(
+                        Msg::SettingsUpdatesBadgeAvailable,
+                        &[("ver", &u.latest_version)],
+                    ),
                     AMBER,
                 )),
             ),
@@ -720,7 +704,7 @@ impl Board {
             } => (
                 "circle-alert",
                 AMBER,
-                Some((t("확인 실패", "Check failed").into(), AMBER)),
+                Some((tr(Msg::SettingsUpdatesCheckFailed).into(), AMBER)),
             ),
         };
 
@@ -749,9 +733,9 @@ impl Board {
             actions = actions.child(button(
                 "update-check",
                 if matches!(status, Status::Checking { .. }) {
-                    t("확인 중…", "Checking…")
+                    tr(Msg::SettingsUpdatesCheckingEllipsis)
                 } else {
-                    t("업데이트 확인", "Check for updates")
+                    tr(Msg::SettingsUpdatesCheckNow)
                 },
                 false,
                 c,
@@ -760,7 +744,7 @@ impl Board {
         }
         actions = actions.child(button(
             "update-open-release",
-            t("릴리즈 페이지 열기", "Open release page"),
+            tr(Msg::SettingsUpdatesOpenReleasePage),
             false,
             c,
             move |b, _, _| b.open_release_page(release_url.clone()),
@@ -786,11 +770,15 @@ impl Board {
                             .gap(px(6.))
                             .child(glyph(icon, icon_color, 14.5))
                             .child(
-                                txt(t("업데이트", "Updates"), 13., TEXT)
+                                txt(tr(Msg::SettingsNavUpdates), 13., TEXT)
                                     .font_weight(FontWeight::SEMIBOLD),
                             )
                             .child(tag(
-                                format!("{} v{}", t("현재", "Current"), env!("CARGO_PKG_VERSION")),
+                                format!(
+                                    "{} v{}",
+                                    tr(Msg::CommonCurrent),
+                                    env!("CARGO_PKG_VERSION")
+                                ),
                                 SUB,
                             ))
                             .children(badge.map(|(label, color)| tag(label, color))),
@@ -800,48 +788,25 @@ impl Board {
 
         match status {
             Status::Idle => {
-                card = card.child(
-                    txt(
-                        t(
-                            "GitHub 최신 릴리즈를 확인해 새 버전이 있으면 안전하게 업데이트할 수 있습니다.",
-                            "Check the latest GitHub release to update safely when a new version is available.",
-                        ),
-                        13.,
-                        SUB,
-                    )
-                    .whitespace_normal(),
-                );
+                card =
+                    card.child(txt(tr(Msg::SettingsUpdatesIdleDesc), 13., SUB).whitespace_normal());
             }
             Status::Checking { .. } => {
                 card = card.child(
-                    txt(
-                        t(
-                            "GitHub 최신 릴리즈를 확인하는 중입니다…",
-                            "Checking latest GitHub release…",
-                        ),
-                        13.,
-                        SUB,
-                    )
-                    .whitespace_normal(),
+                    txt(tr(Msg::SettingsUpdatesCheckingGithub), 13., SUB).whitespace_normal(),
                 );
             }
             Status::UpToDate {
                 checked_at,
                 latest_tag,
             } => {
+                let checked = clock(*checked_at);
                 card = card.child(
                     txt(
-                        if en {
-                            format!(
-                                "Up to date. Checked {} · Latest release {latest_tag}",
-                                clock(*checked_at)
-                            )
-                        } else {
-                            format!(
-                                "최신 버전입니다. 최근 확인 {} · 최신 릴리즈 {latest_tag}",
-                                clock(*checked_at)
-                            )
-                        },
+                        fmt(
+                            Msg::SettingsUpdatesUpToDateDetail,
+                            &[("time", &checked), ("tag", latest_tag)],
+                        ),
                         13.,
                         SUB,
                     )
@@ -849,11 +814,10 @@ impl Board {
                 );
             }
             Status::Available(u) => {
-                let mut headline = if en {
-                    format!("New version v{} available", u.latest_version)
-                } else {
-                    format!("새 버전 v{} 사용 가능", u.latest_version)
-                };
+                let mut headline = fmt(
+                    Msg::SettingsUpdatesNewVersionHeadline,
+                    &[("ver", &u.latest_version)],
+                );
                 if let Some(date) = &u.published_at {
                     headline.push_str(&format!(" · {date}"));
                 }
@@ -884,19 +848,12 @@ impl Board {
                             .border_1()
                             .border_color(rgb(LINE))
                             .child(
-                                txt(t("릴리즈 노트 요약", "Release notes"), 12., MUTED)
+                                txt(tr(Msg::SettingsUpdatesReleaseNotes), 12., MUTED)
                                     .font_weight(FontWeight::SEMIBOLD),
                             )
                             .child(txt(u.notes.clone(), 12., SUB).whitespace_normal())
                             .when(u.notes_truncated, |notes| {
-                                notes.child(txt(
-                                    t(
-                                        "전체 변경 내역은 릴리즈 페이지에서 확인하세요.",
-                                        "View the full changelog on the release page.",
-                                    ),
-                                    11.,
-                                    MUTED,
-                                ))
+                                notes.child(txt(tr(Msg::SettingsUpdatesFullChangelog), 11., MUTED))
                             }),
                     );
                 }
@@ -916,7 +873,7 @@ impl Board {
                 } else if u.asset.is_none() {
                     let expected = update::Platform::current()
                         .expected_asset_name()
-                        .unwrap_or_else(|| t("플랫폼 패키지", "platform package"));
+                        .unwrap_or_else(|| tr(Msg::SettingsUpdatesPlatformPackage));
                     card = card.child(
                         row()
                             .items_start()
@@ -924,15 +881,10 @@ impl Board {
                             .child(glyph("circle-alert", AMBER, 14.))
                             .child(
                                 txt(
-                                    if en {
-                                        format!(
-                                            "This release does not include an automatic update package ({expected}) for this platform. Download it from the release page."
-                                        )
-                                    } else {
-                                        format!(
-                                            "이 릴리즈에 현재 플랫폼용 자동 업데이트 파일({expected})이 없습니다. 릴리즈 페이지에서 직접 받아 주세요."
-                                        )
-                                    },
+                                    fmt(
+                                        Msg::SettingsUpdatesNoAssetForPlatform,
+                                        &[("expected", expected)],
+                                    ),
                                     12.,
                                     AMBER,
                                 )
@@ -983,29 +935,12 @@ impl Board {
             }
             Status::Verifying { .. } => {
                 card = card.child(
-                    txt(
-                        t(
-                            "SHA-256 무결성을 검증하는 중입니다…",
-                            "Verifying SHA-256 integrity…",
-                        ),
-                        13.,
-                        BLUE,
-                    )
-                    .whitespace_normal(),
+                    txt(tr(Msg::SettingsUpdatesVerifyingSha), 13., BLUE).whitespace_normal(),
                 );
             }
             Status::Extracting { .. } => {
-                card = card.child(
-                    txt(
-                        t(
-                            "업데이트 패키지를 안전하게 압축 해제하고 번들 구조를 확인하는 중입니다…",
-                            "Safely extracting update archive and validating bundle layout…",
-                        ),
-                        13.,
-                        BLUE,
-                    )
-                    .whitespace_normal(),
-                );
+                card = card
+                    .child(txt(tr(Msg::SettingsUpdatesExtracting), 13., BLUE).whitespace_normal());
             }
             Status::Installing { update: u } => {
                 card = card.child(
@@ -1037,17 +972,10 @@ impl Board {
                 {
                     card = card.child(
                         txt(
-                            if en {
-                                format!(
-                                    "You can retry the v{} update or download it from the release page.",
-                                    u.latest_version
-                                )
-                            } else {
-                                format!(
-                                    "v{} 업데이트를 다시 시도하거나 릴리즈 페이지에서 직접 받을 수 있습니다.",
-                                    u.latest_version
-                                )
-                            },
+                            fmt(
+                                Msg::SettingsUpdatesRetryOrDownload,
+                                &[("ver", &u.latest_version)],
+                            ),
                             12.,
                             SUB,
                         )
@@ -1062,15 +990,12 @@ impl Board {
                 .py(px(4.))
                 .gap(px(16.))
                 .child(preference_title(
-                    t("시작 시 업데이트 자동 확인", "Check for updates on startup"),
-                    t(
-                        "앱을 열 때 GitHub 최신 릴리즈를 백그라운드에서 확인합니다. 설치와 재시작은 사용자가 선택할 때만 진행합니다.",
-                        "Check GitHub for the latest release in the background on launch. Installation only runs when you confirm.",
-                    ),
+                    tr(Msg::SettingsUpdatesCheckOnStartup),
+                    tr(Msg::SettingsUpdatesCheckOnStartupDesc),
                 ))
                 .child(setting_switch(
                     "auto-update-check",
-                    t("시작 시 업데이트 자동 확인", "Check for updates on startup"),
+                    tr(Msg::SettingsUpdatesCheckOnStartup),
                     self.auto_update_check,
                     c,
                     |b, _, _| b.set_auto_update_check(!b.auto_update_check),
@@ -1082,7 +1007,6 @@ impl Board {
     fn top_bar_settings(&self, body: Div, compact: bool, c: &Context<Self>) -> Div {
         use top_bar::{Mode, ROW_LIMIT_OPTIONS};
 
-        let en = locale().is_en();
         let prefs = top_bar::preferences();
         let selected = prefs.mode;
         let (live_running, live_issues) = top_bar::live_counts(&self.data, self.status.is_some());
@@ -1090,29 +1014,18 @@ impl Board {
         let preview_running = if live_running > 0 { live_running } else { 3 };
         let preview_issues = if live_issues > 0 { live_issues } else { 1 };
 
-        let running_chip_text = if en {
-            format!("{live_running} running")
-        } else {
-            format!("실행 중 {live_running}")
-        };
-        let issue_chip_text = if en {
-            if live_issues == 1 {
-                "1 issue".to_owned()
-            } else {
-                format!("{live_issues} issues")
-            }
-        } else {
-            format!("관측 문제 {live_issues}")
-        };
-        let preview_issue_pill_label = if en {
-            if preview_issues == 1 {
-                "1 issue".to_owned()
-            } else {
-                format!("{preview_issues} issues")
-            }
-        } else {
-            format!("관측 문제 {preview_issues}")
-        };
+        let live_running_s = live_running.to_string();
+        let running_chip_text = fmt(Msg::TopBarHeaderRunningCount, &[("count", &live_running_s)]);
+        let issue_chip_text = plural(
+            Msg::TopBarIssueLabelOne,
+            Msg::TopBarIssueLabelOther,
+            live_issues,
+        );
+        let preview_issue_pill_label = plural(
+            Msg::TopBarIssueLabelOne,
+            Msg::TopBarIssueLabelOther,
+            preview_issues,
+        );
 
         let compact_issue_badge = |count: usize| {
             row()
@@ -1153,7 +1066,7 @@ impl Board {
                                 .gap(px(6.))
                                 .child(glyph("activity", GREEN, 12.5))
                                 .child(
-                                    txt(t("실행 중", "Running"), 11.5, TEXT)
+                                    txt(tr(Msg::CommonRunning), 11.5, TEXT)
                                         .font_weight(FontWeight::MEDIUM),
                                 ),
                         )
@@ -1200,7 +1113,7 @@ impl Board {
                         .border_color(rgb(CONTROL_BORDER))
                         .child(glyph("activity", GREEN, 13.))
                         .child(
-                            txt(t("실행 중", "Running"), 12., TEXT)
+                            txt(tr(Msg::CommonRunning), 12., TEXT)
                                 .font_weight(FontWeight::SEMIBOLD),
                         )
                         .child(
@@ -1229,11 +1142,7 @@ impl Board {
                 .border_1()
                 .border_color(rgb(BORDER_SUBTLE))
                 .justify_between()
-                .child(txt(
-                    t("macOS 메뉴 막대 우측 상단", "Top-right macOS menu bar"),
-                    11.5,
-                    DIM,
-                ))
+                .child(txt(tr(Msg::SettingsTopBarMenuPos), 11.5, DIM))
                 .child(
                     row()
                         .h(px(26.))
@@ -1270,17 +1179,7 @@ impl Board {
                 .border_1()
                 .border_color(rgb(BORDER_SUBTLE))
                 .justify_center()
-                .child(
-                    txt(
-                        t(
-                            "상단 바 표시가 꺼져 있습니다. 아래에서 표시 위치를 선택하면 즉시 활성화됩니다.",
-                            "Top Bar is off. Choose a display mode below to enable it immediately.",
-                        ),
-                        12.,
-                        MUTED,
-                    )
-                    .whitespace_normal(),
-                ),
+                .child(txt(tr(Msg::SettingsTopBarOffPreview), 12., MUTED).whitespace_normal()),
         };
 
         let mut preview_rows: Vec<(String, String, String, Option<String>)> = Vec::new();
@@ -1310,31 +1209,25 @@ impl Board {
         }
         if preview_rows.is_empty() {
             preview_rows.push((
-                t(
-                    "payments-api / 빌드 파이프라인",
-                    "payments-api / Build pipeline",
-                )
-                .into(),
+                tr(Msg::SettingsPreviewRowPayments).into(),
                 "Codex · main".into(),
-                t("응답 생성", "Generating").into(),
+                tr(Msg::OnboardingPreviewRow1Status).into(),
                 Some("42.0 tok/s".into()),
             ));
             preview_rows.push((
-                t("desktop-ui / 테스트 검증", "desktop-ui / Test suite").into(),
+                tr(Msg::SettingsPreviewRowDesktop).into(),
                 "Claude Code · feat/top-bar".into(),
-                t("도구 실행", "Running tool").into(),
+                tr(Msg::SettingsPreviewRunningTool).into(),
                 Some("64%".into()),
             ));
         }
 
-        let expanded_header_label = if en {
-            format!("Running ({preview_running}) · Max {} rows", prefs.row_limit)
-        } else {
-            format!(
-                "실행 중 ({preview_running}) · 최대 {}개 표시",
-                prefs.row_limit
-            )
-        };
+        let preview_running_s = preview_running.to_string();
+        let limit_s = prefs.row_limit.to_string();
+        let expanded_header_label = fmt(
+            Msg::SettingsPreviewExpandedHeader,
+            &[("count", &preview_running_s), ("limit", &limit_s)],
+        );
 
         let mut expanded_preview = col()
             .w_full()
@@ -1429,7 +1322,7 @@ impl Board {
                             .gap(px(8.))
                             .child(glyph("panel-top", ACCENT, 15.))
                             .child(
-                                txt(t("상단 바 미리보기", "Top Bar Preview"), 13.5, TEXT)
+                                txt(tr(Msg::SettingsTopBarPreview), 13.5, TEXT)
                                     .font_weight(FontWeight::SEMIBOLD),
                             )
                             .child(status_pill(
@@ -1448,7 +1341,7 @@ impl Board {
                             ))
                             .when(live_issues > 0, |r| r.child(tag(issue_chip_text, RED)))
                             .when(is_sample_preview, |r| {
-                                r.child(tag(t("예시 미리보기", "Sample preview"), MUTED))
+                                r.child(tag(tr(Msg::SettingsSamplePreview), MUTED))
                             }),
                     ),
             )
@@ -1462,15 +1355,9 @@ impl Board {
                     .child(
                         txt(
                             if selected.enabled() {
-                                t(
-                                    "창을 닫아도 상단 바에서 실행 중인 세션을 계속 표시합니다. 항상 실행 중 세션만 표시하며 관측 문제는 인디케이터로만 알립니다.",
-                                    "Stays active when the main window is closed. Always displays running sessions only, surfacing observation issues strictly as an indicator.",
-                                )
+                                tr(Msg::SettingsTopBarIntro)
                             } else {
-                                t(
-                                    "상단 바가 꺼져 있습니다. 표시 위치를 선택하면 창을 닫아도 상단에서 실행 중 세션을 바로 확인할 수 있습니다.",
-                                    "Top Bar is currently off. Enable a display mode to keep tracking running sessions even after closing the main window.",
-                                )
+                                tr(Msg::SettingsTopBarOffBanner)
                             },
                             12.,
                             SUB,
@@ -1493,11 +1380,8 @@ impl Board {
                         b.notice = top_bar::set_mode(mode, c)
                             .err()
                             .map_or_else(String::new, |e| {
-                                if locale().is_en() {
-                                    format!("Could not save display mode. {e}")
-                                } else {
-                                    format!("표시 방식을 저장하지 못했습니다. {e}")
-                                }
+                                let err_s = e.to_string();
+                                fmt(Msg::SettingsSaveDisplayModeFailed, &[("err", &err_s)])
                             });
                     },
                 )
@@ -1507,22 +1391,10 @@ impl Board {
         }
 
         let mode_description = match selected {
-            Mode::Auto => t(
-                "노치가 있는 MacBook에서는 노치 양옆에, 외장 화면에서는 메뉴 막대에 표시합니다.",
-                "Shows beside the notch on notched MacBooks and falls back to the menu bar on external displays.",
-            ),
-            Mode::Capsule => t(
-                "주 화면 상단 안전 영역 아래에 독립된 플로팅 캡슐(Dynamic Island 스타일)을 표시합니다.",
-                "Shows a standalone Dynamic Island-style floating capsule beneath the primary display's safe area.",
-            ),
-            Mode::Menu => t(
-                "메뉴 막대 아이콘으로 실행 중 개수와 관측 문제 인디케이터를 표시하고 클릭 시 패널을 엽니다.",
-                "Shows running count and issue indicator in the menu bar icon; click to open the running panel.",
-            ),
-            Mode::Off => t(
-                "상단 바 패널을 숨기고 메인 창에서 작업 상태를 확인합니다.",
-                "Hides the top bar panel and tracks sessions inside the main window.",
-            ),
+            Mode::Auto => tr(Msg::SettingsModeDescAuto),
+            Mode::Capsule => tr(Msg::SettingsModeDescCapsule),
+            Mode::Menu => tr(Msg::SettingsModeDescMenu),
+            Mode::Off => tr(Msg::SettingsModeDescOff),
         };
 
         let mut row_limit_choices = row().flex_none().gap(px(6.));
@@ -1539,11 +1411,8 @@ impl Board {
                             top_bar::set_row_limit(limit, c)
                                 .err()
                                 .map_or_else(String::new, |e| {
-                                    if locale().is_en() {
-                                        format!("Could not save row limit. {e}")
-                                    } else {
-                                        format!("표시 개수 설정을 저장하지 못했습니다. {e}")
-                                    }
+                                    let err_s = e.to_string();
+                                    fmt(Msg::SettingsSaveRowLimitFailed, &[("err", &err_s)])
                                 });
                     },
                 )
@@ -1565,11 +1434,8 @@ impl Board {
                     .border_b_1()
                     .border_color(rgb(BORDER_SUBTLE))
                     .child(preference_title(
-                        t("표시 위치", "Display Mode"),
-                        t(
-                            "실행 중인 세션을 화면 상단 어디에 표시할지 선택합니다.",
-                            "Choose where running sessions appear at the top of your screen.",
-                        ),
+                        tr(Msg::SettingsDisplayMode),
+                        tr(Msg::SettingsDisplayModeDesc),
                     ))
                     .child(mode_choices)
                     .child(txt(mode_description, 11.5, SUB).whitespace_normal()),
@@ -1581,15 +1447,12 @@ impl Board {
                     .border_b_1()
                     .border_color(rgb(BORDER_SUBTLE))
                     .child(preference_title(
-                        t("관측 문제 인디케이터 표시", "Show observation issue indicator"),
-                        t(
-                            "관측 문제는 세션 행 대신 빨간 인디케이터로만 표시하며, 클릭 시 관측 문제 모니터로 이동합니다.",
-                            "Show observation issues only as a compact red indicator—never as list rows. Click to open Observation Issues in Explorer.",
-                        ),
+                        tr(Msg::SettingsShowIssueIndicator),
+                        tr(Msg::SettingsShowIssueIndicatorDesc),
                     ))
                     .child(setting_switch(
                         "top-bar-issue-indicator",
-                        t("관측 문제 인디케이터 표시", "Show observation issue indicator"),
+                        tr(Msg::SettingsShowIssueIndicator),
                         prefs.show_issue_indicator,
                         c,
                         |b, _, c| {
@@ -1597,17 +1460,14 @@ impl Board {
                             b.notice = top_bar::set_show_issue_indicator(next, c)
                                 .err()
                                 .map_or_else(String::new, |e| {
-                                    if locale().is_en() {
-                                        format!("Could not save issue indicator setting. {e}")
-                                    } else {
-                                        format!("관측 문제 인디케이터 설정을 저장하지 못했습니다. {e}")
-                                    }
+                                    let err_s = e.to_string();
+                                    fmt(Msg::SettingsSaveIssueIndicatorFailed, &[("err", &err_s)])
                                 });
                         },
                     )),
             )
             .child(
-                txt(t("펼침 패널 옵션", "Expanded Panel Options"), 11., MUTED)
+                txt(tr(Msg::SettingsExpandedPanelOptions), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .pt(px(8.))
                     .pb(px(2.)),
@@ -1620,11 +1480,8 @@ impl Board {
                     .border_b_1()
                     .border_color(rgb(BORDER_SUBTLE))
                     .child(preference_title(
-                        t("최대 실행 중 세션 표시 수", "Maximum running sessions"),
-                        t(
-                            "패널을 펼쳤을 때 한 번에 표시할 실행 중 세션 수입니다. 초과분은 모니터로 이동해 전체를 볼 수 있습니다.",
-                            "Maximum running sessions listed in the expanded panel before showing a link to view the rest in Explorer.",
-                        ),
+                        tr(Msg::SettingsMaxRunningSessions),
+                        tr(Msg::SettingsMaxRunningDesc),
                     ))
                     .child(row_limit_choices),
             )
@@ -1635,28 +1492,23 @@ impl Board {
                     .border_b_1()
                     .border_color(rgb(BORDER_SUBTLE))
                     .child(preference_title(
-                        t("실시간 속도·컨텍스트 표시", "Show live TPS & context"),
-                        t(
-                            "각 실행 중 세션 오른쪽에 실시간 토큰 속도(tok/s)와 컨텍스트 사용률(%)을 표시합니다.",
-                            "Display live token speed (tok/s) and context usage (%) on the right side of each running session row.",
-                        ),
+                        tr(Msg::SettingsShowLiveMetrics),
+                        tr(Msg::SettingsShowLiveMetricsDesc),
                     ))
                     .child(setting_switch(
                         "top-bar-metrics",
-                        t("실시간 속도·컨텍스트 표시", "Show live TPS & context"),
+                        tr(Msg::SettingsShowLiveMetrics),
                         prefs.show_metrics,
                         c,
                         |b, _, c| {
                             let next = !top_bar::preferences().show_metrics;
-                            b.notice = top_bar::set_show_metrics(next, c)
-                                .err()
-                                .map_or_else(String::new, |e| {
-                                    if locale().is_en() {
-                                        format!("Could not save live metric setting. {e}")
-                                    } else {
-                                        format!("실시간 지표 표시 설정을 저장하지 못했습니다. {e}")
-                                    }
-                                });
+                            b.notice = top_bar::set_show_metrics(next, c).err().map_or_else(
+                                String::new,
+                                |e| {
+                                    let err_s = e.to_string();
+                                    fmt(Msg::SettingsSaveLiveMetricFailed, &[("err", &err_s)])
+                                },
+                            );
                         },
                     )),
             )
@@ -1666,37 +1518,24 @@ impl Board {
                     .gap(px(16.))
                     .child(
                         preference_title(
-                            t("마우스 호버로 펼치기", "Expand notch on hover"),
-                            t(
-                                "노치 양옆이나 플로팅 캡슐 위에 마우스를 올리면 0.24초 뒤 실행 중 세션 패널을 자동으로 펼칩니다.",
-                                "Automatically expand the running session panel after hovering beside the notch or over the floating capsule for 240ms.",
-                            ),
+                            tr(Msg::SettingsExpandNotchHover),
+                            tr(Msg::SettingsExpandNotchHoverDesc),
                         )
                         .when(!hover_applies, |col| {
-                            col.child(txt(
-                                t(
-                                    "자동(노치) 또는 플로팅 캡슐 모드에서 동작합니다.",
-                                    "Applies when Auto (notch) or Floating Capsule mode is active.",
-                                ),
-                                11.5,
-                                MUTED,
-                            ))
+                            col.child(txt(tr(Msg::SettingsHoverAppliesNote), 11.5, MUTED))
                         }),
                     )
                     .child(setting_switch(
                         "top-bar-hover",
-                        t("마우스 호버로 펼치기", "Expand notch on hover"),
+                        tr(Msg::SettingsExpandNotchHover),
                         prefs.hover_expand,
                         c,
                         |b, _, c| {
                             b.notice = top_bar::set_hover(!top_bar::hover_enabled(), c)
                                 .err()
                                 .map_or_else(String::new, |e| {
-                                    if locale().is_en() {
-                                        format!("Could not save hover setting. {e}")
-                                    } else {
-                                        format!("펼치기 설정을 저장하지 못했습니다. {e}")
-                                    }
+                                    let err_s = e.to_string();
+                                    fmt(Msg::SettingsSaveHoverFailed, &[("err", &err_s)])
                                 });
                         },
                     )),

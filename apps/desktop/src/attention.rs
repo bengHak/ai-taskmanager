@@ -1,13 +1,13 @@
 use super::*;
 use gpui::component::scroll::{Scrollbar, ScrollbarMode};
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 
 const DISABLED_SETTING: &str = "disable-attention-hotkey";
 
 thread_local! {
     static HOTKEY: Cell<bool> = const { Cell::new(false) };
     static PRESSED: Cell<bool> = const { Cell::new(false) };
-    static ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+    static ERROR_CODE: Cell<Option<i32>> = const { Cell::new(None) };
     static WINDOW: Cell<Option<AnyWindowHandle>> = const { Cell::new(None) };
 }
 
@@ -20,18 +20,21 @@ extern "C" fn pressed() {
     PRESSED.set(true);
 }
 
+fn format_register_error(status: i32, loc: Locale) -> String {
+    let status_s = status.to_string();
+    fmt_for(
+        loc,
+        Msg::AttentionHotkeyRegisterFailed,
+        &[("status", &status_s)],
+    )
+}
+
 fn register() -> Result<(), String> {
     let status = unsafe { aitm_attention_register(pressed) };
     HOTKEY.set(status == 0);
-    let error = (status != 0).then(|| {
-        if locale().is_en() {
-            format!("Could not register ⌃⌥⌘A. Check conflicting app shortcuts. ({status})")
-        } else {
-            format!("⌃⌥⌘A를 등록하지 못했습니다. 다른 앱의 단축키를 확인해 주세요. ({status})")
-        }
-    });
-    ERROR.set(error.clone());
-    error.map_or(Ok(()), Err)
+    let code = (status != 0).then_some(status);
+    ERROR_CODE.set(code);
+    code.map_or(Ok(()), |s| Err(format_register_error(s, locale())))
 }
 
 pub(super) fn registered() -> bool {
@@ -39,7 +42,18 @@ pub(super) fn registered() -> bool {
 }
 
 pub(super) fn registration_error() -> Option<String> {
-    ERROR.with_borrow(Clone::clone)
+    ERROR_CODE
+        .get()
+        .map(|code| format_register_error(code, locale()))
+}
+
+pub(super) fn refresh_locale(c: &mut App) {
+    if let Some(window) = WINDOW.get() {
+        let _ = window.update(c, |_, w, _| {
+            w.set_window_title(tr(Msg::AttentionTitle));
+            w.refresh();
+        });
+    }
 }
 
 pub(super) fn start() {
@@ -62,11 +76,8 @@ pub(super) fn set_enabled(enabled: bool) -> Result<(), String> {
         if enabled {
             stop();
         }
-        return Err(if locale().is_en() {
-            format!("Could not save shortcut setting. {error}")
-        } else {
-            format!("단축키 설정을 저장하지 못했습니다. {error}")
-        });
+        let err_s = error.to_string();
+        return Err(fmt(Msg::AttentionSaveShortcutFailed, &[("err", &err_s)]));
     }
     if !enabled {
         stop();
@@ -163,17 +174,17 @@ impl Group {
     #[cfg(test)]
     fn label_for(self, loc: Locale) -> &'static str {
         match self {
-            Self::Response => loc.pick("응답 필요", "Needs Response"),
-            Self::Recovery => loc.pick("관측 문제", "Observation Issues"),
-            Self::Result => loc.pick("미확인 결과", "Unread Results"),
+            Self::Response => tr_for(loc, Msg::CommonNeedsResponse),
+            Self::Recovery => tr_for(loc, Msg::CommonObservationIssues),
+            Self::Result => tr_for(loc, Msg::CommonUnreadResults),
         }
     }
 
     fn badge_label(self) -> &'static str {
         match self {
-            Self::Response => t("응답 필요", "Needs Response"),
-            Self::Recovery => t("관측 문제", "Observation Issue"),
-            Self::Result => t("미확인 결과", "Unread Result"),
+            Self::Response => tr(Msg::CommonNeedsResponse),
+            Self::Recovery => tr(Msg::CommonObservationIssue),
+            Self::Result => tr(Msg::CommonUnreadResult),
         }
     }
 }
@@ -257,9 +268,9 @@ impl Destination {
 
     fn label(&self) -> &'static str {
         match self {
-            Self::Browser(_) => t("Chrome 탭 열기", "Open Chrome tab"),
-            Self::Terminal(_) => t("터미널 열기", "Open Terminal"),
-            Self::Details => t("상세 열기", "Open detail"),
+            Self::Browser(_) => tr(Msg::AttentionOpenChromeTab),
+            Self::Terminal(_) => tr(Msg::AttentionOpenTerminal),
+            Self::Details => tr(Msg::CommonOpenDetail),
         }
     }
 
@@ -271,7 +282,7 @@ impl Destination {
             Self::Terminal(process) => aitm::process::terminal::focus(process),
             Self::Details => unreachable!("handled in the panel"),
         }
-        .map_err(|error| error.to_string())
+        .map_err(|error| aitm::ipc::localize_error(&error, locale()))
     }
 }
 
@@ -291,7 +302,7 @@ struct Attention {
 
 impl Attention {
     fn new(feed: Entity<Feed>, w: &mut Window, c: &mut Context<Self>) -> Self {
-        w.set_window_title(t("확인 필요", "Needs Attention"));
+        w.set_window_title(tr(Msg::AttentionTitle));
         let selected = entries(feed.read(c)).first().map(|(_, s)| key(s));
         let focus = c.focus_handle();
         focus.focus(w, c);
@@ -481,7 +492,7 @@ impl Attention {
                 value: true,
             })
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| aitm::ipc::localize_error(&e, locale()))
         });
         c.spawn(async move |view, c| {
             let reply = task.await;
@@ -508,11 +519,7 @@ impl Attention {
                         ));
                     }
                     Err(err) => {
-                        view.error = Some(if locale().is_en() {
-                            format!("Could not acknowledge result. {err}")
-                        } else {
-                            format!("결과를 확인 처리하지 못했습니다. {err}")
-                        });
+                        view.error = Some(fmt(Msg::AttentionAckResultFailed, &[("err", &err)]));
                     }
                 }
                 c.notify();
@@ -561,7 +568,7 @@ impl Attention {
                 acknowledged: true,
             })
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| aitm::ipc::localize_error(&e, locale()))
         });
         c.spawn(async move |view, c| {
             let reply = task.await;
@@ -580,11 +587,7 @@ impl Attention {
                         view.feedback = Some(monitor::issue_ack_notice(Some(&session_name), true));
                     }
                     Err(err) => {
-                        view.error = Some(if locale().is_en() {
-                            format!("Could not acknowledge observation issue. {err}")
-                        } else {
-                            format!("관측 문제를 확인 처리하지 못했습니다. {err}")
-                        });
+                        view.error = Some(fmt(Msg::AttentionAckIssueFailed, &[("err", &err)]));
                     }
                 }
                 c.notify();
@@ -608,7 +611,7 @@ impl Attention {
                 sessions: Some(request_keys),
             })
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| aitm::ipc::localize_error(&e, locale()))
         });
         c.spawn(async move |view, c| {
             let reply = task.await;
@@ -629,11 +632,7 @@ impl Attention {
                         view.feedback = Some(monitor::bulk_issue_ack_notice(count));
                     }
                     Err(err) => {
-                        view.error = Some(if locale().is_en() {
-                            format!("Could not acknowledge all observation issues. {err}")
-                        } else {
-                            format!("관측 문제를 모두 확인 처리하지 못했습니다. {err}")
-                        });
+                        view.error = Some(fmt(Msg::AttentionAckAllIssuesFailed, &[("err", &err)]));
                     }
                 }
                 c.notify();
@@ -719,16 +718,10 @@ impl Render for Attention {
             let phase = s.phase();
             let state = match group {
                 Group::Result => {
-                    let count = unread_count(s);
-                    if locale().is_en() {
-                        format!("{count} unread")
-                    } else {
-                        format!("미확인 {count}건")
-                    }
+                    let count = unread_count(s).to_string();
+                    fmt(Msg::CommonUnreadCount, &[("count", &count)])
                 }
-                Group::Recovery if s.observation_lost() => {
-                    t("관측 연결 끊김", "Observation lost").into()
-                }
+                Group::Recovery if s.observation_lost() => tr(Msg::CommonObservationLost).into(),
                 Group::Recovery => phase.label().into(),
                 Group::Response => monitor::waiting_reason(s)
                     .unwrap_or(phase.label())
@@ -750,7 +743,7 @@ impl Render for Attention {
                 .as_ref()
                 .map_or_else(|| meta.clone(), |p| format!("{meta}\n{p}"));
             let parent = parent_session(&feed_data, s)
-                .map(|p| format!("{} · {}", t("상위", "Parent"), p.name()))
+                .map(|p| format!("{} · {}", tr(Msg::AttentionParent), p.name()))
                 .or(parent);
             let dest = Destination::for_session(s);
             let action = dest.label();
@@ -766,18 +759,14 @@ impl Render for Attention {
                         if let Some(ref age) = age {
                             format!(
                                 "{} ({age}) · {}",
-                                t("관측 공백", "Observation gap"),
-                                t("다시 연결하거나 기록 확인", "Reconnect or inspect history")
+                                tr(Msg::AttentionObservationGap),
+                                tr(Msg::AttentionReconnectOrHistory)
                             )
                         } else {
-                            t(
-                                "관측 연결 끊김 · 다시 연결하거나 기록 확인",
-                                "Observation lost · Reconnect or inspect history",
-                            )
-                            .into()
+                            tr(Msg::AttentionLostReconnectOrHistory).into()
                         }
                     } else if let Some(ref age) = age {
-                        format!("{state} ({age}) · {}", t("기록 확인", "Inspect history"))
+                        format!("{state} ({age}) · {}", tr(Msg::AttentionInspectHistory))
                     } else {
                         state.clone()
                     }
@@ -785,11 +774,8 @@ impl Render for Attention {
                 Group::Response => {
                     let mut parts = vec![state.clone()];
                     if let Some(pct) = monitor::percent(s) {
-                        parts.push(if locale().is_en() {
-                            format!("{pct:.0}% ctx")
-                        } else {
-                            format!("컨텍스트 {pct:.0}%")
-                        });
+                        let pct_s = format!("{pct:.0}");
+                        parts.push(fmt(Msg::AttentionCtxPct, &[("pct", &pct_s)]));
                     }
                     if let Some(ref age) = age {
                         parts.push(age.clone());
@@ -799,11 +785,7 @@ impl Render for Attention {
                 Group::Result => {
                     let mut parts = Vec::new();
                     if let Some(ref age) = age {
-                        if locale().is_en() {
-                            parts.push(format!("Completed {age} ago"));
-                        } else {
-                            parts.push(format!("{age} 전 완료"));
-                        }
+                        parts.push(fmt(Msg::AttentionCompletedAgo, &[("age", age)]));
                     }
                     if unread_count(s) > 1 || parts.is_empty() {
                         parts.push(state.clone());
@@ -835,7 +817,7 @@ impl Render for Attention {
                     row()
                         .id(SharedString::from(format!("att-ack:{}:{}", id.0, id.1)))
                         .role(Role::Button)
-                        .aria_label(t("최근 결과 확인함", "Acknowledge result"))
+                        .aria_label(tr(Msg::AttentionAcknowledgeResult))
                         .h(px(density::CONTROL_H))
                         .px(px(9.))
                         .gap(px(5.))
@@ -854,7 +836,7 @@ impl Render for Attention {
                                 .update(c, |this, c| this.confirm_result_for(ax_ack_id.clone(), c));
                         })
                         .child(
-                            txt(t("확인함", "Acknowledge"), 11.5, TEXT)
+                            txt(tr(Msg::AttentionAcknowledge), 11.5, TEXT)
                                 .font_weight(FontWeight::MEDIUM),
                         )
                         .child(kbd("R")),
@@ -870,7 +852,7 @@ impl Render for Attention {
                             id.0, id.1
                         )))
                         .role(Role::Button)
-                        .aria_label(t("문제 확인함", "Acknowledge issue"))
+                        .aria_label(tr(Msg::AttentionAcknowledgeIssue))
                         .h(px(density::CONTROL_H))
                         .px(px(9.))
                         .gap(px(5.))
@@ -889,7 +871,8 @@ impl Render for Attention {
                                 .update(c, |this, c| this.confirm_issue_for(ax_ack_id.clone(), c));
                         })
                         .child(
-                            txt(t("확인함", "Ack"), 11.5, RED_SOFT).font_weight(FontWeight::MEDIUM),
+                            txt(tr(Msg::AttentionAckShort), 11.5, RED_SOFT)
+                                .font_weight(FontWeight::MEDIUM),
                         )
                         .child(kbd("R")),
                 );
@@ -900,7 +883,7 @@ impl Render for Attention {
                 let ax_go_id = id.clone();
                 let go_view = c.weak_entity();
                 let cta_label = if group == Group::Recovery {
-                    t("상세 보기 ↵", "Inspect ↵").to_owned()
+                    tr(Msg::AttentionInspectEnter).to_owned()
                 } else {
                     format!("{action} ↵")
                 };
@@ -934,7 +917,7 @@ impl Render for Attention {
                     row()
                         .id(SharedString::from(format!("att-inspect:{}:{}", id.0, id.1)))
                         .role(Role::Button)
-                        .aria_label(t("상세 보기", "Inspect"))
+                        .aria_label(tr(Msg::AttentionInspect))
                         .h(px(density::CONTROL_H))
                         .px(px(10.))
                         .rounded(px(6.))
@@ -953,7 +936,8 @@ impl Render for Attention {
                             });
                         })
                         .child(
-                            txt(t("확인", "Inspect"), 11.5, TEXT).font_weight(FontWeight::MEDIUM),
+                            txt(tr(Msg::AttentionInspectHint), 11.5, TEXT)
+                                .font_weight(FontWeight::MEDIUM),
                         ),
                 );
             } else if group == Group::Response {
@@ -1091,15 +1075,11 @@ impl Render for Attention {
         }
 
         let footer_msg = self.error.as_deref().or(self.feedback.as_deref());
-        let item_count_label = if locale().is_en() {
-            if entry_keys.len() == 1 {
-                "1 item".into()
-            } else {
-                format!("{} items", entry_keys.len())
-            }
-        } else {
-            format!("{}건", entry_keys.len())
-        };
+        let item_count_label = plural(
+            Msg::AttentionItemCountOne,
+            Msg::AttentionItemCountOther,
+            entry_keys.len(),
+        );
         let key_hint = |k: &'static str, label: &'static str| {
             row()
                 .gap(px(4.))
@@ -1107,212 +1087,186 @@ impl Render for Attention {
                 .child(txt(label, 11., SUB))
         };
 
-        col()
-            .size_full()
-            .bg(rgb(SURFACE))
-            .font_family(".SystemUIFont")
-            .border_1()
-            .border_color(rgb(BORDER_NODE))
-            .track_focus(&self.focus)
-            .capture_key_down(c.listener(|this, e, w, c| this.on_key(e, w, c)))
-            .child(
-                row()
-                    .h(px(density::ATTENTION_HEADER_H))
-                    .flex_none()
-                    .px(px(14.))
-                    .gap(px(8.))
-                    .border_b_1()
-                    .border_color(rgb(BORDER_CARD))
-                    .bg(rgb(HEADER_ELEVATED))
-                    .child(aitm_logo(20.))
-                    .child(
-                        txt(t("확인 필요", "Needs Attention"), 14., TEXT)
-                            .font_weight(FontWeight::SEMIBOLD),
-                    )
-                    .when(!entry_keys.is_empty(), |header| {
-                        header.child(
-                            row()
-                                .h(px(20.))
-                                .px(px(7.))
-                                .rounded(px(99.))
-                                .bg(tint(AMBER, 0.14))
-                                .border_1()
-                                .border_color(tint(AMBER, 0.28))
-                                .child(
-                                    txt(item_count_label, 11., AMBER)
-                                        .font_weight(FontWeight::SEMIBOLD),
-                                ),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .when(recovery_keys.len() > 1, |header| {
-                        let click_keys = recovery_keys.clone();
-                        let ax_keys = recovery_keys.clone();
-                        let view = c.weak_entity();
-                        header.child(
-                            div()
-                                .id("attention-ack-all-issues")
-                                .role(Role::Button)
-                                .aria_label(t("모두 확인함", "Acknowledge all"))
-                                .px(px(7.))
-                                .py(px(2.))
-                                .rounded(px(5.))
-                                .border_1()
-                                .border_color(tint(RED, 0.35))
-                                .bg(tint(RED, 0.10))
-                                .text_size(px(11.))
-                                .text_color(rgb(RED_SOFT))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(tint(RED, 0.18)).text_color(rgb(TEXT)))
-                                .on_click(c.listener(move |this, _, _, c| {
-                                    this.confirm_all_issues(click_keys.clone(), c);
-                                }))
-                                .on_a11y_action(AccessibleAction::Click, move |_, _, c| {
-                                    let _ = view.update(c, |this, c| {
-                                        this.confirm_all_issues(ax_keys.clone(), c);
-                                    });
-                                })
-                                .child(t("모두 확인함", "Acknowledge all")),
-                        )
-                    })
-                    .child(
+        with_font_fallbacks(
+            col()
+                .size_full()
+                .bg(rgb(SURFACE))
+                .font_family(".SystemUIFont"),
+            locale(),
+        )
+        .border_1()
+        .border_color(rgb(BORDER_NODE))
+        .track_focus(&self.focus)
+        .capture_key_down(c.listener(|this, e, w, c| this.on_key(e, w, c)))
+        .child(
+            row()
+                .h(px(density::ATTENTION_HEADER_H))
+                .flex_none()
+                .px(px(14.))
+                .gap(px(8.))
+                .border_b_1()
+                .border_color(rgb(BORDER_CARD))
+                .bg(rgb(HEADER_ELEVATED))
+                .child(aitm_logo(20.))
+                .child(txt(tr(Msg::AttentionTitle), 14., TEXT).font_weight(FontWeight::SEMIBOLD))
+                .when(!entry_keys.is_empty(), |header| {
+                    header.child(
                         row()
-                            .gap(px(3.))
-                            .child(kbd("⌃"))
-                            .child(kbd("⌥"))
-                            .child(kbd("⌘"))
-                            .child(kbd("A"))
-                            .child(txt(t("전역 단축키", "Global Shortcut"), 11., MUTED).ml(px(3.))),
-                    ),
-            )
-            .child(if entry_keys.is_empty() {
-                col()
-                    .flex_1()
-                    .justify_center()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(txt(
-                        if feed_status.is_some() {
-                            t("수집기에 연결하는 중입니다", "Connecting to collector")
-                        } else {
-                            t("확인이 필요한 작업이 없습니다", "Nothing needs attention")
-                        },
-                        15.,
-                        TEXT,
-                    ))
-                    .child(txt(
-                        if feed_status.is_some() {
-                            t(
-                                "연결되면 대기 중인 세션을 표시합니다.",
-                                "Waiting sessions will appear once connected.",
-                            )
-                        } else {
-                            t(
-                                "응답이 필요한 세션과 미확인 결과가 여기에 표시됩니다.",
-                                "Sessions waiting for a response and unread results appear here.",
-                            )
-                        },
-                        12.5,
-                        SUB,
-                    ))
-                    .when(feed_status.is_some(), |empty| {
-                        let view = c.weak_entity();
-                        empty.child(
-                            div()
-                                .id("attention-restart-collector")
-                                .role(Role::Button)
-                                .aria_label(t("수집기 재시작", "Restart collector"))
-                                .mt(px(8.))
-                                .px(px(12.))
-                                .py(px(6.))
-                                .rounded(px(8.))
-                                .border_1()
-                                .border_color(tint(ACCENT, 0.45))
-                                .bg(rgb(SELECTED))
-                                .text_size(px(12.5))
-                                .text_color(rgb(ACCENT))
-                                .cursor_pointer()
-                                .on_click(c.listener(|this, _, _, c| {
+                            .h(px(20.))
+                            .px(px(7.))
+                            .rounded(px(99.))
+                            .bg(tint(AMBER, 0.14))
+                            .border_1()
+                            .border_color(tint(AMBER, 0.28))
+                            .child(
+                                txt(item_count_label, 11., AMBER).font_weight(FontWeight::SEMIBOLD),
+                            ),
+                    )
+                })
+                .child(div().flex_1())
+                .when(recovery_keys.len() > 1, |header| {
+                    let click_keys = recovery_keys.clone();
+                    let ax_keys = recovery_keys.clone();
+                    let view = c.weak_entity();
+                    header.child(
+                        div()
+                            .id("attention-ack-all-issues")
+                            .role(Role::Button)
+                            .aria_label(tr(Msg::CommonAcknowledgeAll))
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(tint(RED, 0.35))
+                            .bg(tint(RED, 0.10))
+                            .text_size(px(11.))
+                            .text_color(rgb(RED_SOFT))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(tint(RED, 0.18)).text_color(rgb(TEXT)))
+                            .on_click(c.listener(move |this, _, _, c| {
+                                this.confirm_all_issues(click_keys.clone(), c);
+                            }))
+                            .on_a11y_action(AccessibleAction::Click, move |_, _, c| {
+                                let _ = view.update(c, |this, c| {
+                                    this.confirm_all_issues(ax_keys.clone(), c);
+                                });
+                            })
+                            .child(tr(Msg::CommonAcknowledgeAll)),
+                    )
+                })
+                .child(
+                    row()
+                        .gap(px(3.))
+                        .child(kbd("⌃"))
+                        .child(kbd("⌥"))
+                        .child(kbd("⌘"))
+                        .child(kbd("A"))
+                        .child(txt(tr(Msg::AttentionGlobalShortcut), 11., MUTED).ml(px(3.))),
+                ),
+        )
+        .child(if entry_keys.is_empty() {
+            col()
+                .flex_1()
+                .justify_center()
+                .items_center()
+                .gap(px(6.))
+                .child(txt(
+                    if feed_status.is_some() {
+                        tr(Msg::AttentionConnecting)
+                    } else {
+                        tr(Msg::AttentionNothingNeedsAttention)
+                    },
+                    15.,
+                    TEXT,
+                ))
+                .child(txt(
+                    if feed_status.is_some() {
+                        tr(Msg::AttentionWaitingSessionsOnceConnected)
+                    } else {
+                        tr(Msg::AttentionEmptySubtitle)
+                    },
+                    12.5,
+                    SUB,
+                ))
+                .when(feed_status.is_some(), |empty| {
+                    let view = c.weak_entity();
+                    empty.child(
+                        div()
+                            .id("attention-restart-collector")
+                            .role(Role::Button)
+                            .aria_label(tr(Msg::CommonRestartCollector))
+                            .mt(px(8.))
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(tint(ACCENT, 0.45))
+                            .bg(rgb(SELECTED))
+                            .text_size(px(12.5))
+                            .text_color(rgb(ACCENT))
+                            .cursor_pointer()
+                            .on_click(c.listener(|this, _, _, c| {
+                                this.error = None;
+                                this.feedback = Some(tr(Msg::CommonRestartingCollector).into());
+                                c.global::<Desktop>().collector.restart();
+                                c.notify();
+                            }))
+                            .on_a11y_action(AccessibleAction::Click, move |_, _, c| {
+                                let _ = view.update(c, |this, c| {
                                     this.error = None;
-                                    this.feedback = Some(
-                                        t(
-                                            "수집기를 재시작하고 다시 연결하는 중입니다…",
-                                            "Restarting and reconnecting to collector…",
-                                        )
-                                        .into(),
-                                    );
+                                    this.feedback = Some(tr(Msg::CommonRestartingCollector).into());
                                     c.global::<Desktop>().collector.restart();
                                     c.notify();
-                                }))
-                                .on_a11y_action(AccessibleAction::Click, move |_, _, c| {
-                                    let _ = view.update(c, |this, c| {
-                                        this.error = None;
-                                        this.feedback = Some(
-                                            t(
-                                                "수집기를 재시작하고 다시 연결하는 중입니다…",
-                                                "Restarting and reconnecting to collector…",
-                                            )
-                                            .into(),
-                                        );
-                                        c.global::<Desktop>().collector.restart();
-                                        c.notify();
-                                    });
-                                })
-                                .child(t("수집기 재시작", "Restart collector")),
-                        )
-                    })
-                    .into_any_element()
-            } else {
-                col()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(list)
-                    .child(
-                        Scrollbar::vertical(&self.scroll)
-                            .id("attention-scrollbar")
-                            .mode(ScrollbarMode::Always)
-                            .styles(|styles| styles.thumb(|style| style.bg(rgb(CONTROL_BORDER)))),
+                                });
+                            })
+                            .child(tr(Msg::CommonRestartCollector)),
                     )
-                    .into_any_element()
-            })
-            .child(
-                row()
-                    .h(px(density::ATTENTION_FOOTER_H))
-                    .flex_none()
-                    .gap(px(10.))
-                    .px(px(14.))
-                    .py(px(5.))
-                    .border_t_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .bg(rgb(SURFACE_DIM))
-                    .child(key_hint("↑↓", t("선택", "Navigate")))
-                    .child(key_hint("↵", t("열기", "Open Original")))
-                    .child(key_hint("R", t("확인", "Acknowledge")))
-                    .child(key_hint("⇧↵", t("상세", "Detail")))
-                    .child(key_hint("Esc", t("닫기", "Close")))
-                    .child(div().flex_1())
-                    .child(if self.pending {
-                        txt(t("처리 중…", "Working…"), 11., ACCENT)
-                    } else if let Some(msg) = footer_msg {
-                        txt(
-                            msg.to_owned(),
-                            11.,
-                            if self.error.is_some() { AMBER } else { ACCENT },
-                        )
-                        .max_w(px(220.))
-                        .truncate()
-                    } else {
-                        txt(
-                            t(
-                                "모니터가 닫혀 있어도 동작합니다",
-                                "Works even when Monitor is closed",
-                            ),
-                            11.,
-                            ACCENT,
-                        )
-                    }),
-            )
+                })
+                .into_any_element()
+        } else {
+            col()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(list)
+                .child(
+                    Scrollbar::vertical(&self.scroll)
+                        .id("attention-scrollbar")
+                        .mode(ScrollbarMode::Always)
+                        .styles(|styles| styles.thumb(|style| style.bg(rgb(CONTROL_BORDER)))),
+                )
+                .into_any_element()
+        })
+        .child(
+            row()
+                .h(px(density::ATTENTION_FOOTER_H))
+                .flex_none()
+                .gap(px(10.))
+                .px(px(14.))
+                .py(px(5.))
+                .border_t_1()
+                .border_color(rgb(BORDER_SUBTLE))
+                .bg(rgb(SURFACE_DIM))
+                .child(key_hint("↑↓", tr(Msg::AttentionNavigate)))
+                .child(key_hint("↵", tr(Msg::AttentionOpenOriginal)))
+                .child(key_hint("R", tr(Msg::AttentionAcknowledgeHint)))
+                .child(key_hint("⇧↵", tr(Msg::CommonDetail)))
+                .child(key_hint("Esc", tr(Msg::CommonClose)))
+                .child(div().flex_1())
+                .child(if self.pending {
+                    txt(tr(Msg::CommonWorking), 11., ACCENT)
+                } else if let Some(msg) = footer_msg {
+                    txt(
+                        msg.to_owned(),
+                        11.,
+                        if self.error.is_some() { AMBER } else { ACCENT },
+                    )
+                    .max_w(px(220.))
+                    .truncate()
+                } else {
+                    txt(tr(Msg::AttentionWorksWhenClosed), 11., ACCENT)
+                }),
+        )
     }
 }
 

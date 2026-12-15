@@ -254,9 +254,13 @@ fn main() -> Result<()> {
                     }
                     Request::ReopenBrowser { source, session } => {
                         let tracked = db.lock().unwrap().session(&source, &session)?;
-                        let site = tracked.browser_site().context("Chrome 대화가 아닙니다")?;
-                        let url = navigation::verified_conversation_url(&tracked)
-                            .context("등록된 웹 소스의 검증된 대화 주소를 확인할 수 없습니다")?;
+                        let site = tracked.browser_site().ok_or_else(|| {
+                            aitm::ipc::IpcError::new(aitm::ipc::IpcErrorCode::NotChromeConversation)
+                        })?;
+                        let url =
+                            navigation::verified_conversation_url(&tracked).ok_or_else(|| {
+                                aitm::ipc::IpcError::new(aitm::ipc::IpcErrorCode::UnverifiedWebUrl)
+                            })?;
                         let (profile, _) = browser_target(&tracked, false)?;
                         browsers.reopen(profile, site, source, session, url)?;
                         return Ok(None);
@@ -275,10 +279,12 @@ fn main() -> Result<()> {
                         request,
                     } => {
                         let tracked = db.lock().unwrap().session(&source, &session)?;
-                        ensure!(
-                            prompt_matches(&tracked, &request),
-                            "현재 브라우저 요청을 확인할 수 없습니다"
-                        );
+                        if !prompt_matches(&tracked, &request) {
+                            return Err(aitm::ipc::IpcError::new(
+                                aitm::ipc::IpcErrorCode::BrowserRequestUnavailable,
+                            )
+                            .into());
+                        }
                         let (profile, _) = browser_target(&tracked, true)?;
                         let text = browsers.prompt(
                             profile,
@@ -290,10 +296,12 @@ fn main() -> Result<()> {
                             let store = db.lock().unwrap();
                             (store.session(&source, &session)?, store.is_paused(&source))
                         };
-                        ensure!(
-                            prompt_matches(&current, &request),
-                            "현재 브라우저 요청이 바뀌었습니다"
-                        );
+                        if !prompt_matches(&current, &request) {
+                            return Err(aitm::ipc::IpcError::new(
+                                aitm::ipc::IpcErrorCode::BrowserRequestChanged,
+                            )
+                            .into());
+                        }
                         if !paused {
                             prompts.lock().unwrap().set_preview(
                                 source,
@@ -569,25 +577,37 @@ fn main() -> Result<()> {
                     tool_call_stats,
                     tool_calls_revision,
                     error: None,
+                    error_code: None,
+                    error_detail: None,
                     prompt,
                     prompts: session_prompts,
                     prompt_revision,
                 },
-                Err(e) => Reply {
-                    browser_coverage: None,
-                    collector_version: None,
-                    collector_build: None,
-                    snapshot: None,
-                    usage: None,
-                    usage_events: None,
-                    tool_calls: None,
-                    tool_call_stats: None,
-                    tool_calls_revision: None,
-                    error: Some(e.to_string()),
-                    prompt: None,
-                    prompts: None,
-                    prompt_revision: None,
-                },
+                Err(e) => {
+                    let (error_code, error_detail) =
+                        if let Some(ipc) = e.downcast_ref::<aitm::ipc::IpcError>() {
+                            (Some(ipc.code), ipc.detail.clone())
+                        } else {
+                            (None, None)
+                        };
+                    Reply {
+                        browser_coverage: None,
+                        collector_version: None,
+                        collector_build: None,
+                        snapshot: None,
+                        usage: None,
+                        usage_events: None,
+                        tool_calls: None,
+                        tool_call_stats: None,
+                        tool_calls_revision: None,
+                        error: Some(e.to_string()),
+                        error_code,
+                        error_detail,
+                        prompt: None,
+                        prompts: None,
+                        prompt_revision: None,
+                    }
+                }
             };
             let _ = write_json(&mut stream, &reply);
         });
@@ -603,7 +623,9 @@ fn prompt_matches(session: &Session, request: &str) -> bool {
 }
 
 fn browser_target(session: &Session, require_live: bool) -> Result<(&str, u32)> {
-    let site = session.browser_site().context("Chrome 대화가 아닙니다")?;
+    let site = session
+        .browser_site()
+        .ok_or_else(|| aitm::ipc::IpcError::new(aitm::ipc::IpcErrorCode::NotChromeConversation))?;
     session
         .observers
         .iter()
@@ -623,7 +645,9 @@ fn browser_target(session: &Session, require_live: bool) -> Result<(&str, u32)> 
         })
         .max()
         .map(|(_, _, profile, tab)| (profile, tab))
-        .context("관측한 Chrome 탭 정보가 없습니다. 원래 대화를 열어 주세요.")
+        .ok_or_else(|| {
+            aitm::ipc::IpcError::new(aitm::ipc::IpcErrorCode::NoObservedChromeTab).into()
+        })
 }
 fn strip_exe_suffix(name: &str) -> &str {
     if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {

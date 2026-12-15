@@ -1,0 +1,8 @@
+{
+  "extName": {
+    "message": "AITM · AI 세션 관측기"
+  },
+  "extDescription": {
+    "message": "ChatGPT, Gemini, Claude, Grok 웹 세션을 AITM에서 로컬로 관측합니다."
+  }
+}

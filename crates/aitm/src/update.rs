@@ -107,26 +107,264 @@ pub enum UrlPolicy {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateFailureCode {
+    InvalidApiUrl,
+    InvalidTestApiScheme,
+    UrlCredentialsForbidden,
+    MissingApiHost,
+    UntrustedApiProtocol,
+    UntrustedApiHost,
+    UntrustedApiHostNamed,
+    InvalidDownloadUrl,
+    UntrustedDownloadProtocol,
+    UntrustedDownloadHost,
+    UnsupportedDigestAlgorithm,
+    InvalidSha256Digest,
+    TooManyRedirects,
+    MissingRedirectLocation,
+    InvalidRedirectUrl,
+    InvalidCurrentVersion,
+    DraftRelease,
+    InvalidReleaseTag,
+    PackageTooLarge,
+    DownloadSizeOverflow,
+    ArchiveEmptyPath,
+    ArchiveInvalidChars,
+    ArchiveAbsolutePath,
+    ArchiveParentTraversal,
+    ArchiveUnsafePath,
+    ArchiveDriveLetter,
+    ArchiveOpenFailed,
+    ArchiveInvalidZip,
+    ArchiveTooManyEntries,
+    ArchiveInvalidBytes,
+    ArchiveReadEntryName,
+    ArchiveSymlinkBlocked,
+    ExtractSizeOverflow,
+    ExtractSizeLimit,
+    ExtractEscapeWorkdir,
+    BundleMissingApp,
+    BundleMissingBinary,
+    BundleMissingInfoPlist,
+    BundleIdMismatch,
+    CodesignExecFailed,
+    CodesignVerifyFailed,
+    WindowsMissingBinaries,
+    NoPlatformPackage,
+    UnsupportedInstallPath,
+    DiskWriteIntegrityFailed,
+    ArchiveEmpty,
+    HelperLaunchFailed,
+    MacosOnlyUpdate,
+    WindowsOnlyUpdate,
+    UnsupportedReason(UnsupportedReason),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateDetailError {
+    pub code: UpdateFailureCode,
+    pub detail: Option<String>,
+}
+
+impl UpdateDetailError {
+    pub const fn new(code: UpdateFailureCode) -> Self {
+        Self { code, detail: None }
+    }
+
+    pub fn with_detail(code: UpdateFailureCode, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: Some(detail.into()),
+        }
+    }
+
+    pub fn message_for(&self, loc: crate::locale::Locale) -> String {
+        use crate::locale::{CoreMsg, core_fmt_for, core_tr_for};
+        let d = self.detail.as_deref().unwrap_or("");
+        match self.code {
+            UpdateFailureCode::InvalidApiUrl => {
+                core_tr_for(loc, CoreMsg::UpdateErrInvalidApiUrl).into()
+            }
+            UpdateFailureCode::InvalidTestApiScheme => {
+                core_tr_for(loc, CoreMsg::UpdateErrInvalidTestApiScheme).into()
+            }
+            UpdateFailureCode::UrlCredentialsForbidden => {
+                core_tr_for(loc, CoreMsg::UpdateErrUrlCredentialsForbidden).into()
+            }
+            UpdateFailureCode::MissingApiHost => {
+                core_tr_for(loc, CoreMsg::UpdateErrMissingApiHost).into()
+            }
+            UpdateFailureCode::UntrustedApiProtocol => {
+                core_tr_for(loc, CoreMsg::UpdateErrUntrustedApiProtocol).into()
+            }
+            UpdateFailureCode::UntrustedApiHost => {
+                core_tr_for(loc, CoreMsg::UpdateErrUntrustedApiHost).into()
+            }
+            UpdateFailureCode::UntrustedApiHostNamed => {
+                core_fmt_for(loc, CoreMsg::UpdateErrUntrustedApiHostNamed, &[("host", d)])
+            }
+            UpdateFailureCode::InvalidDownloadUrl => {
+                core_tr_for(loc, CoreMsg::UpdateErrInvalidDownloadUrl).into()
+            }
+            UpdateFailureCode::UntrustedDownloadProtocol => {
+                core_tr_for(loc, CoreMsg::UpdateErrUntrustedDownloadProtocol).into()
+            }
+            UpdateFailureCode::UntrustedDownloadHost => {
+                core_fmt_for(loc, CoreMsg::UpdateErrUntrustedDownloadHost, &[("host", d)])
+            }
+            UpdateFailureCode::UnsupportedDigestAlgorithm => {
+                core_tr_for(loc, CoreMsg::UpdateErrUnsupportedDigestAlgorithm).into()
+            }
+            UpdateFailureCode::InvalidSha256Digest => {
+                core_tr_for(loc, CoreMsg::UpdateErrInvalidSha256Digest).into()
+            }
+            UpdateFailureCode::TooManyRedirects => {
+                core_tr_for(loc, CoreMsg::UpdateErrTooManyRedirects).into()
+            }
+            UpdateFailureCode::MissingRedirectLocation => {
+                core_tr_for(loc, CoreMsg::UpdateErrMissingRedirectLocation).into()
+            }
+            UpdateFailureCode::InvalidRedirectUrl => {
+                core_tr_for(loc, CoreMsg::UpdateErrInvalidRedirectUrl).into()
+            }
+            UpdateFailureCode::InvalidCurrentVersion => {
+                core_tr_for(loc, CoreMsg::UpdateErrInvalidCurrentVersion).into()
+            }
+            UpdateFailureCode::DraftRelease => {
+                core_tr_for(loc, CoreMsg::UpdateErrDraftRelease).into()
+            }
+            UpdateFailureCode::InvalidReleaseTag => {
+                core_fmt_for(loc, CoreMsg::UpdateErrInvalidReleaseTag, &[("tag", d)])
+            }
+            UpdateFailureCode::PackageTooLarge => {
+                core_tr_for(loc, CoreMsg::UpdateErrPackageTooLarge).into()
+            }
+            UpdateFailureCode::DownloadSizeOverflow => {
+                core_tr_for(loc, CoreMsg::UpdateErrDownloadSizeOverflow).into()
+            }
+            UpdateFailureCode::ArchiveEmptyPath => {
+                core_tr_for(loc, CoreMsg::UpdateErrArchiveEmptyPath).into()
+            }
+            UpdateFailureCode::ArchiveInvalidChars => {
+                core_fmt_for(loc, CoreMsg::UpdateErrArchiveInvalidChars, &[("path", d)])
+            }
+            UpdateFailureCode::ArchiveAbsolutePath => {
+                core_fmt_for(loc, CoreMsg::UpdateErrArchiveAbsolutePath, &[("path", d)])
+            }
+            UpdateFailureCode::ArchiveParentTraversal => core_fmt_for(
+                loc,
+                CoreMsg::UpdateErrArchiveParentTraversal,
+                &[("path", d)],
+            ),
+            UpdateFailureCode::ArchiveUnsafePath => {
+                core_fmt_for(loc, CoreMsg::UpdateErrArchiveUnsafePath, &[("path", d)])
+            }
+            UpdateFailureCode::ArchiveDriveLetter => {
+                core_fmt_for(loc, CoreMsg::UpdateErrArchiveDriveLetter, &[("path", d)])
+            }
+            UpdateFailureCode::ArchiveOpenFailed => {
+                core_tr_for(loc, CoreMsg::UpdateErrArchiveOpenFailed).into()
+            }
+            UpdateFailureCode::ArchiveInvalidZip => {
+                core_tr_for(loc, CoreMsg::UpdateErrArchiveInvalidZip).into()
+            }
+            UpdateFailureCode::ArchiveTooManyEntries => {
+                core_tr_for(loc, CoreMsg::UpdateErrArchiveTooManyEntries).into()
+            }
+            UpdateFailureCode::ArchiveInvalidBytes => {
+                core_tr_for(loc, CoreMsg::UpdateErrArchiveInvalidBytes).into()
+            }
+            UpdateFailureCode::ArchiveReadEntryName => {
+                core_tr_for(loc, CoreMsg::UpdateErrArchiveReadEntryName).into()
+            }
+            UpdateFailureCode::ArchiveSymlinkBlocked => {
+                core_fmt_for(loc, CoreMsg::UpdateErrArchiveSymlinkBlocked, &[("path", d)])
+            }
+            UpdateFailureCode::ExtractSizeOverflow => {
+                core_tr_for(loc, CoreMsg::UpdateErrExtractSizeOverflow).into()
+            }
+            UpdateFailureCode::ExtractSizeLimit => {
+                core_tr_for(loc, CoreMsg::UpdateErrExtractSizeLimit).into()
+            }
+            UpdateFailureCode::ExtractEscapeWorkdir => {
+                core_tr_for(loc, CoreMsg::UpdateErrExtractEscapeWorkdir).into()
+            }
+            UpdateFailureCode::BundleMissingApp => {
+                core_tr_for(loc, CoreMsg::UpdateErrBundleMissingApp).into()
+            }
+            UpdateFailureCode::BundleMissingBinary => {
+                core_fmt_for(loc, CoreMsg::UpdateErrBundleMissingBinary, &[("binary", d)])
+            }
+            UpdateFailureCode::BundleMissingInfoPlist => {
+                core_tr_for(loc, CoreMsg::UpdateErrBundleMissingInfoPlist).into()
+            }
+            UpdateFailureCode::BundleIdMismatch => {
+                core_fmt_for(loc, CoreMsg::UpdateErrBundleIdMismatch, &[("bundle_id", d)])
+            }
+            UpdateFailureCode::CodesignExecFailed => {
+                core_tr_for(loc, CoreMsg::UpdateErrCodesignExecFailed).into()
+            }
+            UpdateFailureCode::CodesignVerifyFailed => {
+                core_tr_for(loc, CoreMsg::UpdateErrCodesignVerifyFailed).into()
+            }
+            UpdateFailureCode::WindowsMissingBinaries => {
+                core_tr_for(loc, CoreMsg::UpdateErrWindowsMissingBinaries).into()
+            }
+            UpdateFailureCode::NoPlatformPackage => {
+                core_tr_for(loc, CoreMsg::UpdateErrNoPlatformPackage).into()
+            }
+            UpdateFailureCode::UnsupportedInstallPath => {
+                core_tr_for(loc, CoreMsg::UpdateErrUnsupportedInstallPath).into()
+            }
+            UpdateFailureCode::DiskWriteIntegrityFailed => {
+                core_tr_for(loc, CoreMsg::UpdateErrDiskWriteIntegrityFailed).into()
+            }
+            UpdateFailureCode::ArchiveEmpty => {
+                core_tr_for(loc, CoreMsg::UpdateErrArchiveEmpty).into()
+            }
+            UpdateFailureCode::HelperLaunchFailed => {
+                core_tr_for(loc, CoreMsg::UpdateErrHelperLaunchFailed).into()
+            }
+            UpdateFailureCode::MacosOnlyUpdate => {
+                core_tr_for(loc, CoreMsg::UpdateErrMacosOnlyUpdate).into()
+            }
+            UpdateFailureCode::WindowsOnlyUpdate => {
+                core_tr_for(loc, CoreMsg::UpdateErrWindowsOnlyUpdate).into()
+            }
+            UpdateFailureCode::UnsupportedReason(reason) => reason.message_for(loc).into(),
+        }
+    }
+}
+
+impl std::fmt::Display for UpdateDetailError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message_for(crate::locale::Locale::En))
+    }
+}
+
+impl std::error::Error for UpdateDetailError {}
+
 impl UrlPolicy {
     pub fn from_api_url(api_url: &str, is_override: bool) -> Result<Self> {
-        let parsed = Url::parse(api_url).context("업데이트 API 주소 형식이 올바르지 않습니다.")?;
+        let parsed = Url::parse(api_url).map_err(|e| {
+            anyhow::Error::new(e).context(UpdateDetailError::new(UpdateFailureCode::InvalidApiUrl))
+        })?;
         if !is_override {
             let policy = Self::StrictGitHub;
             policy.validate_api_url(api_url)?;
             return Ok(policy);
         }
-        ensure!(
-            matches!(parsed.scheme(), "http" | "https"),
-            "테스트 업데이트 API 주소는 http 또는 https여야 합니다."
-        );
-        ensure!(
-            parsed.username().is_empty() && parsed.password().is_none(),
-            "업데이트 주소에 인증 정보를 포함할 수 없습니다."
-        );
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(UpdateDetailError::new(UpdateFailureCode::InvalidTestApiScheme).into());
+        }
+        if !(parsed.username().is_empty() && parsed.password().is_none()) {
+            return Err(UpdateDetailError::new(UpdateFailureCode::UrlCredentialsForbidden).into());
+        }
         let host = parsed
             .host_str()
             .map(str::to_ascii_lowercase)
-            .context("테스트 업데이트 API 주소에 호스트가 없습니다.")?;
+            .ok_or_else(|| UpdateDetailError::new(UpdateFailureCode::MissingApiHost))?;
         Ok(Self::TestOverride {
             scheme: parsed.scheme().to_owned(),
             host,
@@ -167,41 +405,53 @@ impl UrlPolicy {
     }
 
     pub fn validate_api_url(&self, raw: &str) -> Result<Url> {
-        let parsed = Url::parse(raw).context("업데이트 API 주소 형식이 올바르지 않습니다.")?;
+        let parsed = Url::parse(raw).map_err(|e| {
+            anyhow::Error::new(e).context(UpdateDetailError::new(UpdateFailureCode::InvalidApiUrl))
+        })?;
         if self.matches_test_origin(&parsed) {
             return Ok(parsed);
         }
-        ensure!(
-            Self::is_strict_https_default_port(&parsed),
-            "신뢰할 수 없는 업데이트 API 프로토콜입니다. HTTPS만 허용합니다."
-        );
+        if !Self::is_strict_https_default_port(&parsed) {
+            return Err(UpdateDetailError::new(UpdateFailureCode::UntrustedApiProtocol).into());
+        }
         let Some(Host::Domain(domain)) = parsed.host() else {
-            bail!("신뢰할 수 없는 업데이트 API 호스트입니다.");
+            return Err(UpdateDetailError::new(UpdateFailureCode::UntrustedApiHost).into());
         };
         let host = domain.to_ascii_lowercase();
-        ensure!(
-            host == "api.github.com"
-                && (parsed.path().starts_with("/repos/bengHak/ai-taskmanager/")
-                    || parsed.path().starts_with("/repositories/")),
-            "신뢰할 수 없는 업데이트 API 호스트입니다: {host}"
-        );
+        if !(host == "api.github.com"
+            && (parsed.path().starts_with("/repos/bengHak/ai-taskmanager/")
+                || parsed.path().starts_with("/repositories/")))
+        {
+            return Err(UpdateDetailError::with_detail(
+                UpdateFailureCode::UntrustedApiHostNamed,
+                host,
+            )
+            .into());
+        }
         Ok(parsed)
     }
 
     pub fn validate_download_url(&self, raw: &str) -> Result<Url> {
-        let parsed = Url::parse(raw).context("다운로드 주소 형식이 올바르지 않습니다.")?;
+        let parsed = Url::parse(raw).map_err(|e| {
+            anyhow::Error::new(e).context(UpdateDetailError::new(
+                UpdateFailureCode::InvalidDownloadUrl,
+            ))
+        })?;
         if self.matches_test_origin(&parsed) {
             return Ok(parsed);
         }
-        ensure!(
-            Self::is_strict_https_default_port(&parsed),
-            "안전하지 않은 다운로드 주소입니다. HTTPS만 허용합니다."
-        );
-        ensure!(
-            Self::is_trusted_github_download_host(&parsed),
-            "신뢰할 수 없는 다운로드 호스트입니다: {}",
-            parsed.host_str().unwrap_or("(없음)")
-        );
+        if !Self::is_strict_https_default_port(&parsed) {
+            return Err(
+                UpdateDetailError::new(UpdateFailureCode::UntrustedDownloadProtocol).into(),
+            );
+        }
+        if !Self::is_trusted_github_download_host(&parsed) {
+            return Err(UpdateDetailError::with_detail(
+                UpdateFailureCode::UntrustedDownloadHost,
+                parsed.host_str().unwrap_or("(none)"),
+            )
+            .into());
+        }
         Ok(parsed)
     }
 
@@ -253,48 +503,16 @@ impl UnsupportedReason {
     }
 
     pub fn message_for(&self, locale: crate::locale::Locale) -> &'static str {
-        match locale {
-            crate::locale::Locale::Ko => match self {
-                Self::DevelopmentBuild => {
-                    "개발 빌드 경로(target/debug 등)에서 실행 중이므로 자동 교체를 건너뜁니다. 릴리즈 페이지에서 배포본을 직접 확인하세요."
-                }
-                Self::NotAppBundle => {
-                    "AITM.app 번들 외부에서 실행 중이므로 앱 자동 교체를 지원하지 않습니다. 릴리즈 페이지에서 AITM.app 배포본을 받아 주세요."
-                }
-                Self::AppTranslocated => {
-                    "임시 격리 경로(App Translocation)에서 실행 중입니다. AITM.app을 응용 프로그램 폴더로 옮긴 뒤 업데이트하거나 릴리즈 페이지를 열어 주세요."
-                }
-                Self::NotPortableInstall => {
-                    "설치된 배포 폴더 구조를 확인할 수 없어 자동 교체를 건너뜁니다. 릴리즈 페이지에서 새 버전을 받아 주세요."
-                }
-                Self::ReadOnlyLocation => {
-                    "설치 폴더에 쓰기 권한이 없어 자동 교체를 진행할 수 없습니다. 릴리즈 페이지에서 새 버전을 받아 직접 교체해 주세요."
-                }
-                Self::UnsupportedPlatform => {
-                    "현재 운영체제 또는 아키텍처에서는 자동 업데이트를 지원하지 않습니다. 릴리즈 페이지에서 직접 확인해 주세요."
-                }
-            },
-            crate::locale::Locale::En => match self {
-                Self::DevelopmentBuild => {
-                    "Running from a development build path (e.g., target/debug); skipping automatic replacement. Check the release page for packaged builds."
-                }
-                Self::NotAppBundle => {
-                    "Running outside an AITM.app bundle; automatic replacement is unavailable. Download AITM.app from the release page."
-                }
-                Self::AppTranslocated => {
-                    "Running from a temporary App Translocation path. Move AITM.app to Applications to update automatically, or open the release page."
-                }
-                Self::NotPortableInstall => {
-                    "Could not verify the installed release folder layout; skipping automatic replacement. Download the latest build from the release page."
-                }
-                Self::ReadOnlyLocation => {
-                    "The installation folder is read-only; automatic replacement cannot proceed. Download the latest release and replace it manually."
-                }
-                Self::UnsupportedPlatform => {
-                    "Automatic updates are not supported on this OS or architecture. Check the release page directly."
-                }
-            },
-        }
+        use crate::locale::{CoreMsg, core_tr_for};
+        let msg = match self {
+            Self::DevelopmentBuild => CoreMsg::UpdateUnsupportedDevelopmentBuild,
+            Self::NotAppBundle => CoreMsg::UpdateUnsupportedNotAppBundle,
+            Self::AppTranslocated => CoreMsg::UpdateUnsupportedAppTranslocated,
+            Self::NotPortableInstall => CoreMsg::UpdateUnsupportedNotPortableInstall,
+            Self::ReadOnlyLocation => CoreMsg::UpdateUnsupportedReadOnlyLocation,
+            Self::UnsupportedPlatform => CoreMsg::UpdateUnsupportedUnsupportedPlatform,
+        };
+        core_tr_for(locale, msg)
     }
 }
 
@@ -477,11 +695,10 @@ pub fn parse_sha256_digest(raw: &str) -> Result<String> {
     let hex = trimmed
         .strip_prefix("sha256:")
         .or_else(|| trimmed.strip_prefix("SHA256:"))
-        .context("지원하지 않는 무결성 해시 형식입니다. sha256만 지원합니다.")?;
-    ensure!(
-        hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
-        "SHA-256 다이제스트 형식이 올바르지 않습니다."
-    );
+        .ok_or_else(|| UpdateDetailError::new(UpdateFailureCode::UnsupportedDigestAlgorithm))?;
+    if !(hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err(UpdateDetailError::new(UpdateFailureCode::InvalidSha256Digest).into());
+    }
     Ok(hex.to_ascii_lowercase())
 }
 
@@ -887,18 +1104,21 @@ fn get_with_validated_redirects(
         })?;
         let status = response.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            ensure!(
-                hop < MAX_REDIRECTS,
-                "리다이렉트 횟수가 너무 많아 요청을 중단했습니다."
-            );
+            if hop >= MAX_REDIRECTS {
+                return Err(UpdateDetailError::new(UpdateFailureCode::TooManyRedirects).into());
+            }
             let location = response
                 .headers()
                 .get("location")
                 .and_then(|v| v.to_str().ok())
-                .context("리다이렉트 응답에 Location 헤더가 없습니다.")?;
-            let next = current
-                .join(location)
-                .context("리다이렉트 주소 형식이 올바르지 않습니다.")?;
+                .ok_or_else(|| {
+                    UpdateDetailError::new(UpdateFailureCode::MissingRedirectLocation)
+                })?;
+            let next = current.join(location).map_err(|e| {
+                anyhow::Error::new(e).context(UpdateDetailError::new(
+                    UpdateFailureCode::InvalidRedirectUrl,
+                ))
+            })?;
             current = if github_api {
                 policy.validate_api_url(next.as_str())?
             } else {
@@ -908,7 +1128,7 @@ fn get_with_validated_redirects(
         }
         return Ok(response);
     }
-    bail!("리다이렉트 횟수가 너무 많아 요청을 중단했습니다.")
+    Err(UpdateDetailError::new(UpdateFailureCode::TooManyRedirects).into())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -962,8 +1182,8 @@ pub fn check_latest_release_with(
     platform: Platform,
     install_target: InstallTarget,
 ) -> Result<CheckOutcome> {
-    let current =
-        parse_version(current_version_str).context("현재 앱 버전 형식을 해석할 수 없습니다.")?;
+    let current = parse_version(current_version_str)
+        .ok_or_else(|| UpdateDetailError::new(UpdateFailureCode::InvalidCurrentVersion))?;
     let agent = build_http_agent(policy, API_TIMEOUT, Some(API_TIMEOUT));
     let mut response = get_with_validated_redirects(&agent, api_url, policy, true)?;
     let status = response.status().as_u16();
@@ -975,12 +1195,11 @@ pub fn check_latest_release_with(
         .read_to_string()
         .context(ReleaseCheckReadError)?;
     let release: GitHubRelease = serde_json::from_str(&body).context(ReleaseCheckParseError)?;
-    ensure!(!release.draft, "공개되지 않은 초안 릴리즈입니다.");
+    if release.draft {
+        return Err(UpdateDetailError::new(UpdateFailureCode::DraftRelease).into());
+    }
     let latest = parse_version(&release.tag_name).ok_or_else(|| {
-        anyhow!(
-            "최신 릴리즈 태그 '{}'의 버전 형식을 해석할 수 없습니다.",
-            release.tag_name
-        )
+        UpdateDetailError::with_detail(UpdateFailureCode::InvalidReleaseTag, &release.tag_name)
     })?;
     let html_url = release
         .html_url
@@ -1127,11 +1346,10 @@ fn download_asset_to_file(
     let status = response.status().as_u16();
     ensure!(status == 200, PackageDownloadHttpError(status));
     let total = response.body().content_length().or(asset.size);
-    if let Some(len) = total {
-        ensure!(
-            len <= MAX_DOWNLOAD_BYTES,
-            "업데이트 패키지 크기가 허용 한도를 초과했습니다."
-        );
+    if let Some(len) = total
+        && len > MAX_DOWNLOAD_BYTES
+    {
+        return Err(UpdateDetailError::new(UpdateFailureCode::PackageTooLarge).into());
     }
     let mut reader = response
         .body_mut()
@@ -1151,11 +1369,10 @@ fn download_asset_to_file(
         }
         downloaded = downloaded
             .checked_add(n as u64)
-            .context("다운로드 크기가 범위를 초과했습니다.")?;
-        ensure!(
-            downloaded <= MAX_DOWNLOAD_BYTES,
-            "업데이트 패키지 크기가 허용 한도를 초과했습니다."
-        );
+            .ok_or_else(|| UpdateDetailError::new(UpdateFailureCode::DownloadSizeOverflow))?;
+        if downloaded > MAX_DOWNLOAD_BYTES {
+            return Err(UpdateDetailError::new(UpdateFailureCode::PackageTooLarge).into());
+        }
         out.write_all(&buf[..n])?;
         hasher.update(&buf[..n]);
         if downloaded.saturating_sub(last_reported) >= 128 * 1024 {
@@ -1169,85 +1386,107 @@ fn download_asset_to_file(
 }
 
 fn validate_archive_entry_path(raw_name: &str, enclosed: Option<&Path>) -> Result<PathBuf> {
-    ensure!(
-        !raw_name.is_empty(),
-        "압축 파일에 비어 있는 경로가 포함되어 있습니다."
-    );
-    ensure!(
-        !raw_name.contains('\0') && !raw_name.contains('\\') && !raw_name.contains(':'),
-        "압축 파일에 허용되지 않는 경로 문자가 포함되어 있습니다: {raw_name}"
-    );
-    ensure!(
-        !raw_name.starts_with('/'),
-        "압축 파일에 절대 경로가 포함되어 있습니다: {raw_name}"
-    );
-    ensure!(
-        !raw_name.split('/').any(|seg| seg == ".."),
-        "압축 파일에 상위 경로 탐색(..)이 포함되어 있습니다: {raw_name}"
-    );
-    let rel = enclosed.with_context(|| {
-        format!("압축 파일에 안전하지 않은 경로가 포함되어 있습니다: {raw_name}")
+    if raw_name.is_empty() {
+        return Err(UpdateDetailError::new(UpdateFailureCode::ArchiveEmptyPath).into());
+    }
+    if raw_name.contains('\0') || raw_name.contains('\\') || raw_name.contains(':') {
+        return Err(UpdateDetailError::with_detail(
+            UpdateFailureCode::ArchiveInvalidChars,
+            raw_name,
+        )
+        .into());
+    }
+    if raw_name.starts_with('/') {
+        return Err(UpdateDetailError::with_detail(
+            UpdateFailureCode::ArchiveAbsolutePath,
+            raw_name,
+        )
+        .into());
+    }
+    if raw_name.split('/').any(|seg| seg == "..") {
+        return Err(UpdateDetailError::with_detail(
+            UpdateFailureCode::ArchiveParentTraversal,
+            raw_name,
+        )
+        .into());
+    }
+    let rel = enclosed.ok_or_else(|| {
+        UpdateDetailError::with_detail(UpdateFailureCode::ArchiveUnsafePath, raw_name)
     })?;
     let mut clean = PathBuf::new();
     for component in rel.components() {
         match component {
             Component::Normal(part) => {
                 let text = part.to_string_lossy();
-                ensure!(
-                    !text.contains(':'),
-                    "압축 파일에 드라이브 문자가 포함되어 있습니다: {raw_name}"
-                );
+                if text.contains(':') {
+                    return Err(UpdateDetailError::with_detail(
+                        UpdateFailureCode::ArchiveDriveLetter,
+                        raw_name,
+                    )
+                    .into());
+                }
                 clean.push(part);
             }
-            _ => bail!(
-                "압축 파일에 상위 경로 탐색(..) 또는 루트 경로가 포함되어 있습니다: {raw_name}"
-            ),
+            _ => {
+                return Err(UpdateDetailError::with_detail(
+                    UpdateFailureCode::ArchiveParentTraversal,
+                    raw_name,
+                )
+                .into());
+            }
         }
     }
-    ensure!(
-        !clean.as_os_str().is_empty(),
-        "압축 파일에 비어 있는 경로가 포함되어 있습니다."
-    );
+    if clean.as_os_str().is_empty() {
+        return Err(UpdateDetailError::new(UpdateFailureCode::ArchiveEmptyPath).into());
+    }
     Ok(clean)
 }
 
 pub fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<usize> {
-    let file = File::open(zip_path).context("압축 파일을 열지 못했습니다.")?;
-    let mut archive = ZipArchive::new(file).context("올바른 ZIP 파일이 아닙니다.")?;
-    ensure!(
-        archive.len() <= MAX_ARCHIVE_ENTRIES,
-        "압축 파일의 항목 수가 허용 한도를 초과했습니다."
-    );
+    let file = File::open(zip_path).map_err(|e| {
+        anyhow::Error::new(e).context(UpdateDetailError::new(UpdateFailureCode::ArchiveOpenFailed))
+    })?;
+    let mut archive = ZipArchive::new(file).map_err(|e| {
+        anyhow::Error::new(e).context(UpdateDetailError::new(UpdateFailureCode::ArchiveInvalidZip))
+    })?;
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(UpdateDetailError::new(UpdateFailureCode::ArchiveTooManyEntries).into());
+    }
 
     // Pass 1: validate every entry path, symlink status, and declared size before writing anything.
     let mut declared_total = 0u64;
     let mut validated_paths = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
         let entry = archive.by_index(i)?;
-        ensure!(
-            !entry.name_raw().contains(&b'\\') && !entry.name_raw().contains(&0),
-            "압축 파일에 허용되지 않는 경로 바이트가 포함되어 있습니다."
-        );
+        if entry.name_raw().contains(&b'\\') || entry.name_raw().contains(&0) {
+            return Err(UpdateDetailError::new(UpdateFailureCode::ArchiveInvalidBytes).into());
+        }
         let raw_name = entry
             .name()
-            .context("압축 파일의 항목 이름을 읽지 못했습니다.")?
+            .map_err(|e| {
+                anyhow::Error::new(e).context(UpdateDetailError::new(
+                    UpdateFailureCode::ArchiveReadEntryName,
+                ))
+            })?
             .into_owned();
         let is_symlink = entry.is_symlink()
             || entry
                 .unix_mode()
                 .is_some_and(|mode| (mode & 0o170000) == 0o120000);
-        ensure!(
-            !is_symlink,
-            "압축 파일에 심볼릭 링크가 포함되어 있어 설치를 중단했습니다: {raw_name}"
-        );
+        if is_symlink {
+            return Err(UpdateDetailError::with_detail(
+                UpdateFailureCode::ArchiveSymlinkBlocked,
+                raw_name,
+            )
+            .into());
+        }
         let rel = validate_archive_entry_path(&raw_name, entry.enclosed_name().as_deref())?;
         declared_total = declared_total
             .checked_add(entry.size())
-            .context("압축 해제 크기가 범위를 초과했습니다.")?;
-        ensure!(
-            declared_total <= MAX_EXTRACTED_BYTES,
-            "압축 해제 크기가 허용 한도를 초과했습니다."
-        );
+            .ok_or_else(|| UpdateDetailError::new(UpdateFailureCode::ExtractSizeOverflow))?;
+        if declared_total > MAX_EXTRACTED_BYTES {
+            return Err(UpdateDetailError::new(UpdateFailureCode::ExtractSizeLimit).into());
+        }
         validated_paths.push(rel);
     }
 
@@ -1268,10 +1507,9 @@ pub fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<usize> {
         }
         let mut entry = archive.by_index(i)?;
         let target = dest_canon.join(&rel);
-        ensure!(
-            target.starts_with(&dest_canon),
-            "압축 해제 대상 경로가 작업 디렉터리를 벗어났습니다."
-        );
+        if !target.starts_with(&dest_canon) {
+            return Err(UpdateDetailError::new(UpdateFailureCode::ExtractEscapeWorkdir).into());
+        }
         if entry.is_dir() {
             fs::create_dir_all(&target)?;
             continue;
@@ -1279,10 +1517,9 @@ pub fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<usize> {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
             let parent_canon = fs::canonicalize(parent)?;
-            ensure!(
-                parent_canon.starts_with(&dest_canon),
-                "압축 해제 대상 디렉터리가 작업 디렉터리를 벗어났습니다."
-            );
+            if !parent_canon.starts_with(&dest_canon) {
+                return Err(UpdateDetailError::new(UpdateFailureCode::ExtractEscapeWorkdir).into());
+            }
         }
         let mut out = File::create(&target)?;
         loop {
@@ -1292,11 +1529,10 @@ pub fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<usize> {
             }
             actual_written = actual_written
                 .checked_add(n as u64)
-                .context("압축 해제 크기가 범위를 초과했습니다.")?;
-            ensure!(
-                actual_written <= MAX_EXTRACTED_BYTES,
-                "압축 해제 크기가 허용 한도를 초과했습니다."
-            );
+                .ok_or_else(|| UpdateDetailError::new(UpdateFailureCode::ExtractSizeOverflow))?;
+            if actual_written > MAX_EXTRACTED_BYTES {
+                return Err(UpdateDetailError::new(UpdateFailureCode::ExtractSizeLimit).into());
+            }
             out.write_all(&buf[..n])?;
         }
         out.flush()?;
@@ -1326,14 +1562,17 @@ pub fn validate_macos_staged_bundle(extracted_dir: &Path) -> Result<PathBuf> {
     let app = candidates
         .into_iter()
         .find(|p| p.is_dir())
-        .context("압축 해제된 패키지에서 AITM.app 번들을 찾을 수 없습니다.")?;
+        .ok_or_else(|| UpdateDetailError::new(UpdateFailureCode::BundleMissingApp))?;
     let macos_bin = app.join("Contents").join("MacOS");
     for binary in ["aitm-desktop", "aitm-daemon", "aitm"] {
         let bin_path = macos_bin.join(binary);
-        ensure!(
-            is_regular_non_symlink_file(&bin_path),
-            "업데이트 패키지에서 필수 실행 파일({binary})을 찾을 수 없습니다."
-        );
+        if !is_regular_non_symlink_file(&bin_path) {
+            return Err(UpdateDetailError::with_detail(
+                UpdateFailureCode::BundleMissingBinary,
+                binary,
+            )
+            .into());
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1345,16 +1584,18 @@ pub fn validate_macos_staged_bundle(extracted_dir: &Path) -> Result<PathBuf> {
         }
     }
     let info_plist = app.join("Contents").join("Info.plist");
-    ensure!(
-        is_regular_non_symlink_file(&info_plist),
-        "업데이트 패키지에서 Info.plist를 찾을 수 없습니다."
-    );
+    if !is_regular_non_symlink_file(&info_plist) {
+        return Err(UpdateDetailError::new(UpdateFailureCode::BundleMissingInfoPlist).into());
+    }
     let plist_bytes = fs::read(&info_plist)?;
     let plist_text = String::from_utf8_lossy(&plist_bytes);
-    ensure!(
-        plist_text.contains(MACOS_BUNDLE_ID),
-        "업데이트 패키지의 번들 식별자가 AITM({MACOS_BUNDLE_ID})과 일치하지 않습니다."
-    );
+    if !plist_text.contains(MACOS_BUNDLE_ID) {
+        return Err(UpdateDetailError::with_detail(
+            UpdateFailureCode::BundleIdMismatch,
+            MACOS_BUNDLE_ID,
+        )
+        .into());
+    }
 
     #[cfg(target_os = "macos")]
     if app.join("Contents").join("_CodeSignature").is_dir() {
@@ -1365,11 +1606,14 @@ pub fn validate_macos_staged_bundle(extracted_dir: &Path) -> Result<PathBuf> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .context("codesign 서명 검증을 실행할 수 없습니다.")?;
-        ensure!(
-            status.success(),
-            "업데이트 패키지의 macOS 코드 서명 검증에 실패했습니다."
-        );
+            .map_err(|e| {
+                anyhow::Error::new(e).context(UpdateDetailError::new(
+                    UpdateFailureCode::CodesignExecFailed,
+                ))
+            })?;
+        if !status.success() {
+            return Err(UpdateDetailError::new(UpdateFailureCode::CodesignVerifyFailed).into());
+        }
     }
 
     Ok(app)
@@ -1395,9 +1639,7 @@ pub fn validate_windows_staged_dir(extracted_dir: &Path) -> Result<PathBuf> {
             return Ok(dir);
         }
     }
-    bail!(
-        "업데이트 패키지에서 aitm-desktop.exe, aitm-daemon.exe, aitm.exe를 모두 찾을 수 없습니다."
-    )
+    Err(UpdateDetailError::new(UpdateFailureCode::WindowsMissingBinaries).into())
 }
 
 pub fn download_and_stage_update(
@@ -1409,15 +1651,14 @@ pub fn download_and_stage_update(
     let asset = update
         .asset
         .as_ref()
-        .context("현재 플랫폼에 맞는 업데이트 패키지가 없습니다.")?;
-    ensure!(
-        update.install_target.supports_self_update(),
-        "{}",
-        update.install_target.unsupported_reason().map_or(
-            "자동 업데이트를 지원하지 않는 설치 경로입니다.",
-            UnsupportedReason::message
-        )
-    );
+        .ok_or_else(|| UpdateDetailError::new(UpdateFailureCode::NoPlatformPackage))?;
+    if !update.install_target.supports_self_update() {
+        let code = update.install_target.unsupported_reason().copied().map_or(
+            UpdateFailureCode::UnsupportedInstallPath,
+            UpdateFailureCode::UnsupportedReason,
+        );
+        return Err(UpdateDetailError::new(code).into());
+    }
 
     fs::create_dir_all(staging_base)?;
     let staging_root = staging_base.join(format!("aitm-update-{}", uuid::Uuid::new_v4()));
@@ -1432,10 +1673,9 @@ pub fn download_and_stage_update(
 
         on_progress(StageProgress::Verifying);
         let computed_sha256 = compute_file_sha256(&archive_path)?;
-        ensure!(
-            computed_sha256 == stream_sha256,
-            "다운로드 파일의 디스크 기록 무결성 확인에 실패했습니다."
-        );
+        if computed_sha256 != stream_sha256 {
+            return Err(UpdateDetailError::new(UpdateFailureCode::DiskWriteIntegrityFailed).into());
+        }
         let digest_verified = if let Some(expected) = asset.sha256.as_deref() {
             verify_sha256(&computed_sha256, expected)?;
             true
@@ -1446,7 +1686,9 @@ pub fn download_and_stage_update(
         on_progress(StageProgress::Extracting);
         let extracted_dir = staging_root.join("extracted");
         let count = extract_zip_safely(&archive_path, &extracted_dir)?;
-        ensure!(count > 0, "업데이트 압축 파일이 비어 있습니다.");
+        if count == 0 {
+            return Err(UpdateDetailError::new(UpdateFailureCode::ArchiveEmpty).into());
+        }
 
         on_progress(StageProgress::Validating);
         let payload_path = match &update.install_target {
@@ -1775,15 +2017,17 @@ pub fn spawn_detached_installer(staged: &StagedUpdate, relaunch: bool) -> Result
                     .stdout(stdout_stdio)
                     .stderr(stderr_stdio);
                 command.process_group(0);
-                command
-                    .spawn()
-                    .context("업데이트 적용 도우미를 시작하지 못했습니다.")?;
+                command.spawn().map_err(|e| {
+                    anyhow::Error::new(e).context(UpdateDetailError::new(
+                        UpdateFailureCode::HelperLaunchFailed,
+                    ))
+                })?;
                 Ok(())
             }
             #[cfg(not(target_os = "macos"))]
             {
                 let _ = (pid, app_path, relaunch_arg);
-                bail!("macOS 번들 업데이트는 macOS에서만 실행할 수 있습니다.")
+                Err(UpdateDetailError::new(UpdateFailureCode::MacosOnlyUpdate).into())
             }
         }
         InstallTarget::WindowsPortableDir { install_dir } => {
@@ -1824,18 +2068,22 @@ pub fn spawn_detached_installer(staged: &StagedUpdate, relaunch: bool) -> Result
                     .stdout(stdout_stdio)
                     .stderr(stderr_stdio)
                     .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-                command
-                    .spawn()
-                    .context("Windows 업데이트 적용 도우미를 시작하지 못했습니다.")?;
+                command.spawn().map_err(|e| {
+                    anyhow::Error::new(e).context(UpdateDetailError::new(
+                        UpdateFailureCode::HelperLaunchFailed,
+                    ))
+                })?;
                 Ok(())
             }
             #[cfg(not(windows))]
             {
                 let _ = (pid, install_dir, relaunch_arg);
-                bail!("Windows 업데이트는 Windows에서만 실행할 수 있습니다.")
+                Err(UpdateDetailError::new(UpdateFailureCode::WindowsOnlyUpdate).into())
             }
         }
-        InstallTarget::Unsupported(reason) => bail!("{}", reason.message()),
+        InstallTarget::Unsupported(reason) => {
+            Err(UpdateDetailError::new(UpdateFailureCode::UnsupportedReason(*reason)).into())
+        }
     }
 }
 

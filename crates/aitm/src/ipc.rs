@@ -1,4 +1,8 @@
-use crate::{Event, Snapshot, hooks::Hook};
+use crate::{
+    Event, Snapshot,
+    hooks::Hook,
+    locale::{CoreMsg, Locale, core_fmt_for, core_tr_for},
+};
 use anyhow::{Context, Result, ensure};
 use directories::ProjectDirs;
 use interprocess::local_socket::{Name, Stream, prelude::*};
@@ -118,11 +122,145 @@ pub struct Envelope {
     pub key: String,
     pub request: Request,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpcErrorCode {
+    NotChromeConversation,
+    UnverifiedWebUrl,
+    BrowserRequestUnavailable,
+    BrowserRequestChanged,
+    NoObservedChromeTab,
+    ChromeTabClosed,
+    ChromeTabDiscarded,
+    ChromeTabChangedFocus,
+    ChromeWindowUnavailable,
+    ChromeTabOpenFailed,
+    ChromeTabMissingRefresh,
+    ChromeTabChangedRefresh,
+    ChromeWindowCommFailed,
+    ChromeSnapshotFailed,
+    ChromeReopenFailed,
+    ChromePromptReadFailed,
+    ChromeProfileDisconnected,
+    ChromeObserverBusy,
+    ChromeResponseLost,
+    RenameInvalid,
+    NoIssueToAck,
+    TerminalNoTab,
+    TerminalAutomationDenied,
+    TerminalOpenTabFailed,
+    TerminalSessionEnded,
+    TerminalUnsupported,
+    TerminalTmuxAddressInvalid,
+    TerminalTmuxPaneUnverified,
+    TerminalTmuxBinaryMissing,
+    TerminalTmuxOpenFailed,
+    TerminalTmuxPaneMissing,
+    TerminalTmuxPaneChanged,
+    TerminalTmuxTabAmbiguous,
+    TerminalTmuxPaneNotActivated,
+}
+
+impl IpcErrorCode {
+    pub const fn core_msg(self) -> CoreMsg {
+        match self {
+            Self::NotChromeConversation => CoreMsg::IpcNotChromeConversation,
+            Self::UnverifiedWebUrl => CoreMsg::IpcUnverifiedWebUrl,
+            Self::BrowserRequestUnavailable => CoreMsg::IpcBrowserRequestUnavailable,
+            Self::BrowserRequestChanged => CoreMsg::IpcBrowserRequestChanged,
+            Self::NoObservedChromeTab => CoreMsg::IpcNoObservedChromeTab,
+            Self::ChromeTabClosed => CoreMsg::IpcChromeTabClosed,
+            Self::ChromeTabDiscarded => CoreMsg::IpcChromeTabDiscarded,
+            Self::ChromeTabChangedFocus => CoreMsg::IpcChromeTabChangedFocus,
+            Self::ChromeWindowUnavailable => CoreMsg::IpcChromeWindowUnavailable,
+            Self::ChromeTabOpenFailed => CoreMsg::IpcChromeTabOpenFailed,
+            Self::ChromeTabMissingRefresh => CoreMsg::IpcChromeTabMissingRefresh,
+            Self::ChromeTabChangedRefresh => CoreMsg::IpcChromeTabChangedRefresh,
+            Self::ChromeWindowCommFailed => CoreMsg::IpcChromeWindowCommFailed,
+            Self::ChromeSnapshotFailed => CoreMsg::IpcChromeSnapshotFailed,
+            Self::ChromeReopenFailed => CoreMsg::IpcChromeReopenFailed,
+            Self::ChromePromptReadFailed => CoreMsg::IpcChromePromptReadFailed,
+            Self::ChromeProfileDisconnected => CoreMsg::IpcChromeProfileDisconnected,
+            Self::ChromeObserverBusy => CoreMsg::IpcChromeObserverBusy,
+            Self::ChromeResponseLost => CoreMsg::IpcChromeResponseLost,
+            Self::RenameInvalid => CoreMsg::IpcRenameInvalid,
+            Self::NoIssueToAck => CoreMsg::IpcNoIssueToAck,
+            Self::TerminalNoTab => CoreMsg::TerminalNoTab,
+            Self::TerminalAutomationDenied => CoreMsg::TerminalAutomationDenied,
+            Self::TerminalOpenTabFailed => CoreMsg::TerminalOpenTabFailed,
+            Self::TerminalSessionEnded => CoreMsg::TerminalSessionEnded,
+            Self::TerminalUnsupported => CoreMsg::TerminalUnsupportedTerminal,
+            Self::TerminalTmuxAddressInvalid => CoreMsg::TerminalTmuxAddressInvalid,
+            Self::TerminalTmuxPaneUnverified => CoreMsg::TerminalTmuxPaneUnverified,
+            Self::TerminalTmuxBinaryMissing => CoreMsg::TerminalTmuxBinaryMissing,
+            Self::TerminalTmuxOpenFailed => CoreMsg::TerminalTmuxOpenFailed,
+            Self::TerminalTmuxPaneMissing => CoreMsg::TerminalTmuxPaneMissing,
+            Self::TerminalTmuxPaneChanged => CoreMsg::TerminalTmuxPaneChanged,
+            Self::TerminalTmuxTabAmbiguous => CoreMsg::TerminalTmuxTabAmbiguous,
+            Self::TerminalTmuxPaneNotActivated => CoreMsg::TerminalTmuxPaneNotActivated,
+        }
+    }
+
+    pub fn message_for(self, loc: Locale, detail: Option<&str>) -> String {
+        match self {
+            Self::TerminalOpenTabFailed | Self::TerminalTmuxOpenFailed => {
+                core_fmt_for(loc, self.core_msg(), &[("error", detail.unwrap_or(""))])
+            }
+            _ => core_tr_for(loc, self.core_msg()).to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IpcError {
+    pub code: IpcErrorCode,
+    pub detail: Option<String>,
+}
+
+impl IpcError {
+    pub const fn new(code: IpcErrorCode) -> Self {
+        Self { code, detail: None }
+    }
+
+    pub fn with_detail(code: IpcErrorCode, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: Some(detail.into()),
+        }
+    }
+
+    pub fn message_for(&self, loc: Locale) -> String {
+        self.code.message_for(loc, self.detail.as_deref())
+    }
+}
+
+impl std::fmt::Display for IpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message_for(Locale::En))
+    }
+}
+
+impl std::error::Error for IpcError {}
+
+pub fn localize_error(error: &anyhow::Error, loc: Locale) -> String {
+    if let Some(ipc) = error.downcast_ref::<IpcError>() {
+        return ipc.message_for(loc);
+    }
+    if let Some(host) = error.downcast_ref::<crate::setup::ChromeHostError>() {
+        return host.message_for(loc).to_owned();
+    }
+    error.to_string()
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Reply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_coverage: Option<crate::navigation::BrowserCoverage>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<IpcErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<String>,
     pub snapshot: Option<Snapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::usage::Page>,
@@ -231,6 +369,12 @@ pub fn send(request: Request) -> Result<Reply> {
 
 fn read_reply(stream: &Stream) -> Result<Reply> {
     let reply: Reply = read_json(stream, 64 * 1024 * 1024)?;
+    if let Some(code) = reply.error_code {
+        return Err(anyhow::Error::new(IpcError {
+            code,
+            detail: reply.error_detail,
+        }));
+    }
     if let Some(s) = reply.error {
         anyhow::bail!("{s}")
     }

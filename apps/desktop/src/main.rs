@@ -10,6 +10,7 @@ mod detail;
 mod doctor;
 mod explorer;
 mod feed;
+mod i18n;
 mod local;
 mod monitor;
 mod motion;
@@ -60,26 +61,18 @@ impl Page {
     }
 
     fn name_for(self, loc: Locale) -> &'static str {
-        match loc {
-            Locale::Ko => match self {
-                Self::Onboarding => "시작 가이드",
-                Self::Monitor => "모니터",
-                Self::Performance => "성능",
-                Self::Usage => "사용량",
-                Self::ToolCalls => "툴콜",
-                Self::Settings => "설정",
-                Self::History => "기록",
+        tr_for(
+            loc,
+            match self {
+                Self::Onboarding => Msg::NavOnboarding,
+                Self::Monitor => Msg::NavMonitor,
+                Self::Performance => Msg::NavPerformance,
+                Self::Usage => Msg::NavUsage,
+                Self::ToolCalls => Msg::NavToolCalls,
+                Self::Settings => Msg::NavSettings,
+                Self::History => Msg::NavHistory,
             },
-            Locale::En => match self {
-                Self::Onboarding => "Getting Started",
-                Self::Monitor => "Explorer",
-                Self::Performance => "Performance",
-                Self::Usage => "Usage",
-                Self::ToolCalls => "Tool Calls",
-                Self::Settings => "Settings",
-                Self::History => "History",
-            },
-        }
+        )
     }
 }
 struct Board {
@@ -136,6 +129,7 @@ struct Board {
     chrome_check: connections::ChromeCheck,
     onboarding: onboarding::State,
     notice: String,
+    collector_notice_active: bool,
     fallback: bool,
     rescanning: bool,
     browser_syncing: Option<Key>,
@@ -154,22 +148,18 @@ impl Board {
         feed: &Entity<Feed>,
         updater: &Entity<update::Updater>,
     ) -> Self {
-        let search =
-            c.new(|c| InputState::new(w, c).placeholder(t("세션 검색", "Search sessions")));
-        let rename = c.new(|c| InputState::new(w, c).placeholder(t("세션 이름", "Session name")));
-        let usage_search =
-            c.new(|c| InputState::new(w, c).placeholder(t("사용량 검색", "Search usage")));
+        let search = c.new(|c| InputState::new(w, c).placeholder(tr(Msg::NavSearchSessions)));
+        let rename =
+            c.new(|c| InputState::new(w, c).placeholder(tr(Msg::MainPlaceholderSessionName)));
+        let usage_search = c.new(|c| InputState::new(w, c).placeholder(tr(Msg::NavSearchUsage)));
         let tool_calls_search =
-            c.new(|c| InputState::new(w, c).placeholder(t("툴콜 검색", "Search tool calls")));
-        let session_tool_calls_search = c.new(|c| {
-            InputState::new(w, c).placeholder(t("도구·대상 필터...", "Filter tool or target..."))
-        });
-        let extension = c.new(|c| {
-            InputState::new(w, c)
-                .placeholder(t("Chrome 확장 ID (32자)", "Chrome extension ID (32 chars)"))
-        });
+            c.new(|c| InputState::new(w, c).placeholder(tr(Msg::NavSearchToolCalls)));
+        let session_tool_calls_search =
+            c.new(|c| InputState::new(w, c).placeholder(tr(Msg::MainPlaceholderFilterToolTarget)));
+        let extension =
+            c.new(|c| InputState::new(w, c).placeholder(tr(Msg::MainPlaceholderChromeExtId)));
         let observation_search =
-            c.new(|c| InputState::new(w, c).placeholder(t("소스 검색", "Search sources")));
+            c.new(|c| InputState::new(w, c).placeholder(tr(Msg::ConnectionsSearchSources)));
         let watches = vec![
             c.observe_in(feed, w, |b, feed, _, c| {
                 let feed = feed.read(c);
@@ -183,11 +173,9 @@ impl Board {
                     b.tool_calls.on_collector_reconnected();
                     b.usage.on_collector_reconnected();
                 }
-                if reconnected
-                    && (b.notice.contains("수집기")
-                        || b.notice.to_ascii_lowercase().contains("collector"))
-                {
-                    b.notice = t("수집기에 다시 연결했습니다.", "Reconnected to collector.").into();
+                if reconnected && b.collector_notice_active {
+                    b.collector_notice_active = false;
+                    b.notice = tr(Msg::MainNoticeReconnected).into();
                 }
                 c.notify();
             }),
@@ -295,6 +283,7 @@ impl Board {
             chrome_check: connections::ChromeCheck::default(),
             onboarding: onboarding::State::new(),
             notice: String::new(),
+            collector_notice_active: false,
             fallback: false,
             rescanning: false,
             browser_syncing: None,
@@ -344,7 +333,10 @@ impl Board {
                 .terminal_origins
                 .get(&process)
                 .and_then(|v| v.clone())
-                .unwrap_or_else(|| format!("Terminal · PID {}", process.pid));
+                .unwrap_or_else(|| {
+                    let pid = process.pid.to_string();
+                    fmt(Msg::MainOriginTerminalPid, &[("pid", &pid)])
+                });
             return Some(("terminal", ACCENT, label));
         }
         #[cfg(not(target_os = "macos"))]
@@ -452,7 +444,7 @@ impl Board {
         actions = actions.child(
             control(
                 "update-banner-details",
-                t("업데이트 자세히 보기", "View update details"),
+                tr(Msg::MainBannerViewUpdateDetails),
                 false,
                 c,
                 |b, _, _| b.open_settings(SettingsSection::General),
@@ -460,14 +452,14 @@ impl Board {
             .h(px(22.))
             .px(px(8.))
             .text_size(px(11.5))
-            .child(t("자세히", "Details")),
+            .child(tr(Msg::CommonDetailsMore)),
         );
         if model.can_dismiss {
             let dismiss_tag = model.tag_name;
             actions = actions.child(
                 control(
                     "update-banner-dismiss",
-                    t("업데이트 배너 닫기", "Dismiss update banner"),
+                    tr(Msg::MainBannerDismissUpdate),
                     false,
                     c,
                     move |b, _, _| b.dismiss_update_banner(dismiss_tag.clone()),
@@ -475,7 +467,7 @@ impl Board {
                 .h(px(22.))
                 .px(px(8.))
                 .text_size(px(11.5))
-                .child(t("닫기", "Dismiss")),
+                .child(tr(Msg::CommonDismiss)),
             );
         }
 
@@ -513,19 +505,10 @@ impl Board {
     }
     fn open_release_url(&mut self, url: &str) {
         match open::that(url) {
-            Ok(()) => {
-                self.notice = t(
-                    "릴리즈 페이지를 기본 브라우저에서 열었습니다.",
-                    "Opened release page in default browser.",
-                )
-                .into()
-            }
+            Ok(()) => self.notice = tr(Msg::MainNoticeOpenedReleasePage).into(),
             Err(err) => {
-                self.notice = if locale().is_en() {
-                    format!("Could not open release page. {err}")
-                } else {
-                    format!("릴리즈 페이지를 열지 못했습니다. {err}")
-                }
+                let err_s = err.to_string();
+                self.notice = fmt(Msg::MainNoticeOpenReleaseFailed, &[("err", &err_s)]);
             }
         }
     }
@@ -536,56 +519,53 @@ impl Board {
                 self.notice.clear();
             }
             Err(err) => {
-                self.notice = if locale().is_en() {
-                    format!("Could not save auto-update check setting. {err}")
-                } else {
-                    format!("업데이트 자동 확인 설정을 저장하지 못했습니다. {err}")
-                };
+                let err_s = err.to_string();
+                self.notice = fmt(Msg::MainNoticeSaveAutoUpdateFailed, &[("err", &err_s)]);
             }
         }
     }
-    fn set_locale(&mut self, next: Locale, w: &mut Window, c: &mut Context<Self>) {
-        match aitm::locale::save_and_apply(next) {
-            Ok(()) => {
+    fn set_locale_preference(
+        &mut self,
+        next: LocalePreference,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        match aitm::locale::save_and_apply_preference(next) {
+            Ok(_) => {
                 self.notice.clear();
+                self.collector_notice_active = false;
                 self.search.update(c, |input, c| {
-                    input.set_placeholder(t("세션 검색", "Search sessions"), w, c);
+                    input.set_placeholder(tr(Msg::NavSearchSessions), w, c);
                 });
                 self.rename.update(c, |input, c| {
-                    input.set_placeholder(t("세션 이름", "Session name"), w, c);
+                    input.set_placeholder(tr(Msg::MainPlaceholderSessionName), w, c);
                 });
                 self.usage_search.update(c, |input, c| {
-                    input.set_placeholder(t("사용량 검색", "Search usage"), w, c);
+                    input.set_placeholder(tr(Msg::NavSearchUsage), w, c);
                 });
                 self.tool_calls_search.update(c, |input, c| {
-                    input.set_placeholder(t("툴콜 검색", "Search tool calls"), w, c);
+                    input.set_placeholder(tr(Msg::NavSearchToolCalls), w, c);
                 });
                 self.session_tool_calls_search.update(c, |input, c| {
-                    input.set_placeholder(t("도구·대상 필터...", "Filter tool or target..."), w, c);
+                    input.set_placeholder(tr(Msg::MainPlaceholderFilterToolTarget), w, c);
                 });
                 self.extension.update(c, |input, c| {
-                    input.set_placeholder(
-                        t("Chrome 확장 ID (32자)", "Chrome extension ID (32 chars)"),
-                        w,
-                        c,
-                    );
+                    input.set_placeholder(tr(Msg::MainPlaceholderChromeExtId), w, c);
                 });
                 self.observation_search.update(c, |input, c| {
-                    input.set_placeholder(t("소스 검색", "Search sources"), w, c);
+                    input.set_placeholder(tr(Msg::ConnectionsSearchSources), w, c);
                 });
                 #[cfg(target_os = "macos")]
                 {
                     let feed = c.global::<Desktop>().feed.clone();
                     top_bar::refresh(feed.read(c));
+                    attention::refresh_locale(c);
                 }
                 c.notify();
             }
             Err(err) => {
-                self.notice = if locale().is_en() {
-                    format!("Could not save language setting. {err}")
-                } else {
-                    format!("언어 설정을 저장하지 못했습니다. {err}")
-                };
+                let err_s = err.to_string();
+                self.notice = fmt(Msg::MainNoticeSaveLanguageFailed, &[("err", &err_s)]);
             }
         }
     }
@@ -605,11 +585,8 @@ impl Board {
         c.global::<Desktop>().collector.poll_now();
     }
     fn restart_collector(&mut self, c: &mut Context<Self>) {
-        self.notice = t(
-            "수집기를 재시작하고 다시 연결하는 중입니다…",
-            "Restarting and reconnecting to collector…",
-        )
-        .into();
+        self.notice = tr(Msg::CommonRestartingCollector).into();
+        self.collector_notice_active = true;
         c.global::<Desktop>().collector.restart();
         c.notify();
     }
@@ -619,7 +596,7 @@ impl Board {
                 source: source.clone(),
                 enabled: true,
             },
-            t("관측을 재개했습니다.", "Observation resumed."),
+            tr(Msg::ConnectionsNoticeResumed),
         ) {
             self.set_feed_paused(c, &source, false);
             self.notice = format!("{source} · {}", self.notice);
@@ -678,34 +655,26 @@ impl Board {
             return;
         }
         self.rescanning = true;
-        self.notice = t(
-            "로컬 세션을 다시 스캔하는 중입니다…",
-            "Rescanning local sessions…",
-        )
-        .into();
+        self.notice = tr(Msg::MainNoticeRescanningLocal).into();
         c.notify();
         c.spawn(async move |this, c| {
             let result = c
                 .background_executor()
-                .spawn(async move { send(Request::Rescan).map(|_| ()).map_err(|e| e.to_string()) })
+                .spawn(async move {
+                    send(Request::Rescan)
+                        .map(|_| ())
+                        .map_err(|e| aitm::ipc::localize_error(&e, locale()))
+                })
                 .await;
             let _ = this.update(c, |b, c| {
                 b.rescanning = false;
                 match result {
                     Ok(()) => {
-                        b.notice = t(
-                            "로컬 세션을 다시 스캔했습니다.",
-                            "Local sessions rescanned.",
-                        )
-                        .into();
+                        b.notice = tr(Msg::MainNoticeRescannedLocal).into();
                         b.poll_collector(c);
                     }
                     Err(err) => {
-                        b.notice = if locale().is_en() {
-                            format!("Local rescan failed. {err}")
-                        } else {
-                            format!("로컬 다시 스캔에 실패했습니다. {err}")
-                        };
+                        b.notice = fmt(Msg::MainNoticeRescanLocalFailed, &[("err", &err)]);
                     }
                 }
                 c.notify();
@@ -719,11 +688,7 @@ impl Board {
         }
         self.browser_syncing = Some(key.clone());
         self.fallback = false;
-        self.notice = t(
-            "Chrome 스냅샷을 다시 요청하는 중입니다…",
-            "Requesting fresh Chrome snapshot…",
-        )
-        .into();
+        self.notice = tr(Msg::MainNoticeRequestingChromeSnapshot).into();
         c.notify();
         let request_key = key.clone();
         c.spawn(async move |this, c| {
@@ -735,7 +700,7 @@ impl Board {
                         session: request_key.1,
                     })
                     .map(|_| ())
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| aitm::ipc::localize_error(&e, locale()))
                 })
                 .await;
             let _ = this.update(c, |b, c| {
@@ -743,11 +708,7 @@ impl Board {
                 b.refresh_chrome_host();
                 match result {
                     Ok(()) => {
-                        b.notice = t(
-                            "Chrome 탭에서 최신 스냅샷을 요청했습니다.",
-                            "Requested latest snapshot from Chrome tab.",
-                        )
-                        .into();
+                        b.notice = tr(Msg::MainNoticeRequestedChromeSnapshot).into();
                         b.poll_collector(c);
                     }
                     Err(err) => {
@@ -762,26 +723,18 @@ impl Board {
     }
     fn reopen_browser(&mut self, key: Key, c: &mut Context<Self>) {
         let Some(session) = self.data.get_session(&key.0, &key.1) else {
-            self.notice = t("세션을 찾을 수 없습니다.", "Session not found.").into();
+            self.notice = tr(Msg::MainNoticeSessionNotFound).into();
             return;
         };
         let Some(url) = aitm::navigation::verified_conversation_url(session) else {
-            self.notice = t(
-                "등록된 웹 소스의 검증된 대화 주소를 확인할 수 없습니다.",
-                "Could not verify a conversation URL for this web source.",
-            )
-            .into();
+            self.notice = tr(Msg::MainNoticeUnverifiedWebUrl).into();
             return;
         };
         if self.browser_syncing.is_some() {
             return;
         }
         self.browser_syncing = Some(key.clone());
-        self.notice = t(
-            "Chrome 대화를 다시 여는 중입니다…",
-            "Reopening Chrome conversation…",
-        )
-        .into();
+        self.notice = tr(Msg::MainNoticeReopeningChromeChat).into();
         c.notify();
         let request_key = key.clone();
         c.spawn(async move |this, c| {
@@ -792,23 +745,12 @@ impl Board {
                         source: request_key.0,
                         session: request_key.1,
                     }) {
-                        Ok(_) => Ok(t(
-                            "Chrome에서 대화를 다시 열었습니다.",
-                            "Reopened conversation in Chrome.",
-                        )),
+                        Ok(_) => Ok(tr(Msg::MainNoticeReopenedChromeChat)),
                         Err(_) => open::that(&url)
-                            .map(|_| {
-                                t(
-                                    "기본 브라우저에서 검증된 대화 주소를 열었습니다.",
-                                    "Opened verified conversation URL in default browser.",
-                                )
-                            })
+                            .map(|_| tr(Msg::MainNoticeOpenedUrlDefaultBrowser))
                             .map_err(|e| {
-                                if locale().is_en() {
-                                    format!("Could not open conversation. {e}")
-                                } else {
-                                    format!("대화를 열지 못했습니다. {e}")
-                                }
+                                let err_s = e.to_string();
+                                fmt(Msg::MainNoticeOpenChatFailed, &[("err", &err_s)])
                             }),
                     }
                 })
@@ -831,11 +773,7 @@ impl Board {
     }
     fn repair_chrome_host(&mut self) {
         let Some(binary) = self.aitm_binary_path() else {
-            self.notice = t(
-                "aitm 실행 파일을 찾을 수 없습니다. 연결 설정에서 경로를 확인하세요.",
-                "Could not locate the aitm binary. Check paths in Settings → Connections.",
-            )
-            .into();
+            self.notice = tr(Msg::MainNoticeBinaryNotFound).into();
             return;
         };
         if let Some(ext_id) = self.chrome_host.extension_id().map(str::to_owned) {
@@ -844,18 +782,12 @@ impl Board {
                 match aitm::setup::refresh_staged_chrome_host(&binary) {
                     Ok(()) => {
                         self.refresh_chrome_host();
-                        self.notice = t(
-                            "Chrome 네이티브 브리지를 최신 상태로 갱신했습니다.",
-                            "Refreshed the Chrome native bridge.",
-                        )
-                        .into();
+                        self.notice = tr(Msg::MainNoticeChromeBridgeRefreshed).into();
                     }
                     Err(err) => {
-                        self.notice = if locale().is_en() {
-                            format!("Failed to refresh Chrome bridge. {err}")
-                        } else {
-                            format!("Chrome 브리지 갱신에 실패했습니다. {err}")
-                        };
+                        let err_s = err.to_string();
+                        self.notice =
+                            fmt(Msg::MainNoticeChromeBridgeRefreshFailed, &[("err", &err_s)]);
                     }
                 }
                 return;
@@ -863,28 +795,20 @@ impl Board {
             match aitm::setup::register_chrome_host(&binary, &ext_id) {
                 Ok(_) => {
                     self.refresh_chrome_host();
-                    self.notice = t(
-                        "Chrome 네이티브 브리지를 다시 등록했습니다. Chrome 대화 탭을 새로고침하거나 스냅샷을 다시 요청하세요.",
-                        "Re-registered the Chrome native bridge. Reload your Chrome tab or request a fresh snapshot.",
-                    )
-                    .into();
+                    self.notice = tr(Msg::MainNoticeChromeBridgeReregistered).into();
                 }
                 Err(err) => {
-                    self.notice = if locale().is_en() {
-                        format!("Failed to re-register Chrome bridge. {err}")
-                    } else {
-                        format!("Chrome 브리지 재등록에 실패했습니다. {err}")
-                    };
+                    let err_s = err.to_string();
+                    self.notice = fmt(
+                        Msg::MainNoticeChromeBridgeReregisterFailed,
+                        &[("err", &err_s)],
+                    );
                 }
             }
         } else {
             self.open_settings(SettingsSection::Connections);
             self.expanded.insert("chrome".into());
-            self.notice = t(
-                "Chrome 확장 ID를 입력해 브리지를 등록해 주세요.",
-                "Enter your Chrome extension ID to register the bridge.",
-            )
-            .into();
+            self.notice = tr(Msg::MainNoticeEnterExtId).into();
         }
     }
     fn query(&self, c: &App) -> String {
@@ -971,13 +895,14 @@ impl Board {
         }
     }
     fn cmd(&mut self, request: Request, ok: &str) -> bool {
+        self.collector_notice_active = false;
         match send(request) {
             Ok(_) => {
                 self.notice = ok.into();
                 true
             }
             Err(e) => {
-                self.notice = e.to_string();
+                self.notice = aitm::ipc::localize_error(&e, locale());
                 false
             }
         }
@@ -1063,7 +988,7 @@ impl Board {
                     session,
                     title,
                 },
-                t("이름을 저장했습니다.", "Saved name."),
+                tr(Msg::MainNoticeSavedName),
             ) {
                 self.editing = false;
                 self.root.focus(w, c);
@@ -1211,13 +1136,13 @@ impl Board {
                     .font_weight(FontWeight::BOLD)
                     .mr(px(if compact { 4. } else { 10. })),
             );
-        for (page, name) in [
-            (Page::Monitor, "activity"),
-            (Page::Performance, "gauge"),
-            (Page::Usage, "database"),
-            (Page::ToolCalls, "wrench"),
-            (Page::History, "clock-3"),
-            (Page::Settings, "sliders-vertical"),
+        for (page, name, debug_id) in [
+            (Page::Monitor, "activity", "nav-tab-monitor"),
+            (Page::Performance, "gauge", "nav-tab-performance"),
+            (Page::Usage, "database", "nav-tab-usage"),
+            (Page::ToolCalls, "wrench", "nav-tab-tool-calls"),
+            (Page::History, "clock-3", "nav-tab-history"),
+            (Page::Settings, "sliders-vertical", "nav-tab-settings"),
         ] {
             let active = self.page == page;
             let show_update_dot =
@@ -1230,6 +1155,7 @@ impl Board {
                         b.run_doctor(None, c);
                     }
                 })
+                .debug_selector(move || debug_id.into())
                 .aria_selected(active)
                 .h(px(28.))
                 .rounded(px(7.))
@@ -1263,7 +1189,7 @@ impl Board {
                     tab.child(glyph(name, if active { ACCENT } else { MUTED }, 13.5))
                 })
                 .child(if page == Page::Monitor {
-                    t("세션 탐색기", "Explorer")
+                    tr(Msg::NavMonitorTab)
                 } else {
                     page.name()
                 })
@@ -1271,6 +1197,7 @@ impl Board {
             );
         }
         let search_empty = self.active_search().read(c).value().is_empty();
+        let loc = locale();
         // Search stays last so Cmd/Ctrl+K followed by Tab reaches the first page control.
         bar.child(div().flex_1())
             .child(self.doctor_status_button(compact, c))
@@ -1284,20 +1211,20 @@ impl Board {
                         | Page::Performance
                 ),
                 |bar| {
-                    let search_w = match (compact, locale().is_en(), self.page) {
+                    let search_w = match (compact, loc.is_cjk(), self.page) {
                         (false, _, _) => 204.,
-                        (true, true, Page::Monitor | Page::ToolCalls | Page::Usage) => 164.,
-                        (true, true, _) => 132.,
-                        (true, false, _) => 134.,
+                        (true, true, _) => 134.,
+                        (true, false, Page::Monitor | Page::ToolCalls | Page::Usage) => 140.,
+                        (true, false, _) => 124.,
                     };
                     let mut input = Input::new(self.active_search())
                         .small()
                         .appearance(false)
                         .bordered(false)
                         .aria_label(match self.page {
-                            Page::Usage => t("사용량 검색", "Search usage"),
-                            Page::ToolCalls => t("툴콜 검색", "Search tool calls"),
-                            _ => t("세션 검색", "Search sessions"),
+                            Page::Usage => tr(Msg::NavSearchUsage),
+                            Page::ToolCalls => tr(Msg::NavSearchToolCalls),
+                            _ => tr(Msg::NavSearchSessions),
                         })
                         .prefix(glyph("search", MUTED, 13.))
                         .cleanable(true);
@@ -1313,6 +1240,8 @@ impl Board {
                     }
                     bar.child(
                         row()
+                            .id("nav-search-box")
+                            .debug_selector(|| "nav-search-box".into())
                             .h(px(28.))
                             .w(px(search_w))
                             .px(px(7.))
@@ -1324,6 +1253,7 @@ impl Board {
                     )
                 },
             )
+
     }
 }
 impl Render for Board {
@@ -1374,19 +1304,22 @@ impl Render for Board {
                     .border_color(rgb(LINE))
             });
         }
-        let mut root = col()
-            .size_full()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
-            .text_size(px(13.))
-            .font_family(".SystemUIFont")
-            .track_focus(&self.root)
-            .capture_key_down(c.listener(|b, e, w, c| b.key(e, w, c)))
-            .child(if self.page == Page::Onboarding {
-                self.onboarding_top(compact, c)
-            } else {
-                self.top(compact, c)
-            });
+        let mut root = with_font_fallbacks(
+            col()
+                .size_full()
+                .bg(rgb(BG))
+                .text_color(rgb(TEXT))
+                .text_size(px(13.))
+                .font_family(".SystemUIFont"),
+            locale(),
+        )
+        .track_focus(&self.root)
+        .capture_key_down(c.listener(|b, e, w, c| b.key(e, w, c)))
+        .child(if self.page == Page::Onboarding {
+            self.onboarding_top(compact, c)
+        } else {
+            self.top(compact, c)
+        });
         if let Some(e) = &self.status
             && !matches!(self.page, Page::Settings | Page::Onboarding)
         {
@@ -1406,7 +1339,7 @@ impl Render for Board {
                     )
                     .child(button(
                         "banner-restart-collector",
-                        t("수집기 재시작", "Restart collector"),
+                        tr(Msg::CommonRestartCollector),
                         true,
                         c,
                         |b, _, c| b.restart_collector(c),
@@ -1423,15 +1356,10 @@ impl Render for Board {
         let session_count = {
             let n = self.data.sessions.len();
             if self.page == Page::Usage {
-                format!("{} {n}", t("모니터 세션", "Monitor sessions"))
-            } else if locale().is_en() {
-                if n == 1 {
-                    "1 session".into()
-                } else {
-                    format!("{n} sessions")
-                }
+                let n_s = n.to_string();
+                fmt(Msg::MainFooterMonitorSessions, &[("count", &n_s)])
             } else {
-                format!("{n}개 세션")
+                plural(Msg::CommonSessionCountOne, Msg::CommonSessionCountOther, n)
             }
         };
         let mut footer = row()
@@ -1449,11 +1377,11 @@ impl Render for Board {
         if show_timeline_legend {
             footer = footer.children(
                 [
-                    (t("실행", "Running"), GREEN),
-                    (t("도구", "Tool"), VIOLET),
-                    (t("응답 필요", "Needs Response"), AMBER),
-                    (t("미확인 결과", "Unread Result"), BLUE),
-                    (t("관측 공백", "Observation Gap"), RED),
+                    (tr(Msg::CommonRunningShort), GREEN),
+                    (tr(Msg::CommonTool), VIOLET),
+                    (tr(Msg::CommonNeedsResponse), AMBER),
+                    (tr(Msg::CommonUnreadResult), BLUE),
+                    (tr(Msg::MainLegendObservationGap), RED),
                 ]
                 .map(|(v, col)| {
                     row()
@@ -1569,11 +1497,7 @@ impl Route {
                     board.select(key);
                     board.reveal_selected_row(c);
                 } else {
-                    board.notice = t(
-                        "세션을 더 이상 관측할 수 없습니다.",
-                        "Session is no longer observed.",
-                    )
-                    .into();
+                    board.notice = tr(Msg::MainNoticeSessionNoLongerObserved).into();
                 }
             }
         }

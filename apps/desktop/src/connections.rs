@@ -45,7 +45,7 @@ impl SetupFiles {
             [
                 (
                     "hook-config",
-                    t("Claude Code hook 설정", "Claude Code hook setup"),
+                    tr(Msg::ConnectionsClaudeHookSetup),
                     format!(
                         "{py} {} claude --binary {binary} --output aitm-hooks.json",
                         quote(script)
@@ -53,7 +53,7 @@ impl SetupFiles {
                 ),
                 (
                     "hook-start",
-                    t("Claude Code 실행", "Launch Claude Code"),
+                    tr(Msg::ConnectionsLaunchClaudeCode),
                     "claude --settings ./aitm-hooks.json".into(),
                 ),
             ]
@@ -66,7 +66,7 @@ impl SetupFiles {
             ),
             (
                 "orca-sync",
-                t("Orca 세션 연결", "Connect Orca sessions"),
+                tr(Msg::ConnectionsConnectOrca),
                 format!("{prefix}{binary} orca"),
             ),
         ])
@@ -123,14 +123,7 @@ impl SetupFiles {
 }
 
 fn setup_files_missing(details: Div) -> Div {
-    details.child(txt(
-        t(
-            "연결 파일을 찾을 수 없습니다. 배포 ZIP을 한 폴더에 풀고 README.txt의 연결 절차를 확인하세요.",
-            "Setup files not found. Extract the release ZIP into one folder and follow README.txt.",
-        ),
-        13.,
-        AMBER,
-    ))
+    details.child(txt(tr(Msg::ConnectionsSetupFilesMissing), 13., AMBER))
 }
 
 fn quote(path: &Path) -> String {
@@ -184,11 +177,11 @@ enum ObservationState {
 impl ObservationState {
     fn display(self) -> (&'static str, u32) {
         match self {
-            Self::Lost => (t("관측 끊김", "Disconnected"), RED),
-            Self::Offline => (t("현재 연결 미확인", "Unverified"), AMBER),
-            Self::Connected => (t("연결됨", "Connected"), GREEN),
-            Self::Paused => (t("일시 정지", "Paused"), AMBER),
-            Self::History => (t("기록만 있음", "History only"), SUB),
+            Self::Lost => (tr(Msg::CommonDisconnected), RED),
+            Self::Offline => (tr(Msg::ConnectionsUnverified), AMBER),
+            Self::Connected => (tr(Msg::CommonConnected), GREEN),
+            Self::Paused => (tr(Msg::CommonPaused), AMBER),
+            Self::History => (tr(Msg::ConnectionsHistoryOnly), SUB),
         }
     }
 }
@@ -247,41 +240,21 @@ impl Board {
                 .gap(px(5.))
                 .pb(px(5.))
                 .child(
-                    txt(
-                        t("로컬 세션 자동 감지", "Local session auto-discovery"),
-                        14.,
-                        TEXT,
-                    )
-                    .font_weight(FontWeight::SEMIBOLD),
+                    txt(tr(Msg::ConnectionsLocalAutoDiscovery), 14., TEXT)
+                        .font_weight(FontWeight::SEMIBOLD),
                 )
-                .child(txt(
-                    t(
-                        "지원하는 클라이언트에서 세션을 열면 모니터에 표시됩니다. Chrome과 직접 연결할 CLI는 아래 절차를 따르세요.",
-                        "Sessions from supported clients appear automatically in Explorer. Follow the guides below for Chrome and manual CLI hooks.",
-                    ),
-                    13.,
-                    SUB,
-                )),
+                .child(txt(tr(Msg::ConnectionsAutoAppearIntro), 13., SUB)),
         );
         for (id, name, hint) in [
             (
                 "chrome",
-                t("Chrome 연결 방법", "How to Connect Chrome"),
-                t(
-                    "ChatGPT, Claude, Gemini, Grok 웹 대화",
-                    "ChatGPT, Claude, Gemini, and Grok web chats",
-                ),
+                tr(Msg::ConnectionsHowToChrome),
+                tr(Msg::ConnectionsWebChatsDesc),
             ),
             (
                 "cli",
-                t(
-                    "Claude Code / CLI · 봇 연결 방법",
-                    "How to Connect Claude Code / CLI & Bots",
-                ),
-                t(
-                    "Claude Code hook과 OpenClaw Gateway",
-                    "Claude Code hooks, OpenClaw Gateway, and Orca",
-                ),
+                tr(Msg::ConnectionsHowToCli),
+                tr(Msg::ConnectionsCliBotsDesc),
             ),
         ] {
             let open = self.expanded.contains(id);
@@ -373,7 +346,7 @@ impl Board {
         let task = c.background_executor().spawn(async move {
             send(Request::Focus { source, session })
                 .map(|_| ())
-                .map_err(|e| e.to_string())
+                .map_err(|e| aitm::ipc::localize_error(&e, locale()))
         });
         c.spawn(async move |view, c| {
             let result = task.await;
@@ -400,14 +373,10 @@ impl Board {
             } => (
                 "circle-check",
                 if detected.is_some() { BLUE } else { SUB },
-                t(
-                    "Chrome 네이티브 브리지 등록됨",
-                    "Chrome native bridge registered",
-                )
-                .to_owned(),
+                tr(Msg::ConnectionsChromeBridgeRegistered).to_owned(),
                 extension_id
                     .as_deref()
-                    .map(|id| format!("{} {}", t("확장 ID", "Extension ID"), short_extension_id(id)))
+                    .map(|id| format!("{} {}", tr(Msg::ConnectionsExtId), short_extension_id(id)))
                     .unwrap_or_default(),
             ),
             ChromeHostStatus::Registered {
@@ -416,12 +385,8 @@ impl Board {
             } => (
                 "circle-alert",
                 AMBER,
-                t("Chrome 브리지를 실행할 수 없습니다", "Chrome bridge cannot run").to_owned(),
-                t(
-                    "등록된 브리지 파일에 실행 권한이 없습니다.",
-                    "The registered bridge file lacks execute permission.",
-                )
-                .to_owned(),
+                tr(Msg::ConnectionsChromeBridgeCannotRun).to_owned(),
+                tr(Msg::ConnectionsBridgeNoExec).to_owned(),
             ),
             ChromeHostStatus::Registered {
                 binary_status: ChromeHostBinaryStatus::Missing,
@@ -429,42 +394,26 @@ impl Board {
             } => (
                 "circle-alert",
                 AMBER,
-                t(
-                    "브리지 실행 파일 재등록 필요",
-                    "Bridge binary needs re-registration",
-                )
-                .to_owned(),
-                t(
-                    "이전에 등록한 브리지 경로가 변경되었습니다. 확장 ID를 입력해 다시 등록하세요.",
-                    "The previously registered bridge path changed. Enter the extension ID to re-register.",
-                )
-                .to_owned(),
+                tr(Msg::ConnectionsBridgeReregisterNeeded).to_owned(),
+                tr(Msg::ConnectionsBridgePathChanged).to_owned(),
             ),
             ChromeHostStatus::InvalidTransport { .. } => (
                 "circle-alert",
                 AMBER,
-                t("Chrome 브리지를 다시 등록하세요", "Re-register the Chrome bridge").to_owned(),
-                t(
-                    "브리지 등록의 전송 유형은 stdio여야 합니다.",
-                    "The registration must use the stdio transport.",
-                )
-                .to_owned(),
+                tr(Msg::ConnectionsReregisterChromeBridge).to_owned(),
+                tr(Msg::ConnectionsBridgeStdioOnly).to_owned(),
             ),
             ChromeHostStatus::Invalid(reason) => (
                 "circle-alert",
                 AMBER,
-                t("Chrome 브리지 설정 확인 필요", "Check Chrome bridge setup").to_owned(),
-                reason.clone(),
+                tr(Msg::ConnectionsCheckChromeBridge).to_owned(),
+                reason.message_for(locale()).to_owned(),
             ),
             ChromeHostStatus::NotRegistered => (
                 "globe",
                 SUB,
-                t("Chrome 브리지 미연결", "Chrome bridge not connected").to_owned(),
-                t(
-                    "아래 3단계를 한 번 완료하면 ChatGPT·Claude·Gemini·Grok 탭을 실시간으로 관측합니다.",
-                    "Complete the 3 steps below once to observe ChatGPT, Claude, Gemini, and Grok tabs live.",
-                )
-                .to_owned(),
+                tr(Msg::ConnectionsChromeBridgeNotConnected).to_owned(),
+                tr(Msg::ConnectionsChromeStepsIntro).to_owned(),
             ),
         };
         let registered = self.chrome_host.is_ready();
@@ -495,7 +444,7 @@ impl Board {
                     .when(needs_repair, |r| {
                         r.child(button(
                             "repair-chrome-host-banner",
-                            t("바로 재등록", "Re-register now"),
+                            tr(Msg::ConnectionsReregisterNow),
                             true,
                             c,
                             |b, _, _| b.repair_chrome_host(),
@@ -503,7 +452,7 @@ impl Board {
                     })
                     .child(button(
                         "refresh-chrome-host",
-                        t("상태 확인", "Check status"),
+                        tr(Msg::ConnectionsCheckStatus),
                         false,
                         c,
                         |b, _, _| {
@@ -516,56 +465,43 @@ impl Board {
             )
             .when(registered, |banner| {
                 let (status, color) = match &self.chrome_check {
-                    ChromeCheck::Checking => (
-                        t(
-                            "ChatGPT 원본 탭을 여는 중입니다.",
-                            "Opening original ChatGPT tab…",
-                        )
-                        .into(),
-                        SUB,
-                    ),
-                    ChromeCheck::Finished(Ok(())) if detected.is_some() => (
-                        t(
-                            "복귀 확인됨 · 원본 ChatGPT 탭을 열었습니다.",
-                            "Verified · opened original ChatGPT tab.",
-                        )
-                        .into(),
-                        GREEN,
-                    ),
+                    ChromeCheck::Checking => (tr(Msg::ConnectionsOpeningChatgptTab).into(), SUB),
+                    ChromeCheck::Finished(Ok(())) if detected.is_some() => {
+                        (tr(Msg::ConnectionsVerifiedOpenedChatgpt).into(), GREEN)
+                    }
                     ChromeCheck::Finished(Err(error)) => (
-                        format!("{} · {error}", t("복귀 실패", "Focus failed")),
+                        format!("{} · {error}", tr(Msg::ConnectionsFocusFailed)),
                         AMBER,
                     ),
                     _ => match detected {
                         Some(s) => (
                             format!(
                                 "{} · {}",
-                                t("ChatGPT 탭 감지됨", "ChatGPT tab detected"),
+                                tr(Msg::ConnectionsChatgptTabDetected),
                                 session_label(s)
                             ),
                             BLUE,
                         ),
-                        None => (
-                            t(
-                                "Chrome에서 기존 ChatGPT 대화 하나를 열거나 새로고침하세요. 탭이 감지되면 복귀를 테스트할 수 있습니다.",
-                                "Open or refresh an existing ChatGPT conversation in Chrome to test tab focusing.",
-                            )
-                            .into(),
-                            SUB,
-                        ),
+                        None => (tr(Msg::ConnectionsChatgptTestHint).into(), SUB),
                     },
                 };
                 banner.child(
                     row()
                         .items_center()
                         .gap(px(8.))
-                        .child(txt(status, 12., color).flex_1().min_w_0().whitespace_normal())
+                        .child(
+                            txt(status, 12., color)
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal(),
+                        )
                         .when(
-                            detected.is_some() && !matches!(self.chrome_check, ChromeCheck::Checking),
+                            detected.is_some()
+                                && !matches!(self.chrome_check, ChromeCheck::Checking),
                             |r| {
                                 r.child(button(
                                     "test-chrome-focus",
-                                    t("원본 탭 열기 테스트", "Test opening original tab"),
+                                    tr(Msg::ConnectionsTestOpenTab),
                                     true,
                                     c,
                                     |b, _, c| b.test_chrome_focus(c),
@@ -594,26 +530,19 @@ impl Board {
                     .gap(px(7.))
                     .child(connection_step(
                         1,
-                        t("개발자 모드 켜기", "Enable Developer mode"),
-                        t(
-                            "Chrome 주소창에 chrome://extensions를 열어 우측 상단의 개발자 모드를 켜세요.",
-                            "Open chrome://extensions in Chrome and enable Developer mode in the top-right corner.",
-                        ),
+                        tr(Msg::ConnectionsEnableDevMode),
+                        tr(Msg::ConnectionsOpenChromeDevSteps),
                     ))
                     .child(row().pl(px(33.)).child(button(
                         "copy-chrome-url",
-                        t("chrome://extensions 복사", "Copy chrome://extensions"),
+                        tr(Msg::ConnectionsCopyChromeUrl),
                         false,
                         c,
                         |b, _, c| {
                             c.write_to_clipboard(ClipboardItem::new_string(
                                 "chrome://extensions".into(),
                             ));
-                            b.notice = t(
-                                "chrome://extensions 주소를 복사했습니다. Chrome 주소창에 붙여넣어 여세요.",
-                                "Copied chrome://extensions. Paste it into Chrome's address bar.",
-                            )
-                            .into();
+                            b.notice = tr(Msg::ConnectionsCopiedChromeUrl).into();
                         },
                     ))),
             )
@@ -622,22 +551,13 @@ impl Board {
                     .gap(px(7.))
                     .child(connection_step(
                         2,
-                        t("AITM 확장 불러오기", "Load the AITM extension"),
+                        tr(Msg::ConnectionsLoadAitmExt),
                         if extension.is_some() {
-                            t(
-                                "‘압축해제된 확장 프로그램을 로드’를 누르고 아래 extension 폴더를 선택하세요.",
-                                "Click 'Load unpacked' and select the extension folder below.",
-                            )
+                            tr(Msg::ConnectionsLoadUnpackedFolder)
                         } else if extension_release.is_some() {
-                            t(
-                                "릴리즈 페이지의 Assets에서 macOS ZIP을 다운로드하고 압축을 푸세요. Chrome에서 ‘압축해제된 확장 프로그램을 로드’를 눌러 extension/ 폴더를 선택하세요.",
-                                "Under Assets, download and unzip the macOS ZIP. In Chrome, click 'Load unpacked' and select its extension/ folder.",
-                            )
+                            tr(Msg::ConnectionsDownloadMacosZipHint)
                         } else {
-                            t(
-                                "‘압축해제된 확장 프로그램을 로드’를 누르고 설치한 AITM과 같은 버전의 배포 ZIP을 푼 폴더에서 extension/을 선택하세요.",
-                                "Click 'Load unpacked' and select extension/ from the extracted release ZIP for your installed AITM version.",
-                            )
+                            tr(Msg::ConnectionsLoadUnpackedZip)
                         },
                     ))
                     .when_some(extension, |step, extension| {
@@ -649,38 +569,28 @@ impl Board {
                             .gap(px(6.))
                             .child(button(
                                 "open-extension-folder",
-                                t("확장 폴더 열기", "Open extension folder"),
+                                tr(Msg::ConnectionsOpenExtFolder),
                                 false,
                                 c,
                                 move |b, _, _| match open::that(&ext_dir) {
-                                    Ok(()) => {
-                                        b.notice = t(
-                                            "확장 폴더를 열었습니다.",
-                                            "Opened extension folder.",
-                                        )
-                                        .into()
-                                    }
+                                    Ok(()) => b.notice = tr(Msg::ConnectionsOpenedExtFolder).into(),
                                     Err(err) => {
-                                        b.notice = if locale().is_en() {
-                                            format!("Could not open extension folder. {err}")
-                                        } else {
-                                            format!("확장 폴더를 열지 못했습니다. {err}")
-                                        }
+                                        let err_s = err.to_string();
+                                        b.notice = fmt(
+                                            Msg::ConnectionsOpenExtFolderFailed,
+                                            &[("err", &err_s)],
+                                        );
                                     }
                                 },
                             ))
                             .child(button(
                                 "copy-extension",
-                                t("확장 폴더 경로 복사", "Copy extension path"),
+                                tr(Msg::ConnectionsCopyExtPath),
                                 false,
                                 c,
                                 move |b, _, c| {
                                     c.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-                                    b.notice = t(
-                                        "확장 폴더 경로를 복사했습니다.",
-                                        "Copied extension folder path.",
-                                    )
-                                    .into();
+                                    b.notice = tr(Msg::ConnectionsCopiedExtPath).into();
                                 },
                             ));
                         step.child(actions)
@@ -688,7 +598,7 @@ impl Board {
                     .when_some(extension_release, |step, url| {
                         step.child(row().pl(px(33.)).child(button(
                             "open-extension-release",
-                            t("설치 버전 릴리즈 열기", "Open matching release"),
+                            tr(Msg::ConnectionsOpenMatchingRelease),
                             false,
                             c,
                             move |b, _, _| b.open_release_url(&url),
@@ -697,25 +607,20 @@ impl Board {
             )
             .child(connection_step(
                 3,
-                t("로컬 수집기 연결", "Register the native bridge"),
+                tr(Msg::ConnectionsRegisterNativeBridge),
                 if script.is_some() {
-                    t(
-                        "확장 카드의 32자 ID를 붙여넣은 뒤 바로 등록하거나, 터미널에서 등록 명령을 실행하세요.",
-                        "Paste the 32-character extension ID and click Register directly, or run the command in a terminal.",
-                    )
+                    tr(Msg::ConnectionsPasteIdOrTerminal)
                 } else {
-                    t(
-                        "확장 카드의 32자 ID를 붙여넣고 ‘바로 등록’을 누르세요.",
-                        "Paste the 32-character ID from the extension card and click Register now.",
-                    )
+                    tr(Msg::ConnectionsPasteIdRegister)
                 },
             ));
-        let mut form = col().pl(px(33.)).gap(px(7.)).child(
-            div().max_w(px(380.)).child(
-                Input::new(&self.extension)
-                    .aria_label(t("Chrome 확장 ID (32자)", "Chrome extension ID (32 chars)")),
-            ),
-        );
+        let mut form =
+            col()
+                .pl(px(33.))
+                .gap(px(7.))
+                .child(div().max_w(px(380.)).child(
+                    Input::new(&self.extension).aria_label(tr(Msg::MainPlaceholderChromeExtId)),
+                ));
         if valid {
             let register_id = id.to_owned();
             form = form.child(
@@ -725,26 +630,26 @@ impl Board {
                     .child(
                         button(
                             "register-direct",
-                            t("바로 등록", "Register now"),
+                            tr(Msg::ConnectionsRegisterNow),
                             true,
                             c,
-                            move |b, _, _| {
-                                match aitm::setup::register_chrome_host(&binary, &register_id) {
-                                    Ok(_) => {
-                                        b.refresh_chrome_host();
-                                        b.notice = t(
-                                            "Chrome 네이티브 브리지를 등록했습니다. Chrome 대화 탭을 새로고침하거나 열어 확인하세요.",
-                                            "Registered Chrome native bridge. Open or reload a chat tab in Chrome to verify.",
-                                        )
-                                        .into();
-                                    }
-                                    Err(err) => {
-                                        b.notice = if locale().is_en() {
-                                            format!("Failed to register Chrome bridge. {err}")
-                                        } else {
-                                            format!("Chrome 브리지 등록에 실패했습니다. {err}")
-                                        };
-                                    }
+                            move |b, _, _| match aitm::setup::register_chrome_host(
+                                &binary,
+                                &register_id,
+                            ) {
+                                Ok(_) => {
+                                    b.refresh_chrome_host();
+                                    b.notice = tr(Msg::ConnectionsRegisteredVerify).into();
+                                }
+                                Err(err) => {
+                                    let err_s = err
+                                        .downcast_ref::<aitm::setup::ChromeHostError>()
+                                        .map(|e| e.message_for(locale()).to_owned())
+                                        .unwrap_or_else(|| err.to_string());
+                                    b.notice = fmt(
+                                        Msg::ConnectionsRegisterBridgeFailed,
+                                        &[("err", &err_s)],
+                                    );
                                 }
                             },
                         )
@@ -761,16 +666,12 @@ impl Board {
                         );
                         let copy_command = button(
                             "register",
-                            t("등록 명령 복사", "Copy registration command"),
+                            tr(Msg::ConnectionsCopyRegCmd),
                             false,
                             c,
                             move |b, _, c| {
                                 c.write_to_clipboard(ClipboardItem::new_string(command.clone()));
-                                b.notice = t(
-                                    "등록 명령을 복사했습니다. 터미널에서 실행한 뒤 Chrome 대화 탭을 열어 확인하세요.",
-                                    "Copied registration command. Run it in a terminal, then open a Chrome chat tab.",
-                                )
-                                .into();
+                                b.notice = tr(Msg::ConnectionsCopiedRegCmd).into();
                             },
                         );
                         row.child(copy_command)
@@ -779,20 +680,11 @@ impl Board {
         } else {
             form = form.child(txt(
                 if id.is_empty() && script.is_some() {
-                    t(
-                        "등록 명령 복사 · 확장 ID 입력 필요",
-                        "Enter a 32-character extension ID to register or copy the command",
-                    )
+                    tr(Msg::ConnectionsEnterExtIdOrCopy)
                 } else if id.is_empty() {
-                    t(
-                        "등록하려면 확장 ID 32자를 입력하세요.",
-                        "Enter a 32-character extension ID to register",
-                    )
+                    tr(Msg::ConnectionsEnterExtIdRegister)
                 } else {
-                    t(
-                        "확장 ID는 a부터 p까지의 소문자 32자입니다.",
-                        "Extension ID must be 32 lowercase letters from a to p.",
-                    )
+                    tr(Msg::ConnectionsExtIdRule)
                 },
                 12.,
                 if id.is_empty() { SUB } else { AMBER },
@@ -809,20 +701,10 @@ impl Board {
             details = details.child(
                 col()
                     .gap(px(6.))
-                    .child(
-                        txt(
-                            t(
-                                "Claude Code hook을 설정하려면 설치 버전의 macOS ZIP에서 configure.py를 꺼내 AITM.app 옆에 두고 AITM을 다시 여세요.",
-                                "For Claude Code hooks, extract configure.py from the matching macOS ZIP, place it next to AITM.app, and reopen AITM.",
-                            ),
-                            13.,
-                            SUB,
-                        )
-                        .whitespace_normal(),
-                    )
+                    .child(txt(tr(Msg::ConnectionsConfigurePyHint), 13., SUB).whitespace_normal())
                     .child(row().child(button(
                         "open-hook-release",
-                        t("설치 버전 릴리즈 열기", "Open matching release"),
+                        tr(Msg::ConnectionsOpenMatchingRelease),
                         false,
                         c,
                         move |b, _, _| b.open_release_url(&url),
@@ -830,11 +712,7 @@ impl Board {
             );
         }
         for (key, title, cmd) in files.cli_commands() {
-            let copy_label = if locale().is_en() {
-                format!("Copy {title} command")
-            } else {
-                format!("{title} 명령 복사")
-            };
+            let copy_label = fmt(Msg::ConnectionsCopyCliCmd, &[("title", title)]);
             details = details.child(
                 col()
                     .gap(px(6.))
@@ -851,11 +729,7 @@ impl Board {
                     .child(
                         row().child(button(key, copy_label, false, c, move |b, _, c| {
                             c.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
-                            b.notice = if locale().is_en() {
-                                format!("Copied {title} command.")
-                            } else {
-                                format!("{title} 명령을 복사했습니다.")
-                            };
+                            b.notice = fmt(Msg::ConnectionsCopiedCliCmd, &[("title", title)]);
                         })),
                     ),
             );
@@ -866,16 +740,9 @@ impl Board {
                 .pt(px(2.))
                 .child(glyph("shield-check", GREEN, 13.))
                 .child(
-                    txt(
-                        t(
-                            "프롬프트, 도구 인수, 응답 본문은 DB에 저장하지 않고 상태와 수치만 기록합니다.",
-                            "Prompts, tool arguments, and response bodies are never stored in the DB—only status and metrics.",
-                        ),
-                        12.,
-                        SUB,
-                    )
-                    .flex_1()
-                    .min_w_0(),
+                    txt(tr(Msg::ConnectionsPrivacyNote), 12., SUB)
+                        .flex_1()
+                        .min_w_0(),
                 ),
         )
     }
@@ -911,21 +778,14 @@ impl Board {
                     .flex_wrap()
                     .gap(px(10.))
                     .child(
-                        txt(
-                            t(
-                                "수집기 연결을 기다리는 중입니다. 마지막 수신 기록을 표시합니다.",
-                                "Waiting for collector connection. Showing last received state.",
-                            ),
-                            13.,
-                            AMBER,
-                        )
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_normal(),
+                        txt(tr(Msg::ConnectionsWaitingCollectorLastState), 13., AMBER)
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal(),
                     )
                     .child(button(
                         "observation-restart-collector",
-                        t("수집기 재시작", "Restart collector"),
+                        tr(Msg::CommonRestartCollector),
                         true,
                         c,
                         |b, _, c| b.restart_collector(c),
@@ -935,24 +795,13 @@ impl Board {
         if sources.is_empty() {
             return body
                 .child(
-                    txt(
-                        t("아직 감지된 소스가 없습니다", "No sources detected yet"),
-                        15.,
-                        TEXT,
-                    )
-                    .font_weight(FontWeight::SEMIBOLD),
+                    txt(tr(Msg::ConnectionsNoSourcesYet), 15., TEXT)
+                        .font_weight(FontWeight::SEMIBOLD),
                 )
-                .child(txt(
-                    t(
-                        "로컬 세션을 열거나 연결 설정에서 Chrome과 CLI 연결 방법을 확인하세요.",
-                        "Open a local session or check Settings → Connections for Chrome and CLI setup.",
-                    ),
-                    13.,
-                    SUB,
-                ))
+                .child(txt(tr(Msg::ConnectionsEmptyHint), 13., SUB))
                 .child(row().child(button(
                     "setup-empty",
-                    t("연결 설정 열기", "Open Connections"),
+                    tr(Msg::ConnectionsOpenConnections),
                     false,
                     c,
                     |b, _, _| {
@@ -986,24 +835,23 @@ impl Board {
                             Input::new(&self.observation_search)
                                 .small()
                                 .cleanable(true)
-                                .aria_label(t("소스 검색", "Search sources")),
+                                .aria_label(tr(Msg::ConnectionsSearchSources)),
                         ),
                     )
                     .child(txt(
-                        if locale().is_en() {
-                            if sources.len() == total {
-                                if total == 1 {
-                                    "1 source".into()
-                                } else {
-                                    format!("{total} sources")
-                                }
-                            } else {
-                                format!("{} / {total} sources", sources.len())
-                            }
-                        } else if sources.len() == total {
-                            format!("{total}개 소스")
+                        if sources.len() == total {
+                            plural(
+                                Msg::ConnectionsSourceCountOne,
+                                Msg::ConnectionsSourceCountOther,
+                                total,
+                            )
                         } else {
-                            format!("{} / {total}개 소스", sources.len())
+                            let shown_s = sources.len().to_string();
+                            let total_s = total.to_string();
+                            fmt(
+                                Msg::ConnectionsSourceCountFiltered,
+                                &[("shown", &shown_s), ("total", &total_s)],
+                            )
                         },
                         12.,
                         SUB,
@@ -1012,9 +860,9 @@ impl Board {
                         r.child(div().flex_1()).child(button(
                             "observation-rescan",
                             if self.rescanning {
-                                t("다시 스캔 중…", "Rescanning…")
+                                tr(Msg::DetailRescanning)
                             } else {
-                                t("로컬 다시 스캔", "Rescan local")
+                                tr(Msg::ConnectionsRescanLocal)
                             },
                             false,
                             c,
@@ -1032,9 +880,9 @@ impl Board {
                 body = body.child(row().child(button(
                     "observation-rescan",
                     if self.rescanning {
-                        t("다시 스캔 중…", "Rescanning…")
+                        tr(Msg::DetailRescanning)
                     } else {
-                        t("로컬 다시 스캔", "Rescan local")
+                        tr(Msg::ConnectionsRescanLocal)
                     },
                     false,
                     c,
@@ -1043,11 +891,7 @@ impl Board {
             }
         }
         if sources.is_empty() {
-            return body.child(txt(
-                t("검색과 일치하는 소스가 없습니다.", "No matching sources."),
-                13.,
-                SUB,
-            ));
+            return body.child(txt(tr(Msg::ConnectionsNoMatchingSources), 13., SUB));
         }
         let mut list = col()
             .border_1()
@@ -1074,21 +918,21 @@ impl Board {
         let key = format!("source-diagnostics-{source}");
         let open = scoped || self.expanded.contains(&key);
         let (status, color) = info.state(offline).display();
-        let metadata = if locale().is_en() {
-            let count = if info.sessions.len() == 1 {
-                "1 session".into()
-            } else {
-                format!("{} sessions", info.sessions.len())
-            };
-            match info.last_seen() {
-                Some(at) => format!("{count} · last recorded {}", clock(at)),
-                None => count,
+        let metadata = match info.last_seen() {
+            Some(at) => {
+                let time_s = clock(at);
+                plural_with(
+                    Msg::ConnectionsMetaSessionsLastOne,
+                    Msg::ConnectionsMetaSessionsLastOther,
+                    info.sessions.len(),
+                    &[("time", &time_s)],
+                )
             }
-        } else {
-            match info.last_seen() {
-                Some(at) => format!("세션 {}개 · 최근 기록 {}", info.sessions.len(), clock(at)),
-                None => format!("세션 {}개", info.sessions.len()),
-            }
+            None => plural(
+                Msg::ConnectionsMetaSessionsOnlyOne,
+                Msg::ConnectionsMetaSessionsOnlyOther,
+                info.sessions.len(),
+            ),
         };
         let heading = col()
             .flex_1()
@@ -1107,7 +951,7 @@ impl Board {
             row().flex_1().min_w_0().child(
                 control(
                     key.clone(),
-                    format!("{source} {}", t("진단", "diagnostics")),
+                    fmt(Msg::ConnectionsSourceDiagnostics, &[("source", source)]),
                     false,
                     c,
                     move |b, _, _| {
@@ -1154,7 +998,7 @@ impl Board {
             let source = source.to_owned();
             header = header.child(button(
                 format!("doctor-{source}"),
-                t("소스 진단", "Source Doctor"),
+                tr(Msg::ConnectionsInspectSource),
                 false,
                 c,
                 move |b, _, c| b.open_doctor(source.clone(), None, c),
@@ -1163,9 +1007,9 @@ impl Board {
         if !offline {
             let paused = info.paused;
             let action = if paused {
-                t("관측 재개", "Resume")
+                tr(Msg::CommonResume)
             } else {
-                t("관측 일시 정지", "Pause")
+                tr(Msg::CommonPause)
             };
             let source = source.to_owned();
             header = header.child(
@@ -1178,9 +1022,9 @@ impl Board {
                                 enabled: paused,
                             },
                             if paused {
-                                t("관측을 재개했습니다.", "Observation resumed.")
+                                tr(Msg::ConnectionsNoticeResumed)
                             } else {
-                                t("관측을 일시 정지했습니다.", "Observation paused.")
+                                tr(Msg::ConnectionsNoticePaused)
                             },
                         ) {
                             b.set_feed_paused(c, &source, !paused);
@@ -1213,18 +1057,12 @@ impl Board {
             .py(px(9.))
             .gap(px(6.));
         if info.services.is_empty() && info.sessions.is_empty() {
-            return body.child(txt(
-                t(
-                    "이 소스의 연결 기록이 아직 없습니다.",
-                    "No connection history for this source yet.",
-                ),
-                13.,
-                SUB,
-            ));
+            return body.child(txt(tr(Msg::ConnectionsNoHistoryForSource), 13., SUB));
         }
         if !info.services.is_empty() {
             body = body.child(
-                txt(t("연결 경로", "Connection paths"), 12., SUB).font_weight(FontWeight::SEMIBOLD),
+                txt(tr(Msg::ConnectionsConnectionPaths), 12., SUB)
+                    .font_weight(FontWeight::SEMIBOLD),
             );
         }
         let has_services = !info.services.is_empty();
@@ -1252,28 +1090,23 @@ impl Board {
                                 TEXT,
                             ))
                             .child(txt(
-                                if locale().is_en() {
-                                    let count = if service.sessions == 1 {
-                                        "1 session".into()
-                                    } else {
-                                        format!("{} sessions", service.sessions)
-                                    };
+                                {
+                                    let time_s = clock(service.at);
                                     if state == ObservationState::Connected {
-                                        format!("{count} · {}", clock(service.at))
+                                        plural_with(
+                                            Msg::ConnectionsServiceSessionsConnectedOne,
+                                            Msg::ConnectionsServiceSessionsConnectedOther,
+                                            service.sessions,
+                                            &[("time", &time_s)],
+                                        )
                                     } else {
-                                        format!(
-                                            "{count} at last connection · checked {}",
-                                            clock(service.at)
+                                        plural_with(
+                                            Msg::ConnectionsServiceSessionsLastConnOne,
+                                            Msg::ConnectionsServiceSessionsLastConnOther,
+                                            service.sessions,
+                                            &[("time", &time_s)],
                                         )
                                     }
-                                } else if state == ObservationState::Connected {
-                                    format!("세션 {}개 · {}", service.sessions, clock(service.at))
-                                } else {
-                                    format!(
-                                        "마지막 연결 시 세션 {}개 · 상태 확인 {}",
-                                        service.sessions,
-                                        clock(service.at)
-                                    )
                                 },
                                 12.,
                                 SUB,
@@ -1287,7 +1120,7 @@ impl Board {
                 body = body.child(line());
             }
             body = body.child(
-                txt(t("세션과 최근 수신", "Sessions & last signal"), 12., SUB)
+                txt(tr(Msg::ConnectionsSessionsLastSignal), 12., SUB)
                     .font_weight(FontWeight::SEMIBOLD),
             );
         }
@@ -1299,7 +1132,7 @@ impl Board {
             } else if offline {
                 ObservationState::Offline.display()
             } else if session.observation_lost() && session.issue_acknowledged() {
-                (t("관측 끊김 · 확인됨", "Disconnected · Acked"), SUB)
+                (tr(Msg::MonitorDisconnectedAcked), SUB)
             } else if session.observation_lost() {
                 ObservationState::Lost.display()
             } else if session.connected() {
@@ -1314,12 +1147,12 @@ impl Board {
                     format!(
                         "{id} · {}",
                         match (offline || info.paused, connected) {
-                            (true, true) => t("마지막 기록에서 연결됨", "Connected at last record"),
+                            (true, true) => tr(Msg::ConnectionsConnectedLastRecord),
                             (true, false) => {
-                                t("마지막 기록에서 연결 없음", "Disconnected at last record")
+                                tr(Msg::ConnectionsDisconnectedLastRecord)
                             }
-                            (false, true) => t("연결됨", "Connected"),
-                            (false, false) => t("연결 없음", "Disconnected"),
+                            (false, true) => tr(Msg::CommonConnected),
+                            (false, false) => tr(Msg::CommonDisconnectedNone),
                         }
                     )
                 })
@@ -1335,18 +1168,13 @@ impl Board {
                             .gap(px(3.))
                             .child(txt(session_label(session), 13., TEXT))
                             .child(txt(
-                                if locale().is_en() {
-                                    let count = if session.observers.len() == 1 {
-                                        "1 observer".into()
-                                    } else {
-                                        format!("{} observers", session.observers.len())
-                                    };
-                                    format!("{count} · {}", clock(session.last))
-                                } else {
-                                    format!(
-                                        "관측자 {}개 · {}",
+                                {
+                                    let time_s = clock(session.last);
+                                    plural_with(
+                                        Msg::ConnectionsObserverCountOne,
+                                        Msg::ConnectionsObserverCountOther,
                                         session.observers.len(),
-                                        clock(session.last)
+                                        &[("time", &time_s)],
                                     )
                                 },
                                 12.,

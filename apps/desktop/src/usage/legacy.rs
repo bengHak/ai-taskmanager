@@ -74,9 +74,9 @@ impl Board {
         self.usage.legacy.client = client;
         self.usage.legacy.page = 0;
         let placeholder = if self.usage.legacy.client.is_some() {
-            t("세션·모델 검색", "Search sessions & models")
+            tr(Msg::UsageLegacySearchSessionsModels)
         } else {
-            t("클라이언트 검색", "Search clients")
+            tr(Msg::UsageLegacySearchClients)
         };
         self.usage_search.update(c, |search, c| {
             search.set_value("", w, c);
@@ -130,7 +130,7 @@ impl Board {
             header = header
                 .child(button(
                     "usage-all",
-                    t("모든 클라이언트", "All clients"),
+                    tr(Msg::UsageLegacyAllClients),
                     false,
                     c,
                     |b, w, c| b.usage_client(None, w, c),
@@ -145,38 +145,26 @@ impl Board {
                     density::ICON_BADGE_ROW,
                     density::ICON_GLYPH_ROW,
                 ))
-                .child(title(t("토큰 사용량", "Token Usage")));
+                .child(title(tr(Msg::UsageLegacyTokenUsage)));
         }
         let caption = report.map_or_else(
-            || t("전체 기간", "All time").into(),
+            || tr(Msg::UsageChartsAllTime).into(),
             |r| {
                 if query.client.is_some() {
-                    t(
-                        "전체 기간 · 추정 비용 포함",
-                        "All time · includes estimated cost",
-                    )
-                    .into()
-                } else if locale().is_en() {
-                    format!("All time · {} clients", r.clients.len())
+                    tr(Msg::UsageLegacyAllTimeEst).into()
                 } else {
-                    format!("전체 기간 · 클라이언트 {}개", r.clients.len())
+                    let count_s = r.clients.len().to_string();
+                    fmt(Msg::UsageLegacyAllTimeClients, &[("count", &count_s)])
                 }
             },
         );
         let collected_meta = current.filter(|r| r.updated_at.is_some()).map(|r| {
-            if locale().is_en() {
-                format!(
-                    "Collected {} · {} supported · est. cost",
-                    clock(r.updated_at.unwrap_or_default()),
-                    r.supported,
-                )
-            } else {
-                format!(
-                    "{} 수집 · {}개 지원 · 추정 비용 포함",
-                    clock(r.updated_at.unwrap_or_default()),
-                    r.supported,
-                )
-            }
+            let time_s = clock(r.updated_at.unwrap_or_default());
+            let sup_s = r.supported.to_string();
+            fmt(
+                Msg::UsageLegacyCollectedMeta,
+                &[("time", &time_s), ("supported", &sup_s)],
+            )
         });
         header = header
             .child(txt(caption, 11.5, SUB).truncate())
@@ -187,47 +175,23 @@ impl Board {
         if can_refresh {
             header = header.child(button(
                 "usage-refresh",
-                t("새로 수집", "Recollect"),
+                tr(Msg::UsageLegacyRecollect),
                 false,
                 c,
                 |b, _, _| b.usage.legacy.force = true,
             ));
         } else if scanning {
-            header = header.child(txt(t("수집 중", "Collecting…"), 11.5, SUB));
+            header = header.child(txt(tr(Msg::UsageLegacyCollecting), 11.5, SUB));
         }
 
         let mut body = col().flex_1().min_h_0();
         let status = if self.usage.legacy.error {
-            Some((
-                t(
-                    "사용량 수집기에 연결할 수 없습니다",
-                    "Could not connect to usage collector",
-                ),
-                AMBER,
-            ))
+            Some((tr(Msg::UsageLegacyConnectFailed), AMBER))
         } else {
             match report.map(|r| r.status) {
-                Some(Status::Disabled) => Some((
-                    t(
-                        "로컬 사용량 수집이 꺼져 있습니다",
-                        "Local usage collection is disabled",
-                    ),
-                    MUTED,
-                )),
-                Some(Status::Unavailable) => Some((
-                    t(
-                        "로컬 사용량 수집기를 찾을 수 없습니다. 배포 패키지에 포함된 AITM을 실행해 주세요.",
-                        "Usage collector binary not found. Run AITM from a release bundle or install the usage helper.",
-                    ),
-                    AMBER,
-                )),
-                Some(Status::Failed) => Some((
-                    t(
-                        "로컬 사용량을 수집하지 못했습니다. 새로 수집을 눌러 다시 시도하세요.",
-                        "Could not collect local usage. Click Recollect to try again.",
-                    ),
-                    AMBER,
-                )),
+                Some(Status::Disabled) => Some((tr(Msg::UsageLocalDisabled), MUTED)),
+                Some(Status::Unavailable) => Some((tr(Msg::UsageLegacyBinaryMissing), AMBER)),
+                Some(Status::Failed) => Some((tr(Msg::UsageLegacyCollectFailed), AMBER)),
                 _ => None,
             }
         };
@@ -240,12 +204,9 @@ impl Board {
             body = body.child(
                 txt(
                     if scanning {
-                        t(
-                            "로컬 사용 기록을 읽고 있습니다",
-                            "Reading local usage history…",
-                        )
+                        tr(Msg::UsageReadingHistoryNoDots)
                     } else {
-                        t("사용량을 불러오는 중", "Loading usage…")
+                        tr(Msg::UsageLegacyLoading)
                     },
                     12.5,
                     SUB,
@@ -268,12 +229,12 @@ const MSGS_COL_W: f32 = 64.;
 
 fn columns() -> [(&'static str, f32); 6] {
     [
-        (t("총 토큰", "Total"), 88.),
-        (t("입력", "Input"), 68.),
-        (t("출력", "Output"), 68.),
-        (t("캐시", "Cache"), 74.),
-        (t("추론", "Reasoning"), 74.),
-        (t("비용 (USD)", "Cost (USD)"), 88.),
+        (tr(Msg::UsageLegacyTotalTokensCol), 88.),
+        (tr(Msg::CommonInput), 68.),
+        (tr(Msg::CommonOutput), 68.),
+        (tr(Msg::UsageLegacyCache), 74.),
+        (tr(Msg::CommonReasoning), 74.),
+        (tr(Msg::CommonCostUsd), 88.),
     ]
 }
 
@@ -394,9 +355,9 @@ fn report_body(
         .child(
             txt(
                 if detail {
-                    t("모델 / 세션", "Model / Session")
+                    tr(Msg::UsageLegacyModelSession)
                 } else {
-                    t("클라이언트", "Client")
+                    tr(Msg::UsageLegacyClient)
                 },
                 11.,
                 MUTED,
@@ -408,14 +369,14 @@ fn report_body(
     if show_wide {
         header = header
             .child(
-                txt(t("비중", "Share"), 11., MUTED)
+                txt(tr(Msg::ToolCallsShare), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .w(px(SHARE_COL_W))
                     .flex_none()
                     .text_right(),
             )
             .child(
-                txt(t("메시지", "Msgs"), 11., MUTED)
+                txt(tr(Msg::UsageLegacyMsgs), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .w(px(MSGS_COL_W))
                     .flex_none()
@@ -440,7 +401,7 @@ fn report_body(
         .border_b_1()
         .border_color(rgb(LINE))
         .child(
-            txt(t("전체 기간 합계", "All-time total"), 12., TEXT)
+            txt(tr(Msg::UsageLegacyAllTimeTotal), 12., TEXT)
                 .font_weight(FontWeight::SEMIBOLD)
                 .min_w_0()
                 .flex_1(),
@@ -462,20 +423,11 @@ fn report_body(
     let mut list = col().w_full().gap_0();
     if report.clients.is_empty() && report.entries.is_empty() {
         let message = if !query.search.is_empty() {
-            t(
-                "검색에 일치하는 사용 기록이 없습니다",
-                "No usage records match your search",
-            )
+            tr(Msg::UsageLegacyNoRecordsSearch)
         } else if detail {
-            t(
-                "이 클라이언트의 로컬 사용 기록이 없습니다",
-                "No local usage records for this client",
-            )
+            tr(Msg::UsageLegacyNoRecordsClient)
         } else {
-            t(
-                "로컬 사용 기록이 없습니다. 사용 기록을 남긴 뒤 새로 수집해 주세요.",
-                "No local usage history found. Click Recollect after using supported clients.",
-            )
+            tr(Msg::UsageLegacyNoHistory)
         };
         list = list.child(txt(message, 12.5, SUB).px(px(pad_x)).py(px(16.)));
     }
@@ -515,19 +467,17 @@ fn report_body(
         }
         list = list.child(
             r.child(metric(values(client.amounts), SUB, compact, false))
-                .tooltip(tip(if locale().is_en() {
-                    format!(
-                        "Cache read {} · write {}\nReasoning {} tokens",
-                        client.amounts.cache_read,
-                        client.amounts.cache_write,
-                        client.amounts.reasoning,
-                    )
-                } else {
-                    format!(
-                        "캐시 읽기 {} · 쓰기 {}\n추론 {} 토큰",
-                        client.amounts.cache_read,
-                        client.amounts.cache_write,
-                        client.amounts.reasoning,
+                .tooltip(tip({
+                    let read_s = client.amounts.cache_read.to_string();
+                    let write_s = client.amounts.cache_write.to_string();
+                    let reason_s = client.amounts.reasoning.to_string();
+                    fmt(
+                        Msg::UsageLegacyClientTooltip,
+                        &[
+                            ("read", &read_s),
+                            ("write", &write_s),
+                            ("reasoning", &reason_s),
+                        ],
                     )
                 }))
                 .child(glyph("chevron-right", MUTED, 13.)),
@@ -537,19 +487,16 @@ fn report_body(
         let id = entry
             .session_id
             .as_deref()
-            .unwrap_or_else(|| t("집계 기록", "Aggregated"));
+            .unwrap_or_else(|| tr(Msg::UsageLegacyAggregated));
         let aggregate = entry.client == "warp" && entry.model == "aggregate-requests";
         let model = if aggregate {
-            t("요청 집계", "Aggregate requests").into()
+            tr(Msg::UsageLegacyAggregateRequests).into()
         } else {
             entry.model.clone()
         };
         let detail = if aggregate {
-            if locale().is_en() {
-                format!("{} requests", entry.amounts.message_count)
-            } else {
-                format!("요청 {}건", entry.amounts.message_count)
-            }
+            let count_s = entry.amounts.message_count.to_string();
+            fmt(Msg::UsageLegacyEntryRequests, &[("count", &count_s)])
         } else if entry.provider.is_empty() {
             id.to_owned()
         } else {
@@ -569,27 +516,23 @@ fn report_body(
             .border_b_1()
             .border_color(rgb(BORDER_SUBTLE))
             .hover(|s| s.bg(rgb(SURFACE)))
-            .tooltip(tip(if locale().is_en() {
-                format!(
-                    "{}\n{}\nInput {} · Output {} · Reasoning {}\nCache read {} · write {}",
-                    model,
-                    detail,
-                    entry.amounts.input,
-                    entry.amounts.output,
-                    entry.amounts.reasoning,
-                    entry.amounts.cache_read,
-                    entry.amounts.cache_write
-                )
-            } else {
-                format!(
-                    "{}\n{}\n입력 {} · 출력 {} · 추론 {}\n캐시 읽기 {} · 쓰기 {}",
-                    model,
-                    detail,
-                    entry.amounts.input,
-                    entry.amounts.output,
-                    entry.amounts.reasoning,
-                    entry.amounts.cache_read,
-                    entry.amounts.cache_write
+            .tooltip(tip({
+                let input_s = entry.amounts.input.to_string();
+                let output_s = entry.amounts.output.to_string();
+                let reason_s = entry.amounts.reasoning.to_string();
+                let read_s = entry.amounts.cache_read.to_string();
+                let write_s = entry.amounts.cache_write.to_string();
+                fmt(
+                    Msg::UsageLegacyEntryTooltip,
+                    &[
+                        ("model", &model),
+                        ("detail", &detail),
+                        ("input", &input_s),
+                        ("output", &output_s),
+                        ("reasoning", &reason_s),
+                        ("read", &read_s),
+                        ("write", &write_s),
+                    ],
                 )
             }))
             .child(
@@ -631,7 +574,7 @@ fn report_body(
             footer = footer.child(
                 button(
                     "usage-prev",
-                    t("이전", "Prev"),
+                    tr(Msg::CommonPrev),
                     false,
                     c,
                     move |b, _, _| b.usage.legacy.page = page - 1,
@@ -646,7 +589,7 @@ fn report_body(
             footer = footer.child(
                 button(
                     "usage-next",
-                    t("다음", "Next"),
+                    tr(Msg::CommonNext),
                     false,
                     c,
                     move |b, _, _| b.usage.legacy.page = page + 1,

@@ -41,9 +41,9 @@ impl LayoutMode {
 
     fn label_for(self, loc: Locale) -> &'static str {
         match self {
-            Self::Split => loc.pick("분할", "Split"),
-            Self::Stats => loc.pick("통계", "Stats"),
-            Self::Log => loc.pick("로그", "Log"),
+            Self::Split => tr_for(loc, Msg::ToolCallsSplit),
+            Self::Stats => tr_for(loc, Msg::ToolCallsStats),
+            Self::Log => tr_for(loc, Msg::ToolCallsLog),
         }
     }
 }
@@ -71,10 +71,10 @@ impl StatsTab {
 
     fn label_for(self, loc: Locale) -> &'static str {
         match self {
-            Self::Tool => loc.pick("도구별", "By Tool"),
-            Self::Command => loc.pick("명령어별", "By Command"),
-            Self::Source => loc.pick("소스별", "By Source"),
-            Self::Model => loc.pick("모델별", "By Model"),
+            Self::Tool => tr_for(loc, Msg::ToolCallsByTool),
+            Self::Command => tr_for(loc, Msg::ToolCallsByCommand),
+            Self::Source => tr_for(loc, Msg::ToolCallsBySource),
+            Self::Model => tr_for(loc, Msg::ToolCallsByModel),
         }
     }
 }
@@ -117,10 +117,10 @@ impl StatusFilter {
 
     fn label_for(self, loc: Locale) -> &'static str {
         match self {
-            Self::All => loc.pick("전체", "All"),
-            Self::Running => loc.pick("실행", "Running"),
-            Self::WaitingApproval => loc.pick("대기", "Waiting"),
-            Self::Failed => loc.pick("오류", "Failed"),
+            Self::All => tr_for(loc, Msg::CommonAll),
+            Self::Running => tr_for(loc, Msg::CommonRunningShort),
+            Self::WaitingApproval => tr_for(loc, Msg::CommonWaiting),
+            Self::Failed => tr_for(loc, Msg::CommonFailedErr),
         }
     }
 }
@@ -165,11 +165,11 @@ enum FetchError {
 }
 
 fn classify_ipc_error(err: &anyhow::Error) -> FetchError {
-    let msg = err.to_string();
-    if is_unsupported_daemon_error(&msg) {
+    let raw = err.to_string();
+    if is_unsupported_daemon_error(&raw) {
         FetchError::UnsupportedDaemon
     } else {
-        FetchError::Transport(msg)
+        FetchError::Transport(aitm::ipc::localize_error(err, locale()))
     }
 }
 
@@ -723,14 +723,14 @@ pub(super) fn category_color(category: ToolCategory) -> u32 {
 
 pub(super) fn category_label_for(category: ToolCategory, loc: Locale) -> &'static str {
     match category {
-        ToolCategory::Shell => loc.pick("셸", "Shell"),
-        ToolCategory::Read => loc.pick("읽기", "Read"),
-        ToolCategory::Edit => loc.pick("편집", "Edit"),
-        ToolCategory::Search => loc.pick("검색", "Search"),
-        ToolCategory::Web => loc.pick("웹", "Web"),
-        ToolCategory::Agent => loc.pick("에이전트", "Agent"),
+        ToolCategory::Shell => tr_for(loc, Msg::ToolCallsShell),
+        ToolCategory::Read => tr_for(loc, Msg::ToolCallsRead),
+        ToolCategory::Edit => tr_for(loc, Msg::ToolCallsEdit),
+        ToolCategory::Search => tr_for(loc, Msg::ToolCallsSearch),
+        ToolCategory::Web => tr_for(loc, Msg::ToolCallsWeb),
+        ToolCategory::Agent => tr_for(loc, Msg::ToolCallsAgent),
         ToolCategory::Mcp => "MCP",
-        ToolCategory::Other => loc.pick("기타", "Other"),
+        ToolCategory::Other => tr_for(loc, Msg::ToolCallsOther),
     }
 }
 
@@ -746,23 +746,26 @@ pub(super) fn status_color(status: ToolCallStatus) -> u32 {
 
 pub(super) fn status_label_for(status: ToolCallStatus, loc: Locale) -> &'static str {
     match status {
-        ToolCallStatus::Running => loc.pick("실행 중", "Running"),
-        ToolCallStatus::WaitingApproval => loc.pick("승인 대기", "Waiting"),
-        ToolCallStatus::Completed => loc.pick("완료", "Completed"),
-        ToolCallStatus::Failed => loc.pick("실패", "Failed"),
-        ToolCallStatus::Interrupted => loc.pick("중단", "Interrupted"),
-        ToolCallStatus::Unknown => loc.pick("미확인", "Unknown"),
+        ToolCallStatus::Running => tr_for(loc, Msg::CommonRunning),
+        ToolCallStatus::WaitingApproval => tr_for(loc, Msg::ToolCallsWaitingApproval),
+        ToolCallStatus::Completed => tr_for(loc, Msg::CommonCompleted),
+        ToolCallStatus::Failed => tr_for(loc, Msg::CommonFailed),
+        ToolCallStatus::Interrupted => tr_for(loc, Msg::CommonInterrupted),
+        ToolCallStatus::Unknown => tr_for(loc, Msg::CommonUnknown),
     }
 }
 
 pub(super) fn window_label_for(window: TimeWindow, loc: Locale) -> &'static str {
-    match window {
-        TimeWindow::Hour1 => "1h",
-        TimeWindow::Hours24 => "24h",
-        TimeWindow::Days7 => "7d",
-        TimeWindow::Days30 => "30d",
-        TimeWindow::All => loc.pick("전체", "All"),
-    }
+    tr_for(
+        loc,
+        match window {
+            TimeWindow::Hour1 => Msg::ToolCallsWindow1h,
+            TimeWindow::Hours24 => Msg::ToolCallsWindow24h,
+            TimeWindow::Days7 => Msg::ToolCallsWindow7d,
+            TimeWindow::Days30 => Msg::ToolCallsWindow30d,
+            TimeWindow::All => Msg::CommonAll,
+        },
+    )
 }
 
 fn window_id(window: TimeWindow) -> &'static str {
@@ -860,34 +863,32 @@ fn record_session_label(data: &feed::FeedSnapshot, rec: &ToolCallRecord) -> Stri
 }
 
 fn load_more_label_for(remaining: usize, loc: Locale) -> String {
-    if loc.is_en() {
-        format!("Load more ({remaining} remaining)")
-    } else {
-        format!("이전 툴콜 더 보기 ({remaining}개 남음)")
-    }
+    let count_s = remaining.to_string();
+    fmt_for(loc, Msg::ToolCallsLoadMore, &[("count", &count_s)])
 }
 
 fn daemon_unsupported_notice(loc: Locale) -> &'static str {
-    loc.pick(
-        "실행 중인 수집기가 툴콜 조회를 아직 지원하지 않습니다. 수집기를 재시작해 주세요.",
-        "The running collector does not support tool calls yet. Restart the collector to upgrade.",
-    )
+    tr_for(loc, Msg::ToolCallsDaemonUnsupported)
 }
 
 fn timed_coverage_tooltip(timed: u64, total: u64, loc: Locale) -> String {
-    if loc.is_en() {
-        format!("Timed: {timed} / {total} calls")
-    } else {
-        format!("소요 시간 측정됨: {timed} / {total}건")
-    }
+    let timed_s = timed.to_string();
+    let total_s = total.to_string();
+    fmt_for(
+        loc,
+        Msg::ToolCallsTimedCoverage,
+        &[("timed", &timed_s), ("total", &total_s)],
+    )
 }
 
 fn outcome_coverage_tooltip(known: u64, total: u64, loc: Locale) -> String {
-    if loc.is_en() {
-        format!("Outcome observed: {known} / {total} calls")
-    } else {
-        format!("결과 확인됨: {known} / {total}건")
-    }
+    let known_s = known.to_string();
+    let total_s = total.to_string();
+    fmt_for(
+        loc,
+        Msg::ToolCallsOutcomeCoverage,
+        &[("known", &known_s), ("total", &total_s)],
+    )
 }
 
 fn call_detail_drawer(rec: &ToolCallRecord, show_tool_targets: bool, loc: Locale) -> Div {
@@ -913,7 +914,7 @@ fn call_detail_drawer(rec: &ToolCallRecord, show_tool_targets: bool, loc: Locale
                 .child(
                     row()
                         .gap(px(4.))
-                        .child(txt(loc.pick("상태", "Status"), 10.5, MUTED))
+                        .child(txt(tr_for(loc, Msg::CommonStatus), 10.5, MUTED))
                         .child(
                             txt(status_text, 11., status_color(rec.status))
                                 .font_weight(FontWeight::SEMIBOLD),
@@ -922,7 +923,7 @@ fn call_detail_drawer(rec: &ToolCallRecord, show_tool_targets: bool, loc: Locale
                 .child(
                     row()
                         .gap(px(4.))
-                        .child(txt(loc.pick("그룹", "Group"), 10.5, MUTED))
+                        .child(txt(tr_for(loc, Msg::ToolCallsGroup), 10.5, MUTED))
                         .child(mono(
                             format!("{} · {}", category_text, rec.canonical_name),
                             10.5,
@@ -933,12 +934,12 @@ fn call_detail_drawer(rec: &ToolCallRecord, show_tool_targets: bool, loc: Locale
                     r.child(
                         row()
                             .gap(px(4.))
-                            .child(txt(loc.pick("모델", "Model"), 10.5, MUTED))
+                            .child(txt(tr_for(loc, Msg::CommonModel), 10.5, MUTED))
                             .child(mono(model.to_owned(), 10.5, TEXT_SOFT)),
                     )
                 })
                 .when(rec.subagent, |r| {
-                    r.child(tag(loc.pick("서브에이전트", "Subagent"), VIOLET_SOFT))
+                    r.child(tag(tr_for(loc, Msg::ToolCallsSubagent), VIOLET_SOFT))
                 }),
         );
 
@@ -951,7 +952,7 @@ fn call_detail_drawer(rec: &ToolCallRecord, show_tool_targets: bool, loc: Locale
             row()
                 .items_start()
                 .gap(px(6.))
-                .child(txt(loc.pick("오류", "Error"), 10.5, RED).flex_none())
+                .child(txt(tr_for(loc, Msg::ToolCallsError), 10.5, RED).flex_none())
                 .child(
                     mono(err.to_owned(), 10.5, RED_SOFT)
                         .flex_1()
@@ -966,7 +967,7 @@ fn call_detail_drawer(rec: &ToolCallRecord, show_tool_targets: bool, loc: Locale
             row()
                 .items_start()
                 .gap(px(6.))
-                .child(txt(loc.pick("대상", "Target"), 10.5, MUTED).flex_none())
+                .child(txt(tr_for(loc, Msg::ToolCallsTarget), 10.5, MUTED).flex_none())
                 .child(
                     mono(target.to_owned(), 10.5, TEXT_SOFT)
                         .flex_1()
@@ -983,20 +984,20 @@ fn call_detail_drawer(rec: &ToolCallRecord, show_tool_targets: bool, loc: Locale
             .child(
                 row()
                     .gap(px(4.))
-                    .child(txt(loc.pick("호출 ID", "Call ID"), 10.5, MUTED))
+                    .child(txt(tr_for(loc, Msg::ToolCallsCallId), 10.5, MUTED))
                     .child(mono(rec.call_uid.clone(), 10.5, DIM)),
             )
             .child(
                 row()
                     .gap(px(4.))
-                    .child(txt(loc.pick("소요", "Duration"), 10.5, MUTED))
+                    .child(txt(tr_for(loc, Msg::ToolCallsDuration), 10.5, MUTED))
                     .child(mono(format_duration_exact(rec.duration_ms), 10.5, SUB)),
             )
             .when_some(rec.started_at.filter(|&ts| ts > 0), |r, ts| {
                 r.child(
                     row()
                         .gap(px(4.))
-                        .child(txt(loc.pick("시작", "Started"), 10.5, MUTED))
+                        .child(txt(tr_for(loc, Msg::ToolCallsStarted), 10.5, MUTED))
                         .child(mono(clock(ts), 10.5, DIM)),
                 )
             }),
@@ -1042,11 +1043,7 @@ impl Board {
         } else {
             self.tool_calls.global.session_filter = Some((key, session_name));
             self.tool_calls.global.force_refresh = true;
-            self.notice = t(
-                "현재 활성 스냅샷에 없는 세션입니다. 해당 세션으로 로그를 필터링했습니다.",
-                "Session is not in the active snapshot. Filtered log to this session.",
-            )
-            .into();
+            self.notice = tr(Msg::ToolCallsSessionNotInSnapshot).into();
         }
         c.notify();
     }
@@ -1384,22 +1381,15 @@ impl Board {
                 .border_color(rgb(BORDER_CARD))
                 .child(glyph("wrench", MUTED, 12.5))
                 .child(
-                    txt(loc.pick("툴콜", "Tool Calls"), 12., TEXT)
+                    txt(tr_for(loc, Msg::NavToolCalls), 12., TEXT)
                         .font_weight(FontWeight::SEMIBOLD),
                 )
                 .child(mono("—", 11., MUTED))
                 .child(
-                    txt(
-                        loc.pick(
-                            "이 소스는 개별 툴콜 기록을 제공하지 않습니다",
-                            "Individual tool calls unavailable for this source",
-                        ),
-                        11.,
-                        MUTED,
-                    )
-                    .flex_1()
-                    .min_w_0()
-                    .whitespace_normal(),
+                    txt(tr_for(loc, Msg::ToolCallsUnavailableForSource), 11., MUTED)
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal(),
                 );
         }
 
@@ -1417,7 +1407,7 @@ impl Board {
         let expanded = state.section_expanded;
         let title = format!(
             "{} {}",
-            loc.pick("툴콜", "Tool Calls"),
+            tr_for(loc, Msg::NavToolCalls),
             exact_tokens(total_calls)
         );
         let toggle = raw_control(
@@ -1448,9 +1438,9 @@ impl Board {
         ))
         .child(txt(title, 12., TEXT).font_weight(FontWeight::SEMIBOLD))
         .tooltip(tip(if expanded {
-            loc.pick("툴콜 접기", "Collapse tool calls")
+            tr_for(loc, Msg::ToolCallsCollapse)
         } else {
-            loc.pick("툴콜 펼치기", "Expand tool calls")
+            tr_for(loc, Msg::ToolCallsExpand)
         }));
         let header = row()
             .min_h(px(28.))
@@ -1459,13 +1449,17 @@ impl Board {
             .child(toggle)
             .when(failed_calls > 0, |r| {
                 r.child(tag(
-                    format!("{} {}", loc.pick("실패", "Failed"), failed_calls),
+                    format!("{} {}", tr_for(loc, Msg::CommonFailed), failed_calls),
                     RED,
                 ))
             })
             .child(
                 mono(
-                    format!("{} {}", loc.pick("평균", "Avg"), format_duration_ms(avg_ms)),
+                    format!(
+                        "{} {}",
+                        tr_for(loc, Msg::ToolCallsAvg),
+                        format_duration_ms(avg_ms)
+                    ),
                     10.5,
                     MUTED,
                 )
@@ -1480,7 +1474,7 @@ impl Board {
             .child(
                 button(
                     "session-tool-calls-open-global",
-                    loc.pick("전체 보기 ↗", "Open in Tool Calls ↗"),
+                    tr_for(loc, Msg::ToolCallsOpenInToolCalls),
                     false,
                     c,
                     move |b, w, c| {
@@ -1520,7 +1514,7 @@ impl Board {
                     )
                     .child(button(
                         "session-tc-restart-collector",
-                        loc.pick("수집기 재시작", "Restart collector"),
+                        tr_for(loc, Msg::CommonRestartCollector),
                         true,
                         c,
                         |b, _, c| b.restart_collector(c),
@@ -1626,7 +1620,7 @@ impl Board {
                 .small()
                 .appearance(false)
                 .bordered(false)
-                .aria_label(loc.pick("세션 툴콜 필터", "Filter session tool calls"))
+                .aria_label(tr_for(loc, Msg::ToolCallsFilterSessionCalls))
                 .prefix(glyph("search", MUTED, 11.5))
                 .cleanable(true);
 
@@ -1662,9 +1656,9 @@ impl Board {
                 );
             }
             let sort_label = if state.order == SortOrder::OldestFirst {
-                loc.pick("↑오래된", "↑Old")
+                tr_for(loc, Msg::ToolCallsSortOld)
             } else {
-                loc.pick("↓최신", "↓New")
+                tr_for(loc, Msg::ToolCallsSortNew)
             };
             toolbar = toolbar.child(
                 button(
@@ -1701,27 +1695,20 @@ impl Board {
         if state.list.items.is_empty() {
             let loading = state.list_task.is_some() || state.stats_task.is_some();
             let message = if loading {
-                div().child(txt(
-                    loc.pick("툴콜을 불러오는 중…", "Loading tool calls…"),
-                    11.5,
-                    MUTED,
-                ))
+                div().child(txt(tr_for(loc, Msg::ToolCallsLoadingCalls), 11.5, MUTED))
             } else if has_filters {
                 row()
                     .flex_wrap()
                     .gap(px(6.))
                     .child(txt(
-                        loc.pick(
-                            "필터와 일치하는 툴콜이 없습니다",
-                            "No tool calls match the current filter",
-                        ),
+                        tr_for(loc, Msg::ToolCallsNoMatchCurrentFilter),
                         11.5,
                         MUTED,
                     ))
                     .child(
                         button(
                             "session-tc-clear-filters",
-                            loc.pick("필터 초기화", "Clear filters"),
+                            tr_for(loc, Msg::CommonClearFiltersReset),
                             false,
                             c,
                             |b, w, c| {
@@ -1736,11 +1723,7 @@ impl Board {
                         .text_size(px(11.)),
                     )
             } else {
-                div().child(txt(
-                    loc.pick("관측된 툴콜이 없습니다", "No tool calls recorded yet"),
-                    11.5,
-                    MUTED,
-                ))
+                div().child(txt(tr_for(loc, Msg::ToolCallsNoCallsYet), 11.5, MUTED))
             };
             return card.child(list.child(message));
         }
@@ -1837,7 +1820,7 @@ impl Board {
                     button(
                         "session-tc-load-more",
                         if loading_more {
-                            loc.pick("불러오는 중…", "Loading…").into()
+                            tr_for(loc, Msg::CommonLoading).into()
                         } else {
                             load_more_label_for(remaining, loc)
                         },
@@ -1899,7 +1882,7 @@ impl Board {
                     density::ICON_BADGE_ROW,
                     density::ICON_GLYPH_ROW,
                 ))
-                .child(title(loc.pick("툴콜", "Tool Calls")).mr(px(4.)));
+                .child(title(tr_for(loc, Msg::NavToolCalls)).mr(px(4.)));
         }
 
         // Time-window pills: 1h / 24h / 7d / All
@@ -1942,13 +1925,13 @@ impl Board {
         let source_label_text = match active_source {
             Some(src) => format!(
                 "{}: {} ▾",
-                loc.pick("소스", "Source"),
+                tr_for(loc, Msg::CommonSource),
                 display_service_name(src)
             ),
             None => format!(
                 "{}: {} ▾",
-                loc.pick("소스", "Source"),
-                loc.pick("전체", "All")
+                tr_for(loc, Msg::CommonSource),
+                tr_for(loc, Msg::CommonAll)
             ),
         };
         subheader = subheader.child(
@@ -1973,7 +1956,7 @@ impl Board {
             subheader = subheader.child(
                 button(
                     "tc-canonical-toggle",
-                    loc.pick("표준 그룹", "Canonical groups"),
+                    tr_for(loc, Msg::ToolCallsCanonicalGroups),
                     canonical_on,
                     c,
                     |b, _, _| b.tool_calls.global.toggle_canonical(),
@@ -2054,7 +2037,7 @@ impl Board {
                 .child(
                     button(
                         "tc-source-all",
-                        loc.pick("모든 소스", "All sources"),
+                        tr_for(loc, Msg::CommonAllSources),
                         active_source.is_none(),
                         c,
                         |b, _, _| b.tool_calls.global.select_source_filter(None),
@@ -2102,21 +2085,13 @@ impl Board {
                     if list_error.is_some() && state.selected_command.is_some() =>
                 {
                     (
-                        loc.pick(
-                            "명령어로 툴콜을 필터링하려면 수집기를 업데이트하거나 재시작하세요.",
-                            "Update or restart the collector to filter calls by command.",
-                        )
-                        .to_owned(),
+                        tr_for(loc, Msg::ToolCallsUpgradeForCommandFilter).to_owned(),
                         true,
                     )
                 }
                 FetchError::UnsupportedDaemon => (daemon_unsupported_notice(loc).to_owned(), true),
                 FetchError::Transport(e) => (
-                    if loc.is_en() {
-                        format!("Could not query tool calls. {e}")
-                    } else {
-                        format!("툴콜을 조회하지 못했습니다. {e}")
-                    },
+                    fmt_for(loc, Msg::ToolCallsQueryFailed, &[("err", e)]),
                     false,
                 ),
             };
@@ -2133,7 +2108,7 @@ impl Board {
                     .when(show_restart, |r| {
                         r.child(button(
                             "tc-restart-collector",
-                            loc.pick("수집기 재시작", "Restart collector"),
+                            tr_for(loc, Msg::CommonRestartCollector),
                             true,
                             c,
                             |b, _, c| b.restart_collector(c),
@@ -2234,27 +2209,31 @@ impl Board {
             .border_b_1()
             .border_color(rgb(BORDER_SUBTLE))
             .child(kpi(
-                loc.pick("총 호출", "Total calls"),
+                tr_for(loc, Msg::ToolCallsTotalCalls),
                 exact_tokens(summary.total_calls),
                 TEXT,
             ))
             .child(sep())
             .child(kpi(
-                loc.pick("고유 도구", "Unique tools"),
+                tr_for(loc, Msg::ToolCallsUniqueTools),
                 exact_tokens(summary.unique_tools),
                 TEXT_SOFT,
             ))
             .child(sep())
             .child(kpi(
-                loc.pick("세션", "Sessions"),
+                tr_for(loc, Msg::CommonSessions),
                 exact_tokens(summary.session_count),
                 TEXT_SOFT,
             ))
             .child(sep())
             .child(
-                kpi(loc.pick("오류율", "Error rate"), error_text, error_color)
-                    .id("tc-kpi-error")
-                    .tooltip(tip(outcome_tip)),
+                kpi(
+                    tr_for(loc, Msg::ToolCallsErrorRate),
+                    error_text,
+                    error_color,
+                )
+                .id("tc-kpi-error")
+                .tooltip(tip(outcome_tip)),
             )
             .child(sep())
             .child(
@@ -2263,7 +2242,7 @@ impl Board {
                     .tooltip(tip(timed_tip))
                     .flex_none()
                     .gap(px(6.))
-                    .child(txt(loc.pick("평균", "Avg"), 11., MUTED))
+                    .child(txt(tr_for(loc, Msg::ToolCallsAvg), 11., MUTED))
                     .child(mono(avg_text, 12., TEXT_SOFT).font_weight(FontWeight::SEMIBOLD))
                     .child(txt("·", 11., DIM))
                     .child(txt("P95", 11., MUTED))
@@ -2272,7 +2251,7 @@ impl Board {
 
         if !compact && let Some(cpm) = summary.calls_per_minute {
             strip = strip.child(sep()).child(kpi(
-                loc.pick("분당", "Calls/min"),
+                tr_for(loc, Msg::ToolCallsCallsPerMin),
                 format!("{cpm:.1}"),
                 ACCENT,
             ));
@@ -2289,7 +2268,7 @@ impl Board {
     ) -> Vec<Control> {
         let mut pills = Vec::new();
         if let Some(tool) = &self.tool_calls.global.selected_tool {
-            let label = format!("{}: {tool} ✕", loc.pick("도구", "Tool"));
+            let label = format!("{}: {tool} ✕", tr_for(loc, Msg::CommonTool));
             pills.push(
                 button(
                     format!("tc-{prefix}-pill-tool"),
@@ -2306,7 +2285,7 @@ impl Board {
             );
         }
         if let Some(canon) = &self.tool_calls.global.selected_canonical {
-            let label = format!("{}: {canon} ✕", loc.pick("그룹", "Group"));
+            let label = format!("{}: {canon} ✕", tr_for(loc, Msg::ToolCallsGroup));
             pills.push(
                 button(
                     format!("tc-{prefix}-pill-canonical"),
@@ -2325,7 +2304,7 @@ impl Board {
         if let Some(src) = &self.tool_calls.global.selected_source_cross {
             let label = format!(
                 "{}: {} ✕",
-                loc.pick("소스", "Source"),
+                tr_for(loc, Msg::CommonSource),
                 display_service_name(src)
             );
             pills.push(
@@ -2344,7 +2323,7 @@ impl Board {
             );
         }
         if let Some(model) = &self.tool_calls.global.selected_model {
-            let label = format!("{}: {model} ✕", loc.pick("모델", "Model"));
+            let label = format!("{}: {model} ✕", tr_for(loc, Msg::CommonModel));
             pills.push(
                 button(
                     format!("tc-{prefix}-pill-model"),
@@ -2361,7 +2340,7 @@ impl Board {
             );
         }
         if let Some((_, sess_label)) = &self.tool_calls.global.session_filter {
-            let label = format!("{}: {sess_label} ✕", loc.pick("세션", "Session"));
+            let label = format!("{}: {sess_label} ✕", tr_for(loc, Msg::CommonSession));
             pills.push(
                 button(
                     format!("tc-{prefix}-pill-session"),
@@ -2438,9 +2417,9 @@ impl Board {
 
         let Some(stats) = stats else {
             let msg = if self.tool_calls.global.stats_task.is_some() {
-                loc.pick("툴콜 통계를 불러오는 중…", "Loading tool call statistics…")
+                tr_for(loc, Msg::ToolCallsLoadingStats)
             } else {
-                loc.pick("관측된 툴콜이 없습니다", "No tool calls recorded yet")
+                tr_for(loc, Msg::ToolCallsNoCallsYet)
             };
             return col().min_w_0().child(tab_bar).child(tool_calls_scroll(
                 "tool-calls-stats-scroll",
@@ -2496,63 +2475,85 @@ impl Board {
             .px(px(pad_x))
             .gap(px(8.))
             .child(
-                txt(loc.pick("도구명", "Tool"), 11., MUTED)
+                txt(tr_for(loc, Msg::ToolCallsToolCol), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .w(px(if compact { 140. } else { 190. }))
                     .flex_none(),
             )
             .child(
-                txt(loc.pick("호출수", "Calls"), 11., MUTED)
+                txt(tr_for(loc, Msg::ToolCallsCalls), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(58.))
-                    .flex_none(),
+                    .w(px(64.))
+                    .flex_none()
+                    .truncate()
+                    .id("tc-hdr-tool-calls")
+                    .debug_selector(|| "tc-hdr-tool-calls".into())
+                    .tooltip(tip(tr_for(loc, Msg::ToolCallsCalls))),
             )
             .child(
-                txt(loc.pick("비중", "Share"), 11., MUTED)
+                txt(tr_for(loc, Msg::ToolCallsShare), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .flex_1()
-                    .min_w(px(100.)),
+                    .min_w(px(90.))
+                    .truncate(),
             )
             .when(!compact, |h| {
                 h.child(
-                    txt(loc.pick("세션", "Sessions"), 11., MUTED)
+                    txt(tr_for(loc, Msg::CommonSessions), 11., MUTED)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .w(px(52.))
-                        .flex_none(),
+                        .w(px(64.))
+                        .flex_none()
+                        .truncate()
+                        .id("tc-hdr-tool-sessions")
+                        .debug_selector(|| "tc-hdr-tool-sessions".into())
+                        .tooltip(tip(tr_for(loc, Msg::CommonSessions))),
                 )
             })
             .child(
-                txt(loc.pick("평균", "Avg"), 11., MUTED)
+                txt(tr_for(loc, Msg::ToolCallsAvg), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(62.))
-                    .flex_none(),
+                    .w(px(60.))
+                    .flex_none()
+                    .truncate(),
             )
             .child(
                 txt("P95", 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(62.))
+                    .w(px(60.))
                     .flex_none(),
             )
             .when(!compact, |h| {
                 h.child(
-                    txt(loc.pick("총시간", "Total"), 11., MUTED)
+                    txt(tr_for(loc, Msg::ToolCallsTotalTime), 11., MUTED)
                         .font_weight(FontWeight::SEMIBOLD)
                         .w(px(68.))
-                        .flex_none(),
+                        .flex_none()
+                        .truncate()
+                        .id("tc-hdr-tool-total")
+                        .debug_selector(|| "tc-hdr-tool-total".into())
+                        .tooltip(tip(tr_for(loc, Msg::ToolCallsTotalTime))),
                 )
             })
             .child(
-                txt(loc.pick("오류", "Errors"), 11., MUTED)
+                txt(tr_for(loc, Msg::ToolCallsErrors), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(46.))
-                    .flex_none(),
+                    .w(px(56.))
+                    .flex_none()
+                    .truncate()
+                    .id("tc-hdr-tool-errors")
+                    .debug_selector(|| "tc-hdr-tool-errors".into())
+                    .tooltip(tip(tr_for(loc, Msg::ToolCallsErrors))),
             )
             .when(!compact, |h| {
                 h.child(
-                    txt(loc.pick("최근 사용", "Last used"), 11., MUTED)
+                    txt(tr_for(loc, Msg::ToolCallsLastUsed), 11., MUTED)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .w(px(68.))
-                        .flex_none(),
+                        .w(px(74.))
+                        .flex_none()
+                        .truncate()
+                        .id("tc-hdr-tool-last-used")
+                        .debug_selector(|| "tc-hdr-tool-last-used".into())
+                        .tooltip(tip(tr_for(loc, Msg::ToolCallsLastUsed))),
                 )
             });
 
@@ -2560,10 +2561,7 @@ impl Board {
             return (
                 header,
                 col().w_full().px(px(pad_x)).py(px(12.)).child(txt(
-                    loc.pick(
-                        "표시할 도구 통계가 없습니다",
-                        "No tool statistics to display",
-                    ),
+                    tr_for(loc, Msg::ToolCallsNoToolStats),
                     12.,
                     MUTED,
                 )),
@@ -2616,7 +2614,7 @@ impl Board {
 
             let share_cell = row()
                 .flex_1()
-                .min_w(px(100.))
+                .min_w(px(90.))
                 .gap(px(6.))
                 .child(
                     mono(format!("{:>4.1}%", item.share_pct), 11., SUB)
@@ -2685,25 +2683,25 @@ impl Board {
             .child(
                 mono(exact_tokens(item.call_count), 11.5, TEXT)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(58.))
+                    .w(px(64.))
                     .flex_none(),
             )
             .child(share_cell)
             .when(!compact, |r| {
                 r.child(
                     mono(item.session_count.to_string(), 11., SUB)
-                        .w(px(52.))
+                        .w(px(64.))
                         .flex_none(),
                 )
             })
             .child(
                 mono(format_duration_ms(item.avg_duration_ms), 11., SUB)
-                    .w(px(62.))
+                    .w(px(60.))
                     .flex_none(),
             )
             .child(
                 mono(format_duration_ms(item.p95_duration_ms), 11., SUB)
-                    .w(px(62.))
+                    .w(px(60.))
                     .flex_none(),
             )
             .when(!compact, |r| {
@@ -2724,11 +2722,11 @@ impl Board {
                 } else {
                     FontWeight::NORMAL
                 })
-                .w(px(46.))
+                .w(px(56.))
                 .flex_none(),
             )
             .when(!compact, |r| {
-                r.child(mono(last_used, 10.5, MUTED).w(px(68.)).flex_none())
+                r.child(mono(last_used, 10.5, MUTED).w(px(74.)).flex_none())
             });
 
             body = body.child(row_el);
@@ -2749,37 +2747,49 @@ impl Board {
             .px(px(pad_x))
             .gap(px(8.))
             .child(
-                txt(loc.pick("소스", "Source"), 11., MUTED)
+                txt(tr_for(loc, Msg::CommonSource), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .w(px(if compact { 145. } else { 190. }))
                     .flex_none(),
             )
             .child(
-                txt(loc.pick("호출수", "Calls"), 11., MUTED)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(62.))
-                    .flex_none(),
-            )
-            .child(
-                txt(loc.pick("고유 도구", "Tools"), 11., MUTED)
+                txt(tr_for(loc, Msg::ToolCallsCalls), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .w(px(66.))
-                    .flex_none(),
+                    .flex_none()
+                    .truncate()
+                    .id("tc-hdr-src-calls")
+                    .tooltip(tip(tr_for(loc, Msg::ToolCallsCalls))),
             )
             .child(
-                txt(loc.pick("세션", "Sessions"), 11., MUTED)
+                txt(tr_for(loc, Msg::ToolCallsUniqueToolsCol), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(56.))
-                    .flex_none(),
+                    .w(px(68.))
+                    .flex_none()
+                    .truncate()
+                    .id("tc-hdr-src-tools")
+                    .tooltip(tip(tr_for(loc, Msg::ToolCallsUniqueToolsCol))),
             )
             .child(
-                txt(loc.pick("오류", "Errors"), 11., MUTED)
+                txt(tr_for(loc, Msg::CommonSessions), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(54.))
-                    .flex_none(),
+                    .w(px(66.))
+                    .flex_none()
+                    .truncate()
+                    .id("tc-hdr-src-sessions")
+                    .tooltip(tip(tr_for(loc, Msg::CommonSessions))),
             )
             .child(
-                txt(loc.pick("상위 도구", "Top tools"), 11., MUTED)
+                txt(tr_for(loc, Msg::ToolCallsErrors), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(58.))
+                    .flex_none()
+                    .truncate()
+                    .id("tc-hdr-src-errors")
+                    .tooltip(tip(tr_for(loc, Msg::ToolCallsErrors))),
+            )
+            .child(
+                txt(tr_for(loc, Msg::ToolCallsTopTools), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .flex_1()
                     .min_w(px(120.)),
@@ -2789,10 +2799,7 @@ impl Board {
             return (
                 header,
                 col().w_full().px(px(pad_x)).py(px(12.)).child(txt(
-                    loc.pick(
-                        "표시할 소스 통계가 없습니다",
-                        "No source statistics to display",
-                    ),
+                    tr_for(loc, Msg::ToolCallsNoSourceStats),
                     12.,
                     MUTED,
                 )),
@@ -2869,17 +2876,17 @@ impl Board {
             .child(
                 mono(exact_tokens(item.call_count), 11.5, TEXT)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(62.))
-                    .flex_none(),
-            )
-            .child(
-                mono(item.unique_tools.to_string(), 11., SUB)
                     .w(px(66.))
                     .flex_none(),
             )
             .child(
+                mono(item.unique_tools.to_string(), 11., SUB)
+                    .w(px(68.))
+                    .flex_none(),
+            )
+            .child(
                 mono(item.session_count.to_string(), 11., SUB)
-                    .w(px(56.))
+                    .w(px(66.))
                     .flex_none(),
             )
             .child(
@@ -2888,7 +2895,7 @@ impl Board {
                     11.,
                     if item.error_count > 0 { RED_SOFT } else { DIM },
                 )
-                .w(px(54.))
+                .w(px(58.))
                 .flex_none(),
             )
             .child(mono(top_text, 11., SUB).flex_1().min_w(px(120.)).truncate());
@@ -2911,39 +2918,48 @@ impl Board {
             .px(px(pad_x))
             .gap(px(8.))
             .child(
-                txt(loc.pick("모델", "Model"), 11., MUTED)
+                txt(tr_for(loc, Msg::CommonModel), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .w(px(if compact { 145. } else { 200. }))
                     .flex_none(),
             )
             .when(!compact, |h| {
                 h.child(
-                    txt(loc.pick("소스", "Source"), 11., MUTED)
+                    txt(tr_for(loc, Msg::CommonSource), 11., MUTED)
                         .font_weight(FontWeight::SEMIBOLD)
                         .w(px(130.))
                         .flex_none(),
                 )
             })
             .child(
-                txt(loc.pick("호출수", "Calls"), 11., MUTED)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(62.))
-                    .flex_none(),
-            )
-            .child(
-                txt(loc.pick("고유 도구", "Tools"), 11., MUTED)
+                txt(tr_for(loc, Msg::ToolCallsCalls), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .w(px(66.))
-                    .flex_none(),
+                    .flex_none()
+                    .truncate()
+                    .id("tc-hdr-model-calls")
+                    .tooltip(tip(tr_for(loc, Msg::ToolCallsCalls))),
             )
             .child(
-                txt(loc.pick("오류", "Errors"), 11., MUTED)
+                txt(tr_for(loc, Msg::ToolCallsUniqueToolsCol), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(54.))
-                    .flex_none(),
+                    .w(px(68.))
+                    .flex_none()
+                    .truncate()
+                    .id("tc-hdr-model-tools")
+                    .tooltip(tip(tr_for(loc, Msg::ToolCallsUniqueToolsCol))),
             )
             .child(
-                txt(loc.pick("상위 도구", "Top tools"), 11., MUTED)
+                txt(tr_for(loc, Msg::ToolCallsErrors), 11., MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .w(px(58.))
+                    .flex_none()
+                    .truncate()
+                    .id("tc-hdr-model-errors")
+                    .tooltip(tip(tr_for(loc, Msg::ToolCallsErrors))),
+            )
+            .child(
+                txt(tr_for(loc, Msg::ToolCallsTopTools), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .flex_1()
                     .min_w(px(120.)),
@@ -2953,10 +2969,7 @@ impl Board {
             return (
                 header,
                 col().w_full().px(px(pad_x)).py(px(12.)).child(txt(
-                    loc.pick(
-                        "표시할 모델 통계가 없습니다",
-                        "No model statistics to display",
-                    ),
+                    tr_for(loc, Msg::ToolCallsNoModelStats),
                     12.,
                     MUTED,
                 )),
@@ -3043,12 +3056,12 @@ impl Board {
             .child(
                 mono(exact_tokens(item.call_count), 11.5, TEXT)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(62.))
+                    .w(px(66.))
                     .flex_none(),
             )
             .child(
                 mono(item.unique_tools.to_string(), 11., SUB)
-                    .w(px(66.))
+                    .w(px(68.))
                     .flex_none(),
             )
             .child(
@@ -3057,7 +3070,7 @@ impl Board {
                     11.,
                     if item.error_count > 0 { RED_SOFT } else { DIM },
                 )
-                .w(px(54.))
+                .w(px(58.))
                 .flex_none(),
             )
             .child(mono(top_text, 11., SUB).flex_1().min_w(px(120.)).truncate());
@@ -3086,11 +3099,15 @@ impl Board {
         };
         let has_filters = state.has_active_filters(search_val);
         let count = exact_tokens(list.total as u64);
-        let log_title = match (loc.is_en(), state.selected_command.is_some()) {
-            (true, _) => format!("Tool Call Log ({count})"),
-            (false, true) => format!("툴콜 로그 ({count}건)"),
-            (false, false) => format!("전체 툴콜 로그 ({count}건)"),
-        };
+        let log_title = fmt_for(
+            loc,
+            if state.selected_command.is_some() {
+                Msg::ToolCallsLogTitleFiltered
+            } else {
+                Msg::ToolCallsLogTitleAll
+            },
+            &[("count", &count)],
+        );
 
         // Dense 32px log toolbar
         let mut toolbar = row()
@@ -3109,10 +3126,10 @@ impl Board {
             toolbar = toolbar.child(pill);
         }
         if let Some(command) = &self.tool_calls.global.selected_command {
-            let label = loc.pick("명령어", "Command");
+            let label = tr_for(loc, Msg::ToolCallsCommand);
             let name = &command.name;
             let period = if command.previous {
-                loc.pick(" · 직전 기간", " · Prior period")
+                tr_for(loc, Msg::ToolCallsPriorPeriodSuffix)
             } else {
                 ""
             };
@@ -3157,17 +3174,17 @@ impl Board {
             (
                 SortOrder::NewestFirst,
                 "tc-log-sort-newest",
-                loc.pick("최신순", "Newest"),
+                tr_for(loc, Msg::ToolCallsNewest),
             ),
             (
                 SortOrder::OldestFirst,
                 "tc-log-sort-oldest",
-                loc.pick("오래된순", "Oldest"),
+                tr_for(loc, Msg::ToolCallsOldest),
             ),
             (
                 SortOrder::SlowestFirst,
                 "tc-log-sort-slowest",
-                loc.pick("오래 걸린 순", "Slowest first"),
+                tr_for(loc, Msg::ToolCallsSlowest),
             ),
         ] {
             let active = state.order == order;
@@ -3190,7 +3207,7 @@ impl Board {
             toolbar = toolbar.child(
                 button(
                     "tc-log-reset",
-                    loc.pick("초기화", "Reset"),
+                    tr_for(loc, Msg::CommonReset),
                     false,
                     c,
                     |b, w, c| b.reset_global_tool_calls(w, c),
@@ -3210,26 +3227,26 @@ impl Board {
             .px(px(pad_x))
             .gap(px(column_gap))
             .child(
-                txt(loc.pick("시각", "Time"), 11., MUTED)
+                txt(tr_for(loc, Msg::CommonTime), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .w(px(64.))
                     .flex_none(),
             )
             .child(
-                txt(loc.pick("상태", "Status"), 11., MUTED)
+                txt(tr_for(loc, Msg::CommonStatus), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .w(px(if compact { 78. } else { 82. }))
                     .flex_none(),
             )
             .child(
-                txt(loc.pick("도구", "Tool"), 11., MUTED)
+                txt(tr_for(loc, Msg::CommonTool), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .w(px(if compact { 116. } else { 144. }))
                     .flex_none(),
             )
             .when(self.show_tool_targets, |h| {
                 h.child(
-                    txt(loc.pick("대상 요약", "Target"), 11., MUTED)
+                    txt(tr_for(loc, Msg::ToolCallsTargetSummary), 11., MUTED)
                         .font_weight(FontWeight::SEMIBOLD)
                         .flex_1()
                         .min_w(px(120.)),
@@ -3237,21 +3254,21 @@ impl Board {
             })
             .when(!self.show_tool_targets, |h| h.child(div().flex_1()))
             .child(
-                txt(loc.pick("세션", "Session"), 11., MUTED)
+                txt(tr_for(loc, Msg::CommonSession), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .w(px(session_width))
                     .flex_none(),
             )
             .when(!compact, |h| {
                 h.child(
-                    txt(loc.pick("소스", "Source"), 11., MUTED)
+                    txt(tr_for(loc, Msg::CommonSource), 11., MUTED)
                         .font_weight(FontWeight::SEMIBOLD)
                         .w(px(source_width))
                         .flex_none(),
                 )
             })
             .child(
-                txt(loc.pick("소요", "Duration"), 11., MUTED)
+                txt(tr_for(loc, Msg::ToolCallsDuration), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .w(px(duration_width))
                     .flex_none(),
@@ -3259,19 +3276,13 @@ impl Board {
 
         if list.items.is_empty() {
             let empty_msg = if self.tool_calls.global.list_error.is_some() {
-                loc.pick(
-                    "툴콜 로그를 불러오지 못했습니다.",
-                    "Could not load tool call log.",
-                )
+                tr_for(loc, Msg::ToolCallsLoadLogFailed)
             } else if self.tool_calls.global.list_task.is_some() {
-                loc.pick("툴콜 로그를 불러오는 중…", "Loading tool call log…")
+                tr_for(loc, Msg::ToolCallsLoadingLog)
             } else if has_filters {
-                loc.pick(
-                    "현재 필터와 일치하는 툴콜이 없습니다.",
-                    "No tool calls match the active filters.",
-                )
+                tr_for(loc, Msg::ToolCallsNoMatchActiveFilters)
             } else {
-                loc.pick("관측된 툴콜이 없습니다.", "No tool calls recorded yet.")
+                tr_for(loc, Msg::ToolCallsNoCallsYetPeriod)
             };
             return col()
                 .min_w_0()
@@ -3287,7 +3298,7 @@ impl Board {
                         .when(has_filters, |r| {
                             r.child(button(
                                 "tc-log-empty-reset",
-                                loc.pick("필터 초기화", "Reset filters"),
+                                tr_for(loc, Msg::CommonResetFilters),
                                 false,
                                 c,
                                 |b, w, c| b.reset_global_tool_calls(w, c),
@@ -3326,7 +3337,7 @@ impl Board {
 
             let session_control = raw_control(
                 format!("tc-log-session-{idx}"),
-                format!("{} · {sess_label}", loc.pick("세션 열기", "Open session")),
+                format!("{} · {sess_label}", tr_for(loc, Msg::ToolCallsOpenSession)),
                 false,
                 c,
                 move |b, _, c| {
@@ -3483,7 +3494,7 @@ impl Board {
             rows_col = rows_col.child(row().py(px(8.)).justify_center().child(button(
                 "tc-log-load-more",
                 if loading_more {
-                    loc.pick("불러오는 중…", "Loading…").into()
+                    tr_for(loc, Msg::CommonLoading).into()
                 } else {
                     load_more_label_for(remaining, loc)
                 },
@@ -3804,6 +3815,117 @@ mod tests {
             load_more_label_for(12, Locale::En),
             "Load more (12 remaining)"
         );
+    }
+
+    #[core::prelude::v1::test]
+    fn all_eight_locales_localize_tool_calls_labels_without_hangul() {
+        for loc in Locale::ALL {
+            let labels = [
+                Page::ToolCalls.name_for(loc).to_owned(),
+                load_more_label_for(12, loc),
+                daemon_unsupported_notice(loc).to_owned(),
+                timed_coverage_tooltip(40, 51, loc),
+                outcome_coverage_tooltip(50, 51, loc),
+                window_label_for(TimeWindow::All, loc).to_owned(),
+                window_label_for(TimeWindow::Days7, loc).to_owned(),
+                status_label_for(ToolCallStatus::Completed, loc).to_owned(),
+                status_label_for(ToolCallStatus::Failed, loc).to_owned(),
+            ];
+            for text in &labels {
+                assert!(
+                    !text.trim().is_empty(),
+                    "empty tool_calls label for {loc:?}"
+                );
+                if loc != Locale::Ko {
+                    assert!(
+                        !has_hangul(text),
+                        "unexpected Hangul in tool_calls label for {loc:?}: {text}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[core::prelude::v1::test]
+    fn tool_calls_stats_headers_fit_without_overlap_across_all_eight_locales() {
+        use aitm::tool_calls::{StatsResponse, ToolBreakdownRow, ToolCategory};
+
+        for loc in Locale::ALL {
+            aitm::locale::with_thread_locale(loc, || {
+                for (vw, vh, compact) in [(1440., 900., false), (820., 540., true)] {
+                    let mut app = TestAppContext::single();
+                    app.update(gpui::init);
+                    let window = app.open_window(size(px(vw), px(vh)), |w, c| {
+                        let feed = c.new(|_| Feed::new());
+                        let updater = c.new(|_| update::Updater::new());
+                        let mut board = Board::new(w, c, &feed, &updater);
+                        board.page = Page::ToolCalls;
+                        board.tool_calls.global.layout = if compact {
+                            LayoutMode::Stats
+                        } else {
+                            LayoutMode::Split
+                        };
+                        board.tool_calls.global.stats_tab = StatsTab::Tool;
+                        board.tool_calls.global.stats = Some(StatsResponse {
+                            by_tool: vec![ToolBreakdownRow {
+                                name: "exec_command".into(),
+                                canonical_name: "shell".into(),
+                                category: ToolCategory::Shell,
+                                call_count: 42,
+                                share_pct: 100.0,
+                                session_count: 3,
+                                error_count: 1,
+                                outcome_known_count: 42,
+                                timed_count: 42,
+                                avg_duration_ms: Some(120),
+                                p95_duration_ms: Some(450),
+                                total_duration_ms: Some(5040),
+                                last_used_at: Some(1_750_000_000_000),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        });
+                        board
+                    });
+                    let mut cx = VisualTestContext::from_window(window.into(), &app);
+                    draw(&mut cx);
+
+                    let ids: &[&str] = if compact {
+                        &["tc-hdr-tool-calls", "tc-hdr-tool-errors"]
+                    } else {
+                        &[
+                            "tc-hdr-tool-calls",
+                            "tc-hdr-tool-sessions",
+                            "tc-hdr-tool-total",
+                            "tc-hdr-tool-errors",
+                            "tc-hdr-tool-last-used",
+                        ]
+                    };
+                    let mut prev_right: Option<gpui::Pixels> = None;
+                    for id in ids {
+                        let b = cx.debug_bounds(id).unwrap_or_else(|| {
+                            panic!("missing {id} bounds for {loc:?} at {vw}x{vh}")
+                        });
+                        assert!(
+                            b.size.width > px(0.) && b.size.height > px(0.),
+                            "{id} collapsed for {loc:?} at {vw}x{vh}: {b:?}"
+                        );
+                        assert!(
+                            b.left() >= px(0.) && b.right() <= px(vw + 0.5),
+                            "{id} overflowed viewport {vw} for {loc:?}: {b:?}"
+                        );
+                        if let Some(pr) = prev_right {
+                            assert!(
+                                pr <= b.left() + px(0.5),
+                                "{id} overlapped previous header for {loc:?} at {vw}x{vh}: prev_right={pr:?}, cur={b:?}"
+                            );
+                        }
+                        prev_right = Some(b.right());
+                    }
+                }
+            });
+        }
     }
 
     #[core::prelude::v1::test]

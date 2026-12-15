@@ -1,4 +1,54 @@
-pub use aitm::locale::{Locale, current as locale, t};
+pub use crate::i18n::{
+    Locale, LocalePreference, Msg, current_preference, fmt, fmt_for, locale, plural, plural_for,
+    plural_with, t, tr, tr_for,
+};
+
+pub fn with_font_fallbacks<E: Styled>(mut el: E, loc: Locale) -> E {
+    if let Some(fb) = font_fallbacks_for(loc) {
+        el.text_style().font_fallbacks = Some(fb);
+    }
+    el
+}
+
+pub fn font_fallbacks_for(loc: Locale) -> Option<FontFallbacks> {
+    #[cfg(target_os = "macos")]
+    let names: &[&str] = match loc {
+        Locale::Ja => &["Hiragino Sans", "PingFang SC"],
+        Locale::ZhCn => &["PingFang SC", "Hiragino Sans"],
+        Locale::ZhTw => &["PingFang TC", "Hiragino Sans"],
+        Locale::Ko => &["Apple SD Gothic Neo", "PingFang SC"],
+        Locale::En | Locale::Es | Locale::De | Locale::Fr => return None,
+    };
+    #[cfg(target_os = "windows")]
+    let names: &[&str] = match loc {
+        Locale::Ja => &["Yu Gothic UI", "Meiryo UI", "Meiryo"],
+        Locale::ZhCn => &["Microsoft YaHei UI", "Microsoft YaHei"],
+        Locale::ZhTw => &["Microsoft JhengHei UI", "Microsoft JhengHei"],
+        Locale::Ko => &["Malgun Gothic"],
+        Locale::En | Locale::Es | Locale::De | Locale::Fr => return None,
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let names: &[&str] = match loc {
+        Locale::Ja => &["Noto Sans CJK JP", "Noto Sans JP"],
+        Locale::ZhCn => &["Noto Sans CJK SC", "Noto Sans SC"],
+        Locale::ZhTw => &["Noto Sans CJK TC", "Noto Sans TC"],
+        Locale::Ko => &["Noto Sans CJK KR", "Noto Sans KR"],
+        Locale::En | Locale::Es | Locale::De | Locale::Fr => return None,
+    };
+    Some(FontFallbacks::from_fonts(
+        names.iter().map(|s| (*s).to_owned()).collect(),
+    ))
+}
+
+pub fn key_width(loc: Locale) -> f32 {
+    if loc.is_cjk() {
+        80.
+    } else if loc == Locale::En {
+        96.
+    } else {
+        118.
+    }
+}
 
 pub fn elapsed(ms: i64) -> String {
     elapsed_for(ms, locale())
@@ -6,37 +56,27 @@ pub fn elapsed(ms: i64) -> String {
 
 pub fn elapsed_for(ms: i64, loc: Locale) -> String {
     let sec = ms.max(0) / 1000;
-    match loc {
-        Locale::Ko => {
-            if sec >= 3600 {
-                format!("{}시간 {}분", sec / 3600, sec % 3600 / 60)
-            } else if sec >= 60 {
-                format!("{}분 {}초", sec / 60, sec % 60)
-            } else {
-                format!("{sec}초")
-            }
+    if sec >= 3600 {
+        let h = (sec / 3600).to_string();
+        let m = sec % 3600 / 60;
+        if m == 0 && loc != Locale::Ko {
+            fmt_for(loc, Msg::StyleElapsedH, &[("h", &h)])
+        } else {
+            let m_str = m.to_string();
+            fmt_for(loc, Msg::StyleElapsedHm, &[("h", &h), ("m", &m_str)])
         }
-        Locale::En => {
-            if sec >= 3600 {
-                let h = sec / 3600;
-                let m = sec % 3600 / 60;
-                if m == 0 {
-                    format!("{h}h")
-                } else {
-                    format!("{h}h {m}m")
-                }
-            } else if sec >= 60 {
-                let m = sec / 60;
-                let s = sec % 60;
-                if s == 0 {
-                    format!("{m}m")
-                } else {
-                    format!("{m}m {s}s")
-                }
-            } else {
-                format!("{sec}s")
-            }
+    } else if sec >= 60 {
+        let m = (sec / 60).to_string();
+        let s = sec % 60;
+        if s == 0 && loc != Locale::Ko {
+            fmt_for(loc, Msg::StyleElapsedM, &[("m", &m)])
+        } else {
+            let s_str = s.to_string();
+            fmt_for(loc, Msg::StyleElapsedMs, &[("m", &m), ("s", &s_str)])
         }
+    } else {
+        let s = sec.to_string();
+        fmt_for(loc, Msg::StyleElapsedS, &[("s", &s)])
     }
 }
 
@@ -45,8 +85,8 @@ pub fn display_resource_name(name: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub fn display_resource_name_for(name: &str, loc: Locale) -> std::borrow::Cow<'_, str> {
-    if loc.is_en() && name == "Chrome 전체" {
-        std::borrow::Cow::Borrowed("Chrome (all)")
+    if name == "Chrome 전체" {
+        std::borrow::Cow::Borrowed(tr_for(loc, Msg::StyleResourceChromeAll))
     } else {
         std::borrow::Cow::Borrowed(name)
     }
@@ -57,35 +97,52 @@ pub fn display_service_name(name: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub fn display_service_name_for(name: &str, loc: Locale) -> std::borrow::Cow<'_, str> {
-    if loc.is_en() {
-        if let Some(prefix) = name.strip_suffix(" · 자동 감지") {
-            return std::borrow::Cow::Owned(format!("{prefix} · Auto-discovered"));
+    if let Some(prefix) = name.strip_suffix(" · 자동 감지") {
+        if loc == Locale::Ko {
+            return std::borrow::Cow::Borrowed(name);
         }
-        if let Some(prefix) = name.strip_suffix(" · 예시") {
-            return std::borrow::Cow::Owned(format!("{prefix} · Demo"));
+        return std::borrow::Cow::Owned(fmt_for(
+            loc,
+            Msg::StyleServiceAutoDiscovered,
+            &[("prefix", prefix)],
+        ));
+    }
+    if let Some(prefix) = name.strip_suffix(" · 예시") {
+        if loc == Locale::Ko {
+            return std::borrow::Cow::Borrowed(name);
         }
+        return std::borrow::Cow::Owned(fmt_for(loc, Msg::StyleServiceDemo, &[("prefix", prefix)]));
     }
     std::borrow::Cow::Borrowed(name)
 }
 
-fn translate_ko_phase_label(ko: &str) -> Option<&'static str> {
+fn parse_ko_phase(ko: &str) -> Option<Phase> {
     Some(match ko {
-        "실행 중" => "Running",
-        "활성 실행 없음" => "No active run",
-        "에이전트 대기" => "Agent waiting",
-        "진행 차단" => "Blocked",
-        "관측됨" => "Observed",
-        "요청 제출" => "Submitted",
-        "응답 생성" => "Generating",
-        "도구 실행" => "Running tool",
-        "확인 대기" => "Waiting",
-        "결과 준비" => "Result ready",
-        "완료" => "Completed",
-        "실패" => "Failed",
-        "중단" => "Interrupted",
-        "관측 공백" => "Observation gap",
+        "실행 중" => Phase::Active,
+        "활성 실행 없음" => Phase::Inactive,
+        "에이전트 대기" => Phase::AgentWaiting,
+        "진행 차단" => Phase::Blocked,
+        "관측됨" => Phase::Discovered,
+        "요청 제출" => Phase::Submitted,
+        "응답 생성" => Phase::Generating,
+        "도구 실행" => Phase::Tool,
+        "확인 대기" => Phase::Waiting,
+        "결과 준비" => Phase::Ready,
+        "완료" => Phase::Completed,
+        "실패" => Phase::Failed,
+        "중단" => Phase::Interrupted,
+        "관측 공백" => Phase::Gap,
         _ => return None,
     })
+}
+
+fn phase_in_sentence(phase: Phase, loc: Locale) -> String {
+    let label = phase.label_for(loc);
+    if loc == Locale::En {
+        label.to_lowercase()
+    } else {
+        label.to_owned()
+    }
 }
 
 pub fn display_evidence(text: &str) -> std::borrow::Cow<'_, str> {
@@ -93,54 +150,51 @@ pub fn display_evidence(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub fn display_evidence_for(text: &str, loc: Locale) -> std::borrow::Cow<'_, str> {
-    if !loc.is_en() {
+    if loc == Locale::Ko {
         return std::borrow::Cow::Borrowed(text);
     }
-    let translated = match text {
-        "예시 데이터" => Some("Sample data"),
-        "수집기 재시작" => Some("Collector restarted"),
-        "브라우저 관측 신호 만료" => Some("Browser observer signal expired"),
-        "사용자 관측 중지" => Some("Observation paused by user"),
-        "관측기 신호 만료" => Some("Observer signal expired"),
-        "자동 감지 신호 만료" => Some("Auto-discovery signal expired"),
-        "화면 관측 · 재연결 시 발견" => Some("DOM observation · found on reconnect"),
-        "화면 관측" => Some("DOM observation"),
-        "구조화 이벤트" => Some("Structured event"),
-        "관측 세대 변경 또는 이벤트 누락" => {
-            Some("Observer epoch changed or events missed")
-        }
-        "로컬 세션 자동 감지" => Some("Local session auto-discovery"),
+    let msg = match text {
+        "예시 데이터" => Some(Msg::StyleEvidenceSampleData),
+        "수집기 재시작" => Some(Msg::StyleEvidenceCollectorRestarted),
+        "브라우저 관측 신호 만료" => Some(Msg::StyleEvidenceBrowserSignalExpired),
+        "사용자 관측 중지" => Some(Msg::StyleEvidencePausedByUser),
+        "관측기 신호 만료" => Some(Msg::StyleEvidenceObserverSignalExpired),
+        "자동 감지 신호 만료" => Some(Msg::StyleEvidenceAutoDiscoveryExpired),
+        "화면 관측 · 재연결 시 발견" => Some(Msg::StyleEvidenceDomReconnect),
+        "화면 관측" => Some(Msg::StyleEvidenceDom),
+        "구조화 이벤트" => Some(Msg::StyleEvidenceStructuredEvent),
+        "관측 세대 변경 또는 이벤트 누락" => Some(Msg::StyleEvidenceEpochChanged),
+        "로컬 세션 자동 감지" => Some(Msg::StyleEvidenceLocalAuto),
         "로컬 세션 자동 감지 · 보조 수집기" => {
-            Some("Local session auto-discovery · helper")
+            Some(Msg::StyleEvidenceLocalAutoHelper)
         }
         "로컬 세션 자동 감지 · Gateway / Orca" => {
-            Some("Local session auto-discovery · Gateway / Orca")
+            Some(Msg::StyleEvidenceLocalAutoGatewayOrca)
         }
-        "로컬 세션 자동 감지 · Codex / Orca" => {
-            Some("Local session auto-discovery · Codex / Orca")
-        }
+        "로컬 세션 자동 감지 · Codex / Orca" => Some(Msg::StyleEvidenceLocalAutoCodexOrca),
         "로컬 세션 자동 감지 · Antigravity / Orca" => {
-            Some("Local session auto-discovery · Antigravity / Orca")
+            Some(Msg::StyleEvidenceLocalAutoAntigravityOrca)
         }
-        "Orca 상태 목록에서 완료 확인" => Some("Confirmed completed in Orca status list"),
+        "Orca 상태 목록에서 완료 확인" => Some(Msg::StyleEvidenceOrcaCompleted),
         _ => None,
     };
-    if let Some(en) = translated {
-        return std::borrow::Cow::Borrowed(en);
+    if let Some(msg) = msg {
+        return std::borrow::Cow::Borrowed(tr_for(loc, msg));
     }
-    for (prefix, en_source) in [
-        ("Codex 로컬 기록에서 턴 ", "Codex local log"),
-        ("Antigravity 로컬 기록에서 턴 ", "Antigravity local log"),
-        ("Orca 세션 기록에서 턴 ", "Orca session log"),
+    for (prefix, msg) in [
+        ("Codex 로컬 기록에서 턴 ", Msg::StyleEvidenceTurnLogCodex),
+        (
+            "Antigravity 로컬 기록에서 턴 ",
+            Msg::StyleEvidenceTurnLogAntigravity,
+        ),
+        ("Orca 세션 기록에서 턴 ", Msg::StyleEvidenceTurnLogOrca),
     ] {
         if let Some(rest) = text.strip_prefix(prefix)
             && let Some(phase_ko) = rest.strip_suffix(" 확인")
-            && let Some(phase_en) = translate_ko_phase_label(phase_ko)
+            && let Some(phase) = parse_ko_phase(phase_ko)
         {
-            return std::borrow::Cow::Owned(format!(
-                "Turn {} confirmed in {en_source}",
-                phase_en.to_lowercase()
-            ));
+            let phase_str = phase_in_sentence(phase, loc);
+            return std::borrow::Cow::Owned(fmt_for(loc, msg, &[("phase", &phase_str)]));
         }
     }
     std::borrow::Cow::Borrowed(text)
@@ -151,23 +205,30 @@ pub fn display_operation(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub fn display_operation_for(text: &str, loc: Locale) -> std::borrow::Cow<'_, str> {
-    if !loc.is_en() {
+    if loc == Locale::Ko {
         return std::borrow::Cow::Borrowed(text);
     }
     if let Some(tool) = text.strip_prefix("도구 호출 · ") {
-        return std::borrow::Cow::Owned(format!("Tool call · {tool}"));
+        return std::borrow::Cow::Owned(fmt_for(loc, Msg::StyleOpToolCall, &[("tool", tool)]));
     }
     match text {
-        "턴 시작" => return std::borrow::Cow::Borrowed("Turn started"),
-        "턴 완료" => return std::borrow::Cow::Borrowed("Turn completed"),
-        "턴 중단" => return std::borrow::Cow::Borrowed("Turn aborted"),
-        "Orca 완료 확인" => return std::borrow::Cow::Borrowed("Orca completion verified"),
+        "턴 시작" => return std::borrow::Cow::Borrowed(tr_for(loc, Msg::StyleOpTurnStarted)),
+        "턴 완료" => return std::borrow::Cow::Borrowed(tr_for(loc, Msg::StyleOpTurnCompleted)),
+        "턴 중단" => return std::borrow::Cow::Borrowed(tr_for(loc, Msg::StyleOpTurnAborted)),
+        "Orca 완료 확인" => {
+            return std::borrow::Cow::Borrowed(tr_for(loc, Msg::StyleOpOrcaVerified));
+        }
         _ => {}
     }
     if let Some(phase_ko) = text.strip_prefix("턴 ")
-        && let Some(phase_en) = translate_ko_phase_label(phase_ko)
+        && let Some(phase) = parse_ko_phase(phase_ko)
     {
-        return std::borrow::Cow::Owned(format!("Turn {}", phase_en.to_lowercase()));
+        let phase_str = phase_in_sentence(phase, loc);
+        return std::borrow::Cow::Owned(fmt_for(
+            loc,
+            Msg::StyleOpTurnPhase,
+            &[("phase", &phase_str)],
+        ));
     }
     std::borrow::Cow::Borrowed(text)
 }
@@ -292,7 +353,7 @@ pub mod density {
     pub const HISTORY_DATE_H: f32 = 26.;
     pub const HISTORY_ROW_H: f32 = 30.;
 
-    pub const SETTINGS_NAV_W: f32 = 164.;
+    pub const SETTINGS_NAV_W: f32 = 184.;
     pub const SETTINGS_NAV_ITEM_H: f32 = 32.;
     pub const SETTINGS_ACCORDION_H: f32 = 46.;
     pub const SETTINGS_OBS_ROW_MIN_H: f32 = 44.;
@@ -349,11 +410,11 @@ pub fn parent_caption_for(
         || {
             let short = id.get(..12).unwrap_or(id);
             let suffix = if short.len() < id.len() { "…" } else { "" };
-            format!("{short}{suffix} · {}", loc.pick("미관측", "unobserved"))
+            format!("{short}{suffix} · {}", tr_for(loc, Msg::StyleUnobserved))
         },
         session_label,
     );
-    Some(format!("{} · {name}", loc.pick("상위 세션", "Parent")))
+    Some(fmt_for(loc, Msg::StyleParentCaption, &[("name", &name)]))
 }
 
 pub fn unread_count(session: &Session) -> usize {
@@ -470,9 +531,12 @@ pub fn txt(t: impl Into<SharedString>, sz: f32, c: u32) -> Div {
 }
 #[track_caller]
 pub fn mono(t: impl Into<SharedString>, sz: f32, c: u32) -> Div {
-    txt(t, sz, c)
-        .font_family(mono_font())
-        .font_features(tabular())
+    with_font_fallbacks(
+        txt(t, sz, c)
+            .font_family(mono_font())
+            .font_features(tabular()),
+        locale(),
+    )
 }
 pub fn title(t: impl Into<SharedString>) -> Div {
     txt(t, 15.5, TEXT).font_weight(FontWeight::SEMIBOLD)
@@ -604,13 +668,13 @@ pub fn tag(text: impl Into<SharedString>, color: u32) -> Div {
         .bg(tint(color, 0.14))
 }
 pub fn pair(k: impl Into<SharedString>, v: impl Into<SharedString>) -> Div {
-    let key_width = if locale().is_en() { 96. } else { 80. };
+    let kw = key_width(locale());
     row()
         .flex_none()
         .py(px(density::PAIR_PY))
         .gap(px(6.))
         .items_start()
-        .child(txt(k, 11.5, MUTED).w(px(key_width)).flex_none())
+        .child(txt(k, 11.5, MUTED).w(px(kw)).flex_none())
         .child(txt(v, 12., TEXT).flex_1().min_w_0())
 }
 pub fn section(t: impl Into<SharedString>) -> Div {
@@ -806,6 +870,43 @@ mod tests {
         assert_eq!(
             display_operation_for("도구 호출 · read_file", Locale::Ko),
             "도구 호출 · read_file"
+        );
+    }
+
+    #[test]
+    fn all_eight_locales_translate_display_helpers_elapsed_and_font_fallbacks() {
+        use super::font_fallbacks_for;
+        let has_hangul = |s: &str| s.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+
+        for loc in Locale::ALL {
+            let samples = [
+                elapsed_for(5_000, loc),
+                elapsed_for(170_000, loc),
+                elapsed_for(3_900_000, loc),
+                display_resource_name_for("Chrome 전체", loc).into_owned(),
+                display_service_name_for("Codex · 자동 감지", loc).into_owned(),
+                display_service_name_for("ChatGPT · 예시", loc).into_owned(),
+                display_evidence_for("브라우저 관측 신호 만료", loc).into_owned(),
+                display_evidence_for("Codex 로컬 기록에서 턴 완료 확인", loc).into_owned(),
+                display_operation_for("도구 호출 · read_file", loc).into_owned(),
+                display_operation_for("턴 실행 중", loc).into_owned(),
+            ];
+            for s in &samples {
+                assert!(!s.trim().is_empty(), "empty helper text for {loc:?}");
+                if loc != Locale::Ko {
+                    assert!(!has_hangul(s), "unexpected Hangul for {loc:?}: {s:?}");
+                }
+            }
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            assert_eq!(
+                font_fallbacks_for(loc).is_some(),
+                loc.is_cjk(),
+                "font_fallbacks_for mismatch for {loc:?}"
+            );
+        }
+        assert_ne!(
+            display_service_name_for("Codex · 자동 감지", Locale::ZhCn),
+            display_service_name_for("Codex · 자동 감지", Locale::ZhTw)
         );
     }
 

@@ -27,14 +27,8 @@ enum DateError {
 impl DateError {
     fn message(&self) -> &'static str {
         match self {
-            Self::InvalidDate => t(
-                "시작일과 종료일에 유효한 날짜를 YYYY-MM-DD 형식으로 입력하세요.",
-                "Enter valid start and end dates in YYYY-MM-DD format.",
-            ),
-            Self::ReversedRange => t(
-                "시작일은 종료일과 같거나 그보다 이전이어야 합니다.",
-                "The start date must be on or before the end date.",
-            ),
+            Self::InvalidDate => tr(Msg::UsageToolbarInvalidDates),
+            Self::ReversedRange => tr(Msg::UsageToolbarStartBeforeEnd),
         }
     }
 }
@@ -50,26 +44,26 @@ fn custom_period(start: &str, end: &str) -> Result<Period, DateError> {
 
 pub(super) fn group_name(g: Group) -> &'static str {
     match g {
-        Group::Hour => t("시간별", "Hourly"),
-        Group::Day => t("일별", "Daily"),
-        Group::Month => t("월별", "Monthly"),
-        Group::Week => t("주별", "Weekly"),
-        Group::Profile => t("24시간 프로필", "24-hour profile"),
-        Group::Model => t("모델", "Model"),
-        Group::Provider => t("공급자", "Provider"),
-        Group::ClientModel => t("에이전트 × 모델", "Agent × model"),
-        Group::Project => t("프로젝트", "Projects"),
-        Group::Session => t("세션", "Sessions"),
-        Group::Agent => t("에이전트", "Agents"),
+        Group::Hour => tr(Msg::UsageToolbarHourly),
+        Group::Day => tr(Msg::UsageToolbarDaily),
+        Group::Month => tr(Msg::UsageToolbarMonthly),
+        Group::Week => tr(Msg::UsageToolbarWeekly),
+        Group::Profile => tr(Msg::UsageToolbarProfile24h),
+        Group::Model => tr(Msg::CommonModel),
+        Group::Provider => tr(Msg::UsageToolbarProvider),
+        Group::ClientModel => tr(Msg::UsageToolbarAgentModel),
+        Group::Project => tr(Msg::UsageToolbarProjects),
+        Group::Session => tr(Msg::CommonSessions),
+        Group::Agent => tr(Msg::UsageScreenAgents),
     }
 }
 pub(super) fn label(key: &Bucket) -> String {
     match key {
-        Bucket::Project(None) => t("프로젝트 미확인", "Unknown project").into(),
-        Bucket::UnknownDate => t("날짜 미상", "Unknown date").into(),
+        Bucket::Project(None) => tr(Msg::UsageToolbarUnknownProject).into(),
+        Bucket::UnknownDate => tr(Msg::UsageChartsUnknownDate).into(),
         Bucket::Session(c, None) => format!(
             "{} · {}",
-            t("세션 미확인", "Unidentified session"),
+            tr(Msg::UsageToolbarUnidentifiedSession),
             client(c)
         ),
         Bucket::Agent(c) => client(c).into(),
@@ -77,7 +71,7 @@ pub(super) fn label(key: &Bucket) -> String {
             "{} · {}",
             client(c),
             p.as_ref()
-                .map_or(t("계정 집계", "Account aggregate"), |(_, name)| name
+                .map_or(tr(Msg::UsageToolbarAccountAggregate), |(_, name)| name
                     .as_str())
         ),
         _ => key.label(),
@@ -126,7 +120,7 @@ impl Board {
                 density::ICON_BADGE_ROW,
                 density::ICON_GLYPH_ROW,
             ))
-            .child(title(t("로컬 사용량", "Local usage")));
+            .child(title(tr(Msg::UsageToolbarLocalUsage)));
         if v.location.screen != Screen::Subscriptions {
             if let Some((revision, index)) = &v.index {
                 header = header.child(mono(
@@ -150,7 +144,7 @@ impl Board {
                     ));
                 }
             }
-            let recollect = t("새로 수집", "Recollect");
+            let recollect = tr(Msg::UsageLegacyRecollect);
             header = header.child(
                 gpui::base::Button::new("usage-refresh")
                     .accessibility_id("usage-refresh")
@@ -183,7 +177,7 @@ impl Board {
         if !self.usage.history.is_empty() {
             nav = nav.child(compact_button(
                 "usage-back",
-                t("뒤로", "Back"),
+                tr(Msg::CommonBackAlt),
                 false,
                 c,
                 |b, w, c| b.back_usage(w, c),
@@ -213,11 +207,11 @@ impl Board {
         let q = &self.usage.location.query;
         let mut bar = strip().bg(rgb(SURFACE_DIM));
         for (p, name) in [
-            (Period::Today, t("오늘", "Today")),
-            (Period::Week, t("7일", "7d")),
-            (Period::ThirtyDays, t("30일", "30d")),
-            (Period::Month, t("이번 달", "This month")),
-            (Period::All, t("전체", "All")),
+            (Period::Today, tr(Msg::UsageToolbarToday)),
+            (Period::Week, tr(Msg::ToolCallsWindow7d)),
+            (Period::ThirtyDays, tr(Msg::ToolCallsWindow30d)),
+            (Period::Month, tr(Msg::UsageToolbarThisMonth)),
+            (Period::All, tr(Msg::CommonAll)),
         ] {
             bar = bar.child(compact_button(
                 format!("usage-period-{p:?}"),
@@ -230,18 +224,18 @@ impl Board {
         bar = bar
             .child(compact_button(
                 "usage-date",
-                t("직접 선택", "Custom"),
+                tr(Msg::UsageToolbarCustom),
                 matches!(q.period, Period::Custom(..)),
                 c,
                 |b, w, c| b.usage_dates(w, c),
             ))
             .child(div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(LINE)));
         for (menu, name, count) in [
-            (Filter::Clients, t("클라이언트", "Client"), q.clients.len()),
-            (Filter::Models, t("모델", "Model"), q.models.len()),
+            (Filter::Clients, tr(Msg::UsageLegacyClient), q.clients.len()),
+            (Filter::Models, tr(Msg::CommonModel), q.models.len()),
             (
                 Filter::Providers,
-                t("공급자", "Provider"),
+                tr(Msg::UsageToolbarProvider),
                 q.providers.len(),
             ),
         ] {
@@ -274,16 +268,16 @@ impl Board {
                 compact_button(
                     "usage-compare",
                     if compare {
-                        t("비교 숨기기", "Hide comparison")
+                        tr(Msg::UsageToolbarHideComparison)
                     } else {
-                        t("이전 기간 비교", "Compare previous")
+                        tr(Msg::UsageToolbarComparePrevious)
                     },
                     compare,
                     c,
                     |b, _, _| b.toggle_usage_comparison(),
                 )
                 .aria_keyshortcuts("C")
-                .tooltip(tip(t("키보드 단축키 C", "Keyboard shortcut C"))),
+                .tooltip(tip(tr(Msg::UsageToolbarShortcutC))),
             );
         }
         let mut result = col().flex_none().child(bar);
@@ -361,8 +355,8 @@ impl Board {
         let mut bar = strip();
         if let Menu::Dates(editor) = menu {
             for (input, name) in [
-                (&editor.start, t("시작일", "Start date")),
-                (&editor.end, t("종료일", "End date")),
+                (&editor.start, tr(Msg::UsageToolbarStartDate)),
+                (&editor.end, tr(Msg::UsageToolbarEndDate)),
             ] {
                 bar = bar.child(
                     row()
@@ -378,7 +372,7 @@ impl Board {
             }
             bar = bar.child(compact_button(
                 "apply-period",
-                t("적용", "Apply"),
+                tr(Msg::CommonApply),
                 true,
                 c,
                 |b, w, c| {
@@ -436,7 +430,7 @@ impl Board {
         }
         bar = bar.child(compact_button(
             "usage-menu-done",
-            t("닫기", "Done"),
+            tr(Msg::CommonDone),
             false,
             c,
             |b, w, c| {
@@ -532,9 +526,9 @@ impl Board {
                 .await;
             let _ = this.update(c, |b, c| {
                 b.usage.hint = if saved {
-                    t("내보내기 완료", "Export saved")
+                    tr(Msg::UsageToolbarExportSaved)
                 } else {
-                    t("파일을 저장할 수 없습니다", "Could not save file")
+                    tr(Msg::UsageToolbarSaveFileFailed)
                 }
                 .into();
                 c.notify();

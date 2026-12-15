@@ -64,16 +64,10 @@ impl State {
     pub(super) fn banner(&self, key: &QueryKey) -> Div {
         let report = match self {
             Self::ChooseDates => {
-                return notice(t(
-                    "이전 기간과 비교하려면 시작일과 종료일이 있는 기간을 선택하세요.",
-                    "Choose a period with a start and end date to compare.",
-                ));
+                return notice(tr(Msg::UsageComparisonNeedRange));
             }
             Self::DateScope => {
-                return notice(t(
-                    "이전 기간과 비교하려면 날짜 또는 시간 구간 필터를 지우세요.",
-                    "Clear the specific date or hour filter to compare with the previous period.",
-                ));
+                return notice(tr(Msg::UsageComparisonClearSpecificFilter));
             }
             Self::Ready(report) => report,
         };
@@ -88,19 +82,19 @@ impl State {
         let summary = toolbar::strip()
             .gap(px(14.))
             .child(window(
-                t("현재", "Current"),
+                tr(Msg::CommonCurrent),
                 key.query.period,
                 report.current_total,
             ))
             .child(window(
-                t("이전", "Previous"),
+                tr(Msg::CommonPrevious),
                 report.period,
                 report.prior_total,
             ))
             .child(
                 row()
                     .gap(px(6.))
-                    .child(txt(t("총 토큰 증감", "Total token change"), 11.5, SUB))
+                    .child(txt(tr(Msg::UsageComparisonTotalTokenChange), 11.5, SUB))
                     .child(
                         mono(
                             signed_change(report.current_total, report.prior_total),
@@ -111,15 +105,9 @@ impl State {
                     ),
             );
         let note = if report.current_total.is_none() && report.prior_total.is_none() {
-            t(
-                "두 기간에 관측된 토큰 수가 없습니다. 날짜 미상 기록은 제외됩니다.",
-                "No token counts observed in either period. Undated records are excluded.",
-            )
+            tr(Msg::UsageComparisonNoTokensEither)
         } else {
-            t(
-                "날짜가 있는 관측 토큰만 비교 · — 관측된 토큰 수 없음",
-                "Changes compare dated, observed tokens · — no token count",
-            )
+            tr(Msg::UsageComparisonNote)
         };
         col()
             .bg(rgb(SURFACE_DIM))

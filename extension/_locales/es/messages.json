@@ -1,0 +1,8 @@
+{
+  "extName": {
+    "message": "AITM · Observador de sesiones IA"
+  },
+  "extDescription": {
+    "message": "Observa localmente sesiones de ChatGPT, Gemini, Claude y Grok en AITM."
+  }
+}

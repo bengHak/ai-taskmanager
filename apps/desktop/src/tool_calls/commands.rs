@@ -57,9 +57,10 @@ fn change_text(cmd: &CommandRow) -> String {
 
 fn coverage_text(coverage: &CommandCoverage, loc: Locale) -> String {
     let count = fraction(coverage.identified_calls, coverage.shell_calls);
-    format!(
-        "{count} {}",
-        loc.pick("셸 호출 식별", "shell calls identified")
+    fmt_for(
+        loc,
+        Msg::ToolCallsCommandsIdentifiedCalls,
+        &[("count", &count)],
     )
 }
 
@@ -100,17 +101,11 @@ impl Board {
 
         let Some(stats) = stats else {
             let message = if state.error.is_some() {
-                loc.pick(
-                    "명령어 통계를 불러오지 못했습니다.",
-                    "Could not load command statistics.",
-                )
+                tr_for(loc, Msg::ToolCallsCommandsLoadFailed)
             } else if current_scope {
-                loc.pick(
-                    "명령어 통계를 보려면 수집기를 업데이트하거나 재시작하세요.",
-                    "Update or restart the collector to show command statistics.",
-                )
+                tr_for(loc, Msg::ToolCallsCommandsUpgradeCollector)
             } else {
-                loc.pick("명령어 통계를 불러오는 중…", "Loading command statistics…")
+                tr_for(loc, Msg::ToolCallsCommandsLoading)
             };
             return col()
                 .px(px(pad_x))
@@ -133,16 +128,12 @@ impl Board {
                 if let Some(prior) = &stats.previous {
                     format!(
                         "{} · {} {}",
-                        loc.pick("현재 기간 위", "Current period on top"),
-                        loc.pick("직전 기간", "Prior period"),
+                        tr_for(loc, Msg::ToolCallsCommandsCurrentOnTop),
+                        tr_for(loc, Msg::ToolCallsCommandsPriorPeriod),
                         fraction(prior.identified_calls, prior.shell_calls),
                     )
                 } else {
-                    loc.pick(
-                        "기간을 선택하면 직전 기간과 비교합니다.",
-                        "Select a period to compare with the preceding period.",
-                    )
-                    .to_owned()
+                    tr_for(loc, Msg::ToolCallsCommandsSelectPeriodCompare).to_owned()
                 },
                 11.,
                 SUB,
@@ -151,7 +142,7 @@ impl Board {
             .child(
                 button(
                     "tc-command-failures-only",
-                    loc.pick("실패만", "Failures only"),
+                    tr_for(loc, Msg::ToolCallsCommandsFailuresOnly),
                     failures_only,
                     c,
                     |b, _, _| {
@@ -171,7 +162,7 @@ impl Board {
             .child(
                 button(
                     "tc-command-coverage",
-                    loc.pick("수집 범위", "Coverage"),
+                    tr_for(loc, Msg::ToolCallsCommandsCoverage),
                     coverage_open,
                     c,
                     |b, _, _| {
@@ -196,32 +187,23 @@ impl Board {
                     .bg(rgb(SURFACE_DIM))
                     .border_b_1()
                     .border_color(rgb(BORDER_SUBTLE))
-                    .child(detail(loc.pick(
-                        "셸 호출마다 첫 명령어를 집계합니다. 안전하게 식별할 수 있는 실행 파일과 하위 명령어만 표시합니다. 다른 도구의 이름은 도구별 탭에서 볼 수 있습니다.",
-                        "Each shell call contributes its leading command when the executable can be identified. See By Tool for other tool names.",
-                    )))
-                    .child(detail(loc.pick(
-                        "명령어를 제공하는 기록은 Claude Code 훅·로그, Codex 스트림·로그, OpenCode·Hermes DB, Copilot CLI·Cursor IDE·OpenClaw 로그, Antigravity CLI·IDE DB·로그입니다. Codex의 과거 명령 실행 이벤트는 순차적으로 반영됩니다. 다른 이전 기록은 저장된 요약에 명령어가 있을 때 집계합니다.",
-                        "Command inputs can come from Claude Code hooks and logs, Codex streams and logs, OpenCode and Hermes databases, Copilot CLI, Cursor IDE and OpenClaw logs, and Antigravity CLI and IDE databases and logs. Codex command events from earlier logs are indexed in batches. Other earlier calls contribute when their saved command previews are usable.",
-                    )))
-                    .child(detail(loc.pick(
-                        "경과 시간은 툴콜 시작부터 결과까지 관측한 시간입니다. 대기 시간이 포함될 수 있습니다. 측정은 전체 호출 중 시간 표본 수, 실패는 결과를 아는 표본 중 실패 수를 표시합니다.",
-                        "Elapsed time covers observed call start to result and can include waiting. Timed shows samples out of calls. Failed shows failures out of known outcomes.",
-                    ))),
+                    .child(detail(tr_for(loc, Msg::ToolCallsCommandsLeadingCmdNote)))
+                    .child(detail(tr_for(loc, Msg::ToolCallsCommandsSourcesNote)))
+                    .child(detail(tr_for(loc, Msg::ToolCallsCommandsElapsedNote))),
             );
         }
         let excluded = [
             (
                 stats.undated_calls,
                 if comparing {
-                    loc.pick("시작 시각 없는 호출 제외", "Undated calls excluded")
+                    tr_for(loc, Msg::ToolCallsCommandsUndatedExcluded)
                 } else {
-                    loc.pick("시작 시각 없는 호출 포함", "Undated calls included")
+                    tr_for(loc, Msg::ToolCallsCommandsUndatedIncluded)
                 },
             ),
             (
                 stats.future_calls,
-                loc.pick("미래 호출 제외", "Future-dated calls excluded"),
+                tr_for(loc, Msg::ToolCallsCommandsFutureExcluded),
             ),
         ];
         let date_notes = excluded
@@ -245,23 +227,14 @@ impl Board {
             .collect();
         if rows.is_empty() {
             let message = if failures_only {
-                loc.pick(
-                    "선택한 범위에서 실패가 관측된 명령어가 없습니다.",
-                    "No commands with observed failures match the selected scope.",
-                )
+                tr_for(loc, Msg::ToolCallsCommandsNoFailedCmds)
             } else if stats.current.shell_calls
                 + stats.previous.as_ref().map_or(0, |prior| prior.shell_calls)
                 == 0
             {
-                loc.pick(
-                    "선택한 범위에 셸 호출 기록이 없습니다.",
-                    "No shell calls match the selected scope.",
-                )
+                tr_for(loc, Msg::ToolCallsCommandsNoShellCalls)
             } else {
-                loc.pick(
-                    "이 셸 호출 기록에서 명령어를 식별할 수 없습니다. 도구 이름은 도구별 탭에서 볼 수 있습니다.",
-                    "Command details are unavailable for these shell calls. See By Tool for their tool names.",
-                )
+                tr_for(loc, Msg::ToolCallsCommandsDetailsUnavailable)
             };
             return col()
                 .min_h_0()
@@ -305,41 +278,44 @@ impl Board {
             .px(px(pad_x))
             .gap(px(7.))
             .child(
-                txt(loc.pick("명령어", "Command"), 11., MUTED)
+                txt(tr_for(loc, Msg::ToolCallsCommand), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .flex_1()
                     .min_w_0(),
             )
             .child(sort_heading(
                 "tc-command-sort-calls",
-                loc.pick("호출", "Calls"),
+                tr_for(loc, Msg::DetailTimelineCalls),
                 CALLS_W,
                 Sort::Calls,
             ))
             .when(comparing, |header| {
                 header.child(sort_heading(
                     "tc-command-sort-change",
-                    loc.pick("호출 증감", "Call change"),
+                    tr_for(loc, Msg::ToolCallsCommandsCallChange),
                     CHANGE_W,
                     Sort::Change,
                 ))
             })
             .child(sort_heading(
                 "tc-command-sort-total",
-                loc.pick("총 경과", "Total elapsed"),
+                tr_for(loc, Msg::ToolCallsCommandsTotalElapsed),
                 TOTAL_W,
                 Sort::Elapsed,
             ))
             .child(sort_heading(
                 "tc-command-sort-mean",
-                loc.pick("평균 경과", "Mean elapsed"),
+                tr_for(loc, Msg::ToolCallsCommandsMeanElapsed),
                 MEAN_W,
                 Sort::MeanElapsed,
             ))
-            .child(heading_cell(loc.pick("측정", "Timed"), TIMED_W))
+            .child(heading_cell(
+                tr_for(loc, Msg::ToolCallsCommandsTimed),
+                TIMED_W,
+            ))
             .child(sort_heading(
                 "tc-command-sort-failed",
-                loc.pick("실패", "Failed"),
+                tr_for(loc, Msg::CommonFailed),
                 FAILED_W,
                 Sort::Failed,
             ));

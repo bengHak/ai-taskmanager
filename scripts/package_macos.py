@@ -132,6 +132,7 @@ def main():
         extension = folder / "extension"
         extension.mkdir()
         shutil.copy2(ROOT / "extension/manifest.json", extension)
+        shutil.copytree(ROOT / "extension/_locales", extension / "_locales")
         shutil.copytree(ROOT / "extension/icons", extension / "icons")
         shutil.copytree(ROOT / "extension/dist", extension / "dist")
         shutil.copy2(ROOT / "scripts/configure.py", folder)

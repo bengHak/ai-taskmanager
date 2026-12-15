@@ -26,11 +26,11 @@ fn rate(v: Option<f64>) -> String {
 }
 fn breakdown(v: &Metrics) -> String {
     [
-        (t("입력", "Input"), v.input),
-        (t("출력", "Output"), v.output),
-        (t("캐시 읽기", "Cache read"), v.cache_read),
-        (t("캐시 쓰기", "Cache write"), v.cache_write),
-        (t("추론", "Reasoning"), v.reasoning),
+        (tr(Msg::CommonInput), v.input),
+        (tr(Msg::CommonOutput), v.output),
+        (tr(Msg::CommonCacheRead), v.cache_read),
+        (tr(Msg::CommonCacheWrite), v.cache_write),
+        (tr(Msg::CommonReasoning), v.reasoning),
     ]
     .into_iter()
     .map(|(k, n)| format!("{k} {}", amount(n)))
@@ -47,16 +47,16 @@ impl Board {
         let page = loc.page.min(count.saturating_sub(1) / PAGE);
         let mut out = col().w_full();
         let search = if q.search.is_empty() {
-            t("행", "rows")
+            tr(Msg::UsageTableRows)
         } else {
-            t("검색 결과", "search results")
+            tr(Msg::UsageTableSearchResults)
         };
         let meta = if q.search.is_empty() {
             format!("{count} {search}")
         } else {
             format!(
                 "{count} {search}  ·  {}",
-                t("요약은 선택 기간 합계", "Summary shows period totals")
+                tr(Msg::UsageTableSummaryPeriodTotals)
             )
         };
         let mut head = strip()
@@ -67,7 +67,7 @@ impl Board {
             .child(
                 compact_button(
                     "usage-breakdown",
-                    t("토큰 내역", "Token breakdown"),
+                    tr(Msg::UsageTableTokenBreakdown),
                     loc.breakdown,
                     c,
                     |b, _, _| b.usage.location.breakdown ^= true,
@@ -78,7 +78,7 @@ impl Board {
             head = head
                 .child(compact_button(
                     "usage-prev",
-                    t("이전", "Prev"),
+                    tr(Msg::CommonPrev),
                     false,
                     c,
                     move |b, _, _| b.usage.location.page = page.saturating_sub(1),
@@ -90,7 +90,7 @@ impl Board {
                 ))
                 .child(compact_button(
                     "usage-next",
-                    t("다음", "Next"),
+                    tr(Msg::CommonNext),
                     false,
                     c,
                     move |b, _, _| b.usage.location.page = (page + 1).min((count - 1) / PAGE),
@@ -98,23 +98,23 @@ impl Board {
         }
         out = out.child(head);
         let columns = [
-            (Sort::Tokens, t("총 토큰", "Tokens"), 78.),
+            (Sort::Tokens, tr(Msg::UsageTableTokensCol), 82.),
             (
                 Sort::Messages,
                 if r.main.summary.requests.is_none() {
-                    t("메시지", "Messages")
+                    tr(Msg::DetailStepsMessages)
                 } else {
-                    t("기록 수", "Records")
+                    tr(Msg::UsageTableRecords)
                 },
-                65.,
+                76.,
             ),
-            (Sort::Cost, t("비용 (USD)", "Cost (USD)"), 132.),
-            (Sort::Sessions, t("세션", "Sessions"), 62.),
-            (Sort::CacheHit, t("캐시 적중률", "Cache hit"), 74.),
+            (Sort::Cost, tr(Msg::CommonCostUsd), 132.),
+            (Sort::Sessions, tr(Msg::CommonSessions), 68.),
+            (Sort::CacheHit, tr(Msg::UsageTableCacheHit), 86.),
         ];
         let show_col = |sort: Sort| match sort {
             Sort::CacheHit => r.key.screen == Screen::Models || loc.breakdown,
-            Sort::Sessions => width >= if comparison.is_some() { 900. } else { 700. },
+            Sort::Sessions => width >= if comparison.is_some() { 940. } else { 740. },
             _ => true,
         };
         let heading = |sort: Sort, text: &'static str| {
@@ -135,29 +135,40 @@ impl Board {
             .border_color(rgb(SURFACE_DIM))
             .px(px(0.))
             .min_w_0()
+            .overflow_hidden()
+            .tooltip(tip(text))
         };
         let mut header = row()
             .h(px(density::TABLE_HEADER_H))
             .px(px(14.))
             .gap(px(8.))
             .bg(rgb(SURFACE_DIM))
-            .child(heading(Sort::Name, t("이름 / 구간", "Name / interval")).flex_1());
+            .child(heading(Sort::Name, tr(Msg::UsageTableNameInterval)).flex_1());
         for &(sort, name, width) in &columns {
             if show_col(sort) {
                 header = header.child(heading(sort, name).w(px(width)).justify_end());
             }
         }
-        let change_width = px(94.);
+        let change_width = px(102.);
         if comparison.is_some() {
             header = header.child(
-                txt(t("토큰 증감", "Token change"), 11.5, SUB)
+                txt(tr(Msg::UsageTableTokenChange), 11.5, SUB)
                     .w(change_width)
-                    .text_right(),
+                    .text_right()
+                    .truncate()
+                    .id("usage-hdr-token-change")
+                    .tooltip(tip(tr(Msg::UsageTableTokenChange))),
             );
         }
         let trend_col = r.key.screen == Screen::Models;
+        let trend_btn_w = if locale().is_cjk() { 47. } else { 66. };
+        let copy_btn_w = if locale().is_cjk() { 42. } else { 58. };
         out = out
-            .child(header.child(div().w(px(if trend_col { 97. } else { 42. }))))
+            .child(header.child(div().w(px(if trend_col {
+                trend_btn_w + copy_btn_w + 8.
+            } else {
+                copy_btn_w
+            }))))
             .child(line());
 
         if count == 0 {
@@ -167,24 +178,18 @@ impl Board {
                 || !q.providers.is_empty();
             let (message, action) = if !q.search.is_empty() {
                 (
-                    t("일치하는 검색 결과가 없습니다", "No matching rows"),
-                    t("검색 지우기", "Clear search"),
+                    tr(Msg::UsageTableNoMatchingRows),
+                    tr(Msg::CommonClearSearch),
                 )
             } else if filters {
                 (
-                    t(
-                        "이 필터에 해당하는 기록이 없습니다",
-                        "No records match these filters",
-                    ),
-                    t("필터 초기화", "Reset filters"),
+                    tr(Msg::UsageTableNoRecordsFilters),
+                    tr(Msg::CommonResetFilters),
                 )
             } else {
                 (
-                    t(
-                        "이 기간에 관측된 기록이 없습니다",
-                        "No usage observed in this period",
-                    ),
-                    t("전체 기간 보기", "View all time"),
+                    tr(Msg::UsageTableNoUsagePeriod),
+                    tr(Msg::UsageTableViewAllTime),
                 )
             };
             return vec![
@@ -217,16 +222,9 @@ impl Board {
         }
         if q.group == Group::Agent {
             out = out.child(
-                txt(
-                    t(
-                        "점유율 · 선택 기간 및 필터의 관측 토큰 기준",
-                        "Share of observed tokens in this period and filters",
-                    ),
-                    11.,
-                    SUB,
-                )
-                .px(px(14.))
-                .py(px(4.)),
+                txt(tr(Msg::UsageTableAgentShareNote), 11., SUB)
+                    .px(px(14.))
+                    .py(px(4.)),
             );
         }
         let mut rows = vec![out];
@@ -243,12 +241,12 @@ impl Board {
             let accessible_name = if let Some(change) = &change {
                 let mut name = name.clone();
                 if prior.is_some() {
-                    name.push_str(t(" · 이전 기간에만 있음", " · Previous only"));
+                    name.push_str(tr(Msg::UsageTablePrevOnlySuffix));
                 }
                 if change == "—" {
-                    name.push_str(t(" · 토큰 증감 미제공", " · Token change unavailable"));
+                    name.push_str(tr(Msg::UsageTableTokenChangeUnavail));
                 } else {
-                    name.push_str(t(" · 토큰 증감 ", " · Token change "));
+                    name.push_str(tr(Msg::UsageTableTokenChangePrefix));
                     name.push_str(change);
                 }
                 name
@@ -257,11 +255,11 @@ impl Board {
             };
             let detail = format!(
                 "{accessible_name} · {} {} · {} {} · {} {}",
-                t("토큰", "Tokens"),
+                tr(Msg::UsageTableTokens),
                 exact_amount(v.tokens),
-                t("비용 (USD)", "Cost (USD)"),
+                tr(Msg::CommonCostUsd),
                 detailed_cost(v),
-                t("세션", "Sessions"),
+                tr(Msg::CommonSessions),
                 sessions(v),
             );
             let mut name_cell = col()
@@ -309,7 +307,7 @@ impl Board {
             let records = match (v.messages, v.requests) {
                 (Some(n), Some(a)) => format!("{n} + {a}r"),
                 (Some(n), None) => n.to_string(),
-                (None, Some(n)) => format!("{n} {}", t("요청", "req")),
+                (None, Some(n)) => format!("{n} {}", tr(Msg::UsageTableReqShort)),
                 _ => "—".into(),
             };
             let vals = [
@@ -362,29 +360,33 @@ impl Board {
                         row.child(
                             compact_button(
                                 format!("model-trend-{idx}"),
-                                t("추이", "Trend"),
+                                tr(Msg::UsageTableTrend),
                                 false,
                                 c,
                                 move |b, w, c| {
                                     b.open_usage_table_row(trend_key.clone(), prior, true, w, c);
                                 },
                             )
-                            .w(px(47.))
-                            .px(px(4.)),
+                            .w(px(trend_btn_w))
+                            .px(px(4.))
+                            .overflow_hidden()
+                            .tooltip(tip(tr(Msg::UsageTableTrend))),
                         )
                     })
                     .child(
                         compact_button(
                             format!("copy-usage-{idx}"),
-                            t("복사", "Copy"),
+                            tr(Msg::CommonCopy),
                             false,
                             c,
                             move |_, _, c| {
                                 c.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
                             },
                         )
-                        .w(px(42.))
-                        .px(px(4.)),
+                        .w(px(copy_btn_w))
+                        .px(px(4.))
+                        .overflow_hidden()
+                        .tooltip(tip(tr(Msg::CommonCopy))),
                     ),
             );
             if loc.breakdown {
@@ -403,11 +405,11 @@ impl Board {
     ) -> Div {
         let mut head = strip()
             .child(icon_badge("database", VIOLET, 20., 13.))
-            .child(title(t("세션 상세", "Session detail")))
+            .child(title(tr(Msg::UsageTableSessionDetailLower)))
             .child(div().flex_1());
         head = head.child(compact_button(
             "usage-close-detail",
-            t("닫기", "Close"),
+            tr(Msg::CommonClose),
             false,
             c,
             |b, w, c| b.back_usage(w, c),
@@ -416,11 +418,11 @@ impl Board {
         if let Bucket::Session(client_id, Some(id)) = key {
             let id = id.clone();
             body = body
-                .child(section(t("세션 ID", "Session ID")))
+                .child(section(tr(Msg::UsageTableSessionId)))
                 .child(mono(id.clone(), 12., TEXT))
                 .child(row().gap(px(5.)).child(compact_button(
                     "copy-session-id",
-                    t("ID 복사", "Copy ID"),
+                    tr(Msg::UsageTableCopyId),
                     false,
                     c,
                     move |_, _, c| c.write_to_clipboard(ClipboardItem::new_string(id.clone())),
@@ -436,7 +438,7 @@ impl Board {
             if let Some(link) = linked {
                 body = body.child(compact_button(
                     "usage-open-explorer",
-                    t("세션 탐색기에서 열기", "Open in Session Explorer"),
+                    tr(Msg::UsageTableOpenInExplorer),
                     true,
                     c,
                     move |b, w, c| {
@@ -450,26 +452,13 @@ impl Board {
                     },
                 ));
             } else {
-                body = body.child(txt(
-                    t(
-                        "AITM에서 일치하는 세션을 확인할 수 없습니다.",
-                        "No matching session was observed in AITM.",
-                    ),
-                    11.5,
-                    SUB,
-                ));
+                body = body.child(txt(tr(Msg::UsageTableNoMatchingSession), 11.5, SUB));
             }
         } else {
             let explanation = if matches!(key, Bucket::Account(..)) {
-                t(
-                    "계정 집계입니다. 소스에서 시간·세션별 내역을 제공하지 않습니다.",
-                    "This source reports account totals. Hour and session detail are unavailable.",
-                )
+                tr(Msg::UsageTableAccountTotalsNote)
             } else {
-                t(
-                    "소스에서 세션 ID를 제공하지 않습니다.",
-                    "The source did not provide a session ID.",
-                )
+                tr(Msg::UsageTableNoSessionIdFromSource)
             };
             body = body.child(txt(explanation, 12., SUB));
         }
@@ -478,12 +467,12 @@ impl Board {
         {
             body = body
                 .child(line())
-                .child(section(t("선택 기간 합계", "Selected period totals")))
+                .child(section(tr(Msg::UsageTableSelectedPeriodTotals)))
                 .child(mono(
                     format!(
                         "{} {}   ·   {}",
                         amount(d.summary.tokens),
-                        t("토큰", "tokens"),
+                        tr(Msg::UsageTableTokensLower),
                         cost(&d.summary)
                     ),
                     15.,
@@ -493,9 +482,9 @@ impl Board {
                 .child(txt(
                     format!(
                         "{}  {}    ·    {}  {}",
-                        t("기록 수", "Records"),
+                        tr(Msg::UsageTableRecords),
                         d.summary.messages.or(d.summary.requests).unwrap_or(0),
-                        t("캐시 적중률", "Cache hit"),
+                        tr(Msg::UsageTableCacheHit),
                         rate(d.summary.cache_hit_rate)
                     ),
                     11.,
@@ -514,7 +503,7 @@ impl Board {
                     },
                 ));
             }
-            body = body.child(section(t("모델 / 공급자", "Model / provider")));
+            body = body.child(section(tr(Msg::UsageTableModelProvider)));
             for item in d.rows.iter() {
                 body = body
                     .child(
@@ -527,7 +516,7 @@ impl Board {
                         format!(
                             "{} {}   ·   {}",
                             amount(item.values.tokens),
-                            t("토큰", "tokens"),
+                            tr(Msg::UsageTableTokensLower),
                             cost(&item.values)
                         ),
                         11.5,

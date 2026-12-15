@@ -10,16 +10,17 @@ impl Board {
     ) -> Div {
         let messages = self.detail_messages && prompt.is_some();
         let title = if self.show_all_events {
-            t("전체 이벤트", "All events")
+            tr(Msg::DetailStepsAllEvents)
         } else {
-            t("최근 단계", "Recent steps")
+            tr(Msg::DetailStepsRecentSteps)
         };
         let mut top = row().flex_wrap().justify_between().child(heading(title));
         if prompt.is_some() {
             let mut tabs = row().gap_0().p(px(2.)).bg(rgb(GRID)).rounded(px(7.));
-            for (message_tab, label) in
-                [(false, t("단계", "Steps")), (true, t("메시지", "Messages"))]
-            {
+            for (message_tab, label) in [
+                (false, tr(Msg::DetailStepsSteps)),
+                (true, tr(Msg::DetailStepsMessages)),
+            ] {
                 let on = messages == message_tab;
                 tabs = tabs.child(
                     button(
@@ -44,11 +45,7 @@ impl Board {
             return card.children(prompt);
         }
         if steps.is_empty() {
-            return card.child(txt(
-                t("아직 기록된 이벤트가 없습니다", "No events recorded yet"),
-                12.,
-                MUTED,
-            ));
+            return card.child(txt(tr(Msg::DetailNoEventsRecorded), 12., MUTED));
         }
         let limit = if self.show_all_events {
             self.event_limit
@@ -150,8 +147,10 @@ impl Board {
                     evidence =
                         evidence.child(txt(detail.into_owned(), 11.5, SUB).whitespace_normal());
                 }
-                for (name, value) in [(t("실행", "Run"), step.run), (t("호출", "Call"), step.call)]
-                {
+                for (name, value) in [
+                    (tr(Msg::DetailStepsRun), step.run),
+                    (tr(Msg::DetailStepsCall), step.call),
+                ] {
                     if !value.is_empty() {
                         evidence = evidence.child(
                             txt(format!("{name} · {value}"), 11., MUTED).whitespace_normal(),
@@ -162,7 +161,7 @@ impl Board {
                     if !run.request.is_empty() {
                         evidence = evidence.child(
                             txt(
-                                format!("{} · {}", t("요청", "Request"), run.request),
+                                format!("{} · {}", tr(Msg::DetailStepsRequest), run.request),
                                 11.,
                                 MUTED,
                             )
@@ -173,7 +172,7 @@ impl Board {
                         if let Some(span) = run.spans.get(parent) {
                             evidence = evidence.child(
                                 txt(
-                                    format!("{} · {}", t("상위 단계", "Parent step"), span.name),
+                                    format!("{} · {}", tr(Msg::DetailStepsParentStep), span.name),
                                     11.,
                                     SUB,
                                 )
@@ -192,7 +191,7 @@ impl Board {
         if self.show_all_events && steps.len() > limit {
             card = card.child(button(
                 "events-more",
-                t("이전 이벤트 더 보기", "Load older events"),
+                tr(Msg::DetailStepsLoadOlder),
                 false,
                 c,
                 |b, _, _| b.event_limit += EVENT_PAGE_SIZE,

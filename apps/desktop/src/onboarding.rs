@@ -22,10 +22,10 @@ impl Step {
 
     fn short_label(self) -> &'static str {
         match self {
-            Self::Welcome => t("소개", "Overview"),
-            Self::Sources => t("환경", "Sources"),
-            Self::Connect => t("연결 안내", "Connect"),
-            Self::Finish => t("마무리", "Finish"),
+            Self::Welcome => tr(Msg::OnboardingStepOverview),
+            Self::Sources => tr(Msg::OnboardingStepSources),
+            Self::Connect => tr(Msg::OnboardingStepConnect),
+            Self::Finish => tr(Msg::OnboardingStepFinish),
         }
     }
 
@@ -126,100 +126,52 @@ struct PreviewRow {
 }
 
 fn preview_rows(loc: Locale) -> [PreviewRow; 4] {
-    match loc {
-        Locale::Ko => [
-            PreviewRow {
-                group: "응답 필요",
-                icon: "circle-alert",
-                color: AMBER,
-                title: "로그인 오류 수정",
-                source: "Claude Code",
-                status: "승인 필요",
-                metric: "71%",
-                action: "상세 열기",
-                summary: "대기 사유와 상위 세션을 확인한 뒤 선택한 작업의 상세나 원본을 엽니다.",
-            },
-            PreviewRow {
-                group: "실행 중",
-                icon: "activity",
-                color: GREEN,
-                title: "테스트 보강",
-                source: "Codex",
-                status: "응답 생성",
-                metric: "42.6 tok/s",
-                action: "상세 열기",
-                summary: "지금 응답 생성이나 도구 실행이 진행 중인 세션입니다. 실시간 출력 속도(TPS)와 컨텍스트 점유율을 추적합니다.",
-            },
-            PreviewRow {
-                group: "미확인 결과",
-                icon: "inbox",
-                color: BLUE,
-                title: "문서 초안",
-                source: "ChatGPT",
-                status: "미확인 1건",
-                metric: "미확인",
-                action: "결과 보기",
-                summary: "새 응답이 완료되어 아직 확인하지 않은 세션입니다. ‘결과 보기’로 확인 처리하거나 언제든 미확인으로 되돌릴 수 있습니다.",
-            },
-            PreviewRow {
-                group: "관측 문제",
-                icon: "unplug",
-                color: RED,
-                title: "경쟁 제품 조사",
-                source: "Grok",
-                status: "관측 끊김",
-                metric: "공백 3분",
-                action: "연결 확인",
-                summary: "진행 중이던 작업의 연결이 끊겼거나 실패하면 완료로 오판하지 않고 공백 구간과 마지막 관측 근거를 그대로 표시합니다.",
-            },
-        ],
-        Locale::En => [
-            PreviewRow {
-                group: "Needs Response",
-                icon: "circle-alert",
-                color: AMBER,
-                title: "Fix login error",
-                source: "Claude Code",
-                status: "Approval needed",
-                metric: "71%",
-                action: "Open detail",
-                summary: "Review the waiting reason and parent session, then open details or jump back to the original tab or terminal.",
-            },
-            PreviewRow {
-                group: "Running",
-                icon: "activity",
-                color: GREEN,
-                title: "Test hardening",
-                source: "Codex",
-                status: "Generating",
-                metric: "42.6 tok/s",
-                action: "Open detail",
-                summary: "Sessions actively generating output or running tools. Track live output rate (TPS) and context usage.",
-            },
-            PreviewRow {
-                group: "Unread Results",
-                icon: "inbox",
-                color: BLUE,
-                title: "Draft docs",
-                source: "ChatGPT",
-                status: "1 unread",
-                metric: "Unread",
-                action: "View result",
-                summary: "Completed responses you haven't reviewed yet. Acknowledge them from Session Detail or mark them unread again anytime.",
-            },
-            PreviewRow {
-                group: "Observation Issues",
-                icon: "unplug",
-                color: RED,
-                title: "Competitor analysis",
-                source: "Grok",
-                status: "Disconnected",
-                metric: "3m gap",
-                action: "Check link",
-                summary: "When an active run disconnects or fails, AITM records the gap and last evidence instead of guessing it finished.",
-            },
-        ],
-    }
+    [
+        PreviewRow {
+            group: tr_for(loc, Msg::CommonNeedsResponse),
+            icon: "circle-alert",
+            color: AMBER,
+            title: tr_for(loc, Msg::OnboardingPreviewRow0Title),
+            source: "Claude Code",
+            status: tr_for(loc, Msg::MonitorApprovalNeeded),
+            metric: "71%",
+            action: tr_for(loc, Msg::CommonOpenDetail),
+            summary: tr_for(loc, Msg::OnboardingPreviewRow0Summary),
+        },
+        PreviewRow {
+            group: tr_for(loc, Msg::CommonRunning),
+            icon: "activity",
+            color: GREEN,
+            title: tr_for(loc, Msg::OnboardingPreviewRow1Title),
+            source: "Codex",
+            status: tr_for(loc, Msg::OnboardingPreviewRow1Status),
+            metric: "42.6 tok/s",
+            action: tr_for(loc, Msg::CommonOpenDetail),
+            summary: tr_for(loc, Msg::OnboardingPreviewRow1Summary),
+        },
+        PreviewRow {
+            group: tr_for(loc, Msg::CommonUnreadResults),
+            icon: "inbox",
+            color: BLUE,
+            title: tr_for(loc, Msg::OnboardingPreviewRow2Title),
+            source: "ChatGPT",
+            status: tr_for(loc, Msg::OnboardingPreviewRow2Status),
+            metric: tr_for(loc, Msg::DetailUnread),
+            action: tr_for(loc, Msg::CommonViewResult),
+            summary: tr_for(loc, Msg::OnboardingPreviewRow2Summary),
+        },
+        PreviewRow {
+            group: tr_for(loc, Msg::CommonObservationIssues),
+            icon: "unplug",
+            color: RED,
+            title: tr_for(loc, Msg::OnboardingPreviewRow3Title),
+            source: "Grok",
+            status: tr_for(loc, Msg::CommonDisconnected),
+            metric: tr_for(loc, Msg::OnboardingPreviewRow3Metric),
+            action: tr_for(loc, Msg::CommonCheckLink),
+            summary: tr_for(loc, Msg::OnboardingPreviewRow3Summary),
+        },
+    ]
 }
 
 fn badge(label: impl Into<SharedString>, color: u32) -> Div {
@@ -310,9 +262,9 @@ impl Board {
 
     pub(super) fn onboarding_top(&self, compact: bool, c: &Context<Self>) -> Div {
         let exit_label = if self.onboarding.revisiting {
-            t("가이드 닫기", "Close guide")
+            tr(Msg::OnboardingCloseGuide)
         } else {
-            t("나중에 하기", "Skip for now")
+            tr(Msg::OnboardingSkipForNow)
         };
         row()
             .h(px(56.))
@@ -325,7 +277,7 @@ impl Board {
             .child(aitm_logo(26.))
             .child(txt("AITM", 17.5, TEXT).font_weight(FontWeight::BOLD))
             .child(
-                txt(t("시작 가이드", "Getting Started"), 11.5, ACCENT)
+                txt(tr(Msg::NavOnboarding), 11.5, ACCENT)
                     .font_weight(FontWeight::SEMIBOLD)
                     .px(px(9.))
                     .py(px(3.))
@@ -341,9 +293,9 @@ impl Board {
                     .child(dot(if self.status.is_none() { GREEN } else { AMBER }))
                     .child(txt(
                         if self.status.is_none() {
-                            t("로컬 연결 정상", "Local connected")
+                            tr(Msg::NavStatusConnected)
                         } else {
-                            t("수집기 연결 대기", "Waiting for collector")
+                            tr(Msg::NavStatusWaiting)
                         },
                         12.,
                         SUB,
@@ -391,14 +343,14 @@ impl Board {
                 .bg(rgb(if active { SELECTED } else { RAISED }))
                 .into_any_element()
             };
+            let num_s = candidate.number().to_string();
             stepper = stepper.child(
                 control(
                     format!("onboarding-step-{}", candidate.number()),
-                    if locale().is_en() {
-                        format!("Step {} {}", candidate.number(), candidate.short_label())
-                    } else {
-                        format!("{}단계 {}", candidate.number(), candidate.short_label())
-                    },
+                    fmt(
+                        Msg::OnboardingStepLabel,
+                        &[("num", &num_s), ("label", candidate.short_label())],
+                    ),
                     active,
                     c,
                     move |b, _, _| {
@@ -464,7 +416,7 @@ impl Board {
             footer = footer.child(
                 control(
                     "onboarding-prev",
-                    t("이전", "Back"),
+                    tr(Msg::CommonBack),
                     false,
                     c,
                     move |b, _, _| {
@@ -476,15 +428,12 @@ impl Board {
                 .px(px(12.))
                 .gap(px(6.))
                 .child(glyph("arrow-left", SUB, 14.))
-                .child(t("이전", "Back")),
+                .child(tr(Msg::CommonBack)),
             );
         } else {
+            let num_s = step.number().to_string();
             footer = footer.child(txt(
-                if locale().is_en() {
-                    format!("Step {} of 4", step.number())
-                } else {
-                    format!("{} / 4 단계", step.number())
-                },
+                fmt(Msg::OnboardingStepOf4, &[("num", &num_s)]),
                 12.,
                 MUTED,
             ));
@@ -496,7 +445,7 @@ impl Board {
             footer = footer.child(
                 control(
                     "onboarding-next",
-                    t("다음", "Next"),
+                    tr(Msg::CommonNext),
                     true,
                     c,
                     move |b, _, _| {
@@ -513,7 +462,7 @@ impl Board {
                 .border_color(rgb(ACCENT))
                 .bg(rgb(SELECTED))
                 .text_color(rgb(TEXT))
-                .child(t("다음", "Next"))
+                .child(tr(Msg::CommonNext))
                 .child(glyph("arrow-right", TEXT, 14.)),
             );
         } else {
@@ -521,7 +470,7 @@ impl Board {
                 .child(
                     control(
                         "onboarding-usage",
-                        t("토큰 사용량 먼저 보기", "View Token Usage"),
+                        tr(Msg::OnboardingViewTokenUsage),
                         false,
                         c,
                         |b, _, _| b.finish_onboarding(Page::Usage),
@@ -530,12 +479,12 @@ impl Board {
                     .px(px(12.))
                     .gap(px(6.))
                     .child(glyph("database", SUB, 14.))
-                    .child(t("토큰 사용량 먼저 보기", "View Token Usage")),
+                    .child(tr(Msg::OnboardingViewTokenUsage)),
                 )
                 .child(
                     control(
                         "onboarding-start",
-                        t("모니터 시작하기", "Start Explorer"),
+                        tr(Msg::OnboardingStartExplorer),
                         true,
                         c,
                         |b, _, _| b.finish_onboarding(Page::Monitor),
@@ -547,7 +496,7 @@ impl Board {
                     .bg(wash(GREEN))
                     .text_color(rgb(TEXT))
                     .child(glyph("check", GREEN, 14.))
-                    .child(t("모니터 시작하기", "Start Explorer")),
+                    .child(tr(Msg::OnboardingStartExplorer)),
                 );
         }
 
@@ -577,11 +526,7 @@ impl Board {
             filter_bar = filter_bar.child(
                 control(
                     format!("onboarding-preview-chip-{i}"),
-                    if locale().is_en() {
-                        format!("Preview {}", item.group)
-                    } else {
-                        format!("{} 미리보기", item.group)
-                    },
+                    fmt(Msg::OnboardingPreviewChipA11y, &[("group", item.group)]),
                     picked,
                     c,
                     move |b, _, _| b.onboarding.preview = i,
@@ -606,9 +551,9 @@ impl Board {
             table_heading()
                 .px(px(13.))
                 .gap(px(12.))
-                .child(txt(t("세션", "Session"), 12., SUB).flex_1())
-                .child(txt(t("도구", "Tool"), 12., SUB).w(px(115.)))
-                .child(txt(t("상태", "Status"), 12., SUB).w(px(110.))),
+                .child(txt(tr(Msg::CommonSession), 12., SUB).flex_1())
+                .child(txt(tr(Msg::CommonTool), 12., SUB).w(px(115.)))
+                .child(txt(tr(Msg::CommonStatus), 12., SUB).w(px(110.))),
         );
         for (i, item) in rows.iter().enumerate() {
             let picked = i == selected;
@@ -622,8 +567,8 @@ impl Board {
                         .border_color(rgb(LINE))
                         .child(glyph("chevron-down", MUTED, 12.))
                         .child(glyph("git-branch", MUTED, 13.))
-                        .child(txt(t("인증 흐름 점검", "Auth flow audit"), 12., SUB))
-                        .child(tag(t("하위 1", "Sub 1"), SUB)),
+                        .child(txt(tr(Msg::OnboardingAuthFlowAudit), 12., SUB))
+                        .child(tag(tr(Msg::OnboardingSub1), SUB)),
                 );
             }
             preview_rows_el = preview_rows_el.child(
@@ -678,7 +623,7 @@ impl Board {
             .child(
                 filter_bar
                     .child(div().flex_1())
-                    .child(tag(t("예시 세션", "Sample sessions"), SUB)),
+                    .child(tag(tr(Msg::OnboardingSampleSessions), SUB)),
             )
             .child(preview_rows_el)
             .child(
@@ -710,53 +655,29 @@ impl Board {
         .child(trust_card(
             "shield-check",
             GREEN,
-            t("본문 미저장 · 로컬 전용", "Local-only · no content stored"),
-            t(
-                "프롬프트와 응답 본문은 저장하지 않고 상태, 시각, 수치와 관측 근거만 DB에 기록합니다.",
-                "Only statuses, timestamps, numeric metrics, and evidence are written to SQLite—never prompts or responses.",
-            ),
+            tr(Msg::OnboardingLocalOnlyTitle),
+            tr(Msg::OnboardingLocalOnlyDesc),
         ))
         .child(trust_card(
             "cpu",
             BLUE,
-            t("추가 모델 호출 없음", "Zero extra model calls"),
-            t(
-                "별도 API 키나 모델 호출 없이 로컬 프로세스, 세션 파일, 확장 신호만 읽습니다.",
-                "Reads local processes, session files, and extension signals with no API keys or extra inference.",
-            ),
+            tr(Msg::OnboardingZeroCallsTitle),
+            tr(Msg::OnboardingZeroCallsDesc),
         ))
         .child(trust_card(
             "radio-tower",
             VIOLET,
-            t("창을 닫아도 계속 관측", "Keeps observing in background"),
-            t(
-                "사용자 계정의 백그라운드 수집기가 관측을 이어가 창을 다시 열면 바로 보여줍니다.",
-                "Your user-scoped background collector stays active so history is ready when you reopen AITM.",
-            ),
+            tr(Msg::OnboardingBgObservingTitle),
+            tr(Msg::OnboardingBgObservingDesc),
         ));
 
         body.child(
             col()
                 .gap(px(6.))
                 .child(
-                    txt(
-                        t(
-                            "실행 중인 AI 작업을 한눈에 관리하세요",
-                            "Monitor all running AI tasks in one window",
-                        ),
-                        21.,
-                        TEXT,
-                    )
-                    .font_weight(FontWeight::SEMIBOLD),
+                    txt(tr(Msg::OnboardingHeroTitle), 21., TEXT).font_weight(FontWeight::SEMIBOLD),
                 )
-                .child(txt(
-                    t(
-                        "브라우저 대화, 터미널 에이전트, 로컬 모델과 봇의 작업 상태를 한곳에 모읍니다. 아래 상태를 눌러 각 그룹의 역할을 확인해 보세요.",
-                        "Track browser chats, terminal agents, local models, and bots together. Click any status below to preview how groups work.",
-                    ),
-                    13.,
-                    SUB,
-                )),
+                .child(txt(tr(Msg::OnboardingHeroSubtitle), 13., SUB)),
         )
         .child(preview_card)
         .child(trust)
@@ -785,40 +706,36 @@ impl Board {
         let session_summary = if session_count > 0 {
             let names: Vec<_> = session_sources.iter().copied().take(3).collect();
             let extra = session_sources.len().saturating_sub(names.len());
-            if locale().is_en() {
-                if extra > 0 {
-                    format!("{session_count} ({} +{extra})", names.join(" · "))
-                } else {
-                    format!("{session_count} ({})", names.join(" · "))
-                }
-            } else if extra > 0 {
-                format!("{session_count}개 ({} 외 {extra}개)", names.join(" · "))
+            let count_s = session_count.to_string();
+            let joined = names.join(" · ");
+            if extra > 0 {
+                let extra_s = extra.to_string();
+                fmt(
+                    Msg::OnboardingDetectedCountSourcesExtra,
+                    &[("count", &count_s), ("names", &joined), ("extra", &extra_s)],
+                )
             } else {
-                format!("{session_count}개 ({})", names.join(" · "))
+                fmt(
+                    Msg::OnboardingDetectedCountSources,
+                    &[("count", &count_s), ("names", &joined)],
+                )
             }
         } else {
-            t(
-                "세션 대기 중 · 도구 실행 시 자동 표시",
-                "Waiting · appears automatically when tools run",
-            )
-            .into()
+            tr(Msg::OnboardingWaitingAutoAppear).into()
         };
 
         let tools_summary = if running_tools.is_empty() {
-            t(
-                "실행 중인 대상 프로세스 없음",
-                "No target processes running",
-            )
-            .into()
+            tr(Msg::OnboardingNoTargetProcs).into()
         } else {
             let names: Vec<&str> = running_tools.iter().map(String::as_str).take(4).collect();
             let extra = running_tools.len().saturating_sub(names.len());
             if extra > 0 {
-                if locale().is_en() {
-                    format!("{} +{extra}", names.join(" · "))
-                } else {
-                    format!("{} 외 {extra}개", names.join(" · "))
-                }
+                let joined = names.join(" · ");
+                let extra_s = extra.to_string();
+                fmt(
+                    Msg::OnboardingToolsExtra,
+                    &[("names", &joined), ("extra", &extra_s)],
+                )
             } else {
                 names.join(" · ")
             }
@@ -828,12 +745,12 @@ impl Board {
             ChromeHostStatus::Registered {
                 binary_status: ChromeHostBinaryStatus::Ready,
                 ..
-            } => (t("등록됨", "Registered"), GREEN),
+            } => (tr(Msg::OnboardingRegistered), GREEN),
             ChromeHostStatus::Registered { .. } | ChromeHostStatus::InvalidTransport { .. } => {
-                (t("재등록 필요", "Re-register"), AMBER)
+                (tr(Msg::OnboardingReregister), AMBER)
             }
-            ChromeHostStatus::Invalid(_) => (t("확인 필요", "Check setup"), AMBER),
-            ChromeHostStatus::NotRegistered => (t("미연결", "Not connected"), SUB),
+            ChromeHostStatus::Invalid(_) => (tr(Msg::OnboardingCheckSetup), AMBER),
+            ChromeHostStatus::NotRegistered => (tr(Msg::OnboardingNotConnected), SUB),
         };
 
         let scan_metrics = if compact {
@@ -852,7 +769,7 @@ impl Board {
                 .bg(rgb(SURFACE))
                 .border_1()
                 .border_color(rgb(LINE))
-                .child(txt(t("감지된 세션", "Detected sessions"), 11., MUTED))
+                .child(txt(tr(Msg::OnboardingDetectedSessions), 11., MUTED))
                 .child(
                     txt(
                         session_summary,
@@ -872,7 +789,7 @@ impl Board {
                 .bg(rgb(SURFACE))
                 .border_1()
                 .border_color(rgb(LINE))
-                .child(txt(t("실행 중인 AI 도구", "Running AI tools"), 11., MUTED))
+                .child(txt(tr(Msg::OnboardingRunningAiTools), 11., MUTED))
                 .child(
                     txt(
                         tools_summary,
@@ -892,11 +809,7 @@ impl Board {
                 .bg(rgb(SURFACE))
                 .border_1()
                 .border_color(rgb(LINE))
-                .child(txt(
-                    t("Chrome 네이티브 브리지", "Chrome native bridge"),
-                    11.,
-                    MUTED,
-                ))
+                .child(txt(tr(Msg::OnboardingChromeNativeBridge), 11., MUTED))
                 .child(txt(chrome_text, 12., chrome_color).font_weight(FontWeight::MEDIUM)),
         );
 
@@ -917,31 +830,27 @@ impl Board {
                         16.,
                     ))
                     .child(
-                        txt(t("실시간 환경 감지", "Live environment scan"), 14., TEXT)
+                        txt(tr(Msg::OnboardingLiveEnvScan), 14., TEXT)
                             .font_weight(FontWeight::SEMIBOLD)
                             .flex_1()
                             .min_w_0(),
                     )
                     .child(badge(
                         if collector_ok {
-                            t("로컬 수집기 정상", "Collector ready")
+                            tr(Msg::OnboardingCollectorReadyLocal)
                         } else {
-                            t("수집기 연결 대기", "Waiting for collector")
+                            tr(Msg::NavStatusWaiting)
                         },
                         if collector_ok { GREEN } else { AMBER },
                     ))
                     .child(button(
                         "onboarding-rescan",
-                        t("다시 확인", "Refresh"),
+                        tr(Msg::CommonRefresh),
                         false,
                         c,
                         |b, _, _| {
                             b.refresh_chrome_host();
-                            b.notice = t(
-                                "로컬 환경 상태를 다시 확인했습니다.",
-                                "Refreshed local environment status.",
-                            )
-                            .into();
+                            b.notice = tr(Msg::OnboardingRefreshedEnv).into();
                         },
                     )),
             )
@@ -971,53 +880,29 @@ impl Board {
                             .flex_wrap()
                             .gap(px(8.))
                             .child(
-                                txt(
-                                    t("로컬 코딩 에이전트 & IDE", "Local Coding Agents & IDEs"),
-                                    14.,
-                                    TEXT,
-                                )
-                                .font_weight(FontWeight::SEMIBOLD),
+                                txt(tr(Msg::OnboardingLocalCodingAgents), 14., TEXT)
+                                    .font_weight(FontWeight::SEMIBOLD),
                             )
-                            .child(badge(t("자동 감지", "Auto-discovered"), GREEN)),
+                            .child(badge(tr(Msg::OnboardingAutoDiscovered), GREEN)),
                     )
-                    .child(txt(
-                        t(
-                            "Codex · Antigravity · Claude Code · OpenCode · Hermes · Cursor · Gemini CLI · Copilot CLI 등",
-                            "Codex · Antigravity · Claude Code · OpenCode · Hermes · Cursor · Gemini CLI · Copilot CLI & more",
-                        ),
-                        12.,
-                        SUB,
-                    ))
-                    .child(txt(
-                        t(
-                            "별도 설정 없이 세션을 열면 약 8초 안에 모니터에 자동 표시됩니다.",
-                            "No setup needed—sessions appear automatically within ~8 seconds of starting.",
-                        ),
-                        12.,
-                        MUTED,
-                    )),
+                    .child(txt(tr(Msg::OnboardingLocalToolsList), 12., SUB))
+                    .child(txt(tr(Msg::OnboardingLocalAuto8s), 12., MUTED)),
             )
             .child(glyph("circle-check", GREEN, 18.));
 
         let chrome_selected = self.onboarding.want_chrome;
         let chrome_badge = if chrome_ready {
-            badge(t("브리지 등록됨", "Bridge registered"), GREEN)
+            badge(tr(Msg::OnboardingBridgeRegistered), GREEN)
         } else if invalid_transport {
-            badge(t("브리지 재등록 필요", "Re-register bridge"), AMBER)
+            badge(tr(Msg::OnboardingReregisterBridge), AMBER)
         } else if chrome_running {
-            badge(
-                t(
-                    "Chrome 실행 감지 · 1회 연결",
-                    "Chrome detected · 1-time setup",
-                ),
-                BLUE,
-            )
+            badge(tr(Msg::OnboardingChromeDetectedSetup), BLUE)
         } else {
-            badge(t("1회 연결 필요", "1-time setup"), BLUE)
+            badge(tr(Msg::OnboardingOneTimeSetup), BLUE)
         };
         let chrome_card = control(
             "onboarding-toggle-chrome",
-            t("Chrome 웹 대화 연결 선택", "Select Chrome web chat setup"),
+            tr(Msg::OnboardingSelectChromeA11y),
             chrome_selected,
             c,
             |b, _, _| b.onboarding.want_chrome = !b.onboarding.want_chrome,
@@ -1052,35 +937,19 @@ impl Board {
                         .flex_wrap()
                         .gap(px(8.))
                         .child(
-                            txt(t("Chrome 웹 대화", "Chrome Web Chats"), 14., TEXT)
+                            txt(tr(Msg::OnboardingChromeWebChats), 14., TEXT)
                                 .font_weight(FontWeight::SEMIBOLD),
                         )
                         .child(chrome_badge),
                 )
-                .child(txt(
-                    t(
-                        "ChatGPT · Claude · Gemini · Grok 웹 대화",
-                        "ChatGPT · Claude · Gemini · Grok web chats",
-                    ),
-                    12.,
-                    SUB,
-                ))
+                .child(txt(tr(Msg::OnboardingWebChatsDots), 12., SUB))
                 .child(txt(
                     if chrome_ready {
-                        t(
-                            "이미 브리지가 등록되어 있습니다. 확장 재등록이나 폴더 확인이 필요할 때 선택하세요.",
-                            "Bridge is already registered. Select if you want to re-register or check the extension folder.",
-                        )
+                        tr(Msg::OnboardingBridgeAlreadyRegistered)
                     } else if invalid_transport {
-                        t(
-                            "이 항목을 선택한 뒤 다음 단계에서 브리지를 다시 등록하세요.",
-                            "Select this card to re-register the bridge in the next step.",
-                        )
+                        tr(Msg::OnboardingSelectReregisterDesc)
                     } else {
-                        t(
-                            "다음 단계에서 확장 폴더를 로드하고 브리지를 한 번 등록하면 대화 탭과 완료 알림을 추적합니다.",
-                            "Load the extension folder and register the bridge once in the next step to track chat tabs.",
-                        )
+                        tr(Msg::OnboardingChromeNextStepDesc)
                     },
                     12.,
                     MUTED,
@@ -1092,9 +961,9 @@ impl Board {
                 .gap(px(5.))
                 .child(txt(
                     if chrome_selected {
-                        t("선택됨", "Selected")
+                        tr(Msg::OnboardingSelected)
                     } else {
-                        t("선택", "Select")
+                        tr(Msg::OnboardingSelect)
                     },
                     12.,
                     if chrome_selected { VIOLET } else { SUB },
@@ -1109,10 +978,7 @@ impl Board {
         let cli_selected = self.onboarding.want_cli;
         let cli_card = control(
             "onboarding-toggle-cli",
-            t(
-                "Claude Code 상세 Hook 및 CLI 봇 연결 선택",
-                "Select Claude Code hooks & CLI/bot setup",
-            ),
+            tr(Msg::OnboardingSelectCliA11y),
             cli_selected,
             c,
             |b, _, _| b.onboarding.want_cli = !b.onboarding.want_cli,
@@ -1147,34 +1013,13 @@ impl Board {
                         .flex_wrap()
                         .gap(px(8.))
                         .child(
-                            txt(
-                                t(
-                                    "Claude Code 상세 Hook · CLI · 봇",
-                                    "Claude Code Hooks · CLI · Bots",
-                                ),
-                                14.,
-                                TEXT,
-                            )
-                            .font_weight(FontWeight::SEMIBOLD),
+                            txt(tr(Msg::OnboardingClaudeHooksCliBots), 14., TEXT)
+                                .font_weight(FontWeight::SEMIBOLD),
                         )
-                        .child(badge(t("선택 설정", "Optional"), VIOLET)),
+                        .child(badge(tr(Msg::OnboardingOptional), VIOLET)),
                 )
-                .child(txt(
-                    t(
-                        "Claude Code 승인·도구 hook · OpenClaw Gateway · Orca · Ollama 스트림",
-                        "Claude Code approval/tool hooks · OpenClaw Gateway · Orca · Ollama streams",
-                    ),
-                    12.,
-                    SUB,
-                ))
-                .child(txt(
-                    t(
-                        "도구 호출·승인 대기 같은 세밀한 이벤트와 백그라운드 봇 상태를 함께 관측할 때 선택하세요.",
-                        "Select to capture fine-grained tool/approval hooks and background bot status.",
-                    ),
-                    12.,
-                    MUTED,
-                )),
+                .child(txt(tr(Msg::OnboardingClaudeHooksDesc), 12., SUB))
+                .child(txt(tr(Msg::OnboardingSelectCliDesc), 12., MUTED)),
         )
         .child(
             row()
@@ -1182,9 +1027,9 @@ impl Board {
                 .gap(px(5.))
                 .child(txt(
                     if cli_selected {
-                        t("선택됨", "Selected")
+                        tr(Msg::OnboardingSelected)
                     } else {
-                        t("선택", "Select")
+                        tr(Msg::OnboardingSelect)
                     },
                     12.,
                     if cli_selected { VIOLET } else { SUB },
@@ -1200,24 +1045,10 @@ impl Board {
             col()
                 .gap(px(6.))
                 .child(
-                    txt(
-                        t(
-                            "내 환경을 확인하고 연결할 도구를 고르세요",
-                            "Review detected tools and pick optional connections",
-                        ),
-                        21.,
-                        TEXT,
-                    )
-                    .font_weight(FontWeight::SEMIBOLD),
+                    txt(tr(Msg::OnboardingSourcesHeading), 21., TEXT)
+                        .font_weight(FontWeight::SEMIBOLD),
                 )
-                .child(txt(
-                    t(
-                        "로컬 에이전트는 별도 설정 없이 자동 감지됩니다. 추가로 연결할 웹 대화나 CLI hook이 있으면 선택하세요.",
-                        "Local agents are auto-discovered without configuration. Choose any web chats or CLI hooks to connect.",
-                    ),
-                    13.,
-                    SUB,
-                )),
+                .child(txt(tr(Msg::OnboardingSourcesSubtitle), 13., SUB)),
         )
         .child(live_scan)
         .child(
@@ -1238,21 +1069,10 @@ impl Board {
                 col()
                     .gap(px(6.))
                     .child(
-                        txt(
-                            t("선택한 소스를 연결하세요", "Connect selected sources"),
-                            21.,
-                            TEXT,
-                        )
-                        .font_weight(FontWeight::SEMIBOLD),
+                        txt(tr(Msg::OnboardingConnectSelected), 21., TEXT)
+                            .font_weight(FontWeight::SEMIBOLD),
                     )
-                    .child(txt(
-                        t(
-                            "지금 바로 연결하거나 건너뛰고 나중에 설정 → 연결에서 언제든 이어서 진행할 수 있습니다.",
-                            "Connect now or skip and complete setup anytime under Settings → Connections.",
-                        ),
-                        13.,
-                        SUB,
-                    )),
+                    .child(txt(tr(Msg::OnboardingConnectSkipHint), 13., SUB)),
             )
             .child(
                 row()
@@ -1261,7 +1081,7 @@ impl Board {
                     .child(
                         control(
                             "onboarding-connect-chrome-tab",
-                            t("Chrome 연결 안내 표시", "Toggle Chrome guide"),
+                            tr(Msg::OnboardingToggleChromeGuide),
                             want_chrome,
                             c,
                             |b, _, _| {
@@ -1273,12 +1093,12 @@ impl Board {
                         .px(px(10.))
                         .gap(px(6.))
                         .child(glyph("globe", if want_chrome { BLUE } else { MUTED }, 13.))
-                        .child(t("Chrome 웹 대화", "Chrome Web Chats")),
+                        .child(tr(Msg::OnboardingChromeWebChats)),
                     )
                     .child(
                         control(
                             "onboarding-connect-cli-tab",
-                            t("CLI 및 봇 연결 안내 표시", "Toggle CLI & bot guide"),
+                            tr(Msg::OnboardingToggleCliGuide),
                             want_cli,
                             c,
                             |b, _, _| b.onboarding.want_cli = !b.onboarding.want_cli,
@@ -1287,7 +1107,7 @@ impl Board {
                         .px(px(10.))
                         .gap(px(6.))
                         .child(glyph("cable", if want_cli { VIOLET } else { MUTED }, 13.))
-                        .child(t("Claude Code · CLI · 봇", "Claude Code · CLI · Bots")),
+                        .child(tr(Msg::OnboardingClaudeCliBots)),
                     ),
             );
 
@@ -1313,12 +1133,8 @@ impl Board {
                 .bg(rgb(SURFACE))
                 .child(
                     row().gap(px(8.)).child(glyph("globe", BLUE, 16.)).child(
-                        txt(
-                            t("Chrome 웹 대화 연결", "Connect Chrome Web Chats"),
-                            15.,
-                            TEXT,
-                        )
-                        .font_weight(FontWeight::SEMIBOLD),
+                        txt(tr(Msg::OnboardingConnectChromeTitle), 15., TEXT)
+                            .font_weight(FontWeight::SEMIBOLD),
                     ),
                 );
             body = body.child(self.chrome_setup(card, c));
@@ -1334,15 +1150,8 @@ impl Board {
                 .bg(rgb(SURFACE))
                 .child(
                     row().gap(px(8.)).child(glyph("cable", VIOLET, 16.)).child(
-                        txt(
-                            t(
-                                "Claude Code / CLI · 봇 연결",
-                                "Connect Claude Code / CLI & Bots",
-                            ),
-                            15.,
-                            TEXT,
-                        )
-                        .font_weight(FontWeight::SEMIBOLD),
+                        txt(tr(Msg::OnboardingConnectCliTitle), 15., TEXT)
+                            .font_weight(FontWeight::SEMIBOLD),
                     ),
                 );
             body = body.child(self.cli_setup(card, c));
@@ -1359,7 +1168,7 @@ impl Board {
                 "Cursor IDE",
                 "Gemini CLI",
                 "Copilot CLI",
-                t("외 20+ 클라이언트", "+20 more clients"),
+                tr(Msg::OnboardingMoreClients),
             ] {
                 chips = chips.child(
                     txt(name, 12., SUB)
@@ -1384,25 +1193,11 @@ impl Board {
                             .gap(px(9.))
                             .child(glyph("circle-check", GREEN, 18.))
                             .child(
-                                txt(
-                                    t(
-                                        "로컬 자동 감지 준비 완료",
-                                        "Local auto-discovery is ready",
-                                    ),
-                                    15.,
-                                    TEXT,
-                                )
-                                .font_weight(FontWeight::SEMIBOLD),
+                                txt(tr(Msg::OnboardingLocalAutoReady), 15., TEXT)
+                                    .font_weight(FontWeight::SEMIBOLD),
                             ),
                     )
-                    .child(txt(
-                        t(
-                            "별도 설정 없이 아래 도구의 실행 중 세션을 자동으로 감지하고, 사용량 탭에서는 64개 클라이언트의 로컬 토큰·비용 기록을 읽습니다.",
-                            "Running sessions from these tools are discovered automatically, and the Usage tab reads local token & cost history for 64 clients.",
-                        ),
-                        13.,
-                        SUB,
-                    ))
+                    .child(txt(tr(Msg::OnboardingAutoUsage64), 13., SUB))
                     .child(chips)
                     .child(
                         row()
@@ -1411,7 +1206,7 @@ impl Board {
                             .gap(px(8.))
                             .child(button(
                                 "onboarding-add-chrome",
-                                t("Chrome 연결 추가하기", "Add Chrome setup"),
+                                tr(Msg::OnboardingAddChromeSetup),
                                 false,
                                 c,
                                 |b, _, _| {
@@ -1421,7 +1216,7 @@ impl Board {
                             ))
                             .child(button(
                                 "onboarding-add-cli",
-                                t("CLI · 봇 연결 추가하기", "Add CLI & bot setup"),
+                                tr(Msg::OnboardingAddCliSetup),
                                 false,
                                 c,
                                 |b, _, _| b.onboarding.want_cli = true,
@@ -1438,21 +1233,10 @@ impl Board {
             col()
                 .gap(px(6.))
                 .child(
-                    txt(
-                        t("표시 방식을 정하고 시작하세요", "Choose display preferences and start"),
-                        21.,
-                        TEXT,
-                    )
-                    .font_weight(FontWeight::SEMIBOLD),
+                    txt(tr(Msg::OnboardingFinishHeading), 21., TEXT)
+                        .font_weight(FontWeight::SEMIBOLD),
                 )
-                .child(txt(
-                    t(
-                        "모니터 창을 닫아도 작업을 놓치지 않도록 표시 방식을 고르고, 핵심 단축키만 확인하면 바로 시작할 수 있습니다.",
-                        "Pick how AITM stays visible after closing the window, review key shortcuts, and jump in.",
-                    ),
-                    13.,
-                    SUB,
-                )),
+                .child(txt(tr(Msg::OnboardingFinishSubtitle), 13., SUB)),
         );
 
         if !self.notice.is_empty() {
@@ -1481,14 +1265,14 @@ impl Board {
                         .bg(rgb(RAISED))
                         .child(glyph("inbox", ACCENT, 16.))
                         .child(
-                            txt(t("확인 필요 목록", "Needs Attention list"), 13., TEXT)
+                            txt(tr(Msg::OnboardingAttentionListTitle), 13., TEXT)
                                 .font_weight(FontWeight::SEMIBOLD),
                         )
                         .child(tag("⌃⌥⌘A", ACCENT))
                         .child(div().flex_1())
                         .child(button(
                             "onboarding-attention",
-                            t("확인 필요 목록 열어보기", "Try Needs Attention"),
+                            tr(Msg::OnboardingTryAttention),
                             true,
                             c,
                             |_, _, c| attention::show(c),
@@ -1505,15 +1289,12 @@ impl Board {
             .border_color(rgb(LINE))
             .bg(rgb(BG))
             .child(settings::preference_title(
-                t("움직임 줄이기", "Reduce Motion"),
-                t(
-                    "시간축의 부드러운 이동과 패널 전환 애니메이션을 줄입니다.",
-                    "Reduce timeline camera motion and panel transition animations.",
-                ),
+                tr(Msg::OnboardingReduceMotion),
+                tr(Msg::OnboardingReduceMotionDesc),
             ))
             .child(settings::setting_switch(
                 "onboarding-reduced",
-                t("움직임 줄이기", "Reduce Motion"),
+                tr(Msg::OnboardingReduceMotion),
                 self.reduced,
                 c,
                 |b, _, c| {
@@ -1535,28 +1316,19 @@ impl Board {
         .gap(px(9.))
         .child(shortcut_card(
             search_key,
-            t("빠른 검색", "Quick Search"),
-            t(
-                "세션·프로젝트·모델을 검색하고 ↓로 이동합니다.",
-                "Search sessions, projects, or models and press ↓ to select.",
-            ),
+            tr(Msg::OnboardingQuickSearch),
+            tr(Msg::OnboardingQuickSearchDesc),
         ))
         .child(shortcut_card(
             "Enter",
-            t("세션 상세", "Session Detail"),
-            t(
-                "Enter로 선택한 세션의 오른쪽 상세 사이드바를 엽니다.",
-                "Press Enter to open the right-side Session Detail sidebar.",
-            ),
+            tr(Msg::DetailSessionDetail),
+            tr(Msg::OnboardingShortcutDetailDesc),
         ))
         .when(self.timeline, |shortcuts| {
             shortcuts.child(shortcut_card(
                 "N / + −",
-                t("시간축 탐색", "Timeline Navigation"),
-                t(
-                    "과거 구간을 살핀 뒤 N으로 실시간 추적에 복귀합니다.",
-                    "Zoom and pan history, then press N to jump back to live tracking.",
-                ),
+                tr(Msg::OnboardingTimelineNavTitle),
+                tr(Msg::OnboardingTimelineNavDesc),
             ))
         });
 
@@ -1568,22 +1340,24 @@ impl Board {
             .border_1()
             .border_color(rgb(LINE))
             .bg(rgb(BG))
-            .child(txt(t("준비 상태", "Readiness"), 12., MUTED).mr(px(4.)))
+            .child(txt(tr(Msg::OnboardingReadiness), 12., MUTED).mr(px(4.)))
             .child(badge(
                 if self.status.is_none() {
-                    t("수집기 정상", "Collector ready")
+                    tr(Msg::OnboardingCollectorReady)
                 } else {
-                    t("수집기 대기", "Collector pending")
+                    tr(Msg::OnboardingCollectorPending)
                 },
                 if self.status.is_none() { GREEN } else { AMBER },
             ))
             .child(badge(
                 if self.data.sessions.is_empty() {
-                    t("로컬 자동 감지 대기", "Waiting for local sessions").into()
-                } else if locale().is_en() {
-                    format!("{} sessions detected", self.data.sessions.len())
+                    tr(Msg::OnboardingWaitingLocalSessions).into()
                 } else {
-                    format!("감지된 세션 {}개", self.data.sessions.len())
+                    plural(
+                        Msg::OnboardingSessionsDetectedOne,
+                        Msg::OnboardingSessionsDetectedOther,
+                        self.data.sessions.len(),
+                    )
                 },
                 if self.data.sessions.is_empty() {
                     BLUE
@@ -1593,20 +1367,13 @@ impl Board {
             ))
             .child({
                 let (label, color) = match self.chrome_host {
-                    ChromeHostStatus::InvalidTransport { .. } => (
-                        t("Chrome 브리지 재등록 필요", "Re-register Chrome bridge"),
-                        AMBER,
-                    ),
-                    _ if self.chrome_host.is_ready() => {
-                        (t("Chrome 브리지 등록됨", "Chrome bridge registered"), GREEN)
+                    ChromeHostStatus::InvalidTransport { .. } => {
+                        (tr(Msg::OnboardingReregisterChromeBridge), AMBER)
                     }
-                    _ => (
-                        t(
-                            "Chrome 미연결 · 나중에 설정 가능",
-                            "Chrome not connected · configure later",
-                        ),
-                        MUTED,
-                    ),
+                    _ if self.chrome_host.is_ready() => {
+                        (tr(Msg::OnboardingChromeBridgeRegistered), GREEN)
+                    }
+                    _ => (tr(Msg::OnboardingChromeNotConnected), MUTED),
                 };
                 badge(label, color)
             });
@@ -1614,7 +1381,7 @@ impl Board {
         let summary = {
             let mode = top_bar::mode();
             summary.child(badge(
-                format!("{}: {}", t("상단 상태", "Top bar"), mode.label()),
+                format!("{}: {}", tr(Msg::OnboardingTopBarShort), mode.label()),
                 if mode.enabled() { VIOLET } else { MUTED },
             ))
         };
@@ -1625,7 +1392,7 @@ impl Board {
                     .gap(px(8.))
                     .child(
                         row().gap(px(6.)).child(glyph("keyboard", SUB, 14.)).child(
-                            txt(t("핵심 단축키", "Key Shortcuts"), 13., TEXT)
+                            txt(tr(Msg::OnboardingKeyShortcuts), 13., TEXT)
                                 .font_weight(FontWeight::SEMIBOLD),
                         ),
                     )
@@ -1660,8 +1427,7 @@ impl Board {
                         .bg(rgb(0x16161c))
                         .child(dot(GREEN))
                         .child(
-                            txt(t("실행 중", "Running"), 11., GREEN)
-                                .font_weight(FontWeight::MEDIUM),
+                            txt(tr(Msg::CommonRunning), 11., GREEN).font_weight(FontWeight::MEDIUM),
                         ),
                 )
                 .child(
@@ -1703,7 +1469,7 @@ impl Board {
                         .border_color(rgb(LINE))
                         .child(dot(GREEN))
                         .child(
-                            txt(t("실행 중 2", "Running 2"), 11., GREEN)
+                            txt(tr(Msg::OnboardingRunning2), 11., GREEN)
                                 .font_weight(FontWeight::MEDIUM),
                         )
                         .child(dot(RED))
@@ -1737,18 +1503,14 @@ impl Board {
                 .border_1()
                 .border_color(rgb(LINE))
                 .justify_center()
-                .child(txt(
-                    t("상단 상태 표시가 꺼져 있습니다.", "Top-bar status is off."),
-                    12.,
-                    MUTED,
-                )),
+                .child(txt(tr(Msg::OnboardingTopBarStatusOff), 12., MUTED)),
         };
 
         let mut choices = row().flex_wrap().gap(px(6.));
         for mode in Mode::ALL {
             let active = selected == mode;
             let label = if mode == Mode::Auto {
-                t("자동 (권장)", "Auto (Recommended)")
+                tr(Msg::OnboardingAutoRecommended)
             } else {
                 mode.label()
             };
@@ -1762,11 +1524,8 @@ impl Board {
                         b.notice = top_bar::set_mode(mode, c)
                             .err()
                             .map_or_else(String::new, |e| {
-                                if locale().is_en() {
-                                    format!("Could not save display mode. {e}")
-                                } else {
-                                    format!("표시 방식을 저장하지 못했습니다. {e}")
-                                }
+                                let err_s = e.to_string();
+                                fmt(Msg::SettingsSaveDisplayModeFailed, &[("err", &err_s)])
                             });
                     },
                 )
@@ -1777,22 +1536,10 @@ impl Board {
         }
 
         let description = match selected {
-            Mode::Off => t(
-                "상단 패널은 표시하지 않으며 전역 확인 목록은 따로 열 수 있습니다.",
-                "No top-bar panel; the global attention shortcut still works independently.",
-            ),
-            Mode::Auto => t(
-                "노치가 있는 MacBook에서는 노치 양옆에, 외장 화면에서는 메뉴 막대에 표시합니다.",
-                "Shows beside the notch on MacBook screens and in the menu bar on external displays.",
-            ),
-            Mode::Capsule => t(
-                "주 화면 상단 안전 영역 아래에 독립된 플로팅 캡슐을 표시합니다.",
-                "Shows a standalone floating capsule below the primary screen's top edge.",
-            ),
-            Mode::Menu => t(
-                "메뉴 막대 AITM 아이콘을 눌러 작업 상태 패널을 엽니다.",
-                "Click the AITM icon in the menu bar to open the task status panel.",
-            ),
+            Mode::Off => tr(Msg::OnboardingTopBarOffDesc),
+            Mode::Auto => tr(Msg::OnboardingAutoModeDesc),
+            Mode::Capsule => tr(Msg::OnboardingCapsuleModeDesc),
+            Mode::Menu => tr(Msg::OnboardingMenuBarModeDesc),
         };
 
         col()
@@ -1807,11 +1554,8 @@ impl Board {
                     .gap(px(8.))
                     .child(glyph("panel-top", ACCENT, 16.))
                     .child(settings::preference_title(
-                        t("화면 상단 작업 상태", "Top-bar Task Status"),
-                        t(
-                            "창을 닫아도 실행 중인 세션을 표시할 위치입니다. 세부 옵션은 설정 → 상단 바에서 바꿀 수 있습니다.",
-                            "Where running sessions stay visible after closing the window. Customize more under Settings → Top Bar.",
-                        ),
+                        tr(Msg::OnboardingTopBarTaskStatus),
+                        tr(Msg::OnboardingTopBarIntro),
                     )),
             )
             .child(preview)
@@ -1825,26 +1569,20 @@ impl Board {
                         .border_color(rgb(LINE))
                         .gap(px(16.))
                         .child(settings::preference_title(
-                            t("마우스 호버로 펼치기", "Expand notch on hover"),
-                            t(
-                                "노치 양옆이나 플로팅 캡슐에 마우스를 올리면 실행 중 세션 목록을 자동으로 펼칩니다.",
-                                "Automatically expand running sessions when hovering beside the notch or over the capsule.",
-                            ),
+                            tr(Msg::SettingsExpandNotchHover),
+                            tr(Msg::OnboardingHoverDesc),
                         ))
                         .child(settings::setting_switch(
                             "onboarding-top-bar-hover",
-                            t("마우스 호버로 펼치기", "Expand notch on hover"),
+                            tr(Msg::SettingsExpandNotchHover),
                             hover,
                             c,
                             |b, _, c| {
                                 b.notice = top_bar::set_hover(!top_bar::hover_enabled(), c)
                                     .err()
                                     .map_or_else(String::new, |e| {
-                                        if locale().is_en() {
-                                            format!("Could not save hover setting. {e}")
-                                        } else {
-                                            format!("펼치기 설정을 저장하지 못했습니다. {e}")
-                                        }
+                                        let err_s = e.to_string();
+                                        fmt(Msg::SettingsSaveHoverFailed, &[("err", &err_s)])
                                     });
                             },
                         )),

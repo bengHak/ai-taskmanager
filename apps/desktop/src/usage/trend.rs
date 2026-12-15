@@ -13,9 +13,9 @@ const MARKER_GUTTER: f32 = 9.;
 fn reading(chart: &Timeline, sample: &Sample) -> String {
     let date = chart.point_label(sample);
     let Some(v) = sample.metrics() else {
-        return format!("{date} · {}", t("기록 없음", "No records"));
+        return format!("{date} · {}", tr(Msg::UsageTrendNoRecords));
     };
-    let unavailable = t("미제공", "Unavailable");
+    let unavailable = tr(Msg::UsageTrendUnavailable);
     let costs = v
         .cost_usd
         .map_or_else(|| unavailable.into(), |_| detailed_cost(v));
@@ -24,9 +24,9 @@ fn reading(chart: &Timeline, sample: &Sample) -> String {
         .map_or_else(|| unavailable.into(), |n| exact_amount(Some(n)));
     format!(
         "{date} · {} {tokens} · {} {costs} · {} {}",
-        t("토큰", "Tokens"),
-        t("비용 (USD)", "Cost (USD)"),
-        t("세션", "Sessions"),
+        tr(Msg::UsageTableTokens),
+        tr(Msg::CommonCostUsd),
+        tr(Msg::CommonSessions),
         sessions(v),
     )
 }
@@ -216,12 +216,12 @@ impl Board {
         let unit_name = if metric == Metric::Cost {
             "USD"
         } else {
-            t("토큰", "Tokens")
+            tr(Msg::UsageTableTokens)
         };
         let name = if screen == Screen::Models {
-            t("모델 추이", "Model trend")
+            tr(Msg::UsageTrendModelTrend)
         } else if chart.group == Group::Week {
-            t("주별 추이", "Weekly trend")
+            tr(Msg::UsageTrendWeeklyTrend)
         } else {
             group_name(chart.group)
         };
@@ -366,7 +366,7 @@ impl Board {
             let accessible = format!(
                 "{} · {} {}",
                 exact,
-                t("선택 지표", "Chart metric"),
+                tr(Msg::UsageTrendChartMetric),
                 unit_name
             );
             plot = plot.child(
@@ -425,7 +425,7 @@ impl Board {
         if zoom.is_some() {
             heading = heading.child(compact_button(
                 "usage-chart-overview",
-                t("전체 추이", "Full trend"),
+                tr(Msg::UsageTrendFullTrend),
                 false,
                 c,
                 |b, _, _| b.usage.location.chart_zoom = None,
@@ -433,19 +433,19 @@ impl Board {
         } else if segments > 1 {
             heading = heading.child(compact_button(
                 "usage-chart-zoom",
-                t("최근 구간 확대", "Zoom recent range"),
+                tr(Msg::UsageTrendZoomRecent),
                 false,
                 c,
                 |b, _, _| b.usage.location.chart_zoom = Some(0),
             ));
         }
         for (option, name, id) in [
-            (Metric::Tokens, t("토큰", "Tokens"), "usage-chart-false"),
             (
-                Metric::Cost,
-                t("비용 (USD)", "Cost (USD)"),
-                "usage-chart-true",
+                Metric::Tokens,
+                tr(Msg::UsageTableTokens),
+                "usage-chart-false",
             ),
+            (Metric::Cost, tr(Msg::CommonCostUsd), "usage-chart-true"),
         ] {
             let active = option == metric;
             heading = heading.child(
@@ -477,7 +477,7 @@ impl Board {
         };
         if let Some(idx) = zoom {
             out = out
-                .child(range(t("전체 범위", "Full range"), &chart.range))
+                .child(range(tr(Msg::UsageTrendFullRange), &chart.range))
                 .child(self.usage_chart_navigator(
                     chart,
                     &shown,
@@ -490,23 +490,23 @@ impl Board {
                     row()
                         .flex_wrap()
                         .gap(px(6.))
-                        .child(range(t("확대 구간", "Zoomed range"), &shown))
+                        .child(range(tr(Msg::UsageTrendZoomedRange), &shown))
                         .child(div().flex_1())
                         .child(navigation(
                             "chart-previous",
-                            t("이전 구간", "Older range"),
+                            tr(Msg::UsageTrendOlderRange),
                             (idx + 1 < segments).then_some(idx + 1),
                             c,
                         ))
                         .child(navigation(
                             "chart-next",
-                            t("다음 구간", "Newer range"),
+                            tr(Msg::UsageTrendNewerRange),
                             idx.checked_sub(1),
                             c,
                         )),
                 );
         } else if chart.group == Group::Hour || segments > 1 {
-            out = out.child(range(t("전체 범위", "Full range"), &shown));
+            out = out.child(range(tr(Msg::UsageTrendFullRange), &shown));
         }
         out = out.child(
             row()
@@ -519,19 +519,11 @@ impl Board {
         let legend = row()
             .gap(px(11.))
             .flex_wrap()
-            .child(txt(t("○ 관측값 0", "○ Observed zero"), 10.5, SUB))
-            .child(txt(
-                t("▴ 1px 미만 양수", "▴ Positive below 1 px"),
-                10.5,
-                SUB,
-            ))
-            .child(txt(
-                t("— / 공백: 기록 없음", "— / blank: No records"),
-                10.5,
-                SUB,
-            ))
+            .child(txt(tr(Msg::UsageTrendObservedZero), 10.5, SUB))
+            .child(txt(tr(Msg::UsageTrendPositiveBelow1px), 10.5, SUB))
+            .child(txt(tr(Msg::UsageTrendBlankNoRecords), 10.5, SUB))
             .when(has_unavailable, |r| {
-                r.child(txt(t("× 지표 미제공", "× Metric unavailable"), 10.5, SUB))
+                r.child(txt(tr(Msg::UsageTrendMetricUnavail), 10.5, SUB))
             });
         // Keep the focused reading in the visible legend row even in a
         // short window. Moving between marks must not move the baseline.
@@ -550,7 +542,7 @@ impl Board {
         if let Some(peak) = peak.filter(|_| max > 0.) {
             let peak_label = format!(
                 "{}  {} · {}",
-                t("전체 최고", "Overall peak"),
+                tr(Msg::UsageTrendOverallPeak),
                 chart.point_label(peak),
                 value_label(peak, metric),
             );
@@ -558,14 +550,7 @@ impl Board {
         }
         out = out.child(notes);
         if compressed {
-            out = out.child(txt(
-                t(
-                    "화면의 각 구간에는 최고 관측값을 표시합니다.",
-                    "Each screen interval shows its highest observation.",
-                ),
-                10.5,
-                SUB,
-            ));
+            out = out.child(txt(tr(Msg::UsageTrendHighestObsNote), 10.5, SUB));
         }
         out
     }
@@ -627,7 +612,7 @@ impl Board {
             let idx = chart.seek_segment(i, count);
             let description = format!(
                 "{} · {}",
-                t("이 구간 확대", "Zoom this range"),
+                tr(Msg::UsageTrendZoomThis),
                 chart.range_label(&chart.segment(idx))
             );
             navigator = navigator.child(

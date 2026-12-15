@@ -271,7 +271,7 @@ impl Feed {
             data: Rc::default(),
             prompts: Rc::default(),
             tool_calls_revision: None,
-            status: Some(t("수집기 연결 중", "Connecting to collector").into()),
+            status: Some(tr(Msg::CollectorConnecting).into()),
             received: None,
         }
     }

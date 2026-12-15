@@ -26,7 +26,15 @@ def main(archive):
 
         setup_env = {**os.environ, "HOME": str(home)}
         cli_env = {**setup_env, "PATH": ""}
-        version = json.loads((package / "extension/manifest.json").read_text())["version"]
+        manifest_data = json.loads((package / "extension/manifest.json").read_text())
+        version = manifest_data["version"]
+        assert manifest_data.get("default_locale") == "en", manifest_data
+        for loc in ("en", "ko", "ja", "zh_CN", "zh_TW", "es", "de", "fr"):
+            loc_file = package / "extension/_locales" / loc / "messages.json"
+            assert loc_file.is_file(), f"Missing packaged locale file: {loc_file}"
+            loc_data = json.loads(loc_file.read_text(encoding="utf-8"))
+            assert loc_data.get("extName", {}).get("message"), loc_data
+            assert loc_data.get("extDescription", {}).get("message"), loc_data
         assert subprocess.check_output([binary, "--version"], env=cli_env, text=True).strip() == f"aitm {version}"
         support = home / "Library/Application Support"
         manifest = support / "Google/Chrome/NativeMessagingHosts/org.aitm.bridge.json"

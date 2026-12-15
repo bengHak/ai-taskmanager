@@ -149,17 +149,14 @@ where
                 let tool_calls_revision = reply.tool_calls_revision;
                 let snapshot = reply
                     .snapshot
-                    .ok_or_else(|| anyhow::anyhow!("missing snapshot"))?;
+                    .ok_or_else(|| anyhow::anyhow!(tr(Msg::CollectorMissingSnapshot)))?;
                 Ok(PollData {
                     snapshot,
                     prompt_revision,
                     tool_calls_revision,
                 })
             }
-            None => Err(anyhow::anyhow!(t(
-                "수집기를 업데이트하는 중입니다.",
-                "Updating collector…"
-            ))),
+            None => Err(anyhow::anyhow!(tr(Msg::CollectorUpdating))),
         })
         .map_err(|e| format!("{e:#}"));
     if let Ok(polled) = &r {

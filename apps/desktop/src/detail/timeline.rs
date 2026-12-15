@@ -22,7 +22,7 @@ pub(super) struct Step<'a> {
 impl Step<'_> {
     pub(super) fn timing(&self) -> String {
         match (self.start, self.end) {
-            (at, _) if at <= 0 => t("시각 미제공", "Time unavailable").into(),
+            (at, _) if at <= 0 => tr(Msg::DetailTimelineTimeUnavailable).into(),
             (at, Some(end)) => short_elapsed(end - at),
             (at, None) => clock(at),
         }
@@ -105,7 +105,7 @@ fn short_elapsed(ms: i64) -> String {
     if ms > 0 && ms < 1000 {
         format!("{ms} ms")
     } else if ms < 60_000 && ms % 1000 != 0 {
-        format!("{:.1}{}", ms as f64 / 1000., t("초", "s"))
+        format!("{:.1}{}", ms as f64 / 1000., tr(Msg::DetailTimelineSecUnit))
     } else {
         elapsed(ms)
     }
@@ -113,12 +113,14 @@ fn short_elapsed(ms: i64) -> String {
 
 fn track(phase: Phase) -> (&'static str, u32) {
     match phase {
-        Phase::Tool => (t("도구", "Tools"), 0xb39ae9),
-        Phase::Generating => (t("모델", "Model"), 0x82adf5),
-        Phase::Waiting | Phase::AgentWaiting | Phase::Blocked => (t("대기", "Waiting"), 0xeab16e),
-        Phase::Completed | Phase::Ready => (t("결과", "Results"), 0x70cfb2),
-        Phase::Failed | Phase::Interrupted | Phase::Gap => (t("관측 문제", "Issues"), 0xed8d9b),
-        _ => (t("세션", "Session"), 0xb0b8c5),
+        Phase::Tool => (tr(Msg::DetailTimelineTools), 0xb39ae9),
+        Phase::Generating => (tr(Msg::CommonModel), 0x82adf5),
+        Phase::Waiting | Phase::AgentWaiting | Phase::Blocked => (tr(Msg::CommonWaiting), 0xeab16e),
+        Phase::Completed | Phase::Ready => (tr(Msg::DetailResults), 0x70cfb2),
+        Phase::Failed | Phase::Interrupted | Phase::Gap => {
+            (tr(Msg::DetailTimelineIssues), 0xed8d9b)
+        }
+        _ => (tr(Msg::CommonSession), 0xb0b8c5),
     }
 }
 
@@ -235,12 +237,12 @@ impl<'a> Chart<'a> {
         let mut lanes: Vec<Lane<'_>> = Vec::new();
         for (index, &step) in self.steps.iter().enumerate() {
             let name = match &step.id {
-                StepId::Mark(_, _) if step.run.is_empty() => t("관측", "Observation"),
-                StepId::Mark(_, _) => t("실행", "Run"),
+                StepId::Mark(_, _) if step.run.is_empty() => tr(Msg::DetailTimelineObservation),
+                StepId::Mark(_, _) => tr(Msg::DetailStepsRun),
                 StepId::Span(_, _) if matches!(step.phase, Phase::Tool | Phase::Generating) => {
                     track(step.phase).0
                 }
-                StepId::Span(_, _) => t("호출", "Calls"),
+                StepId::Span(_, _) => tr(Msg::DetailTimelineCalls),
             };
             let x = self.x(step.start);
             let (bounds, is_point) = match step.end {
@@ -292,7 +294,7 @@ impl<'a> Chart<'a> {
                 }
             }
         } else {
-            key = key.child(legend(t("관측 구간", "Span"), 0x82adf5, true));
+            key = key.child(legend(tr(Msg::DetailTimelineSpan), 0x82adf5, true));
         }
         let mut card = card().gap(px(12.)).child(
             row()
@@ -301,7 +303,7 @@ impl<'a> Chart<'a> {
                 .child(
                     row()
                         .flex_wrap()
-                        .child(heading(t("실행 타임라인", "Execution timeline")))
+                        .child(heading(tr(Msg::DetailTimelineExecutionTimeline)))
                         .when(!self.steps.is_empty(), |r| {
                             r.child(mono(
                                 format!("{} – {}", clock(self.first), clock(self.last)),
@@ -310,14 +312,10 @@ impl<'a> Chart<'a> {
                             ))
                         }),
                 )
-                .child(key.child(legend(t("이벤트", "Event"), 0xb0b8c5, false))),
+                .child(key.child(legend(tr(Msg::DetailTimelineEvent), 0xb0b8c5, false))),
         );
         if self.steps.is_empty() {
-            return card.child(txt(
-                t("기록된 시각이 없습니다.", "No recorded timestamps."),
-                12.,
-                MUTED,
-            ));
+            return card.child(txt(tr(Msg::DetailTimelineNoTimestamps), 12., MUTED));
         }
         let lanes = self.lanes();
         let lane_height = 31.;
@@ -334,12 +332,17 @@ impl<'a> Chart<'a> {
             .h(px(height + 28.))
             .overflow_hidden();
         let plot_width = self.plot_width();
+        let fallbacks = font_fallbacks_for(locale());
         let axis_style = TextStyle {
             font_family: mono_font().into(),
             font_features: tabular(),
+            font_fallbacks: fallbacks.clone(),
             ..TextStyle::default()
         };
-        let text_style = TextStyle::default();
+        let text_style = TextStyle {
+            font_fallbacks: fallbacks,
+            ..TextStyle::default()
+        };
         let ticks = if self.last > self.first { 4 } else { 0 };
         let rightmost_label = plot_width
             - EDGE_PAD

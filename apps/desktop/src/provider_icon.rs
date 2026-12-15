@@ -598,7 +598,7 @@ pub fn detail_header_chips(s: &Session, source_text: String, icon_size: f32) -> 
 
 /// Key-value row for `Model` in Local session tracking with small provider icon.
 pub fn model_pair(s: &Session, model: &str) -> Div {
-    let key_width = if locale().is_en() { 96. } else { 80. };
+    let key_width = style::key_width(locale());
     let icon = resolve(source_label(s), Some(model));
     row()
         .flex_none()
@@ -606,7 +606,7 @@ pub fn model_pair(s: &Session, model: &str) -> Div {
         .gap(px(6.))
         .items_center()
         .child(
-            txt(t("모델", "Model"), 11.5, MUTED)
+            txt(tr(Msg::CommonModel), 11.5, MUTED)
                 .w(px(key_width))
                 .flex_none(),
         )

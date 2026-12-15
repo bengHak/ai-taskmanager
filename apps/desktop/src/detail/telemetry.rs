@@ -20,13 +20,17 @@ impl Board {
         let rate = online
             .then(|| {
                 s.tps(at)
-                    .map(|(v, est)| (v, est, t("최근 5초 수신", "5s receive window").to_owned()))
+                    .map(|(v, est)| (v, est, tr(Msg::DetailTelemetryReceiveWindow5s).to_owned()))
                     .or_else(|| {
                         monitor::local_rate(s, at).map(|(v, ms)| {
                             (
                                 v,
                                 true,
-                                format!("{} · {}", t("출력 구간", "Output window"), elapsed(ms)),
+                                format!(
+                                    "{} · {}",
+                                    tr(Msg::DetailTelemetryOutputWindow),
+                                    elapsed(ms)
+                                ),
                             )
                         })
                     })
@@ -37,7 +41,7 @@ impl Board {
                 (
                     *v,
                     false,
-                    format!("{} {}", t("마지막 기록", "Last recorded"), clock(*stamp)),
+                    format!("{} {}", tr(Msg::DetailTelemetryLastRecorded), clock(*stamp)),
                 )
             })
         });
@@ -64,14 +68,14 @@ impl Board {
                         .child(heading(model.to_owned()).min_w_0().whitespace_normal()),
                 )
                 .when(has_metrics, |r| {
-                    r.child(txt(t("세션 성능", "Session performance"), 11., MUTED))
+                    r.child(txt(tr(Msg::DetailTelemetrySessionPerf), 11., MUTED))
                 }),
         );
         let mut metrics = row().gap(px(10.)).flex_wrap();
         if let Some((v, est, caption)) = observed.as_ref() {
             metrics = metrics.child(
                 metric(
-                    t("속도", "Speed"),
+                    tr(Msg::DetailTelemetrySpeed),
                     format!("{}{v:.1} tok/s", if *est { "≈" } else { "" }),
                 )
                 .id("session-rate")
@@ -80,20 +84,20 @@ impl Board {
         }
         let output = counters
             .iter()
-            .find(|(label, _)| *label == t("출력", "Output"))
+            .find(|(label, _)| *label == tr(Msg::CommonOutput))
             .map(|(_, n)| *n);
         if let Some(n) = output {
             metrics = metrics.child(
-                metric(t("출력", "Output"), tokens(n))
+                metric(tr(Msg::CommonOutput), tokens(n))
                     .id("session-output")
                     .tooltip(tip(exact_tokens(n))),
             );
         }
         if let Some((_, n)) = counters
             .iter()
-            .find(|(label, _)| *label == t("합계", "Total"))
+            .find(|(label, _)| *label == tr(Msg::CommonTotal))
         {
-            metrics = metrics.child(metric(t("합계", "Total"), tokens(*n)));
+            metrics = metrics.child(metric(tr(Msg::CommonTotal), tokens(*n)));
         }
         if observed.is_some() || !counters.is_empty() {
             card = card.child(metrics);
@@ -122,15 +126,15 @@ impl Board {
                 row().flex_wrap().gap(px(10.)).children(
                     counters
                         .iter()
-                        .filter(|(label, _)| *label != t("합계", "Total"))
+                        .filter(|(label, _)| *label != tr(Msg::CommonTotal))
                         .map(|(label, n)| {
                             row()
                                 .gap(px(4.))
                                 .id(format!("tokens-{label}"))
                                 .tooltip(tip(exact_tokens(*n)))
-                                .child(dot(if *label == t("입력", "Input") {
+                                .child(dot(if *label == tr(Msg::CommonInput) {
                                     INPUT_COLOR
-                                } else if *label == t("출력", "Output") {
+                                } else if *label == tr(Msg::CommonOutput) {
                                     OUTPUT_COLOR
                                 } else {
                                     MUTED
@@ -149,7 +153,7 @@ impl Board {
                     .child(txt(caption, 11., MUTED))
                     .when_some(peak, |r, v| {
                         r.child(mono(
-                            format!("{} {v:.1} tok/s", t("최대", "Peak")),
+                            format!("{} {v:.1} tok/s", tr(Msg::CommonPeak)),
                             11.,
                             MUTED,
                         ))
@@ -162,7 +166,7 @@ impl Board {
         if online {
             for ((run, call), rate) in s.call_rates(at) {
                 card = card.child(pair(
-                    format!("{} {call}", t("호출", "Call")),
+                    format!("{} {call}", tr(Msg::DetailStepsCall)),
                     format!("{rate:.1} tok/s · {run}"),
                 ));
             }
@@ -170,8 +174,8 @@ impl Board {
         for r in s.runs.values() {
             for (call, rate) in &r.rates {
                 for (name, val) in [
-                    (t("엔진 평균", "Engine avg"), rate.engine),
-                    (t("응답 평균", "Response avg"), rate.completed),
+                    (tr(Msg::DetailTelemetryEngineAvg), rate.engine),
+                    (tr(Msg::DetailTelemetryResponseAvg), rate.completed),
                 ] {
                     if let Some(v) = val {
                         card = card.child(pair(name, format!("{v:.1} tok/s · {call}")));
@@ -180,11 +184,7 @@ impl Board {
             }
         }
         if !has_metrics {
-            card = card.child(txt(
-                t("토큰·속도 정보 미제공", "Token & rate data unavailable"),
-                12.,
-                MUTED,
-            ));
+            card = card.child(txt(tr(Msg::DetailTelemetryUnavailable), 12., MUTED));
         }
         card.children(quotas)
     }
@@ -211,7 +211,7 @@ pub(super) fn context_card(s: &Session) -> Div {
         row()
             .flex_wrap()
             .justify_between()
-            .child(heading(t("컨텍스트 창", "Context window")))
+            .child(heading(tr(Msg::DetailTelemetryCtxWindow)))
             .when_some(used.zip(limit), |r, (u, l)| {
                 r.child(
                     mono(format!("{} / {}", tokens(u), tokens(l)), 12., SUB)
@@ -245,14 +245,14 @@ pub(super) fn context_card(s: &Session) -> Div {
                         row()
                             .gap(px(5.))
                             .child(dot(INPUT_COLOR))
-                            .child(txt(t("사용", "Used"), 11., SUB))
+                            .child(txt(tr(Msg::DetailTelemetryUsed), 11., SUB))
                             .child(mono(format!("{pct:.0}%"), 11., TEXT)),
                     )
                     .child(
                         row()
                             .gap(px(5.))
                             .child(dot(FREE))
-                            .child(txt(t("여유", "Free"), 11., SUB))
+                            .child(txt(tr(Msg::DetailTelemetryFree), 11., SUB))
                             .child(mono(tokens(l.saturating_sub(u)), 11., TEXT)),
                     ),
             ),
@@ -262,15 +262,15 @@ pub(super) fn context_card(s: &Session) -> Div {
             (Some(u), _) => format!(
                 "{} tok · {}",
                 tokens(u),
-                t("한도 미제공", "Limit unavailable")
+                tr(Msg::DetailTelemetryLimitUnavailable)
             ),
             (_, Some(l)) => format!(
                 "{} {} tok · {}",
-                t("한도", "Limit"),
+                tr(Msg::DetailTelemetryLimit),
                 tokens(l),
-                t("사용량 미제공", "Usage unavailable")
+                tr(Msg::DetailTelemetryUsageUnavailable)
             ),
-            _ => t("컨텍스트 사용량 미제공", "Context usage unavailable").into(),
+            _ => tr(Msg::DetailTelemetryCtxUnavailable).into(),
         };
         card = card.child(txt(caption, 12., MUTED));
     }

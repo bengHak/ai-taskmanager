@@ -35,10 +35,10 @@ impl Mode {
 
     pub fn label_for(self, loc: Locale) -> &'static str {
         match self {
-            Self::Off => loc.pick("끔", "Off"),
-            Self::Auto => loc.pick("자동", "Auto"),
-            Self::Capsule => loc.pick("플로팅 캡슐", "Floating Capsule"),
-            Self::Menu => loc.pick("메뉴 막대", "Menu bar"),
+            Self::Off => tr_for(loc, Msg::CommonOff),
+            Self::Auto => tr_for(loc, Msg::TopBarModeAuto),
+            Self::Capsule => tr_for(loc, Msg::TopBarModeCapsule),
+            Self::Menu => tr_for(loc, Msg::TopBarModeMenu),
         }
     }
 
@@ -377,14 +377,10 @@ fn row_metric(s: &Session, at: i64, loc: Locale) -> (Option<String>, bool) {
         (activity > 0 && activity <= at).then(|| {
             let age = at - activity;
             if age < 60_000 {
-                loc.pick("방금", "Just now").into()
+                tr_for(loc, Msg::CommonJustNow).into()
             } else {
                 let span = elapsed_for(age, loc);
-                if loc.is_en() {
-                    format!("{span} ago")
-                } else {
-                    format!("{span} 전")
-                }
+                fmt_for(loc, Msg::CommonAgo, &[("span", &span)])
             }
         }),
         false,
@@ -447,42 +443,69 @@ fn summarize_with_prefs(feed: &Feed, prefs: Preferences, reduced: bool, loc: Loc
         } else {
             (None, false)
         };
+        let title = session_label(s);
+        let status = s.phase().label_for(loc);
+        let mut a11y = format!("{title} · {meta} · {status}");
+        if let Some(m) = &metric
+            && !m.is_empty()
+        {
+            a11y.push_str(" · ");
+            a11y.push_str(m);
+        }
+        a11y.push_str(" · ");
+        a11y.push_str(tr_for(loc, Msg::TopBarA11yOpenSession));
         rows.push(json!({
             "kind": "running",
             "icon": "waveform",
-            "title": session_label(s),
+            "title": title,
             "meta": meta,
             "source": s.source,
             "session": s.id,
-            "status": s.phase().label_for(loc),
+            "status": status,
             "metric": metric,
             "warn": warn,
+            "a11y": a11y,
         }));
     }
 
-    let lead = if feed.status.is_some() {
+    let (lead_label, lead_count, lead) = if feed.status.is_some() {
         if feed.received.is_none() {
-            json!({
-                "kind": "idle",
-                "label": loc.pick("수집기 연결 중", "Connecting to collector"),
-                "icon": "waveform",
-                "count": 0,
-            })
+            let label = tr_for(loc, Msg::CollectorConnecting);
+            (
+                label,
+                0usize,
+                json!({
+                    "kind": "idle",
+                    "label": label,
+                    "icon": "waveform",
+                    "count": 0,
+                }),
+            )
         } else {
-            json!({
-                "kind": "lost",
-                "label": loc.pick("수집기 연결 끊김", "Collector offline"),
-                "icon": "bolt.slash",
-                "count": 0,
-            })
+            let label = tr_for(loc, Msg::CollectorOffline);
+            (
+                label,
+                0usize,
+                json!({
+                    "kind": "lost",
+                    "label": label,
+                    "icon": "bolt.slash",
+                    "count": 0,
+                }),
+            )
         }
     } else if running_count > 0 {
-        json!({
-            "kind": "running",
-            "label": loc.pick("실행 중", "Running"),
-            "icon": "waveform",
-            "count": running_count,
-        })
+        let label = tr_for(loc, Msg::CommonRunning);
+        (
+            label,
+            running_count,
+            json!({
+                "kind": "running",
+                "label": label,
+                "icon": "waveform",
+                "count": running_count,
+            }),
+        )
     } else if !feed.data.paused.is_empty()
         && feed
             .data
@@ -490,34 +513,88 @@ fn summarize_with_prefs(feed: &Feed, prefs: Preferences, reduced: bool, loc: Loc
             .iter()
             .all(|service| feed.data.is_paused(service.source_name()))
     {
-        json!({
-            "kind": "idle",
-            "label": loc.pick("관측 일시 정지", "Observation paused"),
-            "icon": "pause.circle",
-            "count": 0,
-        })
+        let label = tr_for(loc, Msg::TopBarLeadObservationPaused);
+        (
+            label,
+            0usize,
+            json!({
+                "kind": "idle",
+                "label": label,
+                "icon": "pause.circle",
+                "count": 0,
+            }),
+        )
     } else {
+        let label = tr_for(loc, Msg::TopBarLeadNoRunningTasks);
         let mut idle = json!({
             "kind": "idle",
-            "label": loc.pick("실행 중인 작업 없음", "No running tasks"),
+            "label": label,
             "icon": "waveform",
             "count": 0,
         });
         if visible_issue_count == 0 {
             idle["empty"] = json!(true);
         }
-        idle
+        (label, 0usize, idle)
     };
 
-    let issue_label = if loc.is_en() {
-        if visible_issue_count == 1 {
-            "1 issue".to_owned()
-        } else {
-            format!("{visible_issue_count} issues")
-        }
+    let issue_label = plural_for(
+        loc,
+        Msg::TopBarIssueLabelOne,
+        Msg::TopBarIssueLabelOther,
+        visible_issue_count,
+    );
+
+    let mut summary_a11y = if lead_count > 0 {
+        let count_s = lead_count.to_string();
+        fmt_for(
+            loc,
+            Msg::TopBarA11ySummaryCount,
+            &[("label", lead_label), ("count", &count_s)],
+        )
     } else {
-        format!("관측 문제 {visible_issue_count}")
+        lead_label.to_owned()
     };
+    if visible_issue_count > 0 {
+        summary_a11y.push_str(" · ");
+        summary_a11y.push_str(&plural_for(
+            loc,
+            Msg::TopBarA11yIssueCountOne,
+            Msg::TopBarA11yIssueCountOther,
+            visible_issue_count,
+        ));
+    }
+    summary_a11y.push_str(" · ");
+    summary_a11y.push_str(tr_for(loc, Msg::TopBarA11yExpandSuffix));
+
+    let mut menu_tooltip = if running_count > 0 {
+        format!("AITM · {lead_label} {running_count}")
+    } else {
+        format!("AITM · {lead_label}")
+    };
+    if visible_issue_count > 0 {
+        menu_tooltip.push_str(" · ");
+        menu_tooltip.push_str(&plural_for(
+            loc,
+            Msg::TopBarA11yIssueCountOne,
+            Msg::TopBarA11yIssueCountOther,
+            visible_issue_count,
+        ));
+    }
+
+    let running_s = running_count.to_string();
+    let header_count = if running_count > 0 {
+        fmt_for(loc, Msg::TopBarHeaderRunningCount, &[("count", &running_s)])
+    } else {
+        tr_for(loc, Msg::TopBarHeaderIdle).to_owned()
+    };
+    let section_title = fmt_for(loc, Msg::TopBarSectionRunning, &[("count", &running_s)]);
+    let overflow = running_count.saturating_sub(rows.len());
+    let more_title = (overflow > 0).then(|| {
+        let overflow_s = overflow.to_string();
+        fmt_for(loc, Msg::TopBarMoreRunning, &[("count", &overflow_s)])
+    });
+    let issue_a11y = fmt_for(loc, Msg::TopBarIssueA11y, &[("issue_label", &issue_label)]);
 
     json!({
         "locale": loc.code(),
@@ -531,6 +608,24 @@ fn summarize_with_prefs(feed: &Feed, prefs: Preferences, reduced: bool, loc: Loc
         "showMetrics": prefs.show_metrics,
         "hover": prefs.hover_expand,
         "reduced": reduced,
+        "strings": {
+            "panelTitle": tr_for(loc, Msg::TopBarPanelTitle),
+            "notchPanelTitle": tr_for(loc, Msg::TopBarNotchPanelTitle),
+            "menuA11y": tr_for(loc, Msg::TopBarPanelTitle),
+            "summaryA11y": summary_a11y,
+            "menuTooltip": menu_tooltip,
+            "emptyMessage": tr_for(loc, Msg::TopBarNoRunningSessions),
+            "headerCount": header_count,
+            "sectionTitle": section_title,
+            "moreTitle": more_title,
+            "collapseStatus": tr_for(loc, Msg::TopBarCollapseStatus),
+            "topBarSettings": tr_for(loc, Msg::TopBarSettings),
+            "explorerLabel": tr_for(loc, Msg::NavMonitor),
+            "openExplorer": tr_for(loc, Msg::TopBarOpenExplorer),
+            "quitAitm": tr_for(loc, Msg::TopBarQuitAitm),
+            "issueTooltip": tr_for(loc, Msg::TopBarIssueTooltip),
+            "issueA11y": issue_a11y,
+        },
     })
 }
 
@@ -929,5 +1024,74 @@ mod tests {
         assert_eq!(rows[0]["session"], "run-new");
         assert_eq!(rows[1]["session"], "run-mid");
         assert_eq!(rows[2]["session"], "run-old");
+    }
+
+    #[test]
+    fn all_eight_locales_emit_complete_strings_and_zero_hangul_outside_korean() {
+        let has_hangul = |s: &str| s.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+        let mut sessions = Vec::new();
+        for idx in 0..6 {
+            let mut active = session(&format!("Codex-{idx}"), AgentState::Working, true);
+            active.title = Some(format!("Build pipeline {idx}"));
+            active.local = Some(aitm::telemetry::LocalDetails {
+                project: Some("/workspace/app".into()),
+                branch: Some("main".into()),
+                context: Some(84),
+                limit: Some(100),
+                ..Default::default()
+            });
+            sessions.push(active);
+        }
+        sessions.push(session("Claude", AgentState::Working, false));
+        let feed = feed_with(sessions, vec![]);
+
+        let required_string_keys = [
+            "panelTitle",
+            "notchPanelTitle",
+            "menuA11y",
+            "summaryA11y",
+            "menuTooltip",
+            "emptyMessage",
+            "headerCount",
+            "sectionTitle",
+            "moreTitle",
+            "collapseStatus",
+            "topBarSettings",
+            "explorerLabel",
+            "openExplorer",
+            "quitAitm",
+            "issueTooltip",
+            "issueA11y",
+        ];
+
+        for loc in Locale::ALL {
+            let data = summarize_with_prefs(&feed, Preferences::default(), false, loc);
+            assert_eq!(data["locale"], loc.code());
+            let strings = data["strings"]
+                .as_object()
+                .expect("top_bar payload must include strings object");
+            for key in required_string_keys {
+                let val = strings
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_else(|| panic!("missing strings.{key} for {loc:?}"));
+                assert!(!val.trim().is_empty(), "empty strings.{key} for {loc:?}");
+            }
+            let rows = data["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), 4);
+            assert!(
+                rows[0]["a11y"]
+                    .as_str()
+                    .is_some_and(|a| !a.trim().is_empty()),
+                "missing row a11y for {loc:?}"
+            );
+            let serialized = data.to_string();
+            if loc != Locale::Ko {
+                assert!(
+                    !has_hangul(&serialized),
+                    "unexpected Hangul in top_bar JSON for {loc:?}: {serialized}"
+                );
+            }
+        }
     }
 }

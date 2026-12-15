@@ -5,12 +5,12 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
         return p;
     };
     let live = s.observers.get("local-discovery") == Some(&true);
-    let key_width = if locale().is_en() { 96. } else { 80. };
+    let key_width = style::key_width(locale());
     p = p.child(
         section(if live {
-            t("로컬 세션 추적", "Local session tracking")
+            tr(Msg::LocalSessionTracking)
         } else {
-            t("마지막 로컬 관측", "Last local observation")
+            tr(Msg::LocalLastLocalObs)
         })
         .mt_0(),
     );
@@ -20,31 +20,17 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
         && d.process.is_none()
         && d.activity_at.is_none()
     {
-        p = p.child(txt(
-            t(
-                "프로젝트·프로세스 상세 정보 미제공",
-                "Project and process details unavailable",
-            ),
-            11.5,
-            MUTED,
-        ));
+        p = p.child(txt(tr(Msg::LocalDetailsUnavailable), 11.5, MUTED));
     }
     if live && s.phase() == Phase::Discovered {
-        p = p.child(txt(
-            t(
-                "세션 연결을 확인했습니다. 현재 작업 상태는 아직 확인되지 않았습니다.",
-                "Session connection verified. Active work status is not yet confirmed.",
-            ),
-            11.5,
-            SUB,
-        ));
+        p = p.child(txt(tr(Msg::LocalConnectionVerifiedUnconfirmed), 11.5, SUB));
     }
     if let Some(project) = &d.project {
         let dir = std::path::PathBuf::from(project);
         let open_btn = dir.is_absolute().then(|| {
             control(
                 "open-project",
-                t("프로젝트 폴더 열기", "Open project folder"),
+                tr(Msg::LocalOpenProjectFolder),
                 false,
                 c,
                 move |b, _, _| {
@@ -53,11 +39,7 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
                             .err()
                             .map_or(String::new(), |e| e.to_string())
                     } else {
-                        t(
-                            "프로젝트 폴더를 찾을 수 없습니다.",
-                            "Project folder not found.",
-                        )
-                        .into()
+                        tr(Msg::LocalProjectNotFound).into()
                     };
                 },
             )
@@ -65,7 +47,7 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
             .px(px(6.))
             .gap(px(4.))
             .text_size(px(10.5))
-            .tooltip(tip(t("프로젝트 폴더 열기", "Open project folder")))
+            .tooltip(tip(tr(Msg::LocalOpenProjectFolder)))
             .child(glyph("folder-open", SUB, 11.5))
         });
         p = p.child(
@@ -75,7 +57,7 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
                 .gap(px(6.))
                 .items_center()
                 .child(
-                    txt(t("프로젝트", "Project"), 11.5, MUTED)
+                    txt(tr(Msg::LocalProject), 11.5, MUTED)
                         .w(px(key_width))
                         .flex_none(),
                 )
@@ -94,11 +76,11 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
         p = p.child(provider_icon::model_pair(s, model));
     }
     if let Some(branch) = &d.branch {
-        p = p.child(pair(t("Git 브랜치", "Git branch"), branch.clone()));
+        p = p.child(pair(tr(Msg::LocalGitBranch), branch.clone()));
     }
     if let Some(operation) = &d.last_operation {
         p = p.child(pair(
-            t("마지막 동작", "Last action"),
+            tr(Msg::DetailLastAction),
             display_operation(operation).into_owned(),
         ));
     }
@@ -110,44 +92,37 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
         });
         let span = elapsed(now() - t_val);
         p = p.child(pair(
-            t("마지막 활동", "Last activity"),
-            if locale().is_en() {
-                format!("{ts} · {span} ago")
-            } else {
-                format!("{ts} · {span} 전")
-            },
+            tr(Msg::LocalLastActivity),
+            fmt(Msg::LocalLastActivityTsAgo, &[("ts", &ts), ("span", &span)]),
         ));
     }
     if let (Some(a), Some(m)) = (d.git_added, d.git_modified) {
+        let a_s = a.to_string();
+        let m_s = m.to_string();
         p = p.child(pair(
-            t("작업 트리", "Working tree"),
-            if locale().is_en() {
-                format!("Added {a} · Modified {m}")
-            } else {
-                format!("추가 {a} · 변경 {m}")
-            },
+            tr(Msg::LocalWorkingTree),
+            fmt(
+                Msg::LocalWorkingTreeCounts,
+                &[("added", &a_s), ("modified", &m_s)],
+            ),
         ));
     }
     if let Some(n) = d.turns {
-        p = p.child(pair(t("관측된 턴", "Observed turns"), n.to_string()));
+        p = p.child(pair(tr(Msg::LocalObservedTurns), n.to_string()));
     }
     if let Some(n) = d.subagents {
-        p = p.child(pair(t("하위 에이전트", "Subagents"), n.to_string()));
+        p = p.child(pair(tr(Msg::LocalSubagents), n.to_string()));
     }
     if let Some(proc) = &d.process {
         let children_btn = live.then(|| {
             let id = format!("children-{}-{}", s.source, s.id);
             button(
                 "children",
-                if locale().is_en() {
-                    if d.child_count == 1 {
-                        "1 child".into()
-                    } else {
-                        format!("{} children", d.child_count)
-                    }
-                } else {
-                    format!("자식 {}개", d.child_count)
-                },
+                plural(
+                    Msg::LocalChildCountOne,
+                    Msg::LocalChildCountOther,
+                    d.child_count,
+                ),
                 false,
                 c,
                 move |b, _, _| {
@@ -171,7 +146,7 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
                         if live {
                             "PID"
                         } else {
-                            t("마지막 관측 PID", "Last seen PID")
+                            tr(Msg::LocalLastSeenPid)
                         },
                         11.5,
                         MUTED,
@@ -184,9 +159,9 @@ pub fn summary(s: &Session, c: &Context<Board>) -> Div {
         );
         if live && let Some(ports) = &d.ports {
             p = p.child(pair(
-                t("TCP 수신 포트", "TCP ports"),
+                tr(Msg::LocalTcpPorts),
                 if ports.is_empty() {
-                    t("없음", "None").into()
+                    tr(Msg::CommonNone).into()
                 } else {
                     ports
                         .iter()
@@ -209,15 +184,15 @@ pub fn token_counters(s: &Session) -> Vec<(&'static str, u64)> {
     };
     [
         (
-            t("입력", "Input"),
+            tr(Msg::CommonInput),
             d.and_then(|d| d.input).or_else(|| sum(true)),
         ),
         (
-            t("출력", "Output"),
+            tr(Msg::CommonOutput),
             d.and_then(|d| d.output).or_else(|| sum(false)),
         ),
-        (t("캐시 읽기", "Cache read"), d.and_then(|d| d.cached)),
-        (t("합계", "Total"), d.and_then(|d| d.total)),
+        (tr(Msg::CommonCacheRead), d.and_then(|d| d.cached)),
+        (tr(Msg::CommonTotal), d.and_then(|d| d.total)),
     ]
     .into_iter()
     .filter_map(|(label, n)| n.map(|v| (label, v)))
@@ -246,29 +221,28 @@ pub fn quota_rows(s: &Session) -> Vec<Div> {
             continue;
         }
         let span = if q.minutes.is_multiple_of(1440) {
-            format!("{}{}", q.minutes / 1440, t("일", "d"))
+            format!("{}{}", q.minutes / 1440, tr(Msg::LocalUnitDay))
         } else if q.minutes.is_multiple_of(60) {
-            format!("{}{}", q.minutes / 60, t("시간", "h"))
+            format!("{}{}", q.minutes / 60, tr(Msg::LocalUnitHour))
         } else {
-            format!("{}{}", q.minutes, t("분", "m"))
+            format!("{}{}", q.minutes, tr(Msg::LocalUnitMin))
         };
         let reset = q
             .resets_at
             .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
             .map_or(String::new(), |t_val| {
-                let formatted = t_val.with_timezone(&chrono::Local).format("%m-%d %H:%M");
-                if locale().is_en() {
-                    format!(" · resets {formatted}")
-                } else {
-                    format!(" · {formatted} 초기화")
-                }
+                let formatted = t_val
+                    .with_timezone(&chrono::Local)
+                    .format("%m-%d %H:%M")
+                    .to_string();
+                fmt(Msg::LocalQuotaResets, &[("time", &formatted)])
             });
+        let pct = format!("{:.0}", q.used);
         rows.push(mono(
-            if locale().is_en() {
-                format!("Account limit · {span} used {:.0}%{reset}", q.used)
-            } else {
-                format!("계정 한도 · {span} 사용 {:.0}%{reset}", q.used)
-            },
+            fmt(
+                Msg::LocalAccountLimit,
+                &[("span", &span), ("pct", &pct), ("reset", &reset)],
+            ),
             11.,
             if q.used >= 80. { AMBER } else { SUB },
         ));

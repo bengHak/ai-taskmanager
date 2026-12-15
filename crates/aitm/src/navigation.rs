@@ -1,6 +1,6 @@
 //! Route tab actions and on-demand prompt previews to the matching Chrome profile.
-use crate::ipc::{read_json, write_json};
-use anyhow::{Context, Result, bail, ensure};
+use crate::ipc::{IpcError, IpcErrorCode, read_json, write_json};
+use anyhow::{Result, bail};
 use interprocess::local_socket::Stream;
 #[cfg(unix)]
 use interprocess::local_socket::prelude::*;
@@ -171,22 +171,16 @@ impl Browsers {
             tab,
             expires_at,
         })?;
-        ensure!(
-            ack.ok,
-            "{}",
-            match ack.focus_issue {
-                Some(FocusIssue::TabMissing) =>
-                    "관측한 Chrome 탭이 닫혔습니다. 해당 대화를 다시 열어 주세요.",
-                Some(FocusIssue::TabDiscarded) =>
-                    "Chrome 탭이 절전(비활성) 상태입니다. 대화 다시 열기로 탭을 깨워 주세요.",
-                Some(FocusIssue::ConversationChanged) =>
-                    "관측한 탭이 다른 대화로 바뀌었습니다. 원래 대화를 열어 주세요.",
-                Some(FocusIssue::WindowUnavailable) =>
-                    "Chrome 창을 활성화하지 못했습니다. 창을 열어 둔 상태에서 다시 시도해 주세요.",
-                Some(FocusIssue::Unknown) | None =>
-                    "Chrome 탭을 열지 못했습니다. AITM 확장을 새로고침하고 다시 시도해 주세요.",
-            }
-        );
+        if !ack.ok {
+            let code = match ack.focus_issue {
+                Some(FocusIssue::TabMissing) => IpcErrorCode::ChromeTabClosed,
+                Some(FocusIssue::TabDiscarded) => IpcErrorCode::ChromeTabDiscarded,
+                Some(FocusIssue::ConversationChanged) => IpcErrorCode::ChromeTabChangedFocus,
+                Some(FocusIssue::WindowUnavailable) => IpcErrorCode::ChromeWindowUnavailable,
+                Some(FocusIssue::Unknown) | None => IpcErrorCode::ChromeTabOpenFailed,
+            };
+            return Err(IpcError::new(code).into());
+        }
         Ok(())
     }
 
@@ -196,22 +190,16 @@ impl Browsers {
             session,
             expires_at,
         })?;
-        ensure!(
-            ack.ok,
-            "{}",
-            match ack.focus_issue {
-                Some(FocusIssue::TabMissing) =>
-                    "열려 있는 Chrome 대화 탭을 찾지 못했습니다. 대화 다시 열기로 탭을 복구해 주세요.",
-                Some(FocusIssue::TabDiscarded) =>
-                    "Chrome 탭이 절전(비활성) 상태입니다. 대화 다시 열기로 탭을 깨워 주세요.",
-                Some(FocusIssue::ConversationChanged) =>
-                    "관측한 탭이 다른 대화로 바뀌었습니다. 대화 다시 열기로 원래 대화를 열어 주세요.",
-                Some(FocusIssue::WindowUnavailable) =>
-                    "Chrome 창과 통신하지 못했습니다. 확장 상태를 확인해 주세요.",
-                Some(FocusIssue::Unknown) | None =>
-                    "Chrome 스냅샷을 다시 받지 못했습니다. 확장 프로그램을 새로고침하거나 대화를 다시 열어 주세요.",
-            }
-        );
+        if !ack.ok {
+            let code = match ack.focus_issue {
+                Some(FocusIssue::TabMissing) => IpcErrorCode::ChromeTabMissingRefresh,
+                Some(FocusIssue::TabDiscarded) => IpcErrorCode::ChromeTabDiscarded,
+                Some(FocusIssue::ConversationChanged) => IpcErrorCode::ChromeTabChangedRefresh,
+                Some(FocusIssue::WindowUnavailable) => IpcErrorCode::ChromeWindowCommFailed,
+                Some(FocusIssue::Unknown) | None => IpcErrorCode::ChromeSnapshotFailed,
+            };
+            return Err(IpcError::new(code).into());
+        }
         Ok(())
     }
 
@@ -223,25 +211,22 @@ impl Browsers {
         session: String,
         url: String,
     ) -> Result<()> {
-        ensure!(
-            is_verified_browser_url(site, &session, &url),
-            "등록된 웹 소스의 검증된 대화 주소만 열 수 있습니다."
-        );
+        if !is_verified_browser_url(site, &session, &url) {
+            return Err(IpcError::new(IpcErrorCode::UnverifiedWebUrl).into());
+        }
         let ack = self.command(profile, |expires_at| BrowserCommand::Reopen {
             source,
             session,
             url,
             expires_at,
         })?;
-        ensure!(
-            ack.ok,
-            "{}",
-            match ack.focus_issue {
-                Some(FocusIssue::WindowUnavailable) =>
-                    "Chrome 창을 활성화하지 못했습니다. 창을 열어 둔 상태에서 다시 시도해 주세요.",
-                _ => "Chrome에서 대화를 다시 열지 못했습니다. 기본 브라우저로 열어 주세요.",
-            }
-        );
+        if !ack.ok {
+            let code = match ack.focus_issue {
+                Some(FocusIssue::WindowUnavailable) => IpcErrorCode::ChromeWindowUnavailable,
+                _ => IpcErrorCode::ChromeReopenFailed,
+            };
+            return Err(IpcError::new(code).into());
+        }
         Ok(())
     }
 
@@ -260,7 +245,7 @@ impl Browsers {
         })?;
         ack.prompt
             .filter(|p| ack.ok && !p.text.trim().is_empty() && p.text.len() <= 2048)
-            .context("Chrome 탭에서 해당 요청의 프롬프트를 읽을 수 없습니다")
+            .ok_or_else(|| IpcError::new(IpcErrorCode::ChromePromptReadFailed).into())
     }
 
     fn command(
@@ -274,7 +259,7 @@ impl Browsers {
             .unwrap()
             .get(profile)
             .map(|(_, s)| s.clone())
-            .context("원래 Chrome 프로필의 관측기와 연결되지 않았습니다. 해당 프로필에서 AITM 확장과 대화 탭을 확인해 주세요.")?;
+            .ok_or_else(|| IpcError::new(IpcErrorCode::ChromeProfileDisconnected))?;
         let (done, ack) = mpsc::channel();
         let timeout = Duration::from_millis(2500);
         sender
@@ -283,9 +268,9 @@ impl Browsers {
                 deadline: Instant::now() + timeout,
                 done,
             })
-            .map_err(|_| anyhow::anyhow!("Chrome 관측기가 응답할 수 없습니다"))?;
+            .map_err(|_| IpcError::new(IpcErrorCode::ChromeObserverBusy))?;
         ack.recv_timeout(timeout)
-            .context("Chrome 응답이 끊겼습니다. 확장 프로그램을 새로고침하고 다시 시도해 주세요.")
+            .map_err(|_| IpcError::new(IpcErrorCode::ChromeResponseLost).into())
     }
     pub fn listen(&self, profile: String, stream: &mut Stream) -> Result<()> {
         Uuid::parse_str(&profile)?;

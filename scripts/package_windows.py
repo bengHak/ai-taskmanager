@@ -33,7 +33,8 @@ def main():
             z.write(a.llvm_mingw/"x86_64-w64-mingw32/bin/libunwind.dll","libunwind.dll")
             z.write(a.llvm_mingw/"LICENSE.TXT","licenses/llvm-mingw.txt")
         for f in [ROOT/"extension/manifest.json",*(ROOT/"extension/dist").glob("*.js"),
-                  *(ROOT/"extension/icons").glob("*.png")]:
+                  *(ROOT/"extension/icons").glob("*.png"),
+                  *sorted((ROOT/"extension/_locales").rglob("*.json"))]:
             z.write(f, f.relative_to(ROOT))
         z.write(ROOT/"LICENSE","licenses/AITM.txt")
         z.write(ROOT/"apps/desktop/assets/Lucide-LICENSE","licenses/Lucide.txt")

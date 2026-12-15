@@ -1,13 +1,14 @@
 //! Return to a verified, existing Terminal.app tab or tmux pane.
-use crate::ProcessKey;
-use anyhow::{Context, Result, bail, ensure};
+use crate::{
+    ProcessKey,
+    ipc::{IpcError, IpcErrorCode},
+};
+use anyhow::{Result, bail};
 use std::{os::unix::fs::FileTypeExt, path::Path, process::Command};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 const TERMINAL: &str = "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal";
 const LOGIN: &str = "/usr/bin/login";
-const NO_TAB: &str =
-    "원본 Terminal 탭을 찾을 수 없습니다. 실행 중인 탭 또는 세션 상세를 확인해 주세요.";
 
 const FOCUS_TAB: &str = r#"
 on run argv
@@ -95,16 +96,23 @@ fn valid_tty(tty: &str) -> bool {
 }
 
 fn focus_tab(tty: &str) -> Result<()> {
-    ensure!(valid_tty(tty), "{NO_TAB}");
+    if !valid_tty(tty) {
+        return Err(IpcError::new(IpcErrorCode::TerminalNoTab).into());
+    }
     let result = output(Command::new("/usr/bin/osascript").args(["-e", FOCUS_TAB, tty]));
     let found = result.map_err(|error| {
         if error.to_string().contains("-1743") {
-            anyhow::anyhow!("macOS 시스템 설정 → 개인정보 보호 및 보안 → 자동화에서 Terminal 제어를 허용해 주세요.")
+            anyhow::Error::new(IpcError::new(IpcErrorCode::TerminalAutomationDenied))
         } else {
-            anyhow::anyhow!("Terminal 탭을 열 수 없습니다. {error}")
+            anyhow::Error::new(IpcError::with_detail(
+                IpcErrorCode::TerminalOpenTabFailed,
+                error.to_string(),
+            ))
         }
     })?;
-    ensure!(found == "true", "{NO_TAB}");
+    if found != "true" {
+        return Err(IpcError::new(IpcErrorCode::TerminalNoTab).into());
+    }
     Ok(())
 }
 
@@ -149,11 +157,12 @@ pub fn focus(key: ProcessKey) -> Result<()> {
         ProcessRefreshKind::nothing().with_environ(UpdateKind::OnlyIfNotSet),
     );
     let ancestors = ancestry(&mut system, pid);
-    let process = system.process(pid).context("원본 세션이 종료되었습니다.")?;
-    ensure!(
-        process.start_time() == key.start,
-        "원본 세션이 종료되었습니다."
-    );
+    let process = system
+        .process(pid)
+        .ok_or_else(|| IpcError::new(IpcErrorCode::TerminalSessionEnded))?;
+    if process.start_time() != key.start {
+        return Err(IpcError::new(IpcErrorCode::TerminalSessionEnded).into());
+    }
     let env = |name: &str| {
         process
             .environ()
@@ -165,18 +174,17 @@ pub fn focus(key: ProcessKey) -> Result<()> {
         let (address, pane) = (address.to_owned(), pane.to_owned());
         return focus_tmux(&mut system, &ancestors, &address, &pane);
     }
-    ensure!(
-        includes_terminal(&system, &ancestors),
-        "이 터미널은 원본 이동을 지원하지 않습니다. 현재는 Terminal.app과 그 안의 tmux를 지원합니다."
-    );
+    if !includes_terminal(&system, &ancestors) {
+        return Err(IpcError::new(IpcErrorCode::TerminalUnsupported).into());
+    }
     let tty = output(Command::new("/bin/ps").args(["-o", "tty=", "-p", &key.pid.to_string()]))?;
     refresh(&mut system, pid);
-    ensure!(
-        system
-            .process(pid)
-            .is_some_and(|p| p.start_time() == key.start),
-        "원본 세션이 종료되었습니다."
-    );
+    if !system
+        .process(pid)
+        .is_some_and(|p| p.start_time() == key.start)
+    {
+        return Err(IpcError::new(IpcErrorCode::TerminalSessionEnded).into());
+    }
     focus_tab(&format!("/dev/{tty}"))
 }
 
@@ -189,22 +197,27 @@ fn tmux_address(address: &str) -> Option<(&Path, Pid)> {
 }
 
 fn focus_tmux(system: &mut System, ancestors: &[Pid], address: &str, pane: &str) -> Result<()> {
-    let (socket, server) = tmux_address(address).context("tmux 연결 정보를 확인할 수 없습니다.")?;
-    ensure!(
-        id(pane, '%')
-            && ancestors.contains(&server)
-            && socket.metadata().is_ok_and(|m| m.file_type().is_socket()),
-        "원본 tmux pane을 확인할 수 없습니다."
-    );
+    let (socket, server) = tmux_address(address)
+        .ok_or_else(|| IpcError::new(IpcErrorCode::TerminalTmuxAddressInvalid))?;
+    if !(id(pane, '%')
+        && ancestors.contains(&server)
+        && socket.metadata().is_ok_and(|m| m.file_type().is_socket()))
+    {
+        return Err(IpcError::new(IpcErrorCode::TerminalTmuxPaneUnverified).into());
+    }
     let tmux = system
         .process(server)
         .and_then(|p| p.exe())
         .filter(|exe| exe.file_name().is_some_and(|name| name == "tmux"))
-        .context("tmux 실행 파일을 확인할 수 없습니다.")?
+        .ok_or_else(|| IpcError::new(IpcErrorCode::TerminalTmuxBinaryMissing))?
         .to_owned();
     let run = |args: &[&str]| {
-        output(Command::new(&tmux).arg("-S").arg(socket).args(args))
-            .map_err(|error| anyhow::anyhow!("tmux pane을 열 수 없습니다. {error}"))
+        output(Command::new(&tmux).arg("-S").arg(socket).args(args)).map_err(|error| {
+            anyhow::Error::new(IpcError::with_detail(
+                IpcErrorCode::TerminalTmuxOpenFailed,
+                error.to_string(),
+            ))
+        })
     };
     let location = run(&[
         "display-message",
@@ -215,18 +228,18 @@ fn focus_tmux(system: &mut System, ancestors: &[Pid], address: &str, pane: &str)
     ])?;
     let fields: Vec<_> = location.split('\t').collect();
     let [server_id, pane_id, pane_pid, session, window] = fields.as_slice() else {
-        bail!("원본 tmux pane을 찾을 수 없습니다.");
+        return Err(IpcError::new(IpcErrorCode::TerminalTmuxPaneMissing).into());
     };
-    ensure!(
-        server_id.parse::<u32>() == Ok(server.as_u32())
-            && *pane_id == pane
-            && id(session, '$')
-            && id(window, '@')
-            && pane_pid
-                .parse::<u32>()
-                .is_ok_and(|pid| ancestors.contains(&Pid::from_u32(pid))),
-        "원본 tmux pane이 바뀌었습니다."
-    );
+    if !(server_id.parse::<u32>() == Ok(server.as_u32())
+        && *pane_id == pane
+        && id(session, '$')
+        && id(window, '@')
+        && pane_pid
+            .parse::<u32>()
+            .is_ok_and(|pid| ancestors.contains(&Pid::from_u32(pid))))
+    {
+        return Err(IpcError::new(IpcErrorCode::TerminalTmuxPaneChanged).into());
+    }
     let clients = run(&[
         "list-clients",
         "-F",
@@ -251,9 +264,7 @@ fn focus_tmux(system: &mut System, ancestors: &[Pid], address: &str, pane: &str)
     let mut attached = local.iter().filter(|(_, attached)| attached == session);
     let tty = match (attached.next(), attached.next(), local.as_slice()) {
         (Some((tty, _)), None, _) | (None, None, [(tty, _)]) => *tty,
-        _ => bail!(
-            "원본 tmux pane을 열 Terminal.app 탭을 하나로 확인할 수 없습니다. 연결된 탭을 확인해 주세요."
-        ),
+        _ => return Err(IpcError::new(IpcErrorCode::TerminalTmuxTabAmbiguous).into()),
     };
     focus_tab(tty)?;
     let target = format!("{session}:{window}");
@@ -273,9 +284,8 @@ fn focus_tmux(system: &mut System, ancestors: &[Pid], address: &str, pane: &str)
         pane,
     ])?;
     let active = run(&["display-message", "-p", "-c", tty, "#{pane_id}"])?;
-    ensure!(
-        active == pane,
-        "원본 tmux pane이 활성화되지 않았습니다. 연결된 창을 확인해 주세요."
-    );
+    if active != pane {
+        return Err(IpcError::new(IpcErrorCode::TerminalTmuxPaneNotActivated).into());
+    }
     Ok(())
 }

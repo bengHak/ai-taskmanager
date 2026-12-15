@@ -461,265 +461,134 @@ struct DemoFixture {
 }
 
 fn demo_fixture(locale: aitm::locale::Locale) -> DemoFixture {
-    match locale {
-        aitm::locale::Locale::Ko => DemoFixture {
-            source_suffix: "예시",
-            evidence: "예시 데이터",
-            graph_session: "테스트 보강",
-            sessions: [
-                DemoSession {
-                    source_prefix: "Claude Code",
-                    title: "로그인 오류 수정",
-                    phase: Phase::Waiting,
-                    ctx: 71,
-                    prompt: Some("만료된 리프레시 토큰의 OAuth 콜백 리다이렉트 루프 수정"),
-                },
-                DemoSession {
-                    source_prefix: "OpenClaw",
-                    title: "뉴스 요약 봇",
-                    phase: Phase::Waiting,
-                    ctx: 0,
-                    prompt: None,
-                },
-                DemoSession {
-                    source_prefix: "Codex",
-                    title: "테스트 보강",
-                    phase: Phase::Generating,
-                    ctx: 75,
-                    prompt: Some("동시 세션 갱신과 재연결 공백에 대한 회귀 테스트 추가"),
-                },
-                DemoSession {
-                    source_prefix: "Codex",
-                    title: "마이그레이션 검토",
-                    phase: Phase::Generating,
-                    ctx: 50,
-                    prompt: None,
-                },
-                DemoSession {
-                    source_prefix: "Hermes",
-                    title: "자료 수집",
-                    phase: Phase::Tool,
-                    ctx: 84,
-                    prompt: None,
-                },
-                DemoSession {
-                    source_prefix: "ChatGPT",
-                    title: "시장 조사",
-                    phase: Phase::Generating,
-                    ctx: 0,
-                    prompt: None,
-                },
-                DemoSession {
-                    source_prefix: "Gemini",
-                    title: "문서 초안",
-                    phase: Phase::Ready,
-                    ctx: 0,
-                    prompt: None,
-                },
-                DemoSession {
-                    source_prefix: "Claude",
-                    title: "코드 리뷰",
-                    phase: Phase::Ready,
-                    ctx: 0,
-                    prompt: None,
-                },
-                DemoSession {
-                    source_prefix: "Grok",
-                    title: "경쟁 제품 조사",
-                    phase: Phase::Gap,
-                    ctx: 0,
-                    prompt: None,
-                },
-            ],
-            spans: [
-                DemoSpan {
-                    call: "request",
-                    label: "요청 수신",
-                    parents: &[],
-                    begin: 650,
-                    finish: Some(636),
-                    phase: Phase::Submitted,
-                },
-                DemoSpan {
-                    call: "scan",
-                    label: "파일 탐색",
-                    parents: &["request"],
-                    begin: 636,
-                    finish: Some(510),
-                    phase: Phase::Tool,
-                },
-                DemoSpan {
-                    call: "tests",
-                    label: "기존 테스트 조회",
-                    parents: &["scan"],
-                    begin: 510,
-                    finish: Some(470),
-                    phase: Phase::Tool,
-                },
-                DemoSpan {
-                    call: "docs",
-                    label: "문서 조회",
-                    parents: &["scan"],
-                    begin: 510,
-                    finish: Some(482),
-                    phase: Phase::Tool,
-                },
-                DemoSpan {
-                    call: "patch",
-                    label: "수정 적용",
-                    parents: &["tests", "docs"],
-                    begin: 469,
-                    finish: Some(335),
-                    phase: Phase::Tool,
-                },
-                DemoSpan {
-                    call: "test",
-                    label: "테스트 실행",
-                    parents: &["patch"],
-                    begin: 335,
-                    finish: Some(235),
-                    phase: Phase::Tool,
-                },
-                DemoSpan {
-                    call: "model",
-                    label: "응답 생성",
-                    parents: &["test"],
-                    begin: 235,
-                    finish: None,
-                    phase: Phase::Generating,
-                },
-            ],
-        },
-        aitm::locale::Locale::En => DemoFixture {
-            source_suffix: "Demo",
-            evidence: "Sample data",
-            graph_session: "Test hardening",
-            sessions: [
-                DemoSession {
-                    source_prefix: "Claude Code",
-                    title: "Fix login error",
-                    phase: Phase::Waiting,
-                    ctx: 71,
-                    prompt: Some("Fix the OAuth callback redirect loop on expired refresh tokens"),
-                },
-                DemoSession {
-                    source_prefix: "OpenClaw",
-                    title: "News digest bot",
-                    phase: Phase::Waiting,
-                    ctx: 0,
-                    prompt: None,
-                },
-                DemoSession {
-                    source_prefix: "Codex",
-                    title: "Test hardening",
-                    phase: Phase::Generating,
-                    ctx: 75,
-                    prompt: Some(
-                        "Add regression tests for concurrent session updates and reconnect gaps",
-                    ),
-                },
-                DemoSession {
-                    source_prefix: "Codex",
-                    title: "Migration review",
-                    phase: Phase::Generating,
-                    ctx: 50,
-                    prompt: None,
-                },
-                DemoSession {
-                    source_prefix: "Hermes",
-                    title: "Research gathering",
-                    phase: Phase::Tool,
-                    ctx: 84,
-                    prompt: None,
-                },
-                DemoSession {
-                    source_prefix: "ChatGPT",
-                    title: "Market research",
-                    phase: Phase::Generating,
-                    ctx: 0,
-                    prompt: None,
-                },
-                DemoSession {
-                    source_prefix: "Gemini",
-                    title: "Draft docs",
-                    phase: Phase::Ready,
-                    ctx: 0,
-                    prompt: None,
-                },
-                DemoSession {
-                    source_prefix: "Claude",
-                    title: "Code review",
-                    phase: Phase::Ready,
-                    ctx: 0,
-                    prompt: None,
-                },
-                DemoSession {
-                    source_prefix: "Grok",
-                    title: "Competitor analysis",
-                    phase: Phase::Gap,
-                    ctx: 0,
-                    prompt: None,
-                },
-            ],
-            spans: [
-                DemoSpan {
-                    call: "request",
-                    label: "Receive request",
-                    parents: &[],
-                    begin: 650,
-                    finish: Some(636),
-                    phase: Phase::Submitted,
-                },
-                DemoSpan {
-                    call: "scan",
-                    label: "Scan files",
-                    parents: &["request"],
-                    begin: 636,
-                    finish: Some(510),
-                    phase: Phase::Tool,
-                },
-                DemoSpan {
-                    call: "tests",
-                    label: "Inspect tests",
-                    parents: &["scan"],
-                    begin: 510,
-                    finish: Some(470),
-                    phase: Phase::Tool,
-                },
-                DemoSpan {
-                    call: "docs",
-                    label: "Read docs",
-                    parents: &["scan"],
-                    begin: 510,
-                    finish: Some(482),
-                    phase: Phase::Tool,
-                },
-                DemoSpan {
-                    call: "patch",
-                    label: "Apply patch",
-                    parents: &["tests", "docs"],
-                    begin: 469,
-                    finish: Some(335),
-                    phase: Phase::Tool,
-                },
-                DemoSpan {
-                    call: "test",
-                    label: "Run tests",
-                    parents: &["patch"],
-                    begin: 335,
-                    finish: Some(235),
-                    phase: Phase::Tool,
-                },
-                DemoSpan {
-                    call: "model",
-                    label: "Generate reply",
-                    parents: &["test"],
-                    begin: 235,
-                    finish: None,
-                    phase: Phase::Generating,
-                },
-            ],
-        },
+    use aitm::locale::{CoreMsg, core_tr_for as c};
+    DemoFixture {
+        source_suffix: c(locale, CoreMsg::DemoSourceSuffix),
+        evidence: c(locale, CoreMsg::DemoEvidence),
+        graph_session: c(locale, CoreMsg::DemoSessionTestHardening),
+        sessions: [
+            DemoSession {
+                source_prefix: "Claude Code",
+                title: c(locale, CoreMsg::DemoSessionFixLogin),
+                phase: Phase::Waiting,
+                ctx: 71,
+                prompt: Some(c(locale, CoreMsg::DemoSessionFixLoginPrompt)),
+            },
+            DemoSession {
+                source_prefix: "OpenClaw",
+                title: c(locale, CoreMsg::DemoSessionNewsBot),
+                phase: Phase::Waiting,
+                ctx: 0,
+                prompt: None,
+            },
+            DemoSession {
+                source_prefix: "Codex",
+                title: c(locale, CoreMsg::DemoSessionTestHardening),
+                phase: Phase::Generating,
+                ctx: 75,
+                prompt: Some(c(locale, CoreMsg::DemoSessionTestHardeningPrompt)),
+            },
+            DemoSession {
+                source_prefix: "Codex",
+                title: c(locale, CoreMsg::DemoSessionMigrationReview),
+                phase: Phase::Generating,
+                ctx: 50,
+                prompt: None,
+            },
+            DemoSession {
+                source_prefix: "Hermes",
+                title: c(locale, CoreMsg::DemoSessionGatherMaterials),
+                phase: Phase::Tool,
+                ctx: 84,
+                prompt: None,
+            },
+            DemoSession {
+                source_prefix: "ChatGPT",
+                title: c(locale, CoreMsg::DemoSessionMarketResearch),
+                phase: Phase::Generating,
+                ctx: 0,
+                prompt: None,
+            },
+            DemoSession {
+                source_prefix: "Gemini",
+                title: c(locale, CoreMsg::DemoSessionDraftDocs),
+                phase: Phase::Ready,
+                ctx: 0,
+                prompt: None,
+            },
+            DemoSession {
+                source_prefix: "Claude",
+                title: c(locale, CoreMsg::DemoSessionCodeReview),
+                phase: Phase::Ready,
+                ctx: 0,
+                prompt: None,
+            },
+            DemoSession {
+                source_prefix: "Grok",
+                title: c(locale, CoreMsg::DemoSessionCompetitorAnalysis),
+                phase: Phase::Gap,
+                ctx: 0,
+                prompt: None,
+            },
+        ],
+        spans: [
+            DemoSpan {
+                call: "request",
+                label: c(locale, CoreMsg::DemoSpanRequest),
+                parents: &[],
+                begin: 650,
+                finish: Some(636),
+                phase: Phase::Submitted,
+            },
+            DemoSpan {
+                call: "scan",
+                label: c(locale, CoreMsg::DemoSpanScan),
+                parents: &["request"],
+                begin: 636,
+                finish: Some(510),
+                phase: Phase::Tool,
+            },
+            DemoSpan {
+                call: "tests",
+                label: c(locale, CoreMsg::DemoSpanTests),
+                parents: &["scan"],
+                begin: 510,
+                finish: Some(470),
+                phase: Phase::Tool,
+            },
+            DemoSpan {
+                call: "docs",
+                label: c(locale, CoreMsg::DemoSpanDocs),
+                parents: &["scan"],
+                begin: 510,
+                finish: Some(482),
+                phase: Phase::Tool,
+            },
+            DemoSpan {
+                call: "patch",
+                label: c(locale, CoreMsg::DemoSpanPatch),
+                parents: &["tests", "docs"],
+                begin: 469,
+                finish: Some(335),
+                phase: Phase::Tool,
+            },
+            DemoSpan {
+                call: "test",
+                label: c(locale, CoreMsg::DemoSpanTest),
+                parents: &["patch"],
+                begin: 335,
+                finish: Some(235),
+                phase: Phase::Tool,
+            },
+            DemoSpan {
+                call: "model",
+                label: c(locale, CoreMsg::DemoSpanModel),
+                parents: &["test"],
+                begin: 235,
+                finish: None,
+                phase: Phase::Generating,
+            },
+        ],
     }
 }
 
@@ -1106,7 +975,7 @@ fn run_update(args: impl Iterator<Item = String>) -> Result<()> {
                             println!("설치 경로: {}", path.display());
                         }
                     } else if let Some(reason) = update.install_target.unsupported_reason() {
-                        println!("안내: {}", reason.message());
+                        println!("안내: {}", reason.message_for(aitm::locale::Locale::Ko));
                     }
                     print_release_notes(&update.notes, update.notes_truncated);
                 }
@@ -1115,7 +984,7 @@ fn run_update(args: impl Iterator<Item = String>) -> Result<()> {
 
             if !update.can_self_update() {
                 let explanation = if let Some(reason) = update.install_target.unsupported_reason() {
-                    reason.message().to_owned()
+                    reason.message_for(aitm::locale::Locale::Ko).to_owned()
                 } else {
                     let expected = aitm::update::Platform::current()
                         .expected_asset_name()
@@ -2074,33 +1943,43 @@ mod tests {
     }
 
     #[test]
-    fn demo_fixture_english_has_zero_hangul_and_same_structure() {
+    fn demo_fixture_all_non_korean_locales_have_zero_hangul_and_same_structure() {
         let ko = demo_fixture(aitm::locale::Locale::Ko);
-        let en = demo_fixture(aitm::locale::Locale::En);
-        assert_eq!(en.source_suffix, "Demo");
-        assert_eq!(en.evidence, "Sample data");
-        assert_eq!(en.graph_session, "Test hardening");
-        assert_eq!(en.sessions.len(), ko.sessions.len());
-        assert_eq!(en.spans.len(), ko.spans.len());
-        assert!(!has_hangul(en.source_suffix));
-        assert!(!has_hangul(en.evidence));
-        assert!(!has_hangul(en.graph_session));
-        for (k, e) in ko.sessions.iter().zip(en.sessions.iter()) {
-            assert_eq!(k.source_prefix, e.source_prefix);
-            assert_eq!(k.phase, e.phase);
-            assert!(!has_hangul(e.title), "hangul in demo title: {}", e.title);
-            if let Some(prompt) = e.prompt {
-                assert!(!has_hangul(prompt), "hangul in demo prompt: {prompt}");
+        for loc in aitm::locale::Locale::ALL {
+            let fx = demo_fixture(loc);
+            assert_eq!(fx.sessions.len(), ko.sessions.len());
+            assert_eq!(fx.spans.len(), ko.spans.len());
+            if loc == aitm::locale::Locale::En {
+                assert_eq!(fx.source_suffix, "Demo");
+                assert_eq!(fx.evidence, "Sample data");
+                assert_eq!(fx.graph_session, "Test hardening");
             }
-        }
-        for span in &en.spans {
-            assert!(!has_hangul(span.label), "hangul in span: {}", span.label);
+            if loc != aitm::locale::Locale::Ko {
+                assert!(!has_hangul(fx.source_suffix), "{loc:?}");
+                assert!(!has_hangul(fx.evidence), "{loc:?}");
+                assert!(!has_hangul(fx.graph_session), "{loc:?}");
+                for (k, s) in ko.sessions.iter().zip(fx.sessions.iter()) {
+                    assert_eq!(k.source_prefix, s.source_prefix);
+                    assert_eq!(k.phase, s.phase);
+                    assert!(!has_hangul(s.title), "hangul in {loc:?} title: {}", s.title);
+                    if let Some(prompt) = s.prompt {
+                        assert!(!has_hangul(prompt), "hangul in {loc:?} prompt: {prompt}");
+                    }
+                }
+                for span in &fx.spans {
+                    assert!(
+                        !has_hangul(span.label),
+                        "hangul in {loc:?} span: {}",
+                        span.label
+                    );
+                }
+            }
         }
     }
 
     #[test]
     fn demo_tool_calls_cover_realistic_statuses_and_exclude_web_sessions() {
-        for loc in [aitm::locale::Locale::Ko, aitm::locale::Locale::En] {
+        for loc in aitm::locale::Locale::ALL {
             let fixture = demo_fixture(loc);
             let calls = build_demo_tool_calls(&fixture, 1_750_000_000_000);
             assert_eq!(calls.len(), 51);
@@ -2131,13 +2010,13 @@ mod tests {
                     "web demo session {web} must have 0 tool calls"
                 );
             }
-            if loc == aitm::locale::Locale::En {
+            if loc != aitm::locale::Locale::Ko {
                 for c in &calls {
-                    assert!(!has_hangul(&c.source));
-                    assert!(!has_hangul(&c.session_id));
-                    assert!(!has_hangul(&c.tool_name));
+                    assert!(!has_hangul(&c.source), "{loc:?}: {}", c.source);
+                    assert!(!has_hangul(&c.session_id), "{loc:?}: {}", c.session_id);
+                    assert!(!has_hangul(&c.tool_name), "{loc:?}: {}", c.tool_name);
                     if let Some(t) = &c.target_summary {
-                        assert!(!has_hangul(t));
+                        assert!(!has_hangul(t), "{loc:?}: {t}");
                     }
                 }
             }

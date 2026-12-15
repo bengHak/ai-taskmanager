@@ -36,36 +36,15 @@ impl State {
 }
 fn reason(f: Failure) -> &'static str {
     match f {
-        Failure::MissingCli => t(
-            "지원되는 CLI를 설치한 후 다시 확인하세요.",
-            "Install the provider CLI or bundled helper, then retry.",
-        ),
-        Failure::Unsupported => t(
-            "설치된 버전 또는 프로필에서 지원하지 않습니다.",
-            "Unsupported by this CLI version or profile.",
-        ),
-        Failure::NoAccount => t("로그인된 계정 없음", "No signed-in account"),
-        Failure::NoSubscription => t(
-            "구독 계정으로 로그인되지 않았습니다.",
-            "This login does not identify a subscription account.",
-        ),
-        Failure::Unavailable => t(
-            "계정 한도가 반환되지 않았습니다. 로그인 상태를 확인하세요.",
-            "No account limits returned. Check the provider login.",
-        ),
-        Failure::Timeout => t(
-            "요청 시간이 초과되었습니다.",
-            "The provider request timed out.",
-        ),
-        Failure::Cancelled => t("요청 취소됨", "Request cancelled"),
-        Failure::AccountChanged => t(
-            "계정이 변경되었습니다. 다시 확인하세요.",
-            "Account changed. Check again.",
-        ),
-        Failure::Request => t(
-            "제공자 요청 실패 · 다시 확인하세요.",
-            "Provider request failed. Check again.",
-        ),
+        Failure::MissingCli => tr(Msg::UsageSubErrMissingCli),
+        Failure::Unsupported => tr(Msg::UsageSubErrUnsupported),
+        Failure::NoAccount => tr(Msg::UsageSubErrNoAccount),
+        Failure::NoSubscription => tr(Msg::UsageSubErrNoSubscription),
+        Failure::Unavailable => tr(Msg::UsageSubErrUnavailable),
+        Failure::Timeout => tr(Msg::UsageSubErrTimeout),
+        Failure::Cancelled => tr(Msg::UsageSubErrCancelled),
+        Failure::AccountChanged => tr(Msg::UsageSubErrAccountChanged),
+        Failure::Request => tr(Msg::UsageSubErrRequest),
     }
 }
 fn local_time(ts: i64) -> String {
@@ -80,24 +59,41 @@ fn local_time(ts: i64) -> String {
 fn countdown(ts: i64, now: i64) -> String {
     let left = ts.saturating_sub(now);
     if left <= 0 {
-        return t("경과", "elapsed").into();
+        return tr(Msg::UsageSubElapsed).into();
     }
     let m = left.saturating_add(59) / 60;
     if m >= 1440 {
-        format!("{}d {}h", m / 1440, m % 1440 / 60)
+        let d_s = (m / 1440).to_string();
+        let h_s = (m % 1440 / 60).to_string();
+        fmt(Msg::UsageSubCountdownDh, &[("d", &d_s), ("h", &h_s)])
     } else if m >= 60 {
-        format!("{}h {}m", m / 60, m % 60)
+        let h_s = (m / 60).to_string();
+        let m_s = (m % 60).to_string();
+        fmt(Msg::UsageSubCountdownHm, &[("h", &h_s), ("m", &m_s)])
     } else {
-        format!("{m}m")
+        let m_s = m.to_string();
+        fmt(Msg::UsageSubCountdownM, &[("m", &m_s)])
     }
 }
 fn window_name(minutes: Option<i64>) -> String {
     match minutes {
-        Some(300) => t("5시간", "5 hours").into(),
-        Some(10080) => t("주간", "Weekly").into(),
-        Some(n) if n % 60 == 0 => format!("{} {}", n / 60, t("시간", "hours")),
-        Some(n) => format!("{n} {}", t("분", "min")),
-        None => t("기간 미확인", "Duration unavailable").into(),
+        Some(300) => tr(Msg::UsageSubWindow5h).into(),
+        Some(10080) => tr(Msg::UsageSubWindowWeekly).into(),
+        Some(n) if n > 0 && n % 60 == 0 => plural(
+            Msg::UsageSubWindowHoursOne,
+            Msg::UsageSubWindowHoursOther,
+            (n / 60) as usize,
+        ),
+        Some(n) if n >= 0 => plural(
+            Msg::UsageSubWindowMinutesOne,
+            Msg::UsageSubWindowMinutesOther,
+            n as usize,
+        ),
+        Some(n) => {
+            let s = n.to_string();
+            fmt(Msg::UsageSubWindowMinutesOther, &[("count", &s)])
+        }
+        None => tr(Msg::UsageSubDurationUnavailable).into(),
     }
 }
 impl Board {
@@ -130,15 +126,8 @@ impl Board {
         let mut content = col().w_full().child(
             strip()
                 .py(px(10.))
-                .child(title(t("구독 한도", "Subscription limits")))
-                .child(txt(
-                    t(
-                        "계정 제공자가 보고한 사용 구간 및 리셋권",
-                        "Usage windows and banked resets reported by your provider",
-                    ),
-                    11.5,
-                    SUB,
-                )),
+                .child(title(tr(Msg::UsageSubTitle)))
+                .child(txt(tr(Msg::UsageSubSubtitle), 11.5, SUB)),
         );
         let now = chrono::Utc::now().timestamp();
         for (provider, name) in [
@@ -175,7 +164,7 @@ impl Board {
                 && card.last.as_ref().is_some_and(|r| r.sample.is_none())
             {
                 head = head.child(mono(
-                    format!("{} {}", t("확인 시각", "Last checked"), local_time(ts)),
+                    format!("{} {}", tr(Msg::UsageSubLastChecked), local_time(ts)),
                     11.,
                     SUB,
                 ));
@@ -183,13 +172,13 @@ impl Board {
             if card.task.is_none() {
                 head = head.child(compact_button(
                     format!("quota-check-{provider:?}"),
-                    format!("{} {name}", t("확인", "Check")),
+                    fmt(Msg::UsageSubCheckProvider, &[("name", name)]),
                     false,
                     c,
                     move |b, _, c| b.check_subscription(provider, c),
                 ));
             } else {
-                head = head.child(txt(t("확인 중…", "Checking…"), 11., SUB));
+                head = head.child(txt(tr(Msg::SettingsUpdatesCheckingEllipsis), 11., SUB));
             }
             content = content.child(line()).child(head);
             if let Some(last) = &card.last {
@@ -201,14 +190,23 @@ impl Board {
                 }
             } else if card.task.is_none() {
                 content = content.child(
-                    txt(t("확인 전", "Not checked"), 11.5, SUB)
+                    txt(tr(Msg::UsageSubNotChecked), 11.5, SUB)
                         .px(px(14.))
                         .py(px(6.)),
                 );
             }
             if provider == Provider::Claude {
-                content=content.child(strip().child(txt(t("Claude 리셋권 수량·만료일은 헬퍼에서 제공하지 않습니다.","Claude reset counts and expiries are unavailable from this helper."),11.5,SUB))
-                    .child(compact_button("claude-settings",t("Claude 설정 · 사용량","Claude Settings · Usage"),false,c,|_,_,c|c.open_url("https://claude.ai/settings/usage"))));
+                content = content.child(
+                    strip()
+                        .child(txt(tr(Msg::UsageSubClaudeResetsNote), 11.5, SUB))
+                        .child(compact_button(
+                            "claude-settings",
+                            tr(Msg::UsageSubClaudeSettingsUsage),
+                            false,
+                            c,
+                            |_, _, c| c.open_url("https://claude.ai/settings/usage"),
+                        )),
+                );
             }
         }
         col()
@@ -221,8 +219,8 @@ impl Board {
         let account = s
             .account
             .as_ref()
-            .map(|a| format!("{} {}", t("계정", "Account"), &a[..6]))
-            .unwrap_or_else(|| t("현재 계정", "Current account").into());
+            .map(|a| format!("{} {}", tr(Msg::UsageSubAccount), &a[..6]))
+            .unwrap_or_else(|| tr(Msg::UsageSubCurrentAccount).into());
         let stale = s.stale || now.saturating_sub(s.checked_at) > 300;
         let mut out = col().w_full().child(
             strip()
@@ -232,9 +230,9 @@ impl Board {
                     format!(
                         "{} · {}",
                         if stale {
-                            t("이전 결과", "Stale result")
+                            tr(Msg::UsageSubStaleResult)
                         } else {
-                            t("확인 시각", "Last checked")
+                            tr(Msg::UsageSubLastChecked)
                         },
                         local_time(s.checked_at)
                     ),
@@ -243,14 +241,15 @@ impl Board {
                 )),
         );
         if s.windows.is_empty() {
-            out = out.child(
-                txt(t("사용 구간 미제공", "Usage windows unavailable"), 12., SUB).px(px(14.)),
-            );
+            out = out.child(txt(tr(Msg::UsageSubWindowsUnavailable), 12., SUB).px(px(14.)));
         }
         for w in &s.windows {
             let percent = w
                 .used_percent
-                .map(|v| format!("{v:.1}% {}", t("사용", "used")))
+                .map(|v| {
+                    let pct_s = format!("{v:.1}");
+                    fmt(Msg::UsageSubPctUsed, &[("pct", &pct_s)])
+                })
                 .unwrap_or_else(|| "—".into());
             let reset = w
                 .resets_at
@@ -264,9 +263,13 @@ impl Board {
                         txt(w.scope.as_deref().unwrap_or("—").to_string(), 12., TEXT)
                             .min_w(px(90.)),
                     )
-                    .child(txt(window_name(w.duration_minutes), 12., SUB).w(px(120.)))
-                    .child(mono(percent, 12., ACCENT).w(px(100.)))
-                    .child(txt(t("다음 초기화", "Next reset"), 11., MUTED))
+                    .child(
+                        txt(window_name(w.duration_minutes), 12., SUB)
+                            .w(px(144.))
+                            .truncate(),
+                    )
+                    .child(mono(percent, 12., ACCENT).w(px(116.)).truncate())
+                    .child(txt(tr(Msg::UsageSubNextReset), 11., MUTED))
                     .child(mono(reset, 11.5, SUB)),
             );
         }
@@ -275,7 +278,7 @@ impl Board {
             .map(|v| v.to_string())
             .unwrap_or_else(|| "—".into());
         let mut bank = strip()
-            .child(txt(t("보유 리셋권", "Banked resets"), 12., TEXT))
+            .child(txt(tr(Msg::UsageSubBankedResets), 12., TEXT))
             .child(mono(count, 13., TEXT));
         if let Some(credits) = &s.credits {
             if let Some(ts) = credits
@@ -285,11 +288,7 @@ impl Board {
                 .min()
             {
                 bank = bank.child(txt(
-                    format!(
-                        "{} · {}",
-                        t("가장 가까운 만료", "Next expiry"),
-                        local_time(ts)
-                    ),
+                    format!("{} · {}", tr(Msg::UsageSubNextExpiry), local_time(ts)),
                     11.,
                     SUB,
                 ));
@@ -297,20 +296,16 @@ impl Board {
             if !credits.is_empty() {
                 bank = bank.child(compact_button(
                     format!("quota-credits-{p:?}"),
-                    format!("{} ({})", t("상세", "Details"), credits.len()),
+                    format!("{} ({})", tr(Msg::CommonDetails), credits.len()),
                     card.expanded,
                     c,
                     move |b, _, _| b.usage.quota.card_mut(p).expanded ^= true,
                 ));
             } else {
-                bank = bank.child(txt(t("반환된 상세 없음", "No details returned"), 11., SUB));
+                bank = bank.child(txt(tr(Msg::UsageSubNoDetailsReturned), 11., SUB));
             }
         } else if s.banked.is_some() {
-            bank = bank.child(txt(
-                t("만료 내역 미제공", "Expiry details unavailable"),
-                11.,
-                SUB,
-            ));
+            bank = bank.child(txt(tr(Msg::UsageSubExpiryDetailsUnavailable), 11., SUB));
         }
         out = out.child(bank);
         if card.expanded
@@ -324,17 +319,17 @@ impl Board {
                             "{} · {}",
                             local_time(ts),
                             if credit.expired || ts <= now {
-                                t("만료", "Expired")
+                                tr(Msg::UsageSubExpired)
                             } else {
-                                t("만료 예정", "Expires")
+                                tr(Msg::UsageSubExpires)
                             }
                         )
                     })
                     .unwrap_or_else(|| {
                         if credit.expired {
-                            t("만료", "Expired")
+                            tr(Msg::UsageSubExpired)
                         } else {
-                            t("만료일 미확인", "Expiry unavailable")
+                            tr(Msg::UsageSubExpiryUnavailable)
                         }
                         .into()
                     });

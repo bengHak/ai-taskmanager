@@ -391,10 +391,9 @@ impl Store {
     }
     pub fn rename(&mut self, source: &str, id: &str, title: &str) -> Result<()> {
         let title = title.trim();
-        ensure!(
-            title.chars().count() <= 80 && !title.chars().any(char::is_control),
-            "세션 이름은 한 줄 80자까지 입력할 수 있습니다"
-        );
+        if !(title.chars().count() <= 80 && !title.chars().any(char::is_control)) {
+            return Err(crate::ipc::IpcError::new(crate::ipc::IpcErrorCode::RenameInvalid).into());
+        }
         let tx = self.0.transaction()?;
         let mut s = load(&tx, source, id)?;
         ensure!(!s.id.is_empty(), "unknown session");
@@ -422,7 +421,9 @@ impl Store {
         let mut s = load(&tx, source, id)?;
         ensure!(!s.id.is_empty(), "unknown session");
         let marker = if acknowledged {
-            let marker = s.current_issue().context("확인할 관측 문제가 없습니다")?;
+            let marker = s
+                .current_issue()
+                .ok_or_else(|| crate::ipc::IpcError::new(crate::ipc::IpcErrorCode::NoIssueToAck))?;
             let now = chrono::Utc::now().timestamp_millis();
             tx.execute(
                 "INSERT OR REPLACE INTO issue_acknowledgements(source,id,kind,mark_count,at,run_id,last_observed,acknowledged_at)
@@ -785,13 +786,14 @@ impl Store {
         let local = session.local.get_or_insert_with(Default::default);
         local.state = Some(AgentState::Done);
         local.activity_at = Some(end.at);
-        local.last_operation = Some(format!("턴 {}", phase.label()));
+        let ko_phase = phase.label_for(crate::locale::Locale::Ko);
+        local.last_operation = Some(format!("턴 {ko_phase}"));
         session.marks.push(Mark {
             at: end.at,
             phase,
             run: String::new(),
             call: String::new(),
-            evidence: format!("Codex 로컬 기록에서 턴 {} 확인", phase.label()),
+            evidence: format!("Codex 로컬 기록에서 턴 {ko_phase} 확인"),
         });
         session.marks.sort_by_key(|mark| mark.at);
         save(&tx, &session)?;
@@ -833,13 +835,14 @@ impl Store {
         let local = session.local.get_or_insert_with(Default::default);
         local.state = Some(AgentState::Done);
         local.activity_at = Some(local.activity_at.map_or(at, |prev| prev.max(at)));
-        local.last_operation = Some(format!("턴 {}", phase.label()));
+        let ko_phase = phase.label_for(crate::locale::Locale::Ko);
+        local.last_operation = Some(format!("턴 {ko_phase}"));
         session.marks.push(Mark {
             at,
             phase,
             run: String::new(),
             call: String::new(),
-            evidence: format!("Antigravity 로컬 기록에서 턴 {} 확인", phase.label()),
+            evidence: format!("Antigravity 로컬 기록에서 턴 {ko_phase} 확인"),
         });
         session.marks.sort_by_key(|mark| mark.at);
         save(&tx, &session)?;
@@ -921,17 +924,18 @@ impl Store {
         session.recovered_outcome = Some(end.outcome);
         session.progress = session.progress.max(end.at);
         let phase = Phase::from_outcome(end.outcome);
+        let ko_phase = phase.label_for(crate::locale::Locale::Ko);
         if let Some(local) = session.local.as_mut() {
             local.state = Some(AgentState::Done);
             local.activity_at = Some(local.activity_at.map_or(end.at, |prev| prev.max(end.at)));
-            local.last_operation = Some(format!("턴 {}", phase.label()));
+            local.last_operation = Some(format!("턴 {ko_phase}"));
         }
         session.marks.push(Mark {
             at: end.at,
             phase,
             run: String::new(),
             call: String::new(),
-            evidence: format!("Orca 세션 기록에서 턴 {} 확인", phase.label()),
+            evidence: format!("Orca 세션 기록에서 턴 {ko_phase} 확인"),
         });
         session.marks.sort_by_key(|mark| mark.at);
         save(&tx, &session)?;

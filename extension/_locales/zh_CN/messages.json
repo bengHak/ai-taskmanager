@@ -1,0 +1,8 @@
+{
+  "extName": {
+    "message": "AITM · AI 会话观测器"
+  },
+  "extDescription": {
+    "message": "在 AITM 中本地观测 ChatGPT、Gemini、Claude 和 Grok 浏览器会话。"
+  }
+}

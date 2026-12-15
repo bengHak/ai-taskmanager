@@ -1,0 +1,8 @@
+{
+  "extName": {
+    "message": "AITM · KI-Sitzungsbeobachter"
+  },
+  "extDescription": {
+    "message": "Beobachtet ChatGPT-, Gemini-, Claude- und Grok-Sitzungen lokal in AITM."
+  }
+}

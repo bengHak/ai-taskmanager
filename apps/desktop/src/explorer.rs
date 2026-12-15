@@ -243,7 +243,7 @@ impl Columns {
             metrics: if show_metrics { 124. } else { 0. },
             activity: if dense { 74. } else { 90. },
             action: if show_action {
-                if loc.is_en() { 104. } else { 84. }
+                if loc.is_cjk() { 84. } else { 96. }
             } else {
                 0.
             },
@@ -255,37 +255,37 @@ impl Columns {
             .px(px(self.pad_x))
             .gap(px(self.gap))
             .child(
-                txt(t("세션", "Session"), 11., MUTED)
+                txt(tr(Msg::CommonSession), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .flex_1(),
             )
             .child(
-                txt(t("도구 / 브랜치", "Tool / Branch"), 11., MUTED)
+                txt(tr(Msg::ExplorerToolBranchCol), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .w(px(self.source)),
             )
             .child(
-                txt(t("상태", "Status"), 11., MUTED)
+                txt(tr(Msg::CommonStatus), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .w(px(self.state)),
             );
         if self.show_metrics {
             h = h.child(
-                txt(t("TPS / 컨텍스트", "TPS / Context"), 11., MUTED)
+                txt(tr(Msg::ExplorerTpsContextCol), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .w(px(self.metrics))
                     .text_right(),
             );
         }
         h = h.child(
-            txt(t("최근 활동", "Last Activity"), 11., MUTED)
+            txt(tr(Msg::ExplorerLastActivityCol), 11., MUTED)
                 .font_weight(FontWeight::SEMIBOLD)
                 .w(px(self.activity))
                 .text_right(),
         );
         if self.show_action {
             h = h.child(
-                txt(t("작업", "Action"), 11., DIM)
+                txt(tr(Msg::MonitorAction), 11., DIM)
                     .font_weight(FontWeight::SEMIBOLD)
                     .w(px(self.action))
                     .text_right(),
@@ -405,15 +405,11 @@ impl Board {
                 .child(glyph("unplug", RED, 13.))
                 .child(
                     txt(
-                        if locale().is_en() {
-                            if count == 1 {
-                                "1 observation issue".into()
-                            } else {
-                                format!("{count} observation issues")
-                            }
-                        } else {
-                            format!("관측 문제 {count}건")
-                        },
+                        plural(
+                            Msg::ExplorerIssueCountOne,
+                            Msg::ExplorerIssueCountOther,
+                            count,
+                        ),
                         11.5,
                         RED_SOFT,
                     )
@@ -424,7 +420,7 @@ impl Board {
                 .when(!issue_keys.is_empty(), |bar| bar.child(
                     button(
                         "explorer-ack-all-issues",
-                        t("모두 확인함", "Acknowledge all"),
+                        tr(Msg::CommonAcknowledgeAll),
                         false,
                         c,
                         move |b, _, c| b.ack_all_issues(issue_keys.clone(), c),
@@ -432,14 +428,9 @@ impl Board {
                     .h(px(20.))
                     .px(px(7.))
                     .text_size(px(11.))
-                    .tooltip(tip(if locale().is_en() {
-                        format!(
-                            "Acknowledge all {count} observation issues.\nGap and failure history is preserved; new issues will resurface."
-                        )
-                    } else {
-                        format!(
-                            "관측 문제 {count}건을 모두 확인 처리합니다.\n공백·실패 이력은 보존되며 새 문제가 생기면 다시 표시됩니다."
-                        )
+                    .tooltip(tip({
+                        let count_s = count.to_string();
+                        fmt(Msg::MonitorAckAllIssuesTooltip, &[("count", &count_s)])
                     })),
                 ))
         });
@@ -482,19 +473,13 @@ impl Board {
         } else if let Some(reason) = reason {
             (reason.to_owned(), AMBER)
         } else if unread > 0 && category(s) == 2 {
-            (
-                if locale().is_en() {
-                    format!("{unread} unread")
-                } else {
-                    format!("미확인 {unread}건")
-                },
-                BLUE,
-            )
+            let unread_s = unread.to_string();
+            (fmt(Msg::CommonUnreadCount, &[("count", &unread_s)]), BLUE)
         } else {
             (s.phase().label().to_owned(), tone(s.phase()))
         };
         let parent = parent_caption(&self.data, s);
-        let unmeasured = t("미측정", "Unmeasured");
+        let unmeasured = tr(Msg::CommonUnmeasured);
         let row_tps = RowTps::read(s, at, self.status.is_none() && !paused);
         let tps = row_tps.map_or_else(|| unmeasured.into(), RowTps::description);
         let ctx = context(s);
@@ -508,11 +493,10 @@ impl Board {
         let time = if activity_at <= 0 {
             "—".into()
         } else if at - activity_at < 60_000 {
-            t("방금", "Just now").into()
-        } else if locale().is_en() {
-            format!("{} ago", elapsed(at - activity_at))
+            tr(Msg::CommonJustNow).into()
         } else {
-            format!("{} 전", elapsed(at - activity_at))
+            let span = elapsed(at - activity_at);
+            fmt(Msg::CommonAgo, &[("span", &span)])
         };
         let display_name = session_label(s);
         let row_label = format!(
@@ -522,11 +506,11 @@ impl Board {
                 .as_ref()
                 .map_or_else(String::new, |p| format!(" · {p}")),
             if node.context_only {
-                t(" · 상위 맥락", " · Parent context")
+                tr(Msg::ExplorerParentContextSuffix)
             } else {
                 ""
             },
-            t("컨텍스트", "Context"),
+            tr(Msg::CommonContext),
         );
         let color = if node.context_only { MUTED } else { color };
 
@@ -565,13 +549,13 @@ impl Board {
                         .gap(px(4.))
                         .min_w_0()
                         .when(node.context_only, |r| {
-                            r.child(tag(t("상위 맥락", "Parent context"), MUTED))
+                            r.child(tag(tr(Msg::ExplorerParentContext), MUTED))
                         })
                         .when_some(root_hint.filter(|_| !node.context_only), |r, hint| {
                             r.child(mono(hint.to_owned(), 10.5, DIM).flex_shrink_1().truncate())
                         })
                         .when(node.total_children > 0, |r| {
-                            let prefix = t("하위", "Sub");
+                            let prefix = tr(Msg::ExplorerSub);
                             let count = if node.child_count < node.total_children {
                                 format!("{prefix} {}/{}", node.child_count, node.total_children)
                             } else {
@@ -581,7 +565,11 @@ impl Board {
                         })
                         .when(node.hidden_attention > 0, |r| {
                             r.child(tag(
-                                format!("{} {}", t("확인", "Attention"), node.hidden_attention),
+                                format!(
+                                    "{} {}",
+                                    tr(Msg::ExplorerAttentionCol),
+                                    node.hidden_attention
+                                ),
                                 AMBER,
                             ))
                         }),
@@ -677,7 +665,7 @@ impl Board {
                     )
                     .when(!columns.show_metrics && ctx_warn, |p| {
                         p.child(
-                            mono(format!("{} {ctx}", t("컨텍스트", "Context")), 10.5, AMBER)
+                            mono(format!("{} {ctx}", tr(Msg::CommonContext)), 10.5, AMBER)
                                 .pl(px(3.)),
                         )
                     }),
@@ -759,19 +747,14 @@ impl Board {
         } else {
             control(
                 format!("tree-{}-{}", s.source, s.id),
-                if locale().is_en() {
-                    format!(
-                        "{} {} sub-sessions",
-                        if node.open { "Collapse" } else { "Expand" },
-                        display_name
-                    )
-                } else {
-                    format!(
-                        "{} 하위 세션 {}",
-                        display_name,
-                        if node.open { "접기" } else { "펼치기" }
-                    )
-                },
+                fmt(
+                    if node.open {
+                        Msg::ExplorerCollapseSubsessions
+                    } else {
+                        Msg::ExplorerExpandSubsessions
+                    },
+                    &[("name", &display_name)],
+                ),
                 false,
                 c,
                 move |b, _, _| {
@@ -864,18 +847,18 @@ impl Board {
             let browser = Self::original(s).is_some();
             let quick = if lost {
                 match cause {
-                    Some(IssueCause::CollectorOffline) => Some(t("수집기 재시작", "Restart")),
-                    Some(IssueCause::Paused) => Some(t("관측 재개", "Resume")),
-                    _ => Some(t("연결 확인", "Check link")),
+                    Some(IssueCause::CollectorOffline) => Some(tr(Msg::CommonRestartShort)),
+                    Some(IssueCause::Paused) => Some(tr(Msg::CommonResume)),
+                    _ => Some(tr(Msg::CommonCheckLink)),
                 }
             } else if kind == 2 {
-                Some(t("결과 보기", "View result"))
+                Some(tr(Msg::CommonViewResult))
             } else if kind == 3 {
-                Some(t("문제 확인함", "Ack issue"))
+                Some(tr(Msg::CommonAckIssue))
             } else if selected {
-                Some(t("상세 열기", "Open detail"))
+                Some(tr(Msg::CommonOpenDetail))
             } else if browser {
-                Some(t("원본 열기 ↗", "Open tab ↗"))
+                Some(tr(Msg::CommonOpenTabArrow))
             } else {
                 None
             };

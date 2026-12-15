@@ -129,7 +129,7 @@ fn paint_bars(
 
 fn line_chart(values: &[(i64, f64)], color: u32, unit: &str, gap_ms: i64) -> Div {
     let Some(&(start, _)) = values.first() else {
-        return txt(t("측정값 없음", "No readings"), 12., MUTED);
+        return txt(tr(Msg::PerfNoReadings), 12., MUTED);
     };
     let (end, last) = *values.last().unwrap();
     let max = values.iter().map(|(_, v)| *v).fold(0., f64::max);
@@ -186,21 +186,23 @@ fn line_chart(values: &[(i64, f64)], color: u32, unit: &str, gap_ms: i64) -> Div
             row()
                 .child(
                     mono(
-                        format!(
-                            "{}{last:.1} {unit}",
-                            if color == MUTED {
-                                t("마지막 ", "Last ")
-                            } else {
-                                ""
-                            }
-                        ),
+                        if color == MUTED {
+                            let val = format!("{last:.1}");
+                            fmt(Msg::PerfLastReading, &[("value", &val), ("unit", unit)])
+                        } else {
+                            format!("{last:.1} {unit}")
+                        },
                         14.,
                         color,
                     )
                     .font_weight(FontWeight::SEMIBOLD),
                 )
                 .child(div().flex_1())
-                .child(mono(format!("{} {max:.1}", t("최대", "Peak")), 11., MUTED)),
+                .child(mono(
+                    format!("{} {max:.1}", tr(Msg::CommonPeak)),
+                    11.,
+                    MUTED,
+                )),
         )
         .child(
             row()
@@ -487,11 +489,25 @@ pub(super) fn filtered_scope_label(
     if !running_only {
         return None;
     }
-    Some(match (loc, has_query) {
-        (Locale::Ko, false) => format!("실행 중 {running} / 전체 {total}"),
-        (Locale::Ko, true) => format!("표시 {shown} · 실행 중 {running} / 전체 {total}"),
-        (Locale::En, false) => format!("{running} running of {total}"),
-        (Locale::En, true) => format!("Showing {shown} · {running} running of {total}"),
+    let running_s = running.to_string();
+    let total_s = total.to_string();
+    Some(if has_query {
+        let shown_s = shown.to_string();
+        fmt_for(
+            loc,
+            Msg::PerfScopeRunningFiltered,
+            &[
+                ("shown", &shown_s),
+                ("running", &running_s),
+                ("total", &total_s),
+            ],
+        )
+    } else {
+        fmt_for(
+            loc,
+            Msg::PerfScopeRunning,
+            &[("running", &running_s), ("total", &total_s)],
+        )
     })
 }
 
@@ -569,8 +585,8 @@ impl Board {
 
         let running_only = self.perf_running_only;
         let has_running = filtered.running_sessions > 0;
-        let all_label = format!("{} {}", t("전체", "All"), filtered.total_sessions);
-        let running_label = format!("{} {}", t("실행 중", "Running"), filtered.running_sessions);
+        let all_label = format!("{} {}", tr(Msg::CommonAll), filtered.total_sessions);
+        let running_label = format!("{} {}", tr(Msg::CommonRunning), filtered.running_sessions);
         let running_icon_color = if running_only || has_running {
             GREEN
         } else {
@@ -598,10 +614,7 @@ impl Board {
                     b.set_perf_running_only(false, c)
                 })
                 .aria_selected(!running_only)
-                .tooltip(tip(t(
-                    "모든 소스와 세션을 표시합니다",
-                    "Show all sources and sessions",
-                )))
+                .tooltip(tip(tr(Msg::PerfShowAllTooltip)))
                 .h(px(20.))
                 .px(px(8.))
                 .gap(px(5.))
@@ -630,7 +643,7 @@ impl Board {
                         s.bg(rgb(RAISED)).text_color(rgb(TEXT))
                     }
                 })
-                .child(t("전체", "All"))
+                .child(tr(Msg::CommonAll))
                 .child(
                     mono(
                         filtered.total_sessions.to_string(),
@@ -649,10 +662,7 @@ impl Board {
                     |b, _, c| b.set_perf_running_only(true, c),
                 )
                 .aria_selected(running_only)
-                .tooltip(tip(t(
-                    "실행 중인 세션만 표시합니다",
-                    "Show only running sessions",
-                )))
+                .tooltip(tip(tr(Msg::PerfShowRunningTooltip)))
                 .h(px(20.))
                 .px(px(8.))
                 .gap(px(5.))
@@ -694,7 +704,7 @@ impl Board {
                     }
                 })
                 .child(glyph("activity", running_icon_color, 12.))
-                .child(t("실행 중", "Running"))
+                .child(tr(Msg::CommonRunning))
                 .child(
                     mono(
                         filtered.running_sessions.to_string(),
@@ -711,11 +721,8 @@ impl Board {
             self.data.memory as f64 / 1073741824.,
             self.data.total as f64 / 1073741824.
         );
-        let warn_text = if loc.is_en() {
-            format!("Context warning: {}", filtered.context_warnings)
-        } else {
-            format!("컨텍스트 주의 {}개", filtered.context_warnings)
-        };
+        let warn_s = filtered.context_warnings.to_string();
+        let warn_text = fmt_for(loc, Msg::PerfContextWarning, &[("count", &warn_s)]);
         let scope_badge = filtered_scope_label(
             running_only,
             filtered.shown_sessions,
@@ -763,7 +770,7 @@ impl Board {
                 density::ICON_BADGE_ROW,
                 density::ICON_GLYPH_ROW,
             ))
-            .child(title(t("소스와 세션 성능", "Source & Session Performance")).truncate());
+            .child(title(tr(Msg::PerfTitle)).truncate());
         if inline_summary {
             toolbar = toolbar
                 .child(div().h(px(14.)).w(px(1.)).flex_none().bg(rgb(LINE)))
@@ -813,13 +820,13 @@ impl Board {
         }
 
         let mut heading = table_heading().px(px(pad_x)).gap(px(8.)).child(
-            txt(t("소스 / 세션", "Source / Session"), 11., MUTED)
+            txt(tr(Msg::PerfColSourceSession), 11., MUTED)
                 .font_weight(FontWeight::SEMIBOLD)
                 .flex_1(),
         );
         if show_status_col {
             heading = heading.child(
-                txt(t("상태 / 모델", "Status / Model"), 11., MUTED)
+                txt(tr(Msg::PerfColStatusModel), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .w(status_col_w)
                     .flex_none(),
@@ -828,8 +835,8 @@ impl Board {
         heading = heading
             .child(metric_heading("CPU", cpu_w))
             .child(metric_heading("RAM", ram_w))
-            .child(metric_heading(t("세션 TPS", "Session TPS"), tps_w))
-            .child(metric_heading(t("컨텍스트", "Context"), ctx_w));
+            .child(metric_heading(tr(Msg::PerfSessionTps), tps_w))
+            .child(metric_heading(tr(Msg::CommonContext), ctx_w));
 
         let mut list = col().w_full().gap_0();
         let at = now();
@@ -837,78 +844,36 @@ impl Board {
             if running_only {
                 let (icon_name, heading, detail_copy) = if query.is_empty() {
                     let subtitle = if offline {
-                        t(
-                            "수집기 연결이 끊겨 실행 중인 세션을 확인할 수 없습니다.",
-                            "Collector is offline, so live running sessions cannot be verified.",
-                        )
-                        .to_owned()
+                        tr(Msg::MonitorCollectorOfflineRunningUnverified).to_owned()
                     } else if filtered.total_sessions > 0 {
-                        if loc.is_en() {
-                            if filtered.total_sessions == 1 {
-                                "1 observed session is currently not running.".to_owned()
-                            } else {
-                                format!(
-                                    "None of the {} observed sessions are currently running.",
-                                    filtered.total_sessions
-                                )
-                            }
-                        } else {
-                            format!(
-                                "관측된 전체 세션 {}개 중 현재 실행 중인 세션이 없습니다.",
-                                filtered.total_sessions
-                            )
-                        }
-                    } else {
-                        t(
-                            "현재 관측된 세션이 없습니다.",
-                            "No sessions are currently observed.",
+                        plural_for(
+                            loc,
+                            Msg::MonitorObservedNotRunningOne,
+                            Msg::MonitorObservedNotRunningOther,
+                            filtered.total_sessions,
                         )
-                        .to_owned()
+                    } else {
+                        tr(Msg::MonitorNoSessionsCurrentlyObserved).to_owned()
                     };
-                    (
-                        "activity",
-                        t("실행 중인 세션이 없습니다", "No running sessions"),
-                        subtitle,
-                    )
+                    ("activity", tr(Msg::MonitorNoRunningSessions), subtitle)
                 } else {
                     let subtitle = if filtered.running_sessions > 0 {
-                        if loc.is_en() {
-                            if filtered.running_sessions == 1 {
-                                "1 session is running, but it does not match your search."
-                                    .to_owned()
-                            } else {
-                                format!(
-                                    "{} sessions are running, but none match your search.",
-                                    filtered.running_sessions
-                                )
-                            }
-                        } else {
-                            format!(
-                                "실행 중인 세션 {}개 중 검색어와 일치하는 항목이 없습니다.",
-                                filtered.running_sessions
-                            )
-                        }
-                    } else {
-                        t(
-                            "현재 실행 중인 세션이 없습니다. 전체 세션으로 전환해 검색 결과를 확인하세요.",
-                            "No sessions are currently running. Switch to all sessions to check matches.",
+                        plural_for(
+                            loc,
+                            Msg::MonitorRunningNoneMatchOne,
+                            Msg::MonitorRunningNoneMatchOther,
+                            filtered.running_sessions,
                         )
-                        .to_owned()
+                    } else {
+                        tr(Msg::MonitorNoSessionsRunningSwitchAll).to_owned()
                     };
-                    (
-                        "search",
-                        t(
-                            "검색과 일치하는 실행 중인 세션이 없습니다",
-                            "No running sessions match your search",
-                        ),
-                        subtitle,
-                    )
+                    ("search", tr(Msg::MonitorNoRunningSessionsMatch), subtitle)
                 };
 
                 let mut actions = row().gap(px(8.)).mt(px(4.)).child(
                     button(
                         "perf-show-all-sessions",
-                        t("전체 세션 보기", "Show all sessions"),
+                        tr(Msg::MonitorShowAllSessions),
                         true,
                         c,
                         |b, _, c| b.set_perf_running_only(false, c),
@@ -920,7 +885,7 @@ impl Board {
                     actions = actions.child(
                         button(
                             "perf-clear-search",
-                            t("검색 지우기", "Clear search"),
+                            tr(Msg::CommonClearSearch),
                             false,
                             c,
                             |b, w, c| {
@@ -953,15 +918,9 @@ impl Board {
                 list = list.child(
                     txt(
                         if query.is_empty() {
-                            t(
-                                "관측된 성능 데이터가 없습니다",
-                                "No performance data observed",
-                            )
+                            tr(Msg::PerfNoData)
                         } else {
-                            t(
-                                "검색과 일치하는 소스나 세션이 없습니다",
-                                "No sources or sessions match your search",
-                            )
+                            tr(Msg::PerfNoMatch)
                         },
                         12.5,
                         SUB,
@@ -996,11 +955,7 @@ impl Board {
                 r = r.child(
                     control(
                         format!("expand-{src}"),
-                        if loc.is_en() {
-                            format!("Expand {display_src}")
-                        } else {
-                            format!("{src} 펼치기")
-                        },
+                        fmt_for(loc, Msg::PerfExpandSource, &[("source", &display_src)]),
                         false,
                         c,
                         move |b, _, _| {
@@ -1067,15 +1022,12 @@ impl Board {
                     .find_map(|s| provider_icon::session_model(s))
                     .map(str::to_owned);
                 let state_text = if live_count > 0 {
-                    if loc.is_en() {
-                        format!("{live_count} running")
-                    } else {
-                        format!("실행 중 {live_count}개")
-                    }
+                    let live_s = live_count.to_string();
+                    fmt_for(loc, Msg::PerfLiveRunningCount, &[("count", &live_s)])
                 } else if ss.is_empty() {
-                    t("공유 프로세스", "Shared process").to_owned()
+                    tr(Msg::PerfSharedProcess).to_owned()
                 } else {
-                    t("대기 / 완료", "Idle / Done").to_owned()
+                    tr(Msg::PerfIdleDone).to_owned()
                 };
                 let state_color = if live_count > 0 { GREEN } else { MUTED };
                 r = r.child(
@@ -1110,7 +1062,7 @@ impl Board {
                 .child(metric_cell(
                     tps_w,
                     peak.map_or("—".into(), |rate| {
-                        format!("{} {}", t("최대", "Peak"), monitor::format_speed(rate))
+                        format!("{} {}", tr(Msg::CommonPeak), monitor::format_speed(rate))
                     }),
                     if peak.is_some() { GREEN } else { MUTED },
                     trend(
@@ -1121,7 +1073,7 @@ impl Board {
                 ))
                 .child(context_cell(
                     ctx_w,
-                    max.map_or("—".into(), |v| format!("{} {v:.0}%", t("최대", "Peak"))),
+                    max.map_or("—".into(), |v| format!("{} {v:.0}%", tr(Msg::CommonPeak))),
                     max,
                 )),
             );
@@ -1134,7 +1086,7 @@ impl Board {
                     let rate = live.map_or_else(
                         || {
                             s.speeds.last().map_or("—".into(), |(_, v)| {
-                                format!("{v:.1} · {}", t("이전", "prev"))
+                                format!("{v:.1} · {}", tr(Msg::CommonPrevShort))
                             })
                         },
                         monitor::format_speed,
@@ -1147,8 +1099,8 @@ impl Board {
                         format!("perf-{}-{}", s.source, s.id),
                         format!(
                             "{name} · CPU {cpu} · RAM {ram} · {} {rate} · {} {context}",
-                            t("세션 TPS", "Session TPS"),
-                            t("컨텍스트", "Context"),
+                            tr(Msg::PerfSessionTps),
+                            tr(Msg::CommonContext),
                         ),
                         is_selected,
                         c,
@@ -1210,18 +1162,11 @@ impl Board {
                     .child(scroll(
                         "resource-list",
                         list.child(
-                            txt(
-                                t(
-                                    "최근 5분 · 소스 TPS는 세션 최고값 · 공유 프로세스는 소스에서 한 번 집계",
-                                    "Last 5m · Source TPS shows session peak · Shared processes counted once per source",
-                                ),
-                                11.,
-                                MUTED,
-                            )
-                            .px(px(pad_x))
-                            .mt(px(8.))
-                            .pb(px(10.))
-                            .flex_none(),
+                            txt(tr(Msg::PerfSubtitle), 11., MUTED)
+                                .px(px(pad_x))
+                                .mt(px(8.))
+                                .pb(px(10.))
+                                .flex_none(),
                         ),
                     )),
             );
@@ -1235,7 +1180,7 @@ impl Board {
                             .child(title(display_resource_name(&r.name).into_owned()).flex_1())
                             .child(button(
                                 "close-resource",
-                                t("닫기", "Close"),
+                                tr(Msg::CommonClose),
                                 false,
                                 c,
                                 |b, _, _| b.resource = None,

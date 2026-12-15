@@ -55,7 +55,7 @@ impl RowTps {
     pub(super) fn description(self) -> String {
         match self {
             Self::Live(rate, estimated) => format!("{} tok/s", format_speed((rate, estimated))),
-            Self::Previous(rate) => format!("{rate:.1} tok/s · {}", t("이전", "prev")),
+            Self::Previous(rate) => format!("{rate:.1} tok/s · {}", tr(Msg::CommonPrevShort)),
         }
     }
 
@@ -88,11 +88,11 @@ pub fn observation_time(s: &Session) -> String {
     {
         format!(
             "{} {}",
-            t("마지막 활동", "Last active"),
+            tr(Msg::MonitorLastActive),
             t_val.with_timezone(&chrono::Local).format("%m-%d %H:%M")
         )
     } else {
-        format!("{} {}", t("관측", "Observed"), clock(s.last))
+        format!("{} {}", tr(Msg::MonitorObserved), clock(s.last))
     }
 }
 
@@ -103,8 +103,8 @@ pub(super) fn waiting_reason(s: &Session) -> Option<&str> {
 pub(super) fn waiting_reason_for(s: &Session, loc: Locale) -> Option<&str> {
     let reason = s.current()?.waiting_reason.as_deref()?.trim();
     match (s.phase(), reason) {
-        (Phase::Waiting, "approval") => Some(loc.pick("승인 필요", "Approval needed")),
-        (Phase::Waiting, "user_input") => Some(loc.pick("사용자 입력 필요", "Input needed")),
+        (Phase::Waiting, "approval") => Some(tr_for(loc, Msg::MonitorApprovalNeeded)),
+        (Phase::Waiting, "user_input") => Some(tr_for(loc, Msg::MonitorInputNeeded)),
         (Phase::Waiting, reason) if !reason.is_empty() => Some(reason),
         _ => None,
     }
@@ -117,10 +117,7 @@ pub(super) fn last_signal(s: &Session, at: i64) -> Option<String> {
 pub(super) fn last_signal_for(s: &Session, at: i64, loc: Locale) -> Option<String> {
     (s.last > 0).then(|| {
         let span = elapsed_for(at - s.last, loc);
-        match loc {
-            Locale::Ko => format!("{span} 전"),
-            Locale::En => format!("{span} ago"),
-        }
+        fmt_for(loc, Msg::CommonAgo, &[("span", &span)])
     })
 }
 
@@ -153,9 +150,9 @@ pub(super) fn issue_cause_for(s: &Session, offline: bool, paused: bool) -> Optio
 
 pub(super) fn acknowledged_issue_label(s: &Session) -> &'static str {
     if s.observation_lost() {
-        t("관측 끊김 · 확인됨", "Disconnected · Acked")
+        tr(Msg::MonitorDisconnectedAcked)
     } else {
-        t("실패 · 확인됨", "Failed · Acked")
+        tr(Msg::MonitorFailedAcked)
     }
 }
 
@@ -196,15 +193,11 @@ pub(super) fn sort_sessions(sessions: &mut [&Session]) {
 }
 pub(super) fn group_meta(index: usize, loc: Locale) -> (&'static str, &'static str, u32) {
     match index {
-        0 => (
-            loc.pick("응답 필요", "Needs Response"),
-            "circle-alert",
-            AMBER,
-        ),
-        1 => (loc.pick("실행 중", "Running"), "activity", GREEN),
-        2 => (loc.pick("미확인 결과", "Unread Results"), "inbox", BLUE),
-        3 => (loc.pick("관측 문제", "Observation Issues"), "unplug", RED),
-        _ => (loc.pick("대기·유휴·기타", "Idle & Other"), "moon", SUB),
+        0 => (tr_for(loc, Msg::CommonNeedsResponse), "circle-alert", AMBER),
+        1 => (tr_for(loc, Msg::CommonRunning), "activity", GREEN),
+        2 => (tr_for(loc, Msg::CommonUnreadResults), "inbox", BLUE),
+        3 => (tr_for(loc, Msg::CommonObservationIssues), "unplug", RED),
+        _ => (tr_for(loc, Msg::MonitorIdleOther), "moon", SUB),
     }
 }
 pub(super) const GROUP_ORDER: [usize; 5] = [0, 2, 3, 1, 4];
@@ -297,72 +290,43 @@ pub(super) fn running_empty_copy(
 ) -> RunningEmptyCopy {
     if !has_query {
         let detail = if offline {
-            loc.pick(
-                "수집기 연결이 끊겨 실행 중인 세션을 확인할 수 없습니다.",
-                "Collector is offline, so live running sessions cannot be verified.",
-            )
-            .to_owned()
+            tr_for(loc, Msg::MonitorCollectorOfflineRunningUnverified).to_owned()
         } else if total_sessions > 0 {
-            if loc.is_en() {
-                if total_sessions == 1 {
-                    "1 observed session is currently not running.".to_owned()
-                } else {
-                    format!("None of the {total_sessions} observed sessions are currently running.")
-                }
-            } else {
-                format!("관측된 전체 세션 {total_sessions}개 중 현재 실행 중인 세션이 없습니다.")
-            }
-        } else {
-            loc.pick(
-                "현재 관측된 세션이 없습니다.",
-                "No sessions are currently observed.",
+            plural_for(
+                loc,
+                Msg::MonitorObservedNotRunningOne,
+                Msg::MonitorObservedNotRunningOther,
+                total_sessions,
             )
-            .to_owned()
+        } else {
+            tr_for(loc, Msg::MonitorNoSessionsCurrentlyObserved).to_owned()
         };
         RunningEmptyCopy {
             icon: "activity",
-            heading: loc.pick("실행 중인 세션이 없습니다", "No running sessions"),
+            heading: tr_for(loc, Msg::MonitorNoRunningSessions),
             detail,
         }
     } else {
         let detail = if other_matches > 0 {
-            if loc.is_en() {
-                if other_matches == 1 {
-                    "1 matching session is in another state. Switch to all sessions to view it."
-                        .to_owned()
-                } else {
-                    format!(
-                        "{other_matches} matching sessions are in other states. Switch to all sessions to view them."
-                    )
-                }
-            } else {
-                format!(
-                    "다른 상태의 일치하는 세션 {other_matches}개가 있습니다. 전체 세션으로 전환해 확인하세요."
-                )
-            }
-        } else if running_sessions > 0 {
-            if loc.is_en() {
-                if running_sessions == 1 {
-                    "1 session is running, but it does not match your search.".to_owned()
-                } else {
-                    format!("{running_sessions} sessions are running, but none match your search.")
-                }
-            } else {
-                format!("실행 중인 세션 {running_sessions}개 중 검색어와 일치하는 항목이 없습니다.")
-            }
-        } else {
-            loc.pick(
-                "현재 실행 중인 세션이 없습니다. 전체 세션으로 전환해 검색 결과를 확인하세요.",
-                "No sessions are currently running. Switch to all sessions to check matches.",
+            plural_for(
+                loc,
+                Msg::MonitorOtherMatchesOne,
+                Msg::MonitorOtherMatchesOther,
+                other_matches,
             )
-            .to_owned()
+        } else if running_sessions > 0 {
+            plural_for(
+                loc,
+                Msg::MonitorRunningNoneMatchOne,
+                Msg::MonitorRunningNoneMatchOther,
+                running_sessions,
+            )
+        } else {
+            tr_for(loc, Msg::MonitorNoSessionsRunningSwitchAll).to_owned()
         };
         RunningEmptyCopy {
             icon: "search",
-            heading: loc.pick(
-                "검색과 일치하는 실행 중인 세션이 없습니다",
-                "No running sessions match your search",
-            ),
+            heading: tr_for(loc, Msg::MonitorNoRunningSessionsMatch),
             detail,
         }
     }
@@ -419,16 +383,30 @@ pub(super) fn segment_geometry(
     })
 }
 
+fn is_east_asian_wide(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1100..=0x11FF
+            | 0x2E80..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x3FFFF
+    )
+}
+
 pub(super) fn estimated_segment_label_width(text: &str) -> f32 {
     let text_w: f32 = text
         .chars()
         .map(|ch| {
             if ch == ' ' || ch == '·' {
                 3.8
-            } else if ch.is_ascii() {
-                6.6
-            } else {
+            } else if is_east_asian_wide(ch) {
                 10.5
+            } else {
+                6.6
             }
         })
         .sum();
@@ -456,11 +434,19 @@ pub(super) fn segment_label_text(
 }
 fn action_width_for(compact: bool, loc: Locale) -> f32 {
     if compact {
-        if loc.is_en() { 88. } else { 76. }
-    } else if loc.is_en() {
-        98.
-    } else {
+        if loc.is_cjk() {
+            76.
+        } else if loc == Locale::En {
+            86.
+        } else {
+            90.
+        }
+    } else if loc.is_cjk() {
         84.
+    } else if loc == Locale::En {
+        96.
+    } else {
+        104.
     }
 }
 
@@ -550,7 +536,7 @@ pub(super) fn attention_entry_copy_for(
     loc: Locale,
 ) -> AttentionEntryCopy {
     AttentionEntryCopy {
-        label: loc.pick("확인 목록", "Attention"),
+        label: tr_for(loc, Msg::MonitorAttentionShort),
         shortcut: (hotkey_registered && !compact).then_some("⌃⌥⌘A"),
     }
 }
@@ -570,33 +556,21 @@ pub(super) fn result_ack_notice_for(
     loc: Locale,
 ) -> String {
     let name = session_name.map(str::trim).filter(|name| !name.is_empty());
-    match loc {
-        Locale::Ko => {
-            let base = match (name, acknowledged) {
-                (Some(name), true) => format!("{name}의 결과를 확인했습니다."),
-                (Some(name), false) => format!("{name}의 결과를 미확인으로 되돌렸습니다."),
-                (None, true) => "결과를 확인했습니다.".into(),
-                (None, false) => "미확인으로 되돌렸습니다.".into(),
-            };
-            if acknowledged && remaining_unread > 0 {
-                format!("{base} · {remaining_unread}건 남음")
-            } else {
-                base
-            }
-        }
-        Locale::En => {
-            let base = match (name, acknowledged) {
-                (Some(name), true) => format!("Acknowledged result for {name}."),
-                (Some(name), false) => format!("Marked result for {name} as unread."),
-                (None, true) => "Result acknowledged.".into(),
-                (None, false) => "Marked result as unread.".into(),
-            };
-            if acknowledged && remaining_unread > 0 {
-                format!("{base} · {remaining_unread} remaining")
-            } else {
-                base
-            }
-        }
+    let base = match (name, acknowledged) {
+        (Some(name), true) => fmt_for(loc, Msg::MonitorNoticeResultAckNamed, &[("name", name)]),
+        (Some(name), false) => fmt_for(loc, Msg::MonitorNoticeResultUnackNamed, &[("name", name)]),
+        (None, true) => tr_for(loc, Msg::MonitorNoticeResultAck).to_owned(),
+        (None, false) => tr_for(loc, Msg::MonitorNoticeResultUnack).to_owned(),
+    };
+    if acknowledged && remaining_unread > 0 {
+        let count_s = remaining_unread.to_string();
+        fmt_for(
+            loc,
+            Msg::MonitorNoticeResultRemaining,
+            &[("base", &base), ("count", &count_s)],
+        )
+    } else {
+        base
     }
 }
 
@@ -610,19 +584,11 @@ pub(super) fn issue_ack_notice_for(
     loc: Locale,
 ) -> String {
     let name = session_name.map(str::trim).filter(|name| !name.is_empty());
-    match loc {
-        Locale::Ko => match (name, acknowledged) {
-            (Some(name), true) => format!("{name}의 관측 문제를 확인 처리했습니다."),
-            (Some(name), false) => format!("{name}의 관측 문제 확인을 되돌렸습니다."),
-            (None, true) => "관측 문제를 확인 처리했습니다.".into(),
-            (None, false) => "관측 문제 확인을 되돌렸습니다.".into(),
-        },
-        Locale::En => match (name, acknowledged) {
-            (Some(name), true) => format!("Acknowledged observation issue for {name}."),
-            (Some(name), false) => format!("Restored observation issue for {name}."),
-            (None, true) => "Observation issue acknowledged.".into(),
-            (None, false) => "Observation issue restored.".into(),
-        },
+    match (name, acknowledged) {
+        (Some(name), true) => fmt_for(loc, Msg::MonitorNoticeIssueAckNamed, &[("name", name)]),
+        (Some(name), false) => fmt_for(loc, Msg::MonitorNoticeIssueUnackNamed, &[("name", name)]),
+        (None, true) => tr_for(loc, Msg::MonitorNoticeIssueAck).to_owned(),
+        (None, false) => tr_for(loc, Msg::MonitorNoticeIssueUnack).to_owned(),
     }
 }
 
@@ -631,17 +597,18 @@ pub(super) fn bulk_issue_ack_notice(count: usize) -> String {
 }
 
 pub(super) fn bulk_issue_ack_notice_for(count: usize, loc: Locale) -> String {
-    match loc {
-        Locale::Ko => match count {
-            0 => "확인할 관측 문제가 없습니다.".into(),
-            1 => "관측 문제 1건을 확인 처리했습니다.".into(),
-            n => format!("관측 문제 {n}건을 모두 확인 처리했습니다."),
-        },
-        Locale::En => match count {
-            0 => "No observation issues to acknowledge.".into(),
-            1 => "Acknowledged 1 observation issue.".into(),
-            n => format!("Acknowledged all {n} observation issues."),
-        },
+    if count == 0 {
+        tr_for(loc, Msg::MonitorNoticeBulkIssueZero).to_owned()
+    } else if count == 1 {
+        let count_s = count.to_string();
+        fmt_for(loc, Msg::MonitorNoticeBulkIssueOne, &[("count", &count_s)])
+    } else {
+        let count_s = count.to_string();
+        fmt_for(
+            loc,
+            Msg::MonitorNoticeBulkIssueOther,
+            &[("count", &count_s)],
+        )
     }
 }
 
@@ -731,11 +698,11 @@ impl Board {
 
     pub(super) fn observation_issue(&self, s: &Session) -> &'static str {
         if self.status.is_some() {
-            t("수집기 연결 끊김", "Collector offline")
+            tr(Msg::CollectorOffline)
         } else if self.data.is_paused(&s.source) {
-            t("관측 일시 정지", "Observation paused")
+            tr(Msg::TopBarLeadObservationPaused)
         } else {
-            t("관측 연결 끊김", "Observation lost")
+            tr(Msg::CommonObservationLost)
         }
     }
 
@@ -913,7 +880,7 @@ impl Board {
         let viewport_width = f32::from(w.viewport_size().width);
         let width = board_available_width(viewport_width, self.detail);
         let narrow_board = compact || width < 880.;
-        let compact_toolbar = narrow_board || (locale().is_en() && width < 1120.);
+        let compact_toolbar = narrow_board || (!locale().is_cjk() && width < 1120.);
         let mut top = row()
             .flex_wrap()
             .flex_none()
@@ -1016,7 +983,7 @@ impl Board {
             top = top.child(
                 control(
                     "attention-open",
-                    t("확인 필요 목록 열기", "Open Needs Attention list"),
+                    tr(Msg::MonitorOpenAttentionList),
                     false,
                     c,
                     |_, _, c| attention::show(c),
@@ -1043,7 +1010,7 @@ impl Board {
             .child(
                 control(
                     "view-tree",
-                    t("트리 목록", "Tree List"),
+                    tr(Msg::MonitorTreeList),
                     !self.timeline,
                     c,
                     |b, _, _| b.set_timeline(false),
@@ -1064,12 +1031,12 @@ impl Board {
                 })
                 .text_size(px(11.))
                 .text_color(rgb(if !self.timeline { ACCENT } else { MUTED }))
-                .child(t("트리 목록", "Tree List")),
+                .child(tr(Msg::MonitorTreeList)),
             )
             .child(
                 control(
                     "view-timeline",
-                    t("타임라인", "Timeline"),
+                    tr(Msg::MonitorTimeline),
                     self.timeline,
                     c,
                     |b, _, _| b.set_timeline(true),
@@ -1090,16 +1057,16 @@ impl Board {
                 })
                 .text_size(px(11.))
                 .text_color(rgb(if self.timeline { ACCENT } else { MUTED }))
-                .child(t("타임라인", "Timeline")),
+                .child(tr(Msg::MonitorTimeline)),
             );
         top = top.child(view_switch);
         top = top.child(
             button(
                 "display",
                 if self.source.is_some() {
-                    t("표시 설정 · 적용 중", "Display · Filtered")
+                    tr(Msg::MonitorDisplayFiltered)
                 } else {
-                    t("표시 설정", "Display")
+                    tr(Msg::MonitorDisplay)
                 },
                 self.display,
                 c,
@@ -1118,7 +1085,7 @@ impl Board {
                     .child(
                         button(
                             "present",
-                            t("지금", "Now"),
+                            tr(Msg::MonitorNow),
                             self.end.is_none(),
                             c,
                             |b, _, _| b.end = None,
@@ -1144,7 +1111,7 @@ impl Board {
                 .border_color(rgb(BORDER_SUBTLE))
                 .child(button(
                     "display-prompts",
-                    t("프롬프트 표시", "Show prompts"),
+                    tr(Msg::MonitorShowPrompts),
                     self.show_prompts,
                     c,
                     |b, _, _| b.set_show_prompts(!b.show_prompts),
@@ -1152,7 +1119,7 @@ impl Board {
                 .child(div().h(px(16.)).w(px(1.)).bg(rgb(LINE)))
                 .child(button(
                     "all-sources",
-                    t("모든 소스", "All sources"),
+                    tr(Msg::CommonAllSources),
                     self.source.is_none(),
                     c,
                     |b, _, _| b.source = None,
@@ -1269,14 +1236,7 @@ impl Board {
                 );
             }
         } else {
-            axis = axis.child(
-                txt(
-                    t("마지막 활동 / 관측", "Last activity / observed"),
-                    11.,
-                    MUTED,
-                )
-                .mt(px(7.)),
-            );
+            axis = axis.child(txt(tr(Msg::MonitorLastActivityObserved), 11., MUTED).mt(px(7.)));
         }
         let pan = row()
             .gap(px(4.))
@@ -1314,7 +1274,7 @@ impl Board {
                     .flex_none()
                     .pr(px(10.))
                     .child(
-                        txt(t("세션", "Session"), 11., MUTED)
+                        txt(tr(Msg::CommonSession), 11., MUTED)
                             .font_weight(FontWeight::SEMIBOLD)
                             .flex_1(),
                     )
@@ -1327,11 +1287,8 @@ impl Board {
                     .flex_none()
                     .justify_end()
                     .id("tps-heading")
-                    .tooltip(tip(t(
-                        "초당 출력 토큰 · 최근 5초 수신 또는 로컬 출력 증가율\n≈ 추정 · 이전은 마지막 측정값",
-                        "Output tokens/sec · last 5s receive or local output delta\n≈ estimated · prev is last reading",
-                    )))
-                    .child(txt(t("작업", "Action"), 11., DIM)),
+                    .tooltip(tip(tr(Msg::MonitorTpsTooltip)))
+                    .child(txt(tr(Msg::MonitorAction), 11., DIM)),
             );
         board = if self.timeline {
             board.child(timeline_heading)
@@ -1357,15 +1314,8 @@ impl Board {
                         .pb(px(28.))
                         .gap(px(13.))
                         .child(icon_badge("radio-tower", MUTED, 48., 24.))
-                        .child(title(t("관측된 세션이 없습니다", "No observed sessions")))
-                        .child(txt(
-                            t(
-                                "사용 중인 터미널 도구에서 작업을 열거나 Chrome을 연결하세요.",
-                                "Open a session in your terminal tool or connect Chrome.",
-                            ),
-                            13.,
-                            PROMPT,
-                        ))
+                        .child(title(tr(Msg::MonitorNoObservedSessions)))
+                        .child(txt(tr(Msg::MonitorOpenTerminalOrChrome), 13., PROMPT))
                         .child(
                             row()
                                 .flex_wrap()
@@ -1373,21 +1323,21 @@ impl Board {
                                 .gap(px(8.))
                                 .child(button(
                                     "connect-first",
-                                    t("연결 상태 보기", "View connections"),
+                                    tr(Msg::MonitorViewConnections),
                                     true,
                                     c,
                                     |b, _, _| b.open_settings(SettingsSection::Connections),
                                 ))
                                 .child(button(
                                     "empty-usage",
-                                    t("토큰 사용량 보기", "View token usage"),
+                                    tr(Msg::MonitorViewTokenUsage),
                                     false,
                                     c,
                                     |b, _, _| b.go(Page::Usage),
                                 ))
                                 .child(button(
                                     "empty-onboarding",
-                                    t("시작 가이드 다시 보기", "Reopen guide"),
+                                    tr(Msg::MonitorReopenGuide),
                                     false,
                                     c,
                                     |b, _, _| b.open_onboarding(true),
@@ -1424,7 +1374,7 @@ impl Board {
                     .child(
                         button(
                             "monitor-show-all-sessions",
-                            t("전체 세션 보기", "Show all sessions"),
+                            tr(Msg::MonitorShowAllSessions),
                             true,
                             c,
                             |b, _, c| {
@@ -1439,7 +1389,7 @@ impl Board {
                     actions = actions.child(
                         button(
                             "monitor-clear-search",
-                            t("검색 지우기", "Clear search"),
+                            tr(Msg::CommonClearSearch),
                             false,
                             c,
                             |b, w, c| {
@@ -1480,18 +1430,11 @@ impl Board {
                         .pb(px(28.))
                         .gap(px(13.))
                         .child(icon_badge("radio-tower", MUTED, 48., 24.))
-                        .child(title(t("일치하는 세션이 없습니다", "No matching sessions")))
-                        .child(txt(
-                            t(
-                                "검색어나 상태 필터를 조정하세요.",
-                                "Adjust your search query or status filters.",
-                            ),
-                            13.,
-                            PROMPT,
-                        ))
+                        .child(title(tr(Msg::MonitorNoMatchingSessions)))
+                        .child(txt(tr(Msg::MonitorAdjustSearchOrFilters), 13., PROMPT))
                         .child(button(
                             "clear-filter",
-                            t("필터 해제", "Clear filters"),
+                            tr(Msg::CommonClearFilters),
                             false,
                             c,
                             |b, w, c| b.clear(w, c),
@@ -1511,13 +1454,13 @@ impl Board {
             } else {
                 Vec::new()
             };
+            let count_s = ss.len().to_string();
             let heading = raw_control(
                 format!("group-{i}"),
-                if locale().is_en() {
-                    format!("{name} group · {}", ss.len())
-                } else {
-                    format!("{name} 그룹 · {}개", ss.len())
-                },
+                fmt(
+                    Msg::MonitorGroupHeading,
+                    &[("name", name), ("count", &count_s)],
+                ),
                 false,
                 c,
                 move |b, _, _| {
@@ -1569,7 +1512,7 @@ impl Board {
                 header = header.child(
                     button(
                         "timeline-ack-all-issues",
-                        t("모두 확인함", "Acknowledge all"),
+                        tr(Msg::CommonAcknowledgeAll),
                         false,
                         c,
                         move |b, _, c| b.ack_all_issues(issue_keys.clone(), c),
@@ -1577,14 +1520,9 @@ impl Board {
                     .h(px(20.))
                     .px(px(7.))
                     .text_size(px(11.))
-                    .tooltip(tip(if locale().is_en() {
-                        format!(
-                            "Acknowledge all {count} observation issues.\nGap and failure history is preserved; new issues will resurface."
-                        )
-                    } else {
-                        format!(
-                            "관측 문제 {count}건을 모두 확인 처리합니다.\n공백·실패 이력은 보존되며 새 문제가 생기면 다시 표시됩니다."
-                        )
+                    .tooltip(tip({
+                        let count_s = count.to_string();
+                        fmt(Msg::MonitorAckAllIssuesTooltip, &[("count", &count_s)])
                     })),
                 );
             }
@@ -1666,23 +1604,19 @@ impl Board {
         let reason = waiting_reason(s);
         let last = last_signal(s, at);
         let mut observation = match issue {
-            Some(issue) => format!(
-                "{issue} · {} {}",
-                t("마지막 확인", "Last seen"),
-                phase.label()
-            ),
+            Some(issue) => format!("{issue} · {} {}", tr(Msg::MonitorLastSeen), phase.label()),
             None if acked_issue => {
                 format!(
                     "{} · {} {}",
                     acknowledged_issue_label(s),
-                    t("마지막 확인", "Last seen"),
+                    tr(Msg::MonitorLastSeen),
                     phase.label()
                 )
             }
             None => phase.label().into(),
         };
         if lost && let Some(last) = &last {
-            observation.push_str(&format!(" · {} {last}", t("마지막 수신", "Last signal")));
+            observation.push_str(&format!(" · {} {last}", tr(Msg::MonitorLastSignal)));
         }
         if let Some(reason) = reason {
             observation.push_str(&format!(" · {reason}"));
@@ -1690,19 +1624,19 @@ impl Board {
         let source = s.browser_site().unwrap_or(&s.source);
         let parent = parent_caption(&self.data, s);
         let tps = RowTps::read(s, at, self.status.is_none() && !paused);
-        let tps_label = tps.map_or_else(|| t("미측정", "Unmeasured").into(), RowTps::description);
+        let tps_label = tps.map_or_else(|| tr(Msg::CommonUnmeasured).into(), RowTps::description);
         let ctx = context(s);
         let mut label = format!(
             "{} · {} · {} · {} {} · {} · TPS {}",
             display_name,
             source,
             observation,
-            t("컨텍스트", "Context"),
+            tr(Msg::CommonContext),
             ctx,
             if s.unread() {
-                t("미확인 결과", "Unread results")
+                tr(Msg::MonitorUnreadResultsLower)
             } else {
-                t("새 결과 없음", "No new results")
+                tr(Msg::MonitorNoNewResults)
             },
             tps_label,
         );
@@ -1747,7 +1681,7 @@ impl Board {
                 if lost {
                     format!(
                         "{} {} · TPS {}",
-                        t("마지막 수신", "Last signal"),
+                        tr(Msg::MonitorLastSignal),
                         clock(s.last),
                         tps_label
                     )
@@ -1756,7 +1690,7 @@ impl Board {
                         "{} · TPS {} · {} {}",
                         observation_time(s),
                         tps_label,
-                        t("컨텍스트", "Context"),
+                        tr(Msg::CommonContext),
                         ctx
                     )
                 }
@@ -1826,16 +1760,11 @@ impl Board {
             )
         } else if unread_primary {
             let unread = unread_count(s);
-            let headline = if locale().is_en() {
-                if unread > 1 {
-                    format!("{unread} Unread")
-                } else {
-                    "Unread Result".into()
-                }
-            } else if unread > 1 {
-                format!("미확인 {unread}건")
+            let headline = if unread > 1 {
+                let unread_s = unread.to_string();
+                fmt(Msg::CommonUnreadCountTitle, &[("count", &unread_s)])
             } else {
-                "미확인 결과".into()
+                tr(Msg::CommonUnreadResult).to_owned()
             };
             let metric = last.unwrap_or_else(|| ctx.clone());
             (headline, metric, PROMPT)
@@ -1844,7 +1773,7 @@ impl Board {
                 if warning {
                     format!("! {ctx}")
                 } else {
-                    format!("{ctx} ctx")
+                    fmt(Msg::MonitorContextShort, &[("ctx", &ctx)])
                 }
             } else {
                 reason.to_owned()
@@ -2097,20 +2026,20 @@ impl Board {
         let browser = Self::original(s).is_some();
         let action = if lost {
             match cause {
-                Some(IssueCause::CollectorOffline) => Some(t("수집기 재시작", "Restart")),
-                Some(IssueCause::Paused) => Some(t("관측 재개", "Resume")),
-                _ => Some(t("연결 확인", "Check link")),
+                Some(IssueCause::CollectorOffline) => Some(tr(Msg::CommonRestartShort)),
+                Some(IssueCause::Paused) => Some(tr(Msg::CommonResume)),
+                _ => Some(tr(Msg::CommonCheckLink)),
             }
         } else if kind == 2 {
-            Some(t("결과 보기", "View result"))
+            Some(tr(Msg::CommonViewResult))
         } else if kind == 0 && browser {
-            Some(t("원본 열기 ↗", "Open tab ↗"))
+            Some(tr(Msg::CommonOpenTabArrow))
         } else if kind == 0 {
-            Some(t("대기 확인", "Review wait"))
+            Some(tr(Msg::MonitorReviewWait))
         } else if kind == 3 {
-            Some(t("문제 확인함", "Ack issue"))
+            Some(tr(Msg::CommonAckIssue))
         } else if browser && !self.detail {
-            Some(t("원본 열기 ↗", "Open tab ↗"))
+            Some(tr(Msg::CommonOpenTabArrow))
         } else {
             None
         };
