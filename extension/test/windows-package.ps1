@@ -528,6 +528,16 @@ if ($Action -eq 'CommandMean') {
     Search-Commands 'exec'
     Assert-CommandOrder $failures
 
+    Click-Button -AutomationId 'tc-command-git diff'
+    $null = Wait-UI "Command: git diff $dot Prior period $clear" -AutomationId 'tc-log-pill-command'
+    $null = Wait-UI 'Tool Call Log (1)'
+    $null = Wait-UI "exec_command $dot git diff qa-prior-only" -AutomationId 'tc-log-row-0' -Prefix
+    Click-Button "Command: git diff $dot Prior period $clear" -AutomationId 'tc-log-pill-command'
+    $null = Wait-UI 'Tool Call Log (14)'
+    Click-Button 'Stats' -AutomationId 'tc-layout-stats'
+    $null = Wait-UI "Mean elapsed $down" -AutomationId 'tc-command-sort-mean'
+    Assert-CommandOrder $failures
+
     Click-Button -AutomationId 'tc-command-git status'
     $null = Wait-UI "Source: Codex $arrow" -AutomationId 'tc-source-toggle'
     $null = Wait-UI "Model: command-model $clear" -AutomationId 'tc-log-pill-model'
@@ -544,15 +554,6 @@ if ($Action -eq 'CommandMean') {
     Click-Button "Open session $dot QA Command Session" -AutomationId 'tc-log-session-0'
     $null = Wait-UI 'Session Detail'
     $null = Wait-UI 'Edit name'
-    Click-Button 'Close'
-    Click-Button -AutomationId 'tc-log-pill-command'
-    Click-Button -AutomationId 'tc-layout-stats'
-    $null = Wait-UI "Mean elapsed $down" -AutomationId 'tc-command-sort-mean'
-    Assert-CommandOrder $failures
-    Click-Button -AutomationId 'tc-command-git diff'
-    $null = Wait-UI "Command: git diff $dot Prior period $clear" -AutomationId 'tc-log-pill-command'
-    $null = Wait-UI 'Tool Call Log (1)'
-    $null = Wait-UI "exec_command $dot git diff qa-prior-only" -AutomationId 'tc-log-row-0' -Prefix
     Write-Output 'One-click mean ranking passed both tie breaks, zero before prior-only before fully untimed, sort changes, source/model/search/failures-only retention, exact current/prior Log and originating Session Detail.'
     return
 }
