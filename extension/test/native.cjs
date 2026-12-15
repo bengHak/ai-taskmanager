@@ -70,6 +70,7 @@ async function test() {
   );
   const profile = path.join(dir, "profile");
   const env = { ...process.env, AITM_AUTO_DISCOVERY: "0", AITM_HOME: path.join(dir, "collector") };
+  if (!win) env.HOME = dir;
   const filename = (name) => name + (win ? ".exe" : "");
   const installed = path.join(dir, win ? "AITM Windows x64" : "bin");
   const localAppData = path.join(dir, "local-app-data");
@@ -253,6 +254,8 @@ async function test() {
         return chrome.tabs.sendMessage(tab.id, { type: "aitm.refresh" });
       }, url);
     const chatURL = "https://chatgpt.com/c/test-chat";
+    // Keep Chromium alive while the last observed conversation is closed.
+    if (!ctx.pages().length) await ctx.newPage();
     let chatBody = chatTurn(1, true);
     await ctx.route(chatURL, (r) =>
       r.fulfill({ contentType: "text/html; charset=UTF-8", body: conversationHtml(chatBody) }),
@@ -458,6 +461,9 @@ async function test() {
       }),
     );
     assert.equal(read("test-chat").results["answer-3"], undefined);
+    const paused = JSON.parse(cli("doctor", "--source", source, "--json"));
+    assert(!paused.actions.includes("fix"));
+    assert.equal(paused.summary.paused_sessions, 1);
     cli("observe", source);
     await refresh(chatURL);
     await eventually(
@@ -506,6 +512,15 @@ async function test() {
     const noSignal = spawnSync(bin("aitm"), repairArgs, { env, encoding: "utf8", timeout: 15000 });
     assert.equal(noSignal.status, 2, noSignal.stderr);
     assert.equal(JSON.parse(noSignal.stdout).repair, "no_change");
+    const batch = spawnSync(bin("aitm"), ["doctor", "--fix", "--json"], {
+      env, encoding: "utf8", timeout: 15000,
+    });
+    assert.equal(batch.status, 2, batch.stderr);
+    const unverified = JSON.parse(batch.stdout);
+    assert.equal(unverified.repair, "no_change");
+    assert.equal(unverified.repair_summary.unchanged, 1);
+    assert.equal(unverified.repair_summary.fixed, 0);
+    assert(!batch.stdout.includes("test-chat") && !batch.stdout.includes(conversationTitle));
     assert.equal(read("test-chat").runs["user-4"].phase, "Generating");
     assert(!Object.values(read("test-chat").observers).includes(true));
     await (await worker()).evaluate(() => {
@@ -516,6 +531,15 @@ async function test() {
     await eventually("remote refresh resumed observer", () =>
       Object.values(read("test-chat").observers).includes(true),
     );
+    await page.evaluate(() => document.dispatchEvent(new Event("freeze")));
+    await eventually("suspended observer before source repair", () =>
+      !Object.values(read("test-chat").observers).includes(true),
+    );
+    const scoped = JSON.parse(cli("doctor", "--source", source, "--fix", "--json"));
+    assert.equal(scoped.repair, "new_signal");
+    assert.equal(scoped.repair_summary.fixed, 1);
+    assert.equal(scoped.repair_summary.remaining_issues, 0);
+    assert(Object.values(read("test-chat").observers).includes(true));
 
     const extensionPage = await ctx.newPage();
     await extensionPage.goto("chrome://extensions/");

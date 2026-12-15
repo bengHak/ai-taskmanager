@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 
-from codex_doctor import exercise_repair
+from codex_doctor import exercise_repair, exercise_scoped_and_global_fix
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "target/debug"
@@ -673,4 +673,5 @@ if __name__ == "__main__":
         exercise(str(data_dir))
     with tempfile.TemporaryDirectory(prefix="aitm-v017-migrate-") as home:
         exercise_legacy_v017_migration(home)
-    print("Passed: native bridge, CLI hooks, stream metrics, tool-calls, v0.1.7 migration, duplicate delivery, rollback, retry, restart and undo")
+    exercise_scoped_and_global_fix(CLI, DAEMON)
+    print("Passed: native bridge, CLI hooks, stream metrics, tool-calls, v0.1.7 migration, Doctor Fix, duplicate delivery, rollback, retry, restart and undo")

@@ -391,13 +391,9 @@ impl Board {
                     c,
                 )
             }));
-        let issue_keys = if self.enabled(3) {
-            self.ackable_issue_keys(groups)
-        } else {
-            Vec::new()
-        };
-        let issue_bar = (!issue_keys.is_empty()).then(|| {
-            let count = issue_keys.len();
+        let issue_bar = (self.enabled(3) && !groups[3].is_empty()).then(|| {
+            let issue_keys = self.ackable_issue_keys(groups);
+            let count = groups[3].len();
             row()
                 .h(px(density::ISSUE_STRIP_H))
                 .flex_none()
@@ -424,7 +420,8 @@ impl Board {
                     .font_weight(FontWeight::SEMIBOLD),
                 )
                 .child(div().flex_1())
-                .child(
+                .child(self.issue_doctor_button("explorer-open-doctor", c))
+                .when(!issue_keys.is_empty(), |bar| bar.child(
                     button(
                         "explorer-ack-all-issues",
                         t("모두 확인함", "Acknowledge all"),
@@ -444,7 +441,7 @@ impl Board {
                             "관측 문제 {count}건을 모두 확인 처리합니다.\n공백·실패 이력은 보존되며 새 문제가 생기면 다시 표시됩니다."
                         )
                     })),
-                )
+                ))
         });
         board
             .children(issue_bar)

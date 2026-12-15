@@ -1150,11 +1150,11 @@ impl Board {
                     .child(dot(color))
                     .child(txt(status, 12., color)),
             );
-        if !scoped && open {
+        if !scoped {
             let source = source.to_owned();
             header = header.child(button(
                 format!("doctor-{source}"),
-                t("소스 진단", "Inspect source"),
+                t("소스 진단", "Source Doctor"),
                 false,
                 c,
                 move |b, _, c| b.open_doctor(source.clone(), None, c),
@@ -1186,9 +1186,7 @@ impl Board {
                             b.set_feed_paused(c, &source, !paused);
                             b.notice = format!("{source} · {}", b.notice);
                             b.poll_collector(c);
-                            if b.connection_source.as_deref() == Some(source.as_str()) {
-                                b.run_doctor(None, c);
-                            }
+                            b.run_doctor(None, c);
                         }
                     }
                 })
@@ -1197,11 +1195,16 @@ impl Board {
             );
         }
         col().child(header).when(open, |row| {
-            row.child(self.source_diagnostics(info, offline))
+            row.child(self.source_diagnostics(info, offline, c))
         })
     }
 
-    fn source_diagnostics(&self, mut info: ObservedSource, offline: bool) -> Div {
+    fn source_diagnostics(
+        &self,
+        mut info: ObservedSource,
+        offline: bool,
+        c: &Context<Self>,
+    ) -> Div {
         let mut body = col()
             .bg(rgb(BG))
             .border_t_1()
@@ -1350,7 +1353,21 @@ impl Board {
                                 SUB,
                             )),
                     )
-                    .child(txt(status, 12., color)),
+                    .child(txt(status, 12., color))
+                    .child({
+                        let src = session.source.clone();
+                        let sid = session.id.clone();
+                        button(
+                            format!("source-doctor-{}-{}", session.source, session.id),
+                            "Doctor",
+                            false,
+                            c,
+                            move |b, _, c| b.open_doctor(src.clone(), Some(sid.clone()), c),
+                        )
+                        .h(px(22.))
+                        .px(px(7.))
+                        .text_size(px(11.))
+                    }),
             );
         }
         body

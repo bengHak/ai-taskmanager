@@ -154,8 +154,12 @@ fn pending_antigravity_recovery(s: &Session) -> bool {
 }
 
 fn fresh_terminal_time(s: &Session, at: i64) -> bool {
+    fresh_terminal_time_at(s, at, chrono::Utc::now().timestamp_millis())
+}
+
+pub(crate) fn fresh_terminal_time_at(s: &Session, at: i64, checked: i64) -> bool {
     at > s.agent_state_at.max(s.since).max(s.progress)
-        && at <= chrono::Utc::now().timestamp_millis()
+        && at <= checked
         && s.local
             .as_ref()
             .and_then(|d| d.activity_at)

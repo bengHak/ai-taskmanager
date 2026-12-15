@@ -1548,11 +1548,25 @@ impl Board {
                 DIM,
                 11.5,
             ));
-            let header = if issue_keys.is_empty() {
-                timeline_group_header_shell(false).child(heading)
+            // Keep Doctor in the identity column, outside the time cursor's
+            // path, even when the detail sidebar narrows the timeline.
+            let mut header = if i == 3 {
+                timeline_group_header_shell(true)
+                    .child(
+                        row()
+                            .flex_none()
+                            .w(px(left_w))
+                            .gap(px(4.))
+                            .child(heading.gap(px(4.)).px(px(4.)))
+                            .child(self.issue_doctor_button("timeline-open-doctor", c)),
+                    )
+                    .child(div().flex_1())
             } else {
+                timeline_group_header_shell(false).child(heading)
+            };
+            if !issue_keys.is_empty() {
                 let count = issue_keys.len();
-                timeline_group_header_shell(true).child(heading).child(
+                header = header.child(
                     button(
                         "timeline-ack-all-issues",
                         t("모두 확인함", "Acknowledge all"),
@@ -1572,8 +1586,8 @@ impl Board {
                             "관측 문제 {count}건을 모두 확인 처리합니다.\n공백·실패 이력은 보존되며 새 문제가 생기면 다시 표시됩니다."
                         )
                     })),
-                )
-            };
+                );
+            }
             list = list.child(header);
             if closed {
                 continue;

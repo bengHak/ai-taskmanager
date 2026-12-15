@@ -28,6 +28,7 @@ def main():
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/debug")
     parser.add_argument("--doctor-only", action="store_true", help="Exercise scoped Doctor and verified idle reconciliation")
     parser.add_argument("--codex-doctor", action="store_true", help="Exercise Codex stream repair in the selected locale")
+    parser.add_argument("--doctor-fix-gui", action="store_true", help="Exercise global/source/session Doctor Fix and GUI discoverability")
     parser.add_argument("--local-only", action="store_true", help="Exercise local discovery using synthetic metadata")
     parser.add_argument("--onboarding-only", action="store_true", help="Exercise onboarding flow and empty monitor only")
     parser.add_argument("--chrome-transport", action="store_true", help="Exercise Chrome host transport repair")
@@ -543,6 +544,170 @@ def main():
             print(f"Passed desktop Codex Doctor in {env.get('AITM_LOCALE', 'ko')} "
                   f"at {env.get('AITM_QA_WINDOW', 'default')} with scoped issue and detail refresh.")
 
+        def doctor_fix_gui():
+            def tr(ko, en):
+                return en if env.get("AITM_LOCALE") == "en" else ko
+
+            def issue_count(count):
+                return tr("관측 문제", "Observation Issues") + f"   {count}"
+
+            loc_tag = env.get("AITM_LOCALE", "ko")
+            agy_dir = Path(env["GEMINI_CLI_HOME"]) / "antigravity-cli"
+            agy_dir.mkdir(parents=True, exist_ok=True)
+
+            english_connected = "Connected" if env.get("AITM_QA_WINDOW") == "compact" else "Local connected"
+            wait(tr("로컬 연결 정상", english_connected))
+
+            # 1. Direct Settings -> Observation open auto-runs read-only Doctor immediately.
+            button(tr("설정", "Settings"))
+            button(tr("관측 · Doctor", "Observation · Doctor"))
+            wait(tr("관측 진단 · Doctor", "Observation Doctor"))
+            wait(tr("진단 실행", "Run Doctor"))
+            wait(tr("관측 문제 없음", "No observation issues"))
+
+            # 2. Seed 3 observation issues: 1 fixable Codex stream, 1 fixable Antigravity idle, 1 unfixable Codex stream.
+            codex_ok = str(uuid.uuid4())
+            codex_unfixable = str(uuid.uuid4())
+            agy_ok = str(uuid.uuid4())
+            rollout, turn = start_rollout(Path(env["CODEX_HOME"]), codex_ok)
+            for sid in (codex_ok, codex_unfixable):
+                with start("aitm", "codex", stdin=subprocess.PIPE, stdout=subprocess.PIPE) as stream:
+                    stream.communicate(stream_start(sid), timeout=8)
+                    assert stream.returncode == 1
+            time.sleep(0.025)
+            rollout_event(rollout, "task_complete", turn)
+
+            def seed_idle(session, epoch):
+                started = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=30)
+                for seq, kind in enumerate(("agent.state", "observer.lost"), 1):
+                    event = dict(
+                        schema_version=1, event_id=f"dfg-agy-{epoch}-{seq}",
+                        source_id="Antigravity", session_id=session, epoch=epoch, seq=seq,
+                        observer_id="local-discovery",
+                        observed_at=(started + dt.timedelta(seconds=seq)).isoformat(),
+                        evidence="doctor-fix-gui fixture", kind=kind,
+                    )
+                    if seq == 1:
+                        event["payload"] = {"state": "working"}
+                    cli("replay", input=json.dumps(event) + "\n", stdout=None)
+                with closing(sqlite3.connect(agy_dir / "conversation_summaries.db")) as db, db:
+                    db.execute(
+                        "CREATE TABLE IF NOT EXISTS conversation_summaries "
+                        "(conversation_id TEXT PRIMARY KEY, status TEXT, killed INTEGER, last_modified_time TEXT)"
+                    )
+                    db.execute(
+                        "INSERT INTO conversation_summaries VALUES (?, 'CASCADE_RUN_STATUS_IDLE', 0, ?)",
+                        (session, dt.datetime.now(dt.timezone.utc).isoformat()),
+                    )
+
+            seed_idle(agy_ok, 1)
+            before = {s["id"]: s for s in json.loads(cli("snapshot"))["sessions"]}
+
+            # 3. Monitor Observation Issues strip shows Doctor entry button beside Ack all.
+            button(tr("모니터", "Explorer"))
+            wait(issue_count(3))
+            click(r"button .*" + re.escape(issue_count(3)))
+            wait("button " + tr("진단 실행 · Doctor", "Run Doctor"))
+            wait("button " + tr("모두 확인함", "Acknowledge all"))
+            capture(f"doctor-monitor-issues-{loc_tag}")
+
+            # 4. Clicking Run Doctor opens Observation Doctor with live batch summary & Doctor Fix CTA.
+            button(tr("진단 실행 · Doctor", "Run Doctor"))
+            wait(tr("관측 진단 · Doctor", "Observation Doctor"))
+            wait(tr("관측 문제 3건", "3 observation issues"))
+            wait(tr("자동 복구 가능 2건", "2 fixable"))
+            wait(tr("수동 확인 1건", "1 manual"))
+            wait("button " + tr("자동 복구 (Doctor Fix)", "Doctor Fix"))
+            assert {s["id"]: s for s in json.loads(cli("snapshot"))["sessions"]} == before
+            capture(f"doctor-before-fix-{loc_tag}")
+
+            # 5. Execute global Doctor Fix from GUI and verify UI + persisted DB state.
+            button(tr("자동 복구 (Doctor Fix)", "Doctor Fix"))
+            wait(tr("일부 항목 자동 복구 확인", "Verified partial repairs"))
+            wait(tr("복구 2/2건", "Fixed 2 of 2"))
+            wait(tr("남은 관측 문제 1건", "1 remaining"))
+            absent("button " + tr("자동 복구 (Doctor Fix)", "Doctor Fix"))
+            capture(f"doctor-after-fix-{loc_tag}")
+
+            after = {s["id"]: s for s in json.loads(cli("snapshot"))["sessions"]}
+            assert [m["phase"] for m in after[codex_ok]["marks"]] == ["Generating", "Gap", "Completed"]
+            assert after[agy_ok]["agent_state"] == "done"
+            assert after[agy_ok]["marks"][-1]["phase"] == "Inactive"
+            assert any(m["phase"] == "Gap" for m in after[agy_ok]["marks"])
+            assert not after[agy_ok].get("acknowledged_issue")
+            assert after[codex_unfixable] == before[codex_unfixable]
+
+            # 6. Monitor Observation Issues count updates from 3 to 1; healthy/completed Session Detail has Doctor button.
+            button(tr("모니터", "Explorer"))
+            wait(issue_count(1))
+            click(r"button .*" + re.escape(issue_count(1)))
+            click(r"button .*" + codex_ok[:8] + r".*" + tr("완료", "Completed"))
+            wait(tr("세션 상세", "Session Detail"))
+            wait("button " + tr("Doctor 진단", "Doctor"))
+            button(tr("Doctor 진단", "Doctor"))
+            wait(tr("관측 진단 · Doctor", "Observation Doctor"))
+            wait(tr("완료 근거 확인", "Completion recorded"))
+
+            # 7. Single-session Doctor Fix flow from GUI.
+            agy_single = str(uuid.uuid4())
+            seed_idle(agy_single, 2)
+            button(tr("모니터", "Explorer"))
+            wait(issue_count(2))
+            click(r"button .*" + re.escape(issue_count(2)))
+            click(r"button .*" + agy_single[:8])
+            wait(tr("연결 확인", "Check connection"))
+            button(tr("연결 확인", "Check connection"))
+            wait(tr("이 세션 복구 (Doctor Fix)", "Repair this session (Doctor Fix)"))
+            button(tr("이 세션 복구 (Doctor Fix)", "Repair this session (Doctor Fix)"))
+            wait(tr("유휴 상태 복원 확인", "Verified idle state and cleared observation issue"))
+            single_saved = next(
+                s for s in json.loads(cli("snapshot"))["sessions"] if s["id"] == agy_single
+            )
+            assert single_saved["agent_state"] == "done" and single_saved["marks"][-1]["phase"] == "Inactive"
+            assert not single_saved.get("acknowledged_issue")
+
+            # Source inspection from the timeline and quick session list must
+            # exclude the unrelated Codex issue throughout the repair.
+            agy_scoped = str(uuid.uuid4())
+            seed_idle(agy_scoped, 3)
+            button(tr("모니터", "Explorer"))
+            wait(issue_count(2))
+            button(tr("타임라인", "Timeline"))
+            click(r"button .*" + re.escape(issue_count(2)))
+            wait("button " + tr("진단 실행 · Doctor", "Run Doctor"))
+            capture(f"doctor-timeline-issues-{loc_tag}")
+            button(tr("진단 실행 · Doctor", "Run Doctor"))
+            wait(tr("관측 문제 2건", "2 observation issues"))
+            button("Antigravity · Doctor")
+            wait(tr("관측 문제 1건", "1 observation issue"))
+            wait(tr("자동 복구 가능 1건", "1 fixable"))
+            button(tr("진단 실행", "Run Doctor"))
+            wait("button " + tr("자동 복구 (Doctor Fix)", "Doctor Fix"))
+            capture(f"doctor-source-before-{loc_tag}")
+            button(tr("자동 복구 (Doctor Fix)", "Doctor Fix"))
+            wait(tr("복구 1/1건", "Fixed 1 of 1"))
+            wait(tr("남은 관측 문제 0건", "0 remaining"))
+            capture(f"doctor-source-after-{loc_tag}")
+            saved = {s["id"]: s for s in json.loads(cli("snapshot"))["sessions"]}
+            assert saved[agy_scoped]["marks"][-1]["phase"] == "Inactive"
+            assert saved[codex_unfixable] == before[codex_unfixable]
+            button(tr("모든 소스 보기", "Show all sources"))
+            wait(tr("수동 확인 1건", "1 manual"))
+            button(tr("모니터", "Explorer"))
+            button(tr("설정", "Settings"))
+            wait(tr("수동 확인 1건", "1 manual"))
+            button(tr("모니터", "Explorer"))
+            button(tr("로컬 연결 정상", english_connected) + " · Doctor")
+            wait(tr("전체 소스", "All sources"))
+            wait(tr("수동 확인 1건", "1 manual"))
+            button(tr("세션 진단", "Inspect"))
+            wait(tr("세션 · 진행 중 작업의 관측 연결 끊김", "Session · Observer disconnected"))
+            button(tr("‹  모니터", "‹  Explorer"))
+            wait(tr("세션 상세", "Session Detail"))
+            wait("text " + codex_unfixable)
+            print(f"Passed desktop Doctor Fix GUI in {loc_tag} with auto-diagnosis, Explorer and Timeline, "
+                  "global, source and single-session fixes, and healthy session Doctor.")
+
         def command_drilldown():
             def tr(ko, en):
                 return en if env.get("AITM_LOCALE") == "en" else ko
@@ -954,9 +1119,9 @@ def main():
             print("Passed session Tool Calls default, toggle, live refresh, session switch, reopen, and full log.")
 
         try:
-            if (args.local_only or args.doctor_only or args.codex_doctor or args.chrome_transport
-                    or args.command_drilldown or args.command_triage or args.command_mean or args.session_tool_calls
-                    or args.slowest_tool_calls):
+            if (args.local_only or args.doctor_only or args.codex_doctor or args.doctor_fix_gui
+                    or args.chrome_transport or args.command_drilldown or args.command_triage
+                    or args.command_mean or args.session_tool_calls or args.slowest_tool_calls):
                 env["AITM_SKIP_ONBOARDING"] = "1"
             if args.doctor_only:
                 env.update(AITM_LOCALE="en", GEMINI_CLI_HOME=directory, ORCA_DATA_DIR=directory)
@@ -995,6 +1160,9 @@ def main():
                 return
             if args.codex_doctor:
                 codex_doctor()
+                return
+            if args.doctor_fix_gui:
+                doctor_fix_gui()
                 return
             if args.doctor_only:
                 wait("Local connected")

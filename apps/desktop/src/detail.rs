@@ -1062,6 +1062,7 @@ impl Board {
                 .when_some(self.origin_badge(s), |r, (icon, color, text)| {
                     r.child(origin_pill(icon, color, text))
                 });
+            let doctor_key = (s.source.clone(), s.id.clone());
             let actions = row()
                 .flex_wrap()
                 .gap(px(5.))
@@ -1081,6 +1082,22 @@ impl Board {
                         },
                     )
                     .h(px(density::CONTROL_H)),
+                )
+                .child(
+                    button(
+                        "detail-doctor",
+                        t("Doctor 진단", "Doctor"),
+                        false,
+                        c,
+                        move |b, _, c| {
+                            b.open_doctor(doctor_key.0.clone(), Some(doctor_key.1.clone()), c);
+                        },
+                    )
+                    .h(px(density::CONTROL_H))
+                    .tooltip(tip(t(
+                        "이 세션의 관측 진단(Doctor)을 실행합니다.",
+                        "Open Observation Doctor for this session.",
+                    ))),
                 )
                 .children(self.parent_link(s, c))
                 .children(chrome.take());

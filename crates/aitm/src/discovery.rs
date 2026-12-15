@@ -1096,19 +1096,10 @@ fn recover_codex(db: &Mutex<Store>, cache: &mut Cache, homes: &[PathBuf]) -> Res
     let pending = db.lock().unwrap().codex_recovery_candidates()?;
     cache.retain_live(&pending.iter().map(|s| s.id.clone()).collect());
     for s in pending {
-        reconcile_codex(db, cache, homes, &s)?;
-    }
-    Ok(())
-}
-
-fn reconcile_codex(
-    db: &Mutex<Store>,
-    cache: &mut Cache,
-    homes: &[PathBuf],
-    s: &Session,
-) -> Result<()> {
-    if let Some(end) = codex_end(cache, homes, s) {
-        db.lock().unwrap().recover_codex_turn(&s.id, end)?;
+        let home = s.local.as_ref().and_then(|d| d.codex_home.as_ref());
+        if let Some(end) = codex_end(cache, home.map_or(homes, std::slice::from_ref), &s, None) {
+            db.lock().unwrap().recover_codex_turn(&s.id, end)?;
+        }
     }
     Ok(())
 }
@@ -1117,11 +1108,18 @@ fn codex_end(
     cache: &mut Cache,
     homes: &[PathBuf],
     s: &Session,
+    native_id: Option<&str>,
 ) -> Option<crate::telemetry::CodexTurnEnd> {
     let home = s.local.as_ref().and_then(|d| d.codex_home.as_ref());
-    home.map_or(homes, std::slice::from_ref)
-        .iter()
-        .find_map(|home| cache.codex(home, &s.id).ok()?.codex_turn_end)
+    let mut ids = [Some(s.id.as_str()), native_id.filter(|id| *id != s.id)]
+        .into_iter()
+        .flatten();
+    ids.find_map(|id| {
+        home.into_iter()
+            .chain(homes.iter().filter(|h| Some(*h) != home))
+            .find_map(|h| cache.codex(h, id).ok())
+    })?
+    .codex_turn_end
 }
 
 pub(crate) fn codex_stream_proof(s: &Session) -> Option<crate::telemetry::CodexExecCompletion> {
@@ -1138,19 +1136,9 @@ pub(crate) fn codex_stream_proof(s: &Session) -> Option<crate::telemetry::CodexE
 fn recover_antigravity(db: &Mutex<Store>, cache: &mut Cache, homes: &[PathBuf]) -> Result<()> {
     let pending = db.lock().unwrap().antigravity_recovery_candidates()?;
     for s in pending {
-        reconcile_antigravity(db, cache, homes, &s)?;
-    }
-    Ok(())
-}
-
-fn reconcile_antigravity(
-    db: &Mutex<Store>,
-    cache: &mut Cache,
-    homes: &[PathBuf],
-    s: &Session,
-) -> Result<()> {
-    if let Some(end) = antigravity_end(cache, homes, s) {
-        db.lock().unwrap().recover_antigravity_turn(&s.id, end)?;
+        if let Some(end) = antigravity_end(cache, homes, &s, None) {
+            db.lock().unwrap().recover_antigravity_turn(&s.id, end)?;
+        }
     }
     Ok(())
 }
@@ -1159,12 +1147,17 @@ fn antigravity_end(
     cache: &mut Cache,
     homes: &[PathBuf],
     s: &Session,
+    native_id: Option<&str>,
 ) -> Option<AntigravityTurnEnd> {
     let home = s.local.as_ref().and_then(|d| d.antigravity_home.as_ref());
-    let summary = home
+    let mut ids = [Some(s.id.as_str()), native_id.filter(|id| *id != s.id)]
         .into_iter()
-        .chain(homes.iter())
-        .find_map(|h| cache.antigravity_summary_entry(h, &s.id))?;
+        .flatten();
+    let summary = ids.find_map(|id| {
+        home.into_iter()
+            .chain(homes.iter().filter(|h| Some(*h) != home))
+            .find_map(|h| cache.antigravity_summary_entry(h, id))
+    })?;
     (summary.killed || summary.state == Some(AgentState::Done)).then_some(AntigravityTurnEnd {
         at: summary.modified_at,
         killed: summary.killed,
@@ -1190,33 +1183,132 @@ fn domain_end(domain: &OrcaDomainSnapshot, s: &Session) -> Option<crate::telemet
         .last_turn_settled
 }
 
-/// Source-time evidence only. Doctor may inspect these records with the
-/// collector offline. The store independently checks freshness on a repair.
-pub(crate) fn recorded_terminal(s: &Session) -> Option<(crate::Phase, i64)> {
-    let mut cache = Cache::default();
-    if s.source == "Codex"
-        && let Some(end) = codex_end(&mut cache, &default_codex_homes(), s)
-    {
-        return Some((crate::Phase::from_outcome(end.outcome), end.at));
+#[derive(Clone, Copy)]
+enum TerminalRecord {
+    Codex(crate::telemetry::CodexTurnEnd),
+    Orca(crate::telemetry::OrcaTurnEnd),
+    Antigravity { at: i64, killed: bool },
+}
+
+impl TerminalRecord {
+    fn evidence(self) -> (crate::Phase, i64) {
+        use crate::Phase;
+        match self {
+            Self::Codex(end) => (Phase::from_outcome(end.outcome), end.at),
+            Self::Orca(end) => (Phase::from_outcome(end.outcome), end.at),
+            Self::Antigravity { at, killed } => (
+                if killed {
+                    Phase::Interrupted
+                } else {
+                    Phase::Inactive
+                },
+                at,
+            ),
+        }
     }
-    if let Some(domain) = default_orca_domain_db().and_then(|p| cache.orca_domain(&p))
-        && let Some(end) = domain_end(&domain, s)
-    {
-        return Some((crate::Phase::from_outcome(end.outcome), end.at));
+
+    fn apply(self, db: &Mutex<Store>, s: &Session) -> Result<bool> {
+        let mut db = db.lock().unwrap();
+        match self {
+            Self::Codex(end) => db.recover_codex_turn(&s.id, end),
+            Self::Orca(end) => db.recover_orca_domain_turn(&s.source, &s.id, end),
+            Self::Antigravity { at, killed } => db.recover_antigravity_turn(
+                &s.id,
+                AntigravityTurnEnd {
+                    at: Some(at),
+                    killed,
+                },
+            ),
+        }
     }
-    if s.source == "Antigravity"
-        && let Some(end) = antigravity_end(&mut cache, &default_antigravity_homes(), s)
-    {
-        return Some((
-            if end.killed {
-                crate::Phase::Interrupted
-            } else {
-                crate::Phase::Inactive
-            },
-            end.at?,
-        ));
+}
+
+/// Reusable read-only provider cache for Doctor inspections across multiple sessions.
+pub(crate) struct ProviderInspectionCache {
+    cache: Cache,
+    codex_homes: Vec<PathBuf>,
+    agy_homes: Vec<PathBuf>,
+    orca_domain: Option<Arc<OrcaDomainSnapshot>>,
+    orca_available: bool,
+}
+
+impl ProviderInspectionCache {
+    pub(crate) fn new() -> Self {
+        let mut cache = Cache::default();
+        let orca_domain = default_orca_domain_db().and_then(|p| cache.orca_domain(&p));
+        Self {
+            cache,
+            codex_homes: default_codex_homes(),
+            agy_homes: default_antigravity_homes(),
+            orca_domain,
+            orca_available: orca_executable().is_some(),
+        }
     }
-    None
+
+    /// Source-time evidence only. Doctor may inspect these records with the
+    /// collector offline. The store independently checks freshness on a repair.
+    pub(crate) fn recorded_terminal(
+        &mut self,
+        s: &Session,
+        alias_hosts: &[String],
+    ) -> Option<(crate::Phase, i64)> {
+        self.terminal_record(s, alias_hosts)
+            .map(TerminalRecord::evidence)
+    }
+
+    // Diagnosis and repair must agree on which record wins. Re-read the
+    // providers in the collector and let Store validate the current session.
+    fn terminal_record(&mut self, s: &Session, alias_hosts: &[String]) -> Option<TerminalRecord> {
+        let domain = self.orca_domain.as_deref();
+        let native_id = domain.and_then(|d| {
+            let native = d.native_id_for_orca(&s.source, &s.id)?;
+            (d.orca_id_for_native(&s.source, native) == Some(s.id.as_str())).then_some(native)
+        });
+        let provider = match s.source.as_str() {
+            "Codex" => codex_end(&mut self.cache, &self.codex_homes, s, native_id)
+                .map(TerminalRecord::Codex),
+            "Antigravity" => antigravity_end(&mut self.cache, &self.agy_homes, s, native_id)
+                .and_then(|end| {
+                    Some(TerminalRecord::Antigravity {
+                        at: end.at?,
+                        killed: end.killed,
+                    })
+                }),
+            _ => None,
+        };
+        let orca = domain
+            .and_then(|domain| {
+                domain_end(domain, s).or_else(|| {
+                    alias_hosts
+                        .iter()
+                        .filter_map(|host| domain.get_by_orca(&s.source, host)?.last_turn_settled)
+                        .max_by_key(|turn| turn.at)
+                })
+            })
+            .map(TerminalRecord::Orca);
+        // A later generic idle timestamp must not erase a fresh explicit
+        // outcome. Conversely, a stale or future outcome cannot prove a turn.
+        let checked = chrono::Utc::now().timestamp_millis();
+        [provider, orca].into_iter().flatten().max_by_key(|record| {
+            let (phase, at) = record.evidence();
+            (
+                crate::store::fresh_terminal_time_at(s, at, checked),
+                phase != crate::Phase::Inactive,
+                at,
+                phase == crate::Phase::Failed,
+            )
+        })
+    }
+
+    pub(crate) fn can_query_orca_list(&self, s: &Session, alias_hosts: &[String]) -> bool {
+        self.orca_available
+            && (s.source == "Orca"
+                || self.orca_domain.as_deref().is_some_and(|d| {
+                    d.get_by_orca(&s.source, &s.id).is_some()
+                        || d.get_by_native(&s.source, &s.id).is_some()
+                })
+                || !alias_hosts.is_empty())
+    }
 }
 
 fn recover_orca_domain(
@@ -1429,34 +1521,27 @@ pub fn reconcile_session(db: &Mutex<Store>, source: &str, id: &str) -> Result<()
     if !s.observation_lost() {
         return Ok(());
     }
-    let mut cache = Cache::default();
-    if s.source == "Codex" {
-        reconcile_codex(db, &mut cache, &default_codex_homes(), &s)?;
-    }
-    let domain = default_orca_domain_db().and_then(|p| cache.orca_domain(&p));
-    if let Some(domain) = &domain {
-        reconcile_orca_domain(db, domain, &s)?;
-    }
-    if s.source == "Antigravity" {
-        reconcile_antigravity(db, &mut cache, &default_antigravity_homes(), &s)?;
-    }
-    // Query the Orca CLI only for a session known to belong to it.
-    let still_pending = db.lock().unwrap().session(source, id)?;
-    if !crate::store::pending_orca_recovery(&still_pending) {
+    let mut providers = ProviderInspectionCache::new();
+    let hosts = db.lock().unwrap().alias_hosts_for_native(source, id)?;
+    if let Some(record) = providers.terminal_record(&s, &hosts)
+        && record.apply(db, &s)?
+    {
         return Ok(());
     }
-    let known_host = source == "Orca"
-        || domain.as_ref().is_some_and(|d| {
-            d.get_by_orca(source, id).is_some() || d.get_by_native(source, id).is_some()
-        })
-        || !db
-            .lock()
-            .unwrap()
-            .alias_hosts_for_native(source, id)?
-            .is_empty();
-    if known_host && let Some(cli) = orca_executable() {
+    // A missing or stale record is never an idle signal. Only query a known
+    // Orca session, and only while its observation is still pending.
+    let still_pending = db.lock().unwrap().session(source, id)?;
+    if crate::store::pending_orca_recovery(&still_pending)
+        && providers.can_query_orca_list(&still_pending, &hosts)
+        && let Some(cli) = orca_executable()
+    {
         let listed = orca_list(&cli)?;
-        reconcile_orca_rows(db, &listed, domain.as_deref(), vec![still_pending])?;
+        reconcile_orca_rows(
+            db,
+            &listed,
+            providers.orca_domain.as_deref(),
+            vec![still_pending],
+        )?;
     }
     Ok(())
 }
@@ -3345,6 +3430,213 @@ mod tests {
             Some("Fix telemetry hydration".to_owned())
         );
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn provider_inspection_resolves_native_alias_fallback_home_and_freshest_terminal() {
+        let dir = std::env::temp_dir().join(format!("aitm-provider-insp-{}", Uuid::new_v4()));
+        let codex_home = dir.join("codex");
+        let stale_home = dir.join("other-codex");
+        let agy_home = dir.join("agy");
+        std::fs::create_dir_all(codex_home.join("sessions")).unwrap();
+        std::fs::create_dir_all(&stale_home).unwrap();
+        std::fs::create_dir_all(&agy_home).unwrap();
+
+        let orca_codex_id = "11111111-1111-4111-8111-111111111111";
+        let native_codex_id = "22222222-2222-4222-8222-222222222222";
+        let orca_agy_id = "33333333-3333-4333-8333-333333333333";
+        let native_agy_id = "44444444-4444-4444-8444-444444444444";
+
+        let now = Utc::now();
+        let older = now - Duration::seconds(40);
+        let started = now - Duration::seconds(20);
+        let finished = now - Duration::seconds(5);
+
+        // Codex rollout under native_codex_id with fresh task_complete.
+        let rollout = codex_home.join("sessions/rollout.jsonl");
+        std::fs::write(
+            &rollout,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "timestamp": started.to_rfc3339(),
+                    "type": "event_msg",
+                    "payload": {"type": "task_started"}
+                }),
+                serde_json::json!({
+                    "timestamp": finished.to_rfc3339(),
+                    "type": "event_msg",
+                    "payload": {"type": "task_complete"}
+                }),
+            ),
+        )
+        .unwrap();
+        let cdb = rusqlite::Connection::open(codex_home.join("state_5.sqlite")).unwrap();
+        cdb.execute(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, model TEXT, git_branch TEXT, tokens_used INTEGER)",
+            [],
+        )
+        .unwrap();
+        cdb.execute(
+            "INSERT INTO threads VALUES (?1, ?2, '/project', NULL, NULL, 0)",
+            rusqlite::params![native_codex_id, rollout.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+
+        // Antigravity summary under native_agy_id with fresh IDLE (newer than stale domain record).
+        let adb = rusqlite::Connection::open(agy_home.join("conversation_summaries.db")).unwrap();
+        adb.execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT NOT NULL, killed NUMERIC NOT NULL DEFAULT 0, last_modified_time DATETIME NOT NULL)",
+            [],
+        )
+        .unwrap();
+        adb.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'CASCADE_RUN_STATUS_IDLE', 0, ?2)",
+            rusqlite::params![
+                native_agy_id,
+                finished.format("%Y-%m-%d %H:%M:%S%.6f+00:00").to_string()
+            ],
+        )
+        .unwrap();
+
+        // Orca domain DB maps orca IDs to native IDs; Antigravity has an older stale lastTurn.
+        let domain_path = dir.join("agent-session-domain.db");
+        let odb = rusqlite::Connection::open(&domain_path).unwrap();
+        odb.execute(
+            "CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, adopted_native_id TEXT, record_json TEXT NOT NULL)",
+            [],
+        )
+        .unwrap();
+        odb.execute(
+            "INSERT INTO agent_session_records VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                orca_codex_id,
+                native_codex_id,
+                serde_json::json!({"provider": "codex"}).to_string()
+            ],
+        )
+        .unwrap();
+        odb.execute(
+            "INSERT INTO agent_session_records VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                orca_agy_id,
+                native_agy_id,
+                serde_json::json!({
+                    "provider": "antigravity",
+                    "lastTurn": {
+                        "state": "settled",
+                        "outcome": "success",
+                        "at": older.timestamp_millis()
+                    }
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+
+        let mut cache = Cache::default();
+        let domain = cache.orca_domain(&domain_path);
+        let mut inspector = ProviderInspectionCache {
+            cache,
+            codex_homes: vec![codex_home.clone()],
+            agy_homes: vec![agy_home.clone()],
+            orca_domain: domain,
+            orca_available: false,
+        };
+
+        // Codex session tracked by Orca host ID with a stale local.codex_home falls back to default homes + native ID.
+        let codex_session = Session {
+            source: "Codex".into(),
+            id: orca_codex_id.into(),
+            since: started.timestamp_millis(),
+            agent_state: Some(AgentState::Working),
+            agent_state_at: started.timestamp_millis(),
+            observers: [("local-discovery".into(), false)].into(),
+            local: Some(crate::telemetry::LocalDetails {
+                codex_home: Some(stale_home),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            inspector.recorded_terminal(&codex_session, &[]),
+            Some((crate::Phase::Completed, finished.timestamp_millis()))
+        );
+
+        // Antigravity session tracked by Orca host ID picks fresher IDLE summary over stale domain lastTurn.
+        let agy_session = Session {
+            source: "Antigravity".into(),
+            id: orca_agy_id.into(),
+            since: started.timestamp_millis(),
+            agent_state: Some(AgentState::Working),
+            agent_state_at: started.timestamp_millis(),
+            observers: [("local-discovery".into(), false)].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            inspector.recorded_terminal(&agy_session, &[]),
+            Some((crate::Phase::Inactive, finished.timestamp_millis()))
+        );
+        let failure_time = finished.timestamp_millis() - 1;
+        let domain = Arc::make_mut(inspector.orca_domain.as_mut().unwrap());
+        domain
+            .by_orca
+            .get_mut("Antigravity")
+            .unwrap()
+            .get_mut(orca_agy_id)
+            .unwrap()
+            .last_turn_settled = Some(crate::telemetry::OrcaTurnEnd {
+            at: failure_time,
+            outcome: crate::Outcome::Failed,
+        });
+        assert_eq!(
+            inspector.recorded_terminal(&agy_session, &[]),
+            Some((crate::Phase::Failed, failure_time))
+        );
+
+        // Reconciling via native_id recovers the Codex session stored under its Orca host ID.
+        let store = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
+        {
+            let mut db = store.lock().unwrap();
+            db.ingest(&Event {
+                schema_version: 1,
+                event_id: "codex-host-1".into(),
+                source_id: "Codex".into(),
+                session_id: orca_codex_id.into(),
+                observer_id: "local-discovery".into(),
+                epoch: 1,
+                seq: 1,
+                observed_at: started,
+                request_id: String::new(),
+                run_id: String::new(),
+                call_id: String::new(),
+                evidence: "fixture".into(),
+                change: Change::AgentState {
+                    state: AgentState::Working,
+                },
+            })
+            .unwrap();
+            let active = db.session("Codex", orca_codex_id).unwrap();
+            db.disconnect(&active, "local-discovery", "fixture")
+                .unwrap();
+        }
+        assert!(
+            inspector
+                .terminal_record(&codex_session, &[])
+                .unwrap()
+                .apply(&store, &codex_session)
+                .unwrap()
+        );
+        let recovered = store
+            .lock()
+            .unwrap()
+            .session("Codex", orca_codex_id)
+            .unwrap();
+        assert!(!recovered.observation_lost());
+        assert_eq!(recovered.phase(), crate::Phase::Completed);
+
+        drop((cdb, adb, odb));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

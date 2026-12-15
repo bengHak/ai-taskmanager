@@ -960,10 +960,8 @@ impl Board {
         } else if self.display {
             self.display = false;
             self.notice.clear();
-        } else if self.connection_source.take().is_some() {
-            self.page = Page::Monitor;
-            self.detail = true;
-            self.notice.clear();
+        } else if self.connection_source.is_some() {
+            self.back_from_doctor();
         } else if self.resource.take().is_some() {
             self.notice.clear();
         } else if self.detail {
@@ -1225,8 +1223,12 @@ impl Board {
             let show_update_dot =
                 page == Page::Settings && self.update_status.has_available_update();
             bar = bar.child(
-                raw_control(page.name(), page.name(), active, c, move |b, _, _| {
-                    b.go(page)
+                raw_control(page.name(), page.name(), active, c, move |b, _, c| {
+                    b.go(page);
+                    if page == Page::Settings && b.settings_section == SettingsSection::Observation
+                    {
+                        b.run_doctor(None, c);
+                    }
                 })
                 .aria_selected(active)
                 .h(px(28.))
@@ -1320,36 +1322,46 @@ impl Board {
                     )
                 },
             )
-            .child(
-                row()
-                    .ml(px(if compact { 4. } else { 6. }))
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(7.))
-                            .rounded_full()
-                            .bg(rgb(if self.status.is_none() { GREEN } else { AMBER })),
-                    )
-                    .child(
-                        txt(
-                            if self.status.is_none() {
-                                if compact {
-                                    t("로컬 연결 정상", "Connected")
-                                } else {
-                                    t("로컬 연결 정상", "Local connected")
-                                }
-                            } else if compact {
-                                t("수집기 연결 대기", "Connecting")
-                            } else {
-                                t("수집기 연결 대기", "Waiting for collector")
-                            },
-                            if compact { 11. } else { 12. },
-                            SUB,
-                        )
+            .child({
+                let status_label = if self.status.is_none() {
+                    if compact {
+                        t("로컬 연결 정상", "Connected")
+                    } else {
+                        t("로컬 연결 정상", "Local connected")
+                    }
+                } else if compact {
+                    t("수집기 연결 대기", "Connecting")
+                } else {
+                    t("수집기 연결 대기", "Waiting for collector")
+                };
+                raw_control(
+                    "top-open-doctor",
+                    format!("{status_label} · Doctor"),
+                    false,
+                    c,
+                    |b, _, c| b.open_global_doctor(c),
+                )
+                .ml(px(if compact { 4. } else { 6. }))
+                .h(px(26.))
+                .px(px(7.))
+                .gap(px(6.))
+                .bg(gpui::transparent_black())
+                .border_color(gpui::transparent_black())
+                .hover(|s| s.bg(rgb(RAISED)).border_color(rgb(LINE)))
+                .tooltip(tip(t("관측 진단 · Doctor 열기", "Open Observation Doctor")))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(7.))
+                        .rounded_full()
+                        .bg(rgb(if self.status.is_none() { GREEN } else { AMBER })),
+                )
+                .child(
+                    txt(status_label, if compact { 11. } else { 12. }, SUB)
                         .font_weight(FontWeight::MEDIUM),
-                    ),
-            )
+                )
+                .child(txt("Doctor", if compact { 11. } else { 12. }, ACCENT))
+            })
     }
 }
 impl Render for Board {

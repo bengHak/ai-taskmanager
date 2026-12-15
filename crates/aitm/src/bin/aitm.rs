@@ -6,11 +6,17 @@ use std::io::{self, BufRead, Read, Write};
 #[path = "aitm/windows_preview.rs"]
 mod windows_preview;
 
-const DOCTOR_HELP: &str = "Usage: aitm doctor [--source SOURCE] [--session ID] [--json] [--fix | --repair ACTION]
-Inspect local observation without changing anything. Use the exact source shown in AITM.
---fix runs one safe repair for the selected session. It never resumes, restarts or opens tabs.
---repair accepts restart, resume, rescan, resync, or register-host. Rescan and resync require a session.
-Exit 0 for a diagnostic or verified action, 2 for an unavailable or unverified action.";
+const DOCTOR_HELP: &str =
+    "Usage: aitm doctor [--source SOURCE] [--session ID] [--json] [--fix | --repair ACTION]
+Run a read-only diagnosis of all sources, one source, or one session.
+Use the exact source shown in AITM. Add --json for a redacted report.
+
+  --fix            Apply safe repairs in scope and verify each result.
+                   Never resume a paused source, clear failed runs, or open tabs.
+  --repair ACTION  Choose restart, resume, rescan, resync, or register-host.
+                   Rescan and resync require a session. Resume requires a source.
+
+Exit 0 for diagnosis or at least one verified repair. Exit 2 if no repair was verified.";
 
 const TOOL_CALLS_HELP: &str = "Usage:
   aitm tool-calls [--source S] [--session ID] [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
@@ -58,12 +64,6 @@ fn doctor_command(mut args: impl Iterator<Item = String>) -> Result<()> {
         }
     }
     let report = if let Some(a) = action {
-        if a == doctor::Action::Fix {
-            ensure!(
-                target.source.is_some() && target.session.is_some(),
-                "--fix requires --source and --session"
-            );
-        }
         if !json {
             eprintln!("Requested {}", a.flag());
         }
@@ -75,6 +75,10 @@ fn doctor_command(mut args: impl Iterator<Item = String>) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         let loc = locale::Locale::En;
+        let scope = report
+            .summary
+            .as_ref()
+            .map_or(doctor::Scope::Global, |s| s.scope);
         println!(
             "Observation Doctor · {} · app {} ({})",
             report.checked_at, report.app_version, report.app_build
@@ -90,9 +94,44 @@ fn doctor_command(mut args: impl Iterator<Item = String>) -> Result<()> {
             println!(
                 "{} · {}{}",
                 c.component,
-                c.finding.label(loc),
+                c.label(loc),
                 c.at.map(|at| format!(" · {at}")).unwrap_or_default()
             );
+        }
+        if let Some(summary) = &report.summary
+            && summary.scope != doctor::Scope::Session
+        {
+            println!(
+                "{} · {} observation issues · {} fixable · {} manual · {} paused · {} failed",
+                if summary.scope == doctor::Scope::Global {
+                    "Summary (all sources)"
+                } else {
+                    "Summary (selected source)"
+                },
+                summary.issue_sessions,
+                summary.fixable_total,
+                summary.manual_sessions,
+                summary.paused_sessions,
+                summary.failed_sessions
+            );
+            for item in &summary.items {
+                if item.fixable > 0 {
+                    println!(
+                        "  - {} · {} · {} ({} fixable)",
+                        item.component,
+                        item.finding.label(loc),
+                        item.count,
+                        item.fixable
+                    );
+                } else {
+                    println!(
+                        "  - {} · {} · {}",
+                        item.component,
+                        item.finding.label(loc),
+                        item.count
+                    );
+                }
+            }
         }
         for hint in &report.guidance {
             println!("{}", hint.label(loc));
@@ -100,7 +139,7 @@ fn doctor_command(mut args: impl Iterator<Item = String>) -> Result<()> {
         for action in &report.actions {
             println!(
                 "{} · {}",
-                action.label(loc),
+                action.label_for_scope(scope, loc),
                 if *action == doctor::Action::Fix {
                     "--fix".into()
                 } else {
@@ -111,18 +150,23 @@ fn doctor_command(mut args: impl Iterator<Item = String>) -> Result<()> {
         if let Some(f) = report.repair {
             println!("{}", f.label(loc));
         }
+        if let Some(rs) = &report.repair_summary {
+            println!(
+                "Repair summary · fixed {}/{} · unchanged {} · failed {} · remaining issues {}",
+                rs.fixed, rs.attempted, rs.unchanged, rs.failed, rs.remaining_issues
+            );
+            for item in &rs.items {
+                println!(
+                    "  - {} · {} · {} ({})",
+                    item.component,
+                    item.status.label(loc),
+                    item.finding.label(loc),
+                    item.count
+                );
+            }
+        }
     }
-    if report.repair.is_some_and(|f| {
-        !matches!(
-            f,
-            doctor::Finding::NewSignal
-                | doctor::Finding::RestoredIdle
-                | doctor::Finding::ConfirmedEnd
-                | doctor::Finding::Resumed
-                | doctor::Finding::Registered
-                | doctor::Finding::FreshCollector
-        )
-    }) {
+    if report.repair.is_some_and(|f| !f.is_verified_repair()) {
         std::process::exit(2);
     }
     Ok(())

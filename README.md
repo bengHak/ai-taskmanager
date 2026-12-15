@@ -88,7 +88,9 @@ Normal runs store data in the user's application data directory. On Windows, you
 
 ### Observation Doctor
 
-Open **Observation Issues**, select a session, and choose **Check connection**. Settings → Observation opens Doctor with that session selected. **Run Doctor** checks the collector, version and build, source discovery, and the last observer or run evidence. For Chrome it checks host registration separately from a profile response, matching tab, and observed traffic. Older extensions can answer a profile ping without identifying a tab. **Copy report** copies the same redacted fields as CLI JSON, including timestamps in Unix milliseconds.
+Open **Settings → Observation · Doctor** or click the connection indicator in the top bar. A read-only diagnosis starts automatically. You can also choose **Run Doctor** in the **Observation Issues** strip in Tree List or Timeline, **Source Doctor** beside a source, or **Doctor** in Session Detail. The scope appears beside the Doctor heading.
+
+Doctor checks the collector, version and build, source discovery, and sessions with active observation issues. For Chrome it checks host registration separately from a profile response, matching tab, and observed traffic. Older extensions can answer a profile ping without identifying a tab. **Copy report** copies the same redacted fields as CLI JSON, including timestamps in Unix milliseconds.
 
 Run the read-only Doctor command for your installation. On Windows, open PowerShell in the extracted ZIP folder containing `aitm.exe` and `Start AITM.cmd`.
 
@@ -104,12 +106,18 @@ Append the options below to the command for your installation. For example, in t
 
 | To do this | Append these options |
 | --- | --- |
+| Run safe automatic repairs across all non-paused sources | `--fix` |
+| Run safe automatic repairs for one source | `--source Codex --fix` |
 | Diagnose a Codex session and print JSON | `--source Codex --session SESSION_ID --json` |
 | Repair an Antigravity session | `--source Antigravity --session SESSION_ID --fix` |
 | Resync an open ChatGPT conversation | `--source 'ChatGPT · PROFILE8' --session CONVERSATION_ID --repair resync` |
 | Show all options | `--help` |
 
-Use the exact source from the app, including the eight-character profile suffix for a Chrome source. Plain diagnosis leaves preferences and history untouched and can read saved history with the collector offline. **Repair this session** (CLI `--fix`) rechecks the selected local session against its provider records, or requests a snapshot from an already-open matching Chrome tab. A newer, authoritative idle record can move a session out of Observation Issues while keeping its Gap marks. A confirmed completion or failure keeps its own outcome. Missing tabs, quiet hooks, and missing files cannot establish what happened during a gap.
+Use the exact source from the app, including the eight-character profile suffix for a Chrome source. Plain diagnosis leaves preferences and history untouched and can read saved history with the collector offline.
+
+Choose **Doctor Fix** (`--fix`) to apply eligible repairs in the displayed scope. Doctor checks local sessions against saved provider records and requests snapshots from matching Chrome tabs that are already open. Global and source checks can also restart an offline or replaceable collector and re-register the Chrome host when a relevant extension ID is known. The repair summary shows verified results, unchanged or failed attempts, and remaining session issues. A batch exits with status 0 if at least one repair was verified, even when other issues remain. It exits with status 2 if none were verified.
+
+Doctor Fix never resumes paused sources, clears failed runs, or opens browser tabs. A newer, authoritative idle record can move a session out of Observation Issues while keeping its Gap marks. A confirmed completion or failure keeps its own outcome. Missing tabs, quiet hooks, and missing files cannot establish what happened during a gap.
 
 For a newly created `codex exec --json` thread whose stream to `aitm codex` ends early, Doctor can verify the original run's completion from its local Codex rollout. The rollout must establish a single, matching turn that completed after the stream disconnected. Repair preserves the run and its Gap history.
 

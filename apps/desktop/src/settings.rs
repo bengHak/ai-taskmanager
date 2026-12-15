@@ -26,7 +26,7 @@ impl SettingsSection {
             #[cfg(target_os = "macos")]
             Self::TopBar => t("상단 바", "Top Bar"),
             Self::Connections => t("연결", "Connections"),
-            Self::Observation => t("관측", "Observation"),
+            Self::Observation => t("관측 · Doctor", "Observation · Doctor"),
         }
     }
 
@@ -233,7 +233,11 @@ impl Board {
             row().p(px(6.)).gap(px(4.)).border_b_1()
         } else {
             col()
-                .w(px(density::SETTINGS_NAV_W))
+                .w(px(if locale().is_en() {
+                    204.
+                } else {
+                    density::SETTINGS_NAV_W
+                }))
                 .p(px(8.))
                 .gap(px(2.))
                 .border_r_1()
@@ -245,17 +249,33 @@ impl Board {
             let selected = self.settings_section == section;
             let show_update_dot =
                 section == SettingsSection::General && self.update_status.has_available_update();
+            let show_issue_dot = section == SettingsSection::Observation
+                && (self.status.is_some()
+                    || self
+                        .data
+                        .sessions
+                        .iter()
+                        .any(|s| s.has_unacknowledged_issue()));
+            let nav_dot = if show_update_dot {
+                Some(ACCENT)
+            } else if show_issue_dot {
+                Some(RED)
+            } else {
+                None
+            };
             nav = nav.child(
                 control(
                     format!("settings-{}", section.name()),
                     section.name(),
                     selected,
                     c,
-                    move |b, _, _| {
+                    move |b, _, c| {
                         if b.settings_section != section {
                             b.settings_section = section;
                             if section == SettingsSection::Connections {
                                 b.refresh_chrome_host();
+                            } else if section == SettingsSection::Observation {
+                                b.run_doctor(None, c);
                             }
                             b.notice.clear();
                         }
@@ -266,6 +286,7 @@ impl Board {
                 .when(!compact, |tab| tab.w_full())
                 .h(px(density::SETTINGS_NAV_ITEM_H))
                 .px(px(10.))
+                .gap(px(5.))
                 .text_size(px(12.5))
                 .bg(rgb(if selected { RAISED } else { BG }))
                 .border_color(rgb(if selected { LINE } else { BG }))
@@ -275,8 +296,10 @@ impl Board {
                     14.5,
                 ))
                 .child(section.name())
-                .when(show_update_dot && !compact, |tab| tab.child(div().flex_1()))
-                .when(show_update_dot, |tab| tab.child(dot(ACCENT))),
+                .when(nav_dot.is_some() && !compact, |tab| {
+                    tab.child(div().flex_1())
+                })
+                .when_some(nav_dot, |tab, color| tab.child(dot(color))),
             );
         }
         nav
@@ -296,10 +319,7 @@ impl Board {
             format!("‹  {}", Page::Monitor.name()),
             false,
             c,
-            |b, _, _| {
-                b.go(Page::Monitor);
-                b.detail = b.chosen().is_some();
-            },
+            |b, _, _| b.back_from_doctor(),
         ));
         if self.settings_section == SettingsSection::Observation {
             route = route.child(button(
@@ -313,6 +333,7 @@ impl Board {
                     b.observation_search
                         .update(c, |input, c| input.set_value("", w, c));
                     b.notice.clear();
+                    b.run_doctor(None, c);
                 },
             ));
             if let Some(guide) = source_guide(src) {
@@ -380,10 +401,12 @@ impl Board {
             SettingsSection::Connections => self.connection_settings(body, c),
             SettingsSection::Observation => self.observation_settings(body, c),
         };
-        let content = col()
-            .flex_1()
-            .child(header)
-            .child(scroll(section.scroll_id(), body));
+        let content = col().flex_1().child(header).child(
+            scroll(section.scroll_id(), body)
+                .when(section == SettingsSection::Observation, |view| {
+                    view.track_scroll(&self.doctor.scroll)
+                }),
+        );
         let layout = if compact {
             col()
         } else {
