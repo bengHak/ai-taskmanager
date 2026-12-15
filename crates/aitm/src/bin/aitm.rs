@@ -246,6 +246,10 @@ fn main() -> Result<()> {
                 args.next();
                 return usage::dashboard::print_report(args);
             }
+            if args.peek().is_some_and(|a| a == "subscriptions") {
+                args.next();
+                return usage::quota_attribution::print_subscriptions_report(args);
+            }
             let mut query = usage::Query::default();
             while let Some(arg) = args.next() {
                 match arg.as_str() {
@@ -367,7 +371,7 @@ fn main() -> Result<()> {
         None => native()?,
         Some(origin) if origin.starts_with("chrome-extension://") => native()?,
         _ => anyhow::bail!(
-            "usage: aitm doctor [--source SOURCE] [--session ID] [--json] [--fix | --repair ACTION] | chrome unregister | snapshot | rescan | monitor-clients | usage [--client ID] [--search TEXT] [--page N] [--refresh] | tool-calls [--help] | replay [--client ID] < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT | ack-issue/undo-issue SOURCE SESSION | ack-all-issues | focus/refresh-browser/reopen-browser SOURCE SESSION | update [--check] [--json] [--yes]"
+            "usage: aitm doctor [--source SOURCE] [--session ID] [--json] [--fix | --repair ACTION] | chrome unregister | snapshot | rescan | monitor-clients | usage [dashboard | subscriptions | --client ID] [--search TEXT] [--page N] [--refresh] | tool-calls [--help] | replay [--client ID] < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT | ack-issue/undo-issue SOURCE SESSION | ack-all-issues | focus/refresh-browser/reopen-browser SOURCE SESSION | update [--check] [--json] [--yes]"
         ),
     }
     Ok(())

@@ -24,6 +24,10 @@ pub fn sources() -> impl Iterator<Item = (&'static str, &'static str)> {
         .filter_map(|id| Some((id.as_str(), source(id)?)))
 }
 
+pub fn client_id(source_name: &str) -> Option<&'static str> {
+    sources().find_map(|(id, src)| (src == source_name).then_some(id))
+}
+
 pub(crate) fn provider(name: &str) -> Option<&'static str> {
     let name = name.trim();
     let key = name.to_ascii_lowercase();

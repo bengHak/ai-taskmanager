@@ -115,11 +115,18 @@ impl Board {
             .w_full()
             .child(measures(&r.main.summary))
             .child(line());
+        let scoped_repo = r
+            .key
+            .query
+            .scope
+            .iter()
+            .any(|k| matches!(k, Bucket::Repo(_)));
         let choices: &[Group] = match screen {
             Screen::Overview => &[Group::Hour, Group::Day, Group::Month],
             Screen::Time => &[Group::Hour, Group::Profile, Group::Day, Group::Month],
             Screen::Models => &[Group::Model, Group::Provider, Group::ClientModel],
-            Screen::Projects => &[Group::Project, Group::Session],
+            Screen::Projects if scoped_repo => &[Group::Worktree, Group::Folder, Group::Session],
+            Screen::Projects => &[Group::Repo, Group::Folder, Group::Session],
             _ => &[],
         };
         let compare = r

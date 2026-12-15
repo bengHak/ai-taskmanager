@@ -393,3 +393,178 @@ fn exports_include_every_filtered_row_across_pages() {
         serde_json::from_str(&export(&report.rows, &q, "UTC", 1, false)).unwrap();
     assert_eq!(doc["rows"].as_array().unwrap().len(), 87);
 }
+
+#[test]
+fn repo_worktree_and_folder_groups_preserve_deleted_worktrees_and_never_export_paths() {
+    use crate::workspace::{SessionWorkspace, WorkspaceCatalog, WorkspaceEntry, WorkspaceLookup};
+
+    let main_cwd = "/Users/secret-owner/code/ai-taskmanager";
+    let wt_cwd = "/Users/secret-owner/orca/workspaces/ai-taskmanager/feat-quota";
+    let nongit_cwd = "/Users/secret-owner/scratch/notes";
+    let main_hash = crate::workspace::cwd_hash(main_cwd);
+    let wt_hash = crate::workspace::cwd_hash(wt_cwd);
+    let nongit_hash = crate::workspace::cwd_hash(nongit_cwd);
+    let repo_id = crate::workspace::sha256_hex("git:/Users/secret-owner/code/ai-taskmanager/.git");
+    let wt_main_id = crate::workspace::sha256_hex(&format!("wt:{main_cwd}"));
+    let wt_feat_id = crate::workspace::sha256_hex(&format!("wt:{wt_cwd}"));
+
+    let catalog = WorkspaceCatalog {
+        revision: 1,
+        entries: vec![
+            WorkspaceEntry {
+                cwd_hash: main_hash.clone(),
+                claude_slug_hash: None,
+                cwd: main_cwd.into(),
+                folder_label: "ai-taskmanager".into(),
+                repo_id: Some(repo_id.clone()),
+                repo_name: Some("ai-taskmanager".into()),
+                repo_root: Some(main_cwd.into()),
+                git_common_dir: Some(format!("{main_cwd}/.git")),
+                remote_url_norm: Some("github.com/benghak/ai-taskmanager".into()),
+                worktree_id: Some(wt_main_id.clone()),
+                worktree_root: Some(main_cwd.into()),
+                worktree_name: Some("ai-taskmanager".into()),
+                is_main_worktree: Some(true),
+                last_branch: Some("main".into()),
+                resolution_source: "git_fs".into(),
+                deleted: false,
+            },
+            WorkspaceEntry {
+                cwd_hash: wt_hash.clone(),
+                claude_slug_hash: None,
+                cwd: wt_cwd.into(),
+                folder_label: "feat-quota".into(),
+                repo_id: Some(repo_id.clone()),
+                repo_name: Some("ai-taskmanager".into()),
+                repo_root: Some(main_cwd.into()),
+                git_common_dir: Some(format!("{main_cwd}/.git")),
+                remote_url_norm: Some("github.com/benghak/ai-taskmanager".into()),
+                worktree_id: Some(wt_feat_id.clone()),
+                worktree_root: Some(wt_cwd.into()),
+                worktree_name: Some("feat-quota".into()),
+                is_main_worktree: Some(false),
+                last_branch: Some("feat/quota".into()),
+                resolution_source: "git_fs".into(),
+                deleted: true,
+            },
+            WorkspaceEntry {
+                cwd_hash: nongit_hash.clone(),
+                claude_slug_hash: None,
+                cwd: nongit_cwd.into(),
+                folder_label: "notes".into(),
+                repo_id: None,
+                repo_name: None,
+                repo_root: None,
+                git_common_dir: None,
+                remote_url_norm: None,
+                worktree_id: None,
+                worktree_root: None,
+                worktree_name: None,
+                is_main_worktree: None,
+                last_branch: None,
+                resolution_source: "non_git".into(),
+                deleted: false,
+            },
+        ],
+        sessions: vec![SessionWorkspace {
+            client: "claude".into(),
+            session_id: "claude-wt".into(),
+            cwd_hash: wt_hash.clone(),
+            git_branch: Some("feat/quota".into()),
+        }],
+    };
+    let lookup = Arc::new(WorkspaceLookup::from_catalog(&catalog));
+
+    let mut r1 = obs(
+        "codex",
+        "gpt-5",
+        "s1",
+        "2026-11-01T05:00:00Z",
+        100,
+        0,
+        Some(0.5),
+    );
+    r1.project = Some((main_hash.clone(), "ai-taskmanager".into()));
+
+    let mut r2 = obs(
+        "claude",
+        "claude-sonnet-4-6",
+        "claude-wt",
+        "2026-11-01T05:10:00Z",
+        200,
+        0,
+        Some(1.0),
+    );
+    r2.project = Some(("lossy-slug-hash".into(), "feat-quota".into()));
+
+    let mut r3 = obs(
+        "codex",
+        "gpt-5",
+        "s3",
+        "2026-11-01T05:20:00Z",
+        50,
+        0,
+        Some(0.25),
+    );
+    r3.project = Some((nongit_hash.clone(), "notes".into()));
+
+    let today = date("2026-11-01");
+    let index = Index::with_workspaces(vec![r1, r2, r3], chrono_tz::UTC, lookup);
+
+    // Group::Repo combines main + deleted worktree under one repo, and isolates non-git.
+    let q_repo = Query {
+        period: Period::All,
+        group: Group::Repo,
+        ..Default::default()
+    };
+    let repos = index.report(&q_repo, today);
+    assert_eq!(repos.rows.len(), 2);
+    let repo_row = repos
+        .rows
+        .iter()
+        .find(|r| matches!(&r.key, Key::Repo(Some((id, _))) if id == &repo_id))
+        .expect("git repo row");
+    assert_eq!(repo_row.values.cost_usd, Some(1.5));
+
+    // Drill into that repo by Group::Worktree shows both active main and deleted worktree.
+    let q_wt = Query {
+        period: Period::All,
+        group: Group::Worktree,
+        scope: vec![repo_row.key.clone()],
+        ..Default::default()
+    };
+    let wts = index.report(&q_wt, today);
+    assert_eq!(wts.rows.len(), 2);
+    assert!(
+        wts.rows
+            .iter()
+            .any(|r| matches!(&r.key, Key::Worktree(id, _, true) if id == &wt_feat_id))
+    );
+    assert!(
+        wts.rows
+            .iter()
+            .any(|r| matches!(&r.key, Key::Worktree(id, _, false) if id == &wt_main_id))
+    );
+
+    // Group::Folder shows all 3 folders with deleted flag preserved, and exports leak zero paths.
+    let q_folder = Query {
+        period: Period::All,
+        group: Group::Folder,
+        ..Default::default()
+    };
+    let folders = index.report(&q_folder, today);
+    assert_eq!(folders.rows.len(), 3);
+    for (rows, q) in [
+        (&repos.rows, &q_repo),
+        (&wts.rows, &q_wt),
+        (&folders.rows, &q_folder),
+    ] {
+        for csv in [false, true] {
+            let out = export(rows, q, "UTC", 1, csv);
+            assert!(
+                !out.contains("secret-owner") && !out.contains("/Users/"),
+                "raw local path leaked into export: {out}"
+            );
+        }
+    }
+}

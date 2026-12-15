@@ -153,7 +153,12 @@ fn main() -> Result<()> {
     let browsers = Arc::new(navigation::Browsers::default());
     let browser_prompt_attempts = Arc::new(Mutex::new(BTreeMap::<(String, String), String>::new()));
     let usage = Arc::new(usage::Collector::new());
-    let usage_events = usage::events::Collector::default();
+    let workspace_backfill_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sync_db = db.clone();
+    let sync_flag = workspace_backfill_done.clone();
+    let usage_events = usage::events::Collector::with_workspace_sync(move |sidecar_path| {
+        sync_workspaces_from_sidecar(&sync_db, Some(sidecar_path), &sync_flag);
+    });
     for stream in listener.incoming() {
         let browsers = browsers.clone();
         let browser_prompt_attempts = browser_prompt_attempts.clone();
@@ -165,6 +170,7 @@ fn main() -> Result<()> {
         let instance = instance.clone();
         let usage = usage.clone();
         let usage_events = usage_events.clone();
+        let workspace_backfill_done = workspace_backfill_done.clone();
         let rescan = rescan.clone();
         thread::spawn(move || {
             let mut prompt = None;
@@ -173,6 +179,7 @@ fn main() -> Result<()> {
             let mut prompt_revision = None;
             let mut usage_page = None;
             let mut event_page = None;
+            let mut workspace_catalog = None;
             let mut tool_calls_page = None;
             let mut tool_call_stats = None;
             let mut tool_calls_revision = None;
@@ -188,6 +195,13 @@ fn main() -> Result<()> {
                         refresh,
                     } => {
                         event_page = Some(usage_events.page(offset, known_revision, refresh));
+                        return Ok(None);
+                    }
+                    Request::WorkspaceCatalog => {
+                        if !workspace_backfill_done.load(std::sync::atomic::Ordering::Acquire) {
+                            sync_workspaces_from_sidecar(&db, None, &workspace_backfill_done);
+                        }
+                        workspace_catalog = Some(db.lock().unwrap().workspace_catalog()?);
                         return Ok(None);
                     }
                     Request::Usage { query } => {
@@ -360,6 +374,48 @@ fn main() -> Result<()> {
                 let mut post_ingest_browser_fetch = None;
                 let mut nudge_rescan = false;
                 let want_prompt_revision = matches!(env.request, Request::Changes { .. });
+                // Resolve workspace/git metadata outside Store's lock for hooks & external inventories.
+                let pre_resolved_workspaces = match &env.request {
+                    Request::Hook { hook } => hook.cwd.as_deref().and_then(|cwd| {
+                        let resolved = workspace::resolve_workspace_path(cwd)?;
+                        let sess = workspace::SessionWorkspaceUpsert {
+                            client: "claude".into(),
+                            session_id: hook.session_id.clone(),
+                            cwd_hash: resolved.cwd_hash.clone(),
+                            git_branch: resolved.last_branch.clone(),
+                        };
+                        Some((vec![resolved], vec![sess]))
+                    }),
+                    Request::Inventory { report } => {
+                        let client = monitor_clients::client_id(&report.source);
+                        let mut ws = Vec::new();
+                        let mut sess = Vec::new();
+                        for row in report.rows.iter().flatten() {
+                            if let Some(details) = row.details.as_ref()
+                                && let Some(project) = details.project.as_deref()
+                                && let Some(mut resolved) =
+                                    workspace::resolve_workspace_path(project)
+                            {
+                                if resolved.last_branch.is_none() {
+                                    resolved.last_branch.clone_from(&details.branch);
+                                }
+                                let hash = resolved.cwd_hash.clone();
+                                let branch = resolved.last_branch.clone();
+                                ws.push(resolved);
+                                if let Some(client) = client {
+                                    sess.push(workspace::SessionWorkspaceUpsert {
+                                        client: client.to_owned(),
+                                        session_id: row.id.clone(),
+                                        cwd_hash: hash,
+                                        git_branch: branch,
+                                    });
+                                }
+                            }
+                        }
+                        (!ws.is_empty() || !sess.is_empty()).then_some((ws, sess))
+                    }
+                    _ => None,
+                };
                 let result = {
                     let mut db = db.lock().unwrap();
                     match env.request {
@@ -374,6 +430,7 @@ fn main() -> Result<()> {
                         | Request::Prompts { .. }
                         | Request::UpdatePrompt { .. }
                         | Request::UsageEvents { .. }
+                        | Request::WorkspaceCatalog
                         | Request::Usage { .. }
                         | Request::ToolCalls { .. }
                         | Request::CommandToolCalls { .. }
@@ -461,6 +518,9 @@ fn main() -> Result<()> {
                             if let Some(rec) = tool_call {
                                 db.upsert_tool_calls(&[rec])?;
                             }
+                            if !paused && let Some((ws, sess)) = pre_resolved_workspaces {
+                                let _ = db.upsert_workspace_identities(&ws, &sess, now_ms);
+                            }
                             if !paused && let Some(text) = submitted_prompt {
                                 prompts.lock().unwrap().set(
                                     "Claude Code",
@@ -495,6 +555,10 @@ fn main() -> Result<()> {
                         }
                         Request::Inventory { report } => {
                             db.inventory(&report)?;
+                            if let Some((ws, sess)) = pre_resolved_workspaces {
+                                let now_ms = chrono::Utc::now().timestamp_millis();
+                                let _ = db.upsert_workspace_identities(&ws, &sess, now_ms);
+                            }
                             Ok(None)
                         }
                         Request::Service { status } => {
@@ -573,6 +637,7 @@ fn main() -> Result<()> {
                     snapshot: s,
                     usage: usage_page,
                     usage_events: event_page,
+                    workspace_catalog,
                     tool_calls: tool_calls_page,
                     tool_call_stats,
                     tool_calls_revision,
@@ -597,6 +662,7 @@ fn main() -> Result<()> {
                         snapshot: None,
                         usage: None,
                         usage_events: None,
+                        workspace_catalog: None,
                         tool_calls: None,
                         tool_call_stats: None,
                         tool_calls_revision: None,
@@ -613,6 +679,43 @@ fn main() -> Result<()> {
         });
     }
     Ok(())
+}
+
+fn sync_workspaces_from_sidecar(
+    db: &Arc<Mutex<Store>>,
+    sidecar_path: Option<&std::path::Path>,
+    backfill_done: &std::sync::atomic::AtomicBool,
+) {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let (mut ws_upserts, mut sess_upserts) = sidecar_path
+        .map(workspace::resolve_sidecar_file)
+        .unwrap_or_default();
+
+    let (bf_ws, bf_sess) = workspace::collect_default_provider_backfill();
+    ws_upserts.extend(bf_ws);
+    sess_upserts.extend(bf_sess);
+
+    if !ws_upserts.is_empty() || !sess_upserts.is_empty() {
+        let mut store = db.lock().unwrap();
+        let _ = store.upsert_workspace_identities(&ws_upserts, &sess_upserts, now_ms);
+    }
+
+    // Probe path existence outside Store's lock so deleted worktrees get stamped
+    // with `path_missing_since` without ever losing repo/worktree attribution.
+    let entries = db
+        .lock()
+        .unwrap()
+        .workspace_catalog()
+        .map(|c| c.entries)
+        .unwrap_or_default();
+    let (missing, present) = workspace::probe_path_existence(&entries);
+    if !missing.is_empty() || !present.is_empty() {
+        let _ = db
+            .lock()
+            .unwrap()
+            .mark_missing_worktrees(&missing, &present, now_ms);
+    }
+    backfill_done.store(true, std::sync::atomic::Ordering::Release);
 }
 
 fn prompt_matches(session: &Session, request: &str) -> bool {

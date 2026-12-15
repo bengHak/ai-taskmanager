@@ -53,6 +53,9 @@ pub(super) fn group_name(g: Group) -> &'static str {
         Group::Provider => tr(Msg::UsageToolbarProvider),
         Group::ClientModel => tr(Msg::UsageToolbarAgentModel),
         Group::Project => tr(Msg::UsageToolbarProjects),
+        Group::Repo => tr(Msg::UsageToolbarRepos),
+        Group::Worktree => tr(Msg::UsageToolbarWorktrees),
+        Group::Folder => tr(Msg::UsageToolbarFolders),
         Group::Session => tr(Msg::CommonSessions),
         Group::Agent => tr(Msg::UsageScreenAgents),
     }
@@ -60,6 +63,24 @@ pub(super) fn group_name(g: Group) -> &'static str {
 pub(super) fn label(key: &Bucket) -> String {
     match key {
         Bucket::Project(None) => tr(Msg::UsageToolbarUnknownProject).into(),
+        Bucket::Repo(Some((id, name))) => super::quota_breakdown::label_for_unknown_or_non_git(id)
+            .map(str::to_owned)
+            .unwrap_or_else(|| name.clone()),
+        Bucket::Repo(None) => tr(Msg::UsageQuotaUnknownFolder).into(),
+        Bucket::Worktree(id, name, deleted) => {
+            if let Some(special) = super::quota_breakdown::label_for_unknown_or_non_git(id) {
+                special.into()
+            } else if *deleted {
+                format!("{name} · {}", super::quota_breakdown::deleted_badge_text())
+            } else {
+                name.clone()
+            }
+        }
+        Bucket::Folder(Some((_, name)), true) => {
+            format!("{name} · {}", super::quota_breakdown::deleted_badge_text())
+        }
+        Bucket::Folder(Some((_, name)), false) => name.clone(),
+        Bucket::Folder(None, _) => tr(Msg::UsageQuotaUnknownFolder).into(),
         Bucket::UnknownDate => tr(Msg::UsageChartsUnknownDate).into(),
         Bucket::Session(c, None) => format!(
             "{} · {}",

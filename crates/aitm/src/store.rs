@@ -260,7 +260,7 @@ const COMMAND_CANDIDATES: &str =
     "(t.category='shell' OR (t.source='OpenClaw' AND lower(t.tool_name)='exec'))
      AND lower(t.tool_name) NOT IN ('write_stdin','command_status','send_command_input')";
 
-pub struct Store(Connection, u64);
+pub struct Store(Connection, u64, u64);
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let mut db = Connection::open(path)?;
@@ -314,6 +314,11 @@ impl Store {
  CREATE INDEX IF NOT EXISTS idx_tool_calls_source_time ON tool_calls(source,started_at DESC);
  CREATE INDEX IF NOT EXISTS idx_tool_calls_status_time ON tool_calls(status,started_at DESC);
  CREATE TABLE IF NOT EXISTS tool_call_index_state(source TEXT NOT NULL,session_id TEXT NOT NULL,artifact_path TEXT NOT NULL,inode INTEGER,byte_offset INTEGER NOT NULL DEFAULT 0,file_len INTEGER NOT NULL DEFAULT 0,mtime_ns INTEGER NOT NULL DEFAULT 0,watermark_int INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL,PRIMARY KEY(source,session_id,artifact_path));
+ CREATE TABLE IF NOT EXISTS workspace_identities(cwd_hash TEXT PRIMARY KEY,cwd TEXT NOT NULL UNIQUE,claude_slug_hash TEXT,folder_label TEXT NOT NULL,repo_id TEXT,repo_name TEXT,repo_root TEXT,git_common_dir TEXT,remote_url_norm TEXT,worktree_id TEXT,worktree_root TEXT,worktree_name TEXT,is_main_worktree INTEGER,last_branch TEXT,resolution_source TEXT NOT NULL,first_seen_at INTEGER NOT NULL,last_seen_at INTEGER NOT NULL,path_missing_since INTEGER);
+ CREATE INDEX IF NOT EXISTS idx_workspace_claude_slug ON workspace_identities(claude_slug_hash);
+ CREATE INDEX IF NOT EXISTS idx_workspace_remote ON workspace_identities(remote_url_norm);
+ CREATE INDEX IF NOT EXISTS idx_workspace_repo ON workspace_identities(repo_id);
+ CREATE TABLE IF NOT EXISTS session_workspaces(client TEXT NOT NULL,session_id TEXT NOT NULL,cwd_hash TEXT NOT NULL,git_branch TEXT,updated_at INTEGER NOT NULL,PRIMARY KEY(client,session_id));
  INSERT INTO session_revisions(source,id) SELECT source,id FROM sessions s WHERE NOT EXISTS(SELECT 1 FROM session_revisions r WHERE r.source=s.source AND r.id=s.id);")?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for (name, column_sql) in [
@@ -350,7 +355,14 @@ impl Store {
                 r.get(0)
             })
             .unwrap_or(false);
-        Ok(Self(db, u64::from(has_tools)))
+        let has_workspaces: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_identities LIMIT 1)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        Ok(Self(db, u64::from(has_tools), u64::from(has_workspaces)))
     }
     pub fn sessions(&self) -> Result<Vec<Session>> {
         let mut q = self.0.prepare_cached(
@@ -2770,6 +2782,428 @@ impl Store {
             revision: self.1,
         })
     }
+
+    pub fn workspace_revision(&self) -> u64 {
+        self.2
+    }
+
+    /// Persist canonical repo/worktree/folder identities and session bindings.
+    ///
+    /// Invariant: once a `cwd` has a verified repository/worktree identity,
+    /// later missing-path or lower-confidence scans only stamp `path_missing_since`
+    /// and never erase repo/worktree attribution.
+    pub fn upsert_workspace_identities(
+        &mut self,
+        records: &[crate::workspace::WorkspaceUpsert],
+        sessions: &[crate::workspace::SessionWorkspaceUpsert],
+        now_ms: i64,
+    ) -> Result<bool> {
+        if records.is_empty() && sessions.is_empty() {
+            return Ok(false);
+        }
+        let tx = self.0.transaction()?;
+        let mut changed = false;
+
+        for rec in records {
+            let existing = tx
+                .prepare_cached(
+                    "SELECT claude_slug_hash,folder_label,repo_id,repo_name,repo_root,git_common_dir,
+                            remote_url_norm,worktree_id,worktree_root,worktree_name,is_main_worktree,
+                            last_branch,resolution_source,first_seen_at,last_seen_at,path_missing_since
+                     FROM workspace_identities WHERE cwd_hash=?1",
+                )?
+                .query_row([&rec.cwd_hash], |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<i64>>(10)?.map(|v| v != 0),
+                        r.get::<_, Option<String>>(11)?,
+                        r.get::<_, String>(12)?,
+                        r.get::<_, i64>(13)?,
+                        r.get::<_, i64>(14)?,
+                        r.get::<_, Option<i64>>(15)?,
+                    ))
+                })
+                .optional()?;
+
+            if let Some((
+                old_slug,
+                old_folder,
+                old_repo_id,
+                old_repo_name,
+                old_repo_root,
+                old_common,
+                old_remote,
+                old_wt_id,
+                old_wt_root,
+                old_wt_name,
+                old_is_main,
+                old_branch,
+                old_source,
+                old_first,
+                old_last,
+                old_missing,
+            )) = existing
+            {
+                let old_rank = crate::workspace::source_rank(&old_source);
+                let new_rank = crate::workspace::source_rank(&rec.resolution_source);
+                let upgrade_repo =
+                    rec.repo_id.is_some() && (old_repo_id.is_none() || new_rank >= old_rank);
+
+                let repo_id = if upgrade_repo {
+                    rec.repo_id.clone()
+                } else {
+                    old_repo_id.clone()
+                };
+                let repo_name = if upgrade_repo {
+                    rec.repo_name.clone().or_else(|| old_repo_name.clone())
+                } else {
+                    old_repo_name.clone()
+                };
+                let repo_root = if upgrade_repo {
+                    rec.repo_root.clone().or_else(|| old_repo_root.clone())
+                } else {
+                    old_repo_root.clone()
+                };
+                let git_common_dir = if upgrade_repo {
+                    rec.git_common_dir.clone().or_else(|| old_common.clone())
+                } else {
+                    old_common.clone()
+                };
+                let worktree_id = if upgrade_repo {
+                    rec.worktree_id.clone().or_else(|| old_wt_id.clone())
+                } else {
+                    old_wt_id.clone()
+                };
+                let worktree_root = if upgrade_repo {
+                    rec.worktree_root.clone().or_else(|| old_wt_root.clone())
+                } else {
+                    old_wt_root.clone()
+                };
+                let worktree_name = if upgrade_repo {
+                    rec.worktree_name.clone().or_else(|| old_wt_name.clone())
+                } else {
+                    old_wt_name.clone()
+                };
+                let is_main_worktree = if upgrade_repo {
+                    rec.is_main_worktree.or(old_is_main)
+                } else {
+                    old_is_main
+                };
+                let resolution_source = if upgrade_repo
+                    || (old_repo_id.is_none() && new_rank > old_rank)
+                    || (old_repo_id.is_none()
+                        && old_source == "unresolved"
+                        && rec.resolution_source == "non_git")
+                {
+                    rec.resolution_source.clone()
+                } else {
+                    old_source.clone()
+                };
+                let claude_slug_hash = rec.claude_slug_hash.clone().or_else(|| old_slug.clone());
+                let remote_url_norm = rec.remote_url_norm.clone().or_else(|| old_remote.clone());
+                let last_branch = rec
+                    .last_branch
+                    .as_deref()
+                    .filter(|b| !b.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| old_branch.clone());
+                let path_missing_since = match rec.exists_on_disk {
+                    Some(true) => None,
+                    Some(false) => Some(old_missing.unwrap_or(now_ms)),
+                    None => old_missing,
+                };
+                let last_seen_at = old_last.max(now_ms);
+
+                let meaningful_change = claude_slug_hash != old_slug
+                    || rec.folder_label != old_folder
+                    || repo_id != old_repo_id
+                    || repo_name != old_repo_name
+                    || repo_root != old_repo_root
+                    || git_common_dir != old_common
+                    || remote_url_norm != old_remote
+                    || worktree_id != old_wt_id
+                    || worktree_root != old_wt_root
+                    || worktree_name != old_wt_name
+                    || is_main_worktree != old_is_main
+                    || last_branch != old_branch
+                    || resolution_source != old_source
+                    || path_missing_since.is_some() != old_missing.is_some();
+
+                if meaningful_change || last_seen_at > old_last {
+                    tx.prepare_cached(
+                        "UPDATE workspace_identities
+                         SET claude_slug_hash=?1,folder_label=?2,repo_id=?3,repo_name=?4,repo_root=?5,
+                             git_common_dir=?6,remote_url_norm=?7,worktree_id=?8,worktree_root=?9,
+                             worktree_name=?10,is_main_worktree=?11,last_branch=?12,resolution_source=?13,
+                             first_seen_at=?14,last_seen_at=?15,path_missing_since=?16
+                         WHERE cwd_hash=?17",
+                    )?
+                    .execute(params![
+                        claude_slug_hash,
+                        rec.folder_label,
+                        repo_id,
+                        repo_name,
+                        repo_root,
+                        git_common_dir,
+                        remote_url_norm,
+                        worktree_id,
+                        worktree_root,
+                        worktree_name,
+                        is_main_worktree.map(i64::from),
+                        last_branch,
+                        resolution_source,
+                        old_first,
+                        last_seen_at,
+                        path_missing_since,
+                        rec.cwd_hash,
+                    ])?;
+                    if meaningful_change {
+                        changed = true;
+                    }
+                }
+            } else {
+                let path_missing_since = (rec.exists_on_disk == Some(false)).then_some(now_ms);
+                tx.prepare_cached(
+                    "INSERT INTO workspace_identities(
+                        cwd_hash,cwd,claude_slug_hash,folder_label,repo_id,repo_name,repo_root,
+                        git_common_dir,remote_url_norm,worktree_id,worktree_root,worktree_name,
+                        is_main_worktree,last_branch,resolution_source,first_seen_at,last_seen_at,
+                        path_missing_since
+                     ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                )?
+                .execute(params![
+                    rec.cwd_hash,
+                    rec.cwd,
+                    rec.claude_slug_hash,
+                    rec.folder_label,
+                    rec.repo_id,
+                    rec.repo_name,
+                    rec.repo_root,
+                    rec.git_common_dir,
+                    rec.remote_url_norm,
+                    rec.worktree_id,
+                    rec.worktree_root,
+                    rec.worktree_name,
+                    rec.is_main_worktree.map(i64::from),
+                    rec.last_branch,
+                    rec.resolution_source,
+                    now_ms,
+                    now_ms,
+                    path_missing_since,
+                ])?;
+                changed = true;
+            }
+        }
+
+        for sess in sessions {
+            let prior: Option<(String, Option<String>)> = tx
+                .prepare_cached(
+                    "SELECT cwd_hash,git_branch FROM session_workspaces WHERE client=?1 AND session_id=?2",
+                )?
+                .query_row(params![sess.client, sess.session_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?;
+            let merged_branch = sess
+                .git_branch
+                .as_deref()
+                .filter(|b| !b.is_empty())
+                .map(str::to_owned)
+                .or_else(|| prior.as_ref().and_then(|(_, b)| b.clone()));
+            if prior.as_ref().is_none_or(|(old_hash, old_b)| {
+                old_hash != &sess.cwd_hash || old_b != &merged_branch
+            }) {
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO session_workspaces(client,session_id,cwd_hash,git_branch,updated_at)
+                     VALUES(?1,?2,?3,?4,?5)",
+                )?
+                .execute(params![
+                    sess.client,
+                    sess.session_id,
+                    sess.cwd_hash,
+                    merged_branch,
+                    now_ms,
+                ])?;
+                changed = true;
+            }
+        }
+
+        if reconcile_remote_repos(&tx)? {
+            changed = true;
+        }
+        tx.commit()?;
+        if changed {
+            self.2 = self.2.wrapping_add(1).max(1);
+        }
+        Ok(changed)
+    }
+
+    pub fn mark_missing_worktrees(
+        &mut self,
+        missing_hashes: &[String],
+        present_hashes: &[String],
+        now_ms: i64,
+    ) -> Result<bool> {
+        if missing_hashes.is_empty() && present_hashes.is_empty() {
+            return Ok(false);
+        }
+        let tx = self.0.transaction()?;
+        let mut changed = false;
+        for hash in missing_hashes {
+            let n = tx
+                .prepare_cached(
+                    "UPDATE workspace_identities
+                     SET path_missing_since=coalesce(path_missing_since,?1)
+                     WHERE cwd_hash=?2 AND path_missing_since IS NULL",
+                )?
+                .execute(params![now_ms, hash])?;
+            if n > 0 {
+                changed = true;
+            }
+        }
+        for hash in present_hashes {
+            let n = tx
+                .prepare_cached(
+                    "UPDATE workspace_identities
+                     SET path_missing_since=NULL
+                     WHERE cwd_hash=?1 AND path_missing_since IS NOT NULL",
+                )?
+                .execute(params![hash])?;
+            if n > 0 {
+                changed = true;
+            }
+        }
+        tx.commit()?;
+        if changed {
+            self.2 = self.2.wrapping_add(1).max(1);
+        }
+        Ok(changed)
+    }
+
+    pub fn workspace_catalog(&self) -> Result<crate::workspace::WorkspaceCatalog> {
+        let mut entries = Vec::new();
+        {
+            let mut stmt = self.0.prepare_cached(
+                "SELECT cwd_hash,claude_slug_hash,cwd,folder_label,repo_id,repo_name,repo_root,
+                        git_common_dir,remote_url_norm,worktree_id,worktree_root,worktree_name,
+                        is_main_worktree,last_branch,resolution_source,path_missing_since
+                 FROM workspace_identities
+                 ORDER BY cwd_hash",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                entries.push(crate::workspace::WorkspaceEntry {
+                    cwd_hash: r.get(0)?,
+                    claude_slug_hash: r.get(1)?,
+                    cwd: r.get(2)?,
+                    folder_label: r.get(3)?,
+                    repo_id: r.get(4)?,
+                    repo_name: r.get(5)?,
+                    repo_root: r.get(6)?,
+                    git_common_dir: r.get(7)?,
+                    remote_url_norm: r.get(8)?,
+                    worktree_id: r.get(9)?,
+                    worktree_root: r.get(10)?,
+                    worktree_name: r.get(11)?,
+                    is_main_worktree: r.get::<_, Option<i64>>(12)?.map(|v| v != 0),
+                    last_branch: r.get(13)?,
+                    resolution_source: r.get(14)?,
+                    deleted: r.get::<_, Option<i64>>(15)?.is_some(),
+                });
+            }
+        }
+        let mut sessions = Vec::new();
+        {
+            let mut stmt = self.0.prepare_cached(
+                "SELECT client,session_id,cwd_hash,git_branch
+                 FROM session_workspaces
+                 ORDER BY client,session_id",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                sessions.push(crate::workspace::SessionWorkspace {
+                    client: r.get(0)?,
+                    session_id: r.get(1)?,
+                    cwd_hash: r.get(2)?,
+                    git_branch: r.get(3)?,
+                });
+            }
+        }
+        Ok(crate::workspace::WorkspaceCatalog {
+            revision: self.2,
+            entries,
+            sessions,
+        })
+    }
+}
+
+/// Link remote-keyed deleted worktrees (e.g. recovered from Codex `git_origin_url`)
+/// onto the canonical `git_common_dir`-based `repo_id` whenever a local checkout of
+/// that exact remote exists in `workspace_identities`.
+fn reconcile_remote_repos(tx: &rusqlite::Transaction) -> Result<bool> {
+    type CanonicalRepo = (String, String, Option<String>, String);
+    let mut canonical_by_remote: std::collections::BTreeMap<String, Option<CanonicalRepo>> =
+        std::collections::BTreeMap::new();
+    {
+        let mut stmt = tx.prepare_cached(
+            "SELECT remote_url_norm,repo_id,repo_name,repo_root,git_common_dir
+             FROM workspace_identities
+             WHERE remote_url_norm IS NOT NULL AND git_common_dir IS NOT NULL AND repo_id IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let remote: String = r.get(0)?;
+            let repo_id: String = r.get(1)?;
+            let repo_name: Option<String> = r.get(2)?;
+            let repo_root: Option<String> = r.get(3)?;
+            let common: String = r.get(4)?;
+            let name = repo_name.unwrap_or_else(|| crate::workspace::folder_label(&common));
+            match canonical_by_remote.entry(remote) {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert(Some((repo_id, name, repo_root, common)));
+                }
+                std::collections::btree_map::Entry::Occupied(mut o) => {
+                    // Only reconcile automatically when a remote maps to one unique local repo.
+                    if o.get().as_ref().is_some_and(|(id, _, _, _)| id != &repo_id) {
+                        o.insert(None);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut changed = false;
+    for (remote, target) in canonical_by_remote {
+        let Some((repo_id, repo_name, repo_root, common)) = target else {
+            continue;
+        };
+        let n = tx
+            .prepare_cached(
+                "UPDATE workspace_identities
+                 SET repo_id=?1,
+                     repo_name=coalesce(?2, repo_name),
+                     repo_root=coalesce(?3, repo_root),
+                     git_common_dir=?4,
+                     is_main_worktree=CASE WHEN ?3 IS NOT NULL AND cwd=?3 THEN 1 ELSE is_main_worktree END
+                 WHERE remote_url_norm=?5
+                   AND (git_common_dir IS NULL OR repo_id != ?1)
+                   AND resolution_source IN ('codex_meta','path_marker')",
+            )?
+            .execute(params![repo_id, repo_name, repo_root, common, remote])?;
+        if n > 0 {
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 fn escape_like(input: &str) -> String {

@@ -2,8 +2,12 @@
 mod warp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::{self, Write};
-use std::path::PathBuf;
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::{self, BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+};
 use tokscale_core::{
     LocalParseOptions, PathRoot, ScannerSettings, UnifiedMessage, sessions::EstimateStatus,
 };
@@ -219,6 +223,7 @@ fn filesystem_timestamps(
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     tokscale_core::network::go_offline();
     let home_dir = std::env::var("AITM_TOKSCALE_HOME").ok();
+    let sidecar_path = std::env::var_os("AITM_WORKSPACE_SIDECAR");
     let settings =
         std::fs::File::open(tokscale_core::paths::get_config_dir().join("settings.json"))
             .ok()
@@ -237,7 +242,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let timestamps = filesystem_timestamps(&home, &options);
     add_orca_conversations(&home, &mut options);
     let rows = tokio::runtime::Runtime::new()?
-        .block_on(tokscale_core::parse_local_unified_messages(options))?;
+        .block_on(tokscale_core::parse_local_unified_messages(options.clone()))?;
+    if let Some(sidecar) = sidecar_path {
+        let _ = write_workspace_sidecar(Path::new(&sidecar), &home, &options, &rows);
+    }
     let mut output = io::BufWriter::new(io::stdout().lock());
     writeln!(output, "AITM usage events 1 / Tokscale 4.23.1")?;
     for row in rows
@@ -255,9 +263,405 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum SidecarLine<'a> {
+    Workspace {
+        key_hash: String,
+        raw_key: &'a str,
+    },
+    Session {
+        client: &'a str,
+        session_id: &'a str,
+        raw_cwd: &'a str,
+        git_branch: Option<&'a str>,
+        slug_hash: Option<String>,
+    },
+}
+
+/// Write daemon-private workspace & Claude real-`cwd` mappings to the caller-supplied
+/// sidecar path. Never touches stdout or exported reports.
+fn write_workspace_sidecar(
+    path: &Path,
+    home: &str,
+    options: &LocalParseOptions,
+    rows: &[UnifiedMessage],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let file = File::create(path)?;
+    let mut out = io::BufWriter::new(file);
+    let mut seen_keys = HashSet::<&str>::new();
+    let mut seen_sessions = HashSet::<(&str, &str)>::new();
+
+    for m in rows {
+        if m.client.as_str() == "warp" {
+            continue;
+        }
+        let Some(raw_key) = m.workspace_key.as_deref() else {
+            continue;
+        };
+        if seen_keys.insert(raw_key) {
+            let key_hash = format!("{:x}", Sha256::digest(raw_key.as_bytes()));
+            serde_json::to_writer(
+                &mut out,
+                &SidecarLine::Workspace {
+                    key_hash,
+                    raw_key,
+                },
+            )?;
+            writeln!(out)?;
+        }
+        let client = identifier(&m.client, false).unwrap_or("unknown");
+        if client != "claude"
+            && let Some(session_id) = normalized_session_id(m)
+            && seen_sessions.insert((client, session_id))
+        {
+            serde_json::to_writer(
+                &mut out,
+                &SidecarLine::Session {
+                    client,
+                    session_id,
+                    raw_cwd: raw_key,
+                    git_branch: None,
+                    slug_hash: None,
+                },
+            )?;
+            writeln!(out)?;
+        }
+    }
+
+    // Claude Code stores raw `cwd` and `gitBranch` inside each session JSONL,
+    // whereas `tokscale-core` puts the lossy project directory slug in `workspace_key`.
+    // Scan only the first 64 KiB of each Claude JSONL to capture exact `cwd` + `gitBranch`.
+    {
+        let clients = vec!["claude".into()];
+        let scan = tokscale_core::scan_all_clients_with_scanner_settings(
+            home,
+            &clients,
+            options.use_env_roots,
+            &options.scanner_settings,
+        );
+        let mut seen_claude_sessions = HashMap::<String, (String, Option<String>, Option<String>)>::new();
+        for file_path in scan.files.iter().flatten() {
+            if let Some((session_id, cwd, branch, slug_hash)) = read_claude_jsonl_workspace(file_path) {
+                seen_claude_sessions
+                    .entry(session_id)
+                    .or_insert((cwd, branch, slug_hash));
+            }
+        }
+        for (session_id, (cwd, branch, slug_hash)) in &seen_claude_sessions {
+            serde_json::to_writer(
+                &mut out,
+                &SidecarLine::Session {
+                    client: "claude",
+                    session_id,
+                    raw_cwd: cwd,
+                    git_branch: branch.as_deref(),
+                    slug_hash: slug_hash.clone(),
+                },
+            )?;
+            writeln!(out)?;
+        }
+    }
+
+    out.flush()?;
+    Ok(())
+}
+
+fn normalized_session_id(m: &UnifiedMessage) -> Option<&str> {
+    let id = identifier(&m.session_id, false).filter(|id| *id != "unknown")?;
+    if m.client.as_str() == "codex"
+        && let Some(stem) = id.strip_prefix("rollout-")
+        && stem.len() == 56
+        && stem.as_bytes()[19] == b'-'
+        && let Some(uuid) = stem.get(20..)
+        && uuid.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+    {
+        Some(uuid)
+    } else {
+        Some(id)
+    }
+}
+
+#[derive(Deserialize)]
+struct ClaudeHeaderEntry {
+    #[serde(rename = "sessionId")]
+    session_id: Option<String>,
+    cwd: Option<String>,
+    #[serde(rename = "gitBranch")]
+    git_branch: Option<String>,
+}
+
+fn read_claude_jsonl_workspace(
+    path: &Path,
+) -> Option<(String, String, Option<String>, Option<String>)> {
+    const MAX_PREFIX_BYTES: u64 = 64 * 1024;
+    let file = File::open(path).ok()?;
+    let reader = BufReader::new(file.take(MAX_PREFIX_BYTES));
+    let slug_hash = claude_slug_from_path(path).map(|slug| format!("{:x}", Sha256::digest(slug.as_bytes())));
+    let file_stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| identifier(s, false))
+        .map(str::to_owned);
+
+    let mut found_session = None;
+    let mut found_cwd = None;
+    let mut found_branch = None;
+
+    for line in reader.lines().take(32).map_while(Result::ok) {
+        if !line.contains("\"cwd\"") && !line.contains("\"gitBranch\"") {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<ClaudeHeaderEntry>(&line) else {
+            continue;
+        };
+        if found_session.is_none() {
+            found_session = entry
+                .session_id
+                .as_deref()
+                .and_then(|id| identifier(id, false))
+                .map(str::to_owned);
+        }
+        if found_cwd.is_none() {
+            found_cwd = entry
+                .cwd
+                .map(|c| c.trim().to_owned())
+                .filter(|c| !c.is_empty());
+        }
+        if found_branch.is_none() {
+            found_branch = entry
+                .git_branch
+                .map(|b| b.trim().to_owned())
+                .filter(|b| !b.is_empty());
+        }
+        if found_cwd.is_some() && found_branch.is_some() && found_session.is_some() {
+            break;
+        }
+    }
+
+    let cwd = found_cwd?;
+    let session_id = found_session.or(file_stem)?;
+    Some((session_id, cwd, found_branch, slug_hash))
+}
+
+fn claude_slug_from_path(path: &Path) -> Option<String> {
+    let parts: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect();
+    for win in parts.windows(2).rev() {
+        if win[0] == "projects" && !win[1].is_empty() {
+            return Some(win[1].clone());
+        }
+    }
+    None
+}
+
 fn main() {
     if run().is_err() {
         // Parser diagnostics may contain source paths and must stay out of IPC.
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn varint(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn ld_field(field_num: u64, bytes: &[u8], out: &mut Vec<u8>) {
+        varint((field_num << 3) | 2, out);
+        varint(bytes.len() as u64, out);
+        out.extend_from_slice(bytes);
+    }
+
+    fn varint_field(field_num: u64, val: u64, out: &mut Vec<u8>) {
+        varint(field_num << 3, out);
+        varint(val, out);
+    }
+
+    fn create_agy_db(
+        path: &Path,
+        workspace_uri: &str,
+        created_sec: u64,
+        model: &str,
+        response_id: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+    ) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // trajectory_metadata_blob: #1.{#1: workspace_uri}, #2.{#1: created_sec}
+        let mut folder = Vec::new();
+        ld_field(1, workspace_uri.as_bytes(), &mut folder);
+        let mut ts = Vec::new();
+        varint_field(1, created_sec, &mut ts);
+        let mut traj = Vec::new();
+        ld_field(1, &folder, &mut traj);
+        ld_field(2, &ts, &mut traj);
+
+        // gen_metadata: #1 (chatModel) -> #4 (usage: #2 input, #3 output, #10 resp_out, #11 response_id), #9 (#4 timestamp), #19 model
+        let mut usage = Vec::new();
+        varint_field(2, input_tokens, &mut usage);
+        varint_field(3, output_tokens, &mut usage);
+        varint_field(10, output_tokens, &mut usage);
+        ld_field(11, response_id.as_bytes(), &mut usage);
+
+        let mut gen_time = Vec::new();
+        ld_field(4, &ts, &mut gen_time);
+
+        let mut chat = Vec::new();
+        ld_field(4, &usage, &mut chat);
+        ld_field(9, &gen_time, &mut chat);
+        ld_field(19, model.as_bytes(), &mut chat);
+
+        let mut gen_blob = Vec::new();
+        ld_field(1, &chat, &mut gen_blob);
+
+        let hex = |b: &[u8]| -> String {
+            b.iter().map(|byte| format!("{byte:02x}")).collect()
+        };
+        let sql = format!(
+            "CREATE TABLE trajectory_metadata_blob (data BLOB); \
+             CREATE TABLE gen_metadata (idx INTEGER, data BLOB); \
+             CREATE TABLE steps (step_type INTEGER, metadata BLOB); \
+             INSERT INTO trajectory_metadata_blob VALUES (X'{}'); \
+             INSERT INTO gen_metadata VALUES (0, X'{}');",
+            hex(&traj),
+            hex(&gen_blob),
+        );
+        let status = Command::new("sqlite3")
+            .arg(path)
+            .arg(&sql)
+            .status()
+            .or_else(|_| {
+                let py = if cfg!(windows) { "python" } else { "python3" };
+                Command::new(py)
+                    .args([
+                        "-c",
+                        "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.executescript(sys.argv[2]); c.close()",
+                    ])
+                    .arg(path)
+                    .arg(&sql)
+                    .status()
+            })
+            .expect("sqlite3 or python available");
+        assert!(status.success(), "sqlite fixture build failed");
+    }
+
+    #[test]
+    fn scans_orca_agy_sessions_extracts_workspace_and_deduplicates() {
+        tokscale_core::network::go_offline();
+        let dir = std::env::temp_dir().join(format!(
+            "aitm-orca-agy-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.to_string_lossy().into_owned();
+        let std_db = dir.join(".gemini/antigravity-cli/conversations/conv-shared.db");
+        let orca_app_data =
+            PathBuf::from(PathRoot::AppData.resolve_with_env_strategy(&home, false))
+                .join("orca/agy-sessions");
+        let orca_dup_db = orca_app_data.join("sess-a/conversations/conv-shared.db");
+        let orca_only_db = orca_app_data.join("sess-b/conversations/conv-orca-only.db");
+
+        create_agy_db(
+            &std_db,
+            "file:///Users/dev/code/ai-taskmanager",
+            1_765_800_000,
+            "gemini-4-neon",
+            "resp-shared-1",
+            1000,
+            200,
+        );
+        // Same response_id copied in an Orca session home must be deduplicated by Tokscale!
+        create_agy_db(
+            &orca_dup_db,
+            "file:///Users/dev/code/ai-taskmanager",
+            1_765_800_000,
+            "gemini-4-neon",
+            "resp-shared-1",
+            1000,
+            200,
+        );
+        // Distinct Orca-only Antigravity conversation must be picked up with workspace URI.
+        create_agy_db(
+            &orca_only_db,
+            "file:///Users/dev/orca/workspaces/ai-taskmanager/feat-agy",
+            1_765_800_300,
+            "claude-sonnet-4-6",
+            "resp-orca-2",
+            500,
+            150,
+        );
+
+        let mut options = LocalParseOptions {
+            use_env_roots: false,
+            home_dir: Some(home.clone()),
+            ..Default::default()
+        };
+        add_orca_conversations(&home, &mut options);
+        let all = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(tokscale_core::parse_local_unified_messages(options.clone()))
+            .unwrap();
+        let agy_rows: Vec<&UnifiedMessage> = all
+            .iter()
+            .filter(|m| m.client.as_str() == "antigravity-cli")
+            .collect();
+        assert_eq!(
+            agy_rows.len(),
+            2,
+            "shared response_id must deduplicate while Orca-only db is included: {agy_rows:?}"
+        );
+        assert!(agy_rows.iter().any(|m| {
+            m.session_id.as_str() == "conv-shared"
+                && m.model_id.as_str() == "gemini-4-neon"
+                && m.workspace_key.as_deref() == Some("/Users/dev/code/ai-taskmanager")
+        }));
+        assert!(agy_rows.iter().any(|m| {
+            m.session_id.as_str() == "conv-orca-only"
+                && m.model_id.as_str() == "claude-sonnet-4-6"
+                && m.workspace_key.as_deref()
+                    == Some("/Users/dev/orca/workspaces/ai-taskmanager/feat-agy")
+        }));
+
+        // Verify sidecar records raw workspaces while Record projection strips absolute paths!
+        let sidecar = dir.join("sidecar.jsonl");
+        write_workspace_sidecar(&sidecar, &home, &options, &all).unwrap();
+        let sidecar_text = std::fs::read_to_string(&sidecar).unwrap();
+        assert!(sidecar_text.contains("/Users/dev/code/ai-taskmanager"));
+        assert!(sidecar_text.contains("/Users/dev/orca/workspaces/ai-taskmanager/feat-agy"));
+        assert!(sidecar_text.contains("conv-orca-only"));
+
+        let empty_ts = HashSet::new();
+        for m in &all {
+            let rec = serde_json::to_string(&record(m, &empty_ts)).unwrap();
+            assert!(!rec.contains("/Users/dev"), "path leaked to stdout: {rec}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

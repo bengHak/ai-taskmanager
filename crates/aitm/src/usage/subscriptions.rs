@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod antigravity;
 mod claude;
 mod codex;
 mod process;
@@ -19,6 +20,7 @@ mod process;
 pub enum Provider {
     Codex,
     Claude,
+    Antigravity,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
@@ -27,6 +29,7 @@ pub enum Failure {
     NoAccount,
     NoSubscription,
     Unavailable,
+    ServerUnavailable,
     Request,
     Timeout,
     Cancelled,
@@ -144,7 +147,14 @@ fn instant(value: &Value) -> Option<i64> {
 }
 
 fn executable(name: &str) -> Option<std::path::PathBuf> {
-    let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    #[cfg(windows)]
+    let candidates = [
+        format!("{name}.exe"),
+        format!("{name}.cmd"),
+        format!("{name}.bat"),
+    ];
+    #[cfg(not(windows))]
+    let candidates = [format!("{name}{}", std::env::consts::EXE_SUFFIX)];
     let mut dirs = std::env::var_os("PATH")
         .map(|s| {
             std::env::split_paths(&s)
@@ -158,10 +168,19 @@ fn executable(name: &str) -> Option<std::path::PathBuf> {
         "/usr/local/bin".into(),
         "/Applications/Codex.app/Contents/Resources".into(),
     ]);
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        dirs.push(std::path::PathBuf::from(appdata).join("npm"));
+    }
     if let Some(home) = directories::BaseDirs::new() {
         dirs.push(home.home_dir().join(".local/bin"));
     }
-    dirs.into_iter().map(|d| d.join(&exe)).find(|p| p.is_file())
+    dirs.into_iter().find_map(|d| {
+        candidates
+            .iter()
+            .map(|exe| d.join(exe))
+            .find(|p| p.is_file())
+    })
 }
 pub fn read(provider: Provider, previous: Option<Sample>, cancel: Cancel) -> Outcome {
     let budget = Budget {
@@ -172,6 +191,7 @@ pub fn read(provider: Provider, previous: Option<Sample>, cancel: Cancel) -> Out
     let result = match provider {
         Provider::Codex => codex::fetch(&budget, &mut account),
         Provider::Claude => claude::fetch(&budget, &mut account),
+        Provider::Antigravity => antigravity::fetch(&budget),
     };
     match result {
         Ok(sample) => Outcome {
@@ -230,6 +250,69 @@ mod tests {
         assert!(s.stale);
         assert_eq!(s.banked, None);
         assert!(!format!("{s:?}").contains("private@example.test"));
+    }
+    #[test]
+    fn antigravity_parses_multi_model_groups_without_fabricating_account_or_plan() {
+        let rows = [
+            json!({
+                "provider": "Antigravity",
+                "account": {"id": "gemini-models", "label": "Gemini Models", "is_active": true},
+                "plan": null,
+                "email": null,
+                "freshness": {"fetched_at": 1700000100, "stale": false},
+                "metrics": [
+                    {"label": "5h", "used_percent": 15.0, "remaining_percent": 85.0, "resets_at": "2026-12-16T03:00:00Z"},
+                    {"label": "weekly", "used_percent": 42.5, "remaining_percent": 57.5, "resets_at": "2026-12-22T00:00:00Z"}
+                ]
+            }),
+            json!({
+                "provider": "Antigravity",
+                "account": {"id": "claude-gpt-models", "label": "Claude / GPT Models", "is_active": true},
+                "plan": null,
+                "email": null,
+                "freshness": null,
+                "metrics": [
+                    {"label": "5h", "remainingFraction": 0.6, "resets_at": "2026-12-16T02:30:00Z"},
+                    {"label": "weekly", "used_percent": 71.0, "remaining_percent": 29.0}
+                ]
+            }),
+        ];
+        let refs: Vec<&Value> = rows.iter().collect();
+        let sample = antigravity::parse(&refs).unwrap();
+        assert_eq!(sample.account, None);
+        assert_eq!(sample.plan, None);
+        assert_eq!(sample.checked_at, 1700000100);
+        assert!(!sample.stale);
+        assert_eq!(sample.banked, None);
+        assert_eq!(sample.windows.len(), 4);
+        assert_eq!(sample.windows[0].scope.as_deref(), Some("Gemini Models"));
+        assert_eq!(sample.windows[0].duration_minutes, Some(300));
+        assert_eq!(sample.windows[0].used_percent, Some(15.0));
+        assert!(sample.windows[0].resets_at.is_some());
+        assert_eq!(sample.windows[1].duration_minutes, Some(10080));
+        assert_eq!(sample.windows[1].used_percent, Some(42.5));
+        assert_eq!(
+            sample.windows[2].scope.as_deref(),
+            Some("Claude / GPT Models")
+        );
+        assert_eq!(sample.windows[2].duration_minutes, Some(300));
+        assert!((sample.windows[2].used_percent.unwrap() - 40.0).abs() < 1e-6);
+        assert_eq!(sample.windows[3].duration_minutes, Some(10080));
+        assert_eq!(sample.windows[3].used_percent, Some(71.0));
+
+        // Empty array or empty metrics reports ServerUnavailable rather than fabricating 0%.
+        assert_eq!(
+            antigravity::parse(&[]).unwrap_err(),
+            Failure::ServerUnavailable
+        );
+        let empty = [
+            json!({"provider": "Antigravity", "account": {"id": "gemini", "label": "Gemini Models"}, "metrics": []}),
+        ];
+        let empty_refs: Vec<&Value> = empty.iter().collect();
+        assert_eq!(
+            antigravity::parse(&empty_refs).unwrap_err(),
+            Failure::ServerUnavailable
+        );
     }
     #[test]
     fn stale_requires_reconfirmed_account() {

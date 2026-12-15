@@ -10,6 +10,7 @@ use std::sync::Arc;
 mod charts;
 mod comparison;
 mod legacy;
+mod quota_breakdown;
 mod subscriptions;
 mod table;
 mod timeline;
@@ -43,7 +44,7 @@ impl Screen {
         match self {
             Self::Models => Group::Model,
             Self::Agents => Group::Agent,
-            Self::Projects => Group::Project,
+            Self::Projects => Group::Repo,
             Self::Time => Group::Hour,
             _ => Group::Day,
         }
@@ -66,6 +67,7 @@ struct QueryKey {
     query: Query,
     detail: Option<Bucket>,
     revision: i64,
+    workspace_revision: u64,
     today: NaiveDate,
     screen: Screen,
     compare: bool,
@@ -129,6 +131,10 @@ pub(super) struct View {
     refresh: bool,
     polled: Option<Instant>,
     scan: Option<Task<()>>,
+    workspace_revision: Option<u64>,
+    workspace_lookup: Arc<aitm::workspace::WorkspaceLookup>,
+    workspace_polled: Option<Instant>,
+    workspace_task: Option<Task<()>>,
     index: Option<(i64, Arc<Index>)>,
     results: Option<Arc<Results>>,
     calculation: Option<Task<()>>,
@@ -137,6 +143,7 @@ pub(super) struct View {
 impl View {
     pub(super) fn on_collector_reconnected(&mut self) {
         self.polled = None;
+        self.workspace_polled = None;
         self.status = None;
     }
 }
@@ -182,6 +189,7 @@ impl Board {
         let force = std::mem::take(&mut v.refresh);
         let known = v.index.as_ref().map(|(r, i)| (*r, i.timezone));
         let local = v.local.clone();
+        let lookup = v.workspace_lookup.clone();
         v.scan = Some(c.spawn(async move |this, c| {
             let res = c
                 .background_executor()
@@ -193,7 +201,7 @@ impl Board {
                     let index = page
                         .revision
                         .filter(|revision| Some(*revision) != known)
-                        .map(|r| (r, Arc::new(Index::new(page.rows, zone))));
+                        .map(|r| (r, Arc::new(Index::with_workspaces(page.rows, zone, lookup))));
                     Ok::<_, anyhow::Error>((page.status, fallback, index))
                 })
                 .await;
@@ -203,15 +211,61 @@ impl Board {
                     Ok((status, fallback, new)) => {
                         b.usage.status = Some(status);
                         b.usage.fallback = fallback;
-                        if let Some(index) = new {
-                            b.usage.index = Some(index);
+                        if let Some((rev, index)) = new {
+                            // Bind to the freshest workspace lookup in case catalog arrived mid-scan.
+                            let bound = Arc::new(
+                                index.with_workspace_lookup(b.usage.workspace_lookup.clone()),
+                            );
+                            b.usage.index = Some((rev, bound));
                             b.usage.results = None;
+                            // Refresh workspace catalog after a new event scan syncs the sidecar.
+                            b.usage.workspace_polled = None;
                         }
                     }
                     Err(_) if b.status.is_none() => b.usage.status = Some(Status::Failed),
                     Err(_) => {}
                 }
                 c.notify();
+            });
+        }));
+    }
+
+    fn poll_workspace_catalog(&mut self, c: &mut Context<Self>) {
+        if self.status.is_some() {
+            return;
+        }
+        let v = &mut self.usage;
+        if v.workspace_task.is_some()
+            || v.workspace_polled
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(15))
+        {
+            return;
+        }
+        v.workspace_polled = Some(Instant::now());
+        v.workspace_task = Some(c.spawn(async move |this, c| {
+            let res = c
+                .background_executor()
+                .spawn(async move {
+                    let reply = send(Request::WorkspaceCatalog)?;
+                    Ok::<_, anyhow::Error>(reply.workspace_catalog)
+                })
+                .await;
+            let _ = this.update(c, |b, c| {
+                b.usage.workspace_task = None;
+                if let Ok(Some(catalog)) = res
+                    && b.usage.workspace_revision != Some(catalog.revision)
+                {
+                    let rev = catalog.revision;
+                    let lookup = Arc::new(aitm::workspace::WorkspaceLookup::from_catalog(&catalog));
+                    b.usage.workspace_revision = Some(rev);
+                    b.usage.workspace_lookup = lookup.clone();
+                    if let Some((idx_rev, idx)) = &b.usage.index {
+                        b.usage.index =
+                            Some((*idx_rev, Arc::new(idx.with_workspace_lookup(lookup))));
+                        b.usage.results = None;
+                    }
+                    c.notify();
+                }
             });
         }));
     }
@@ -232,6 +286,7 @@ impl Board {
             query,
             detail: self.usage.detail.clone(),
             revision: *revision,
+            workspace_revision: self.usage.workspace_revision.unwrap_or(0),
             today,
             screen: self.usage.location.screen,
             compare: self.usage.location.screen == Screen::Models && self.usage.location.compare,
@@ -338,7 +393,7 @@ impl Board {
                                 let mut q = key.query.clone();
                                 q.search.clear();
                                 q.scope.push(session.clone());
-                                q.group = Group::Project;
+                                q.group = Group::Folder;
                                 index.report(&q, key.today).rows.to_vec()
                             })
                             .unwrap_or_default();
@@ -413,6 +468,12 @@ impl Board {
             Bucket::Week(_) | Bucket::Month(_) => (Screen::Time, Group::Day),
             Bucket::Day(_) => (Screen::Time, Group::Hour),
             Bucket::Hour(..) | Bucket::Profile(_) => (Screen::Models, Group::ClientModel),
+            Bucket::Repo(Some((id, _)))
+                if id != aitm::usage::quota_attribution::NON_GIT_REPO_ID =>
+            {
+                (Screen::Projects, Group::Worktree)
+            }
+            Bucket::Repo(Some(_)) => (Screen::Projects, Group::Folder),
             _ => (Screen::Projects, Group::Session),
         };
         if let Bucket::Day(d) = key {
@@ -520,14 +581,27 @@ impl Board {
         w: &mut Window,
         c: &mut Context<Self>,
     ) -> bool {
-        if self.usage.location.screen == Screen::Subscriptions
-            && e.keystroke.key == "escape"
-            && !search
-        {
-            self.back_usage(w, c);
-            return true;
+        if self.usage.location.screen == Screen::Subscriptions {
+            if e.keystroke.key == "escape" && !search {
+                self.back_usage(w, c);
+                return true;
+            }
+            if e.keystroke.key == "tab"
+                && !e.keystroke.modifiers.platform
+                && !e.keystroke.modifiers.control
+                && !e.keystroke.modifiers.alt
+            {
+                if e.keystroke.modifiers.shift {
+                    w.focus_prev(c);
+                } else {
+                    w.focus_next(c);
+                }
+                c.stop_propagation();
+                return true;
+            }
+            return false;
         }
-        if self.usage.show_legacy || self.usage.location.screen == Screen::Subscriptions {
+        if self.usage.show_legacy {
             return false;
         }
         let k = e.keystroke.key.as_str();
@@ -656,10 +730,11 @@ impl Board {
                 ))
                 .child(body);
         }
-        if self.usage.location.screen == Screen::Subscriptions {
-            return self.subscriptions(c);
-        }
         self.poll_dashboard(c);
+        self.poll_workspace_catalog(c);
+        if self.usage.location.screen == Screen::Subscriptions {
+            return self.subscriptions(width, c);
+        }
         let results = self.update_usage_report(c);
         let detail = self.usage.detail.is_some();
         let mut layout = row().items_stretch().flex_1().min_w_0().min_h_0();

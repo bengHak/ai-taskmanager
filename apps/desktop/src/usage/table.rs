@@ -15,6 +15,16 @@ pub(super) fn icon(key: &Bucket) -> Svg {
             (c.as_str(), None, None)
         }
         Bucket::Project(_) => return glyph("folder", VIOLET, 13.),
+        Bucket::Repo(Some((id, _))) if id != aitm::usage::quota_attribution::NON_GIT_REPO_ID => {
+            return glyph("git-branch", ACCENT, 13.);
+        }
+        Bucket::Repo(_) => return glyph("folder", SUB, 13.),
+        Bucket::Worktree(_, _, deleted) => {
+            return glyph("git-branch", if *deleted { MUTED } else { VIOLET }, 13.);
+        }
+        Bucket::Folder(_, deleted) => {
+            return glyph("folder", if *deleted { MUTED } else { VIOLET }, 13.);
+        }
         _ => return glyph("clock", SUB, 13.),
     };
     provider_icon::icon_svg(provider_icon::resolve_with_provider(source, p, m), 13.)
@@ -253,7 +263,7 @@ impl Board {
             } else {
                 name.clone()
             };
-            let detail = format!(
+            let mut detail = format!(
                 "{accessible_name} · {} {} · {} {} · {} {}",
                 tr(Msg::UsageTableTokens),
                 exact_amount(v.tokens),
@@ -262,10 +272,55 @@ impl Board {
                 tr(Msg::CommonSessions),
                 sessions(v),
             );
-            let mut name_cell = col()
-                .flex_1()
+            let local_path = match &item.key {
+                Bucket::Repo(Some((id, _))) => self.usage.workspace_lookup.path_for_repo(id),
+                Bucket::Worktree(id, _, _) => self.usage.workspace_lookup.path_for_worktree(id),
+                Bucket::Folder(Some((id, _)), _) => self.usage.workspace_lookup.path_for_folder(id),
+                _ => None,
+            };
+            if let Some(path) = local_path {
+                detail.push('\n');
+                detail.push_str(path);
+            }
+            let (display_name, badge_main, badge_deleted, parent_repo) = match &item.key {
+                Bucket::Worktree(id, raw_name, deleted)
+                    if super::quota_breakdown::label_for_unknown_or_non_git(id).is_none() =>
+                {
+                    let is_main = self
+                        .usage
+                        .workspace_lookup
+                        .worktree_meta(id)
+                        .and_then(|(m, _)| m)
+                        == Some(true);
+                    (raw_name.clone(), is_main, *deleted, None)
+                }
+                Bucket::Folder(Some((id, raw_name)), deleted) => {
+                    let repo = self
+                        .usage
+                        .workspace_lookup
+                        .folder_parent_repo(id)
+                        .map(str::to_owned);
+                    (raw_name.clone(), false, *deleted, repo)
+                }
+                _ => (name.clone(), false, false, None),
+            };
+            let title_row = row()
                 .min_w_0()
-                .child(txt(name.clone(), 12., TEXT).truncate());
+                .gap(px(5.))
+                .overflow_hidden()
+                .child(
+                    txt(display_name, 12., if badge_deleted { SUB } else { TEXT })
+                        .min_w_0()
+                        .truncate(),
+                )
+                .when(badge_main, |r| {
+                    r.child(tag(super::quota_breakdown::main_badge_text(), ACCENT))
+                })
+                .when_some(parent_repo, |r, repo| r.child(tag(repo, SUB)))
+                .when(badge_deleted, |r| {
+                    r.child(tag(super::quota_breakdown::deleted_badge_text(), MUTED))
+                });
+            let mut name_cell = col().flex_1().min_w_0().child(title_row);
             if q.group == Group::Agent {
                 let share = item.period_token_share;
                 name_cell = name_cell.child(

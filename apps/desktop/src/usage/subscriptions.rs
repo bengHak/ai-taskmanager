@@ -1,6 +1,9 @@
 use super::toolbar::{compact_button, strip};
 use super::*;
-use aitm::usage::subscriptions::{self as api, Cancel, Failure, Outcome, Provider, Sample};
+use aitm::usage::{
+    quota_attribution::{AttributionBasis, BreakdownGroup, WindowFilter},
+    subscriptions::{self as api, Cancel, Failure, Outcome, Provider, Sample},
+};
 
 #[derive(Default)]
 struct Card {
@@ -9,6 +12,7 @@ struct Card {
     cancel: Cancel,
     expanded: bool,
     checked_at: Option<i64>,
+    selected_window: Option<String>,
 }
 impl Drop for Card {
     fn drop(&mut self) {
@@ -19,19 +23,55 @@ impl Drop for Card {
 pub(super) struct State {
     codex: Card,
     claude: Card,
+    antigravity: Card,
+    pub(super) window_filter: WindowFilter,
+    pub(super) breakdown_group: BreakdownGroup,
+    pub(super) basis: AttributionBasis,
+    pub(super) toggled_repos: BTreeSet<String>,
 }
 impl State {
     fn card(&self, p: Provider) -> &Card {
         match p {
             Provider::Codex => &self.codex,
             Provider::Claude => &self.claude,
+            Provider::Antigravity => &self.antigravity,
         }
     }
     fn card_mut(&mut self, p: Provider) -> &mut Card {
         match p {
             Provider::Codex => &mut self.codex,
             Provider::Claude => &mut self.claude,
+            Provider::Antigravity => &mut self.antigravity,
         }
+    }
+    pub(super) fn is_checking(&self, p: Provider) -> bool {
+        self.card(p).task.is_some()
+    }
+    pub(super) fn selected_window(&self, p: Provider) -> Option<&str> {
+        self.card(p).selected_window.as_deref()
+    }
+    pub(super) fn set_selected_window(&mut self, p: Provider, key: String) {
+        self.card_mut(p).selected_window = Some(key);
+    }
+    pub(super) fn cancel_pending(&mut self) {
+        for card in [&mut self.codex, &mut self.claude, &mut self.antigravity] {
+            card.cancel.cancel();
+            card.cancel = Cancel::default();
+            card.task = None;
+        }
+    }
+    #[cfg(all(test, debug_assertions))]
+    pub(super) fn seed_sample_for_test(&mut self, p: Provider, outcome: Outcome, checked_at: i64) {
+        let card = self.card_mut(p);
+        card.last = Some(outcome);
+        card.checked_at = Some(checked_at);
+    }
+    #[cfg(all(test, debug_assertions))]
+    pub(super) fn has_sample(&self, p: Provider) -> bool {
+        self.card(p)
+            .last
+            .as_ref()
+            .is_some_and(|outcome| outcome.sample.is_some())
     }
 }
 fn reason(f: Failure) -> &'static str {
@@ -41,6 +81,7 @@ fn reason(f: Failure) -> &'static str {
         Failure::NoAccount => tr(Msg::UsageSubErrNoAccount),
         Failure::NoSubscription => tr(Msg::UsageSubErrNoSubscription),
         Failure::Unavailable => tr(Msg::UsageSubErrUnavailable),
+        Failure::ServerUnavailable => tr(Msg::UsageSubErrServerUnavailable),
         Failure::Timeout => tr(Msg::UsageSubErrTimeout),
         Failure::Cancelled => tr(Msg::UsageSubErrCancelled),
         Failure::AccountChanged => tr(Msg::UsageSubErrAccountChanged),
@@ -56,56 +97,19 @@ fn local_time(ts: i64) -> String {
         })
         .unwrap_or_else(|| "—".into())
 }
-fn countdown(ts: i64, now: i64) -> String {
-    let left = ts.saturating_sub(now);
-    if left <= 0 {
-        return tr(Msg::UsageSubElapsed).into();
-    }
-    let m = left.saturating_add(59) / 60;
-    if m >= 1440 {
-        let d_s = (m / 1440).to_string();
-        let h_s = (m % 1440 / 60).to_string();
-        fmt(Msg::UsageSubCountdownDh, &[("d", &d_s), ("h", &h_s)])
-    } else if m >= 60 {
-        let h_s = (m / 60).to_string();
-        let m_s = (m % 60).to_string();
-        fmt(Msg::UsageSubCountdownHm, &[("h", &h_s), ("m", &m_s)])
-    } else {
-        let m_s = m.to_string();
-        fmt(Msg::UsageSubCountdownM, &[("m", &m_s)])
-    }
-}
-fn window_name(minutes: Option<i64>) -> String {
-    match minutes {
-        Some(300) => tr(Msg::UsageSubWindow5h).into(),
-        Some(10080) => tr(Msg::UsageSubWindowWeekly).into(),
-        Some(n) if n > 0 && n % 60 == 0 => plural(
-            Msg::UsageSubWindowHoursOne,
-            Msg::UsageSubWindowHoursOther,
-            (n / 60) as usize,
-        ),
-        Some(n) if n >= 0 => plural(
-            Msg::UsageSubWindowMinutesOne,
-            Msg::UsageSubWindowMinutesOther,
-            n as usize,
-        ),
-        Some(n) => {
-            let s = n.to_string();
-            fmt(Msg::UsageSubWindowMinutesOther, &[("count", &s)])
-        }
-        None => tr(Msg::UsageSubDurationUnavailable).into(),
-    }
-}
+
 impl Board {
     pub(crate) fn stop_usage_subscriptions(&mut self) {
-        self.usage.quota = State::default();
+        // Cancel any in-flight provider checks, but preserve already-fetched
+        // quota cards and view toggles across tab navigation and drilldowns.
+        self.usage.quota.cancel_pending();
     }
-    fn check_subscription(&mut self, p: Provider, c: &mut Context<Self>) {
+    pub(super) fn check_subscription(&mut self, p: Provider, c: &mut Context<Self>) {
         let card = self.usage.quota.card_mut(p);
         if card.task.is_some() {
             return;
         }
-        let prior = card.last.take().and_then(|r| r.sample);
+        let prior = card.last.as_ref().and_then(|r| r.sample.clone());
         let cancel = Cancel::default();
         card.cancel = cancel.clone();
         card.task = Some(c.spawn(async move |this, c| {
@@ -122,17 +126,18 @@ impl Board {
             });
         }));
     }
-    pub(super) fn subscriptions(&self, c: &Context<Self>) -> Div {
-        let mut content = col().w_full().child(
+    pub(super) fn subscriptions(&self, width: f32, c: &Context<Self>) -> Div {
+        let mut content = col().w_full().min_w_0().child(
             strip()
-                .py(px(10.))
+                .py(px(8.))
                 .child(title(tr(Msg::UsageSubTitle)))
-                .child(txt(tr(Msg::UsageSubSubtitle), 11.5, SUB)),
+                .child(txt(tr(Msg::UsageQuotaSubtitle), 11.5, SUB)),
         );
         let now = chrono::Utc::now().timestamp();
         for (provider, name) in [
             (Provider::Codex, "OpenAI · Codex"),
             (Provider::Claude, "Claude"),
+            (Provider::Antigravity, "Antigravity"),
         ] {
             let card = self.usage.quota.card(provider);
             let needle = self.usage_search.read(c).value().trim().to_lowercase();
@@ -186,7 +191,7 @@ impl Board {
                     content = content.child(txt(reason(f), 12., AMBER).px(px(14.)).py(px(4.)));
                 }
                 if let Some(s) = &last.sample {
-                    content = content.child(self.subscription_data(provider, s, now, c));
+                    content = content.child(self.subscription_data(provider, s, now, width, c));
                 }
             } else if card.task.is_none() {
                 content = content.child(
@@ -211,75 +216,56 @@ impl Board {
         }
         col()
             .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(rgb(BG))
             .child(self.usage_header(c))
+            .child(self.quota_controls(c))
+            .child(line())
             .child(scroll("usage-subscriptions", content))
     }
-    fn subscription_data(&self, p: Provider, s: &Sample, now: i64, c: &Context<Self>) -> Div {
+    fn subscription_data(
+        &self,
+        p: Provider,
+        s: &Sample,
+        now: i64,
+        width: f32,
+        c: &Context<Self>,
+    ) -> Div {
         let card = self.usage.quota.card(p);
         let account = s
             .account
             .as_ref()
-            .map(|a| format!("{} {}", tr(Msg::UsageSubAccount), &a[..6]))
+            .map(|a| format!("{} {}", tr(Msg::UsageSubAccount), &a[..6.min(a.len())]))
             .unwrap_or_else(|| tr(Msg::UsageSubCurrentAccount).into());
         let stale = s.stale || now.saturating_sub(s.checked_at) > 300;
-        let mut out = col().w_full().child(
-            strip()
-                .child(txt(account, 12., TEXT))
-                .children(s.plan.as_ref().map(|v| txt(v.clone(), 11.5, SUB)))
-                .child(txt(
-                    format!(
-                        "{} · {}",
-                        if stale {
-                            tr(Msg::UsageSubStaleResult)
-                        } else {
-                            tr(Msg::UsageSubLastChecked)
-                        },
-                        local_time(s.checked_at)
-                    ),
-                    11.,
-                    if stale { AMBER } else { SUB },
-                )),
-        );
-        if s.windows.is_empty() {
-            out = out.child(txt(tr(Msg::UsageSubWindowsUnavailable), 12., SUB).px(px(14.)));
-        }
-        for w in &s.windows {
-            let percent = w
-                .used_percent
-                .map(|v| {
-                    let pct_s = format!("{v:.1}");
-                    fmt(Msg::UsageSubPctUsed, &[("pct", &pct_s)])
-                })
-                .unwrap_or_else(|| "—".into());
-            let reset = w
-                .resets_at
-                .map(|ts| format!("{} · {}", local_time(ts), countdown(ts, now)))
-                .unwrap_or_else(|| "—".into());
-            out = out.child(
-                strip()
-                    .gap(px(12.))
-                    .bg(rgb(SURFACE))
-                    .child(
-                        txt(w.scope.as_deref().unwrap_or("—").to_string(), 12., TEXT)
-                            .min_w(px(90.)),
-                    )
-                    .child(
-                        txt(window_name(w.duration_minutes), 12., SUB)
-                            .w(px(144.))
-                            .truncate(),
-                    )
-                    .child(mono(percent, 12., ACCENT).w(px(116.)).truncate())
-                    .child(txt(tr(Msg::UsageSubNextReset), 11., MUTED))
-                    .child(mono(reset, 11.5, SUB)),
-            );
-        }
+        let mut meta = strip()
+            .child(txt(account, 12., TEXT))
+            .children(s.plan.as_ref().map(|v| tag(v.clone(), SUB)))
+            .child(txt(
+                format!(
+                    "{} · {}",
+                    if stale {
+                        tr(Msg::UsageSubStaleResult)
+                    } else {
+                        tr(Msg::UsageSubLastChecked)
+                    },
+                    local_time(s.checked_at)
+                ),
+                11.,
+                if stale { AMBER } else { SUB },
+            ));
+
+        // Keep banked resets and `Details (N)` on the summary line so they remain
+        // immediately visible above the breakdown table even at 820x540 compact height.
         let count = s
             .banked
             .map(|v| v.to_string())
             .unwrap_or_else(|| "—".into());
-        let mut bank = strip()
-            .child(txt(tr(Msg::UsageSubBankedResets), 12., TEXT))
-            .child(mono(count, 13., TEXT));
+        meta = meta
+            .child(div().w(px(1.)).h(px(12.)).mx(px(2.)).bg(rgb(LINE)))
+            .child(txt(tr(Msg::UsageSubBankedResets), 11.5, SUB))
+            .child(mono(count, 12., TEXT));
         if let Some(credits) = &s.credits {
             if let Some(ts) = credits
                 .iter()
@@ -287,14 +273,14 @@ impl Board {
                 .filter(|ts| *ts > now)
                 .min()
             {
-                bank = bank.child(txt(
+                meta = meta.child(txt(
                     format!("{} · {}", tr(Msg::UsageSubNextExpiry), local_time(ts)),
                     11.,
                     SUB,
                 ));
             }
             if !credits.is_empty() {
-                bank = bank.child(compact_button(
+                meta = meta.child(compact_button(
                     format!("quota-credits-{p:?}"),
                     format!("{} ({})", tr(Msg::CommonDetails), credits.len()),
                     card.expanded,
@@ -302,12 +288,13 @@ impl Board {
                     move |b, _, _| b.usage.quota.card_mut(p).expanded ^= true,
                 ));
             } else {
-                bank = bank.child(txt(tr(Msg::UsageSubNoDetailsReturned), 11., SUB));
+                meta = meta.child(txt(tr(Msg::UsageSubNoDetailsReturned), 11., SUB));
             }
         } else if s.banked.is_some() {
-            bank = bank.child(txt(tr(Msg::UsageSubExpiryDetailsUnavailable), 11., SUB));
+            meta = meta.child(txt(tr(Msg::UsageSubExpiryDetailsUnavailable), 11., SUB));
         }
-        out = out.child(bank);
+
+        let mut out = col().w_full().min_w_0().child(meta);
         if card.expanded
             && let Some(credits) = &s.credits
         {
@@ -335,6 +322,7 @@ impl Board {
                     });
                 out = out.child(
                     strip()
+                        .bg(rgb(SURFACE_DIM))
                         .child(txt(
                             credit.kind.clone().unwrap_or_else(|| "—".into()),
                             11.5,
@@ -343,6 +331,15 @@ impl Board {
                         .child(mono(expiry, 11.5, SUB)),
                 );
             }
+        }
+        if s.windows.is_empty() {
+            out = out.child(
+                txt(tr(Msg::UsageSubWindowsUnavailable), 12., SUB)
+                    .px(px(14.))
+                    .py(px(6.)),
+            );
+        } else {
+            out = out.child(self.quota_windows_and_breakdown(p, s, now, width, c));
         }
         out
     }

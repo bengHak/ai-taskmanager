@@ -44,14 +44,23 @@ struct State {
     refresh_pending: bool,
 }
 
+type SidecarCallback = Arc<dyn Fn(&std::path::Path) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Collector {
     binary: Option<std::path::PathBuf>,
     state: Arc<Mutex<State>>,
+    on_sidecar: Option<SidecarCallback>,
 }
 
 impl Default for Collector {
     fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl Collector {
+    fn new(on_sidecar: Option<SidecarCallback>) -> Self {
         let legacy = super::Collector::new();
         let path = legacy.binary.map(|p| {
             p.with_file_name(format!("aitm-usage-events{}", std::env::consts::EXE_SUFFIX))
@@ -64,13 +73,21 @@ impl Default for Collector {
                 status: legacy.state.lock().unwrap().status,
                 refresh_pending: false,
             })),
+            on_sidecar,
         }
     }
-}
 
-impl Collector {
+    pub fn with_workspace_sync(
+        callback: impl Fn(&std::path::Path) + Send + Sync + 'static,
+    ) -> Self {
+        Self::new(Some(Arc::new(callback)))
+    }
+
     pub fn page(&self, offset: usize, known_revision: Option<i64>, refresh: bool) -> Page {
-        self.page_with_scan(offset, known_revision, refresh, scan)
+        let on_sidecar = self.on_sidecar.clone();
+        self.page_with_scan(offset, known_revision, refresh, move |path| {
+            scan_with_sidecar(path, on_sidecar.as_deref())
+        })
     }
 
     fn page_with_scan(
@@ -137,11 +154,18 @@ fn run_scans(shared: &Mutex<State>, mut collect: impl FnMut() -> Result<Vec<Reco
     }
 }
 
-fn scan(path: &std::path::Path) -> Result<Vec<Record>> {
-    scan_until(path, Instant::now() + super::TIMEOUT)
+fn scan_with_sidecar(
+    path: &std::path::Path,
+    on_sidecar: Option<&(dyn Fn(&std::path::Path) + Send + Sync)>,
+) -> Result<Vec<Record>> {
+    scan_until_with_sidecar(path, Instant::now() + super::TIMEOUT, on_sidecar)
 }
 
-fn scan_until(path: &std::path::Path, deadline: Instant) -> Result<Vec<Record>> {
+fn scan_until_with_sidecar(
+    path: &std::path::Path,
+    deadline: Instant,
+    on_sidecar: Option<&(dyn Fn(&std::path::Path) + Send + Sync)>,
+) -> Result<Vec<Record>> {
     let mut command = Command::new(path);
     if let Some(home) = std::env::var_os("AITM_TOKSCALE_HOME") {
         let config = if cfg!(windows) {
@@ -154,7 +178,18 @@ fn scan_until(path: &std::path::Path, deadline: Instant) -> Result<Vec<Record>> 
             std::path::Path::new(&home).join(config),
         );
     }
+    let sidecar_file = if on_sidecar.is_some() {
+        tempfile::NamedTempFile::new().ok()
+    } else {
+        None
+    };
+    if let Some(temp) = &sidecar_file {
+        command.env("AITM_WORKSPACE_SIDECAR", temp.path());
+    }
     let bytes = super::run_until(command, deadline)?;
+    if let (Some(cb), Some(temp)) = (on_sidecar, &sidecar_file) {
+        cb(temp.path());
+    }
     let mut lines = bytes
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty());
@@ -194,7 +229,14 @@ fn compatible_page(page: Result<Option<Page>>) -> Result<Option<Page>> {
 /// A single CLI invocation owns its fallback collector. Keep it alive until the
 /// bounded helper scan completes, then read every page from that generation.
 pub(super) fn cli_snapshot(refresh: bool) -> Result<(Page, bool)> {
-    let local = Collector::default();
+    cli_snapshot_with_sidecar(refresh, None)
+}
+
+pub(super) fn cli_snapshot_with_sidecar(
+    refresh: bool,
+    on_sidecar: Option<SidecarCallback>,
+) -> Result<(Page, bool)> {
+    let local = Collector::new(on_sidecar);
     collect_pages(None, refresh, remote_page, |offset, known, force| {
         let mut page = local.page(offset, known, force);
         while page.status == Status::Scanning && page.revision.is_none() {
@@ -206,6 +248,13 @@ pub(super) fn cli_snapshot(refresh: bool) -> Result<(Page, bool)> {
 }
 
 pub(super) fn cli_wait_snapshot(wait: Duration) -> Result<(Page, bool)> {
+    cli_wait_snapshot_with_sidecar(wait, None)
+}
+
+pub(super) fn cli_wait_snapshot_with_sidecar(
+    wait: Duration,
+    on_sidecar: Option<SidecarCallback>,
+) -> Result<(Page, bool)> {
     let deadline = Instant::now() + wait;
     // A blocked local socket must not extend the command's wait, including
     // Windows named pipes, which do not support blocking I/O timeouts.
@@ -222,18 +271,22 @@ pub(super) fn cli_wait_snapshot(wait: Duration) -> Result<(Page, bool)> {
     };
     let result = match remote {
         Some(page) => Ok((page, false)),
-        None => local_wait_snapshot(deadline).map(|page| (page, true)),
+        None => local_wait_snapshot(deadline, on_sidecar.as_deref()).map(|page| (page, true)),
     };
     ensure!(Instant::now() < deadline, "usage refresh timed out");
     result
 }
 
-fn local_wait_snapshot(deadline: Instant) -> Result<Page> {
+fn local_wait_snapshot(
+    deadline: Instant,
+    on_sidecar: Option<&(dyn Fn(&std::path::Path) + Send + Sync)>,
+) -> Result<Page> {
     let path = Collector::default()
         .binary
         .context("local usage collection is unavailable")?;
     // A one-shot fallback has no previous revision and owns the helper.
-    let rows = scan_until(&path, deadline).context("local usage refresh failed")?;
+    let rows = scan_until_with_sidecar(&path, deadline, on_sidecar)
+        .context("local usage refresh failed")?;
     Ok(Page {
         status: Status::Ready,
         revision: Some(chrono::Utc::now().timestamp_millis()),
@@ -341,6 +394,7 @@ mod tests {
                     good: Some((1, Arc::new(vec![record(183)]))),
                     refresh_pending: false,
                 })),
+                on_sidecar: None,
             };
             let (started_tx, started) = mpsc::channel();
             let (finish, finish_rx) = mpsc::channel();

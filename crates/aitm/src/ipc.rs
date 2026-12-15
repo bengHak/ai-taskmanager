@@ -24,6 +24,7 @@ pub enum Request {
         known_revision: Option<i64>,
         refresh: bool,
     },
+    WorkspaceCatalog,
     ToolCalls {
         query: crate::tool_calls::ListQuery,
     },
@@ -266,6 +267,8 @@ pub struct Reply {
     pub usage: Option<crate::usage::Page>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_events: Option<crate::usage::events::Page>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_catalog: Option<crate::workspace::WorkspaceCatalog>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<crate::tool_calls::ListPage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1,0 +1,2274 @@
+//! Rolling-window local activity breakdown paired alongside provider-reported
+//! subscription quota windows across repositories, worktrees (surviving deletion),
+//! and folders.
+//!
+//! Strictly separates two independent facts (Standing Goals #1 & #4):
+//! 1. **Provider-reported subscription consumption** (`ReportedSampleSummary` /
+//!    `ReportedWindowSummary`) — strictly verbatim from the provider response
+//!    (`used_percent`, `remaining_percent`, `status`: measured/stale/elapsed/unavailable,
+//!    `resets_at`, `checked_at`, `banked_resets`, `credits`).
+//! 2. **Local activity share during the window** (`WindowLocalActivity`) — measured
+//!    directly from local logs within `[window_start_ms, window_end_ms]` (filtered to
+//!    the provider's client(s), native billing provider, and model scope).
+//!
+//! Subscription quota consumption is NEVER derived from or multiplied by token counts
+//! or estimated costs (`direct_quota_attribution: false`).
+use super::{
+    events::{self, Record},
+    subscriptions::{self, Cancel, Credit, Failure, Provider, Sample, Window},
+};
+use crate::workspace::{WorkspaceCatalog, WorkspaceLookup};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+
+pub const NON_GIT_REPO_ID: &str = "__non_git__";
+pub const UNKNOWN_FOLDER_REPO_ID: &str = "__unknown_folder__";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttributionBasis {
+    #[default]
+    EstimatedCost,
+    Tokens,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowFilter {
+    #[default]
+    All,
+    FiveHour,
+    Weekly,
+}
+
+impl WindowFilter {
+    pub fn matches(self, duration_minutes: Option<i64>) -> bool {
+        match self {
+            Self::All => true,
+            Self::FiveHour => duration_minutes == Some(300),
+            Self::Weekly => duration_minutes == Some(10080),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BreakdownGroup {
+    #[default]
+    Repo,
+    Worktree,
+    Folder,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum BasisFallbackReason {
+    UnpricedRecords { count: usize },
+    ZeroTotalCost,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BasisResolution {
+    pub requested: AttributionBasis,
+    pub effective: AttributionBasis,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<BasisFallbackReason>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowBounds {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub duration_minutes: i64,
+    pub resets_at_sec: Option<i64>,
+    pub used_rolling_fallback: bool,
+    pub elapsed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScopeMatchStatus {
+    AccountWide,
+    ModelScoped { scope_label: String },
+    UnmappableScope { scope_label: String },
+}
+
+/// Strictly distinguishes provider-reported window states:
+/// - `Measured`: provider actively reported a numeric percentage for a live window (including 0.0%).
+/// - `Stale`: provider sample is cached/stale (`stale == true` or older than 5 minutes).
+/// - `Elapsed`: provider window's `resets_at <= now`.
+/// - `Unavailable`: provider omitted `used_percent` or returned null (never conflated with 0.0%).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportedWindowStatus {
+    Measured,
+    Stale,
+    Elapsed,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReportedWindowSummary {
+    pub window_key: String,
+    pub scope: Option<String>,
+    pub duration_minutes: Option<i64>,
+    pub used_percent: Option<f64>,
+    pub remaining_percent: Option<f64>,
+    pub status: ReportedWindowStatus,
+    pub resets_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportedCreditSummary {
+    pub kind: Option<String>,
+    pub expires_at: Option<i64>,
+    pub expired: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReportedSampleSummary {
+    pub account_short: Option<String>,
+    pub plan: Option<String>,
+    pub checked_at: i64,
+    pub stale: bool,
+    pub windows: Vec<ReportedWindowSummary>,
+    pub banked_resets: Option<u64>,
+    pub credits: Option<Vec<ReportedCreditSummary>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalActivityStatus {
+    Observed,
+    NoLocalActivity,
+    ScopeUnmappable,
+    DurationUnavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoBucketKind {
+    Repository,
+    NonGitFolders,
+    UnknownFolder,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorktreeBreakdown {
+    pub worktree_id: String,
+    pub worktree_name: String,
+    /// Local path for Desktop hover tooltip only; omitted from serialized exports/CLI JSON.
+    #[serde(skip_serializing, default)]
+    pub worktree_root: Option<String>,
+    pub is_main_worktree: Option<bool>,
+    pub deleted: bool,
+    pub last_branch: Option<String>,
+    pub local_share_percent: f64,
+    pub tokens: i64,
+    pub cost_usd: Option<f64>,
+    pub messages: i64,
+    pub sessions: usize,
+    #[serde(skip_serializing, default)]
+    pub cwd_hashes: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RepoBreakdown {
+    pub kind: RepoBucketKind,
+    pub repo_id: String,
+    pub repo_name: String,
+    /// Local repo root for Desktop hover tooltip only; omitted from serialized exports/CLI JSON.
+    #[serde(skip_serializing, default)]
+    pub repo_root: Option<String>,
+    pub remote_url_norm: Option<String>,
+    pub local_share_percent: f64,
+    pub tokens: i64,
+    pub cost_usd: Option<f64>,
+    pub messages: i64,
+    pub sessions: usize,
+    pub deleted_worktrees: usize,
+    pub worktrees: Vec<WorktreeBreakdown>,
+    #[serde(skip_serializing, default)]
+    pub cwd_hashes: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FolderBreakdown {
+    pub cwd_hash: Option<String>,
+    pub folder_label: String,
+    /// Local path for Desktop hover tooltip only; omitted from serialized exports/CLI JSON.
+    #[serde(skip_serializing, default)]
+    pub cwd: Option<String>,
+    pub repo_id: Option<String>,
+    pub repo_name: Option<String>,
+    pub worktree_name: Option<String>,
+    pub is_main_worktree: Option<bool>,
+    pub deleted: bool,
+    pub last_branch: Option<String>,
+    pub local_share_percent: f64,
+    pub tokens: i64,
+    pub cost_usd: Option<f64>,
+    pub messages: i64,
+    pub sessions: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LocalWindowTotals {
+    pub tokens: i64,
+    pub cost_usd: Option<f64>,
+    pub messages: i64,
+    pub sessions: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowLocalActivity {
+    pub window_key: String,
+    pub scope: Option<String>,
+    pub duration_minutes: Option<i64>,
+    /// Always `false`: providers do not directly attribute quota consumption by repo/folder.
+    pub direct_quota_attribution: bool,
+    pub status: LocalActivityStatus,
+    pub scope_status: ScopeMatchStatus,
+    pub bounds: Option<WindowBounds>,
+    pub basis: BasisResolution,
+    pub local_totals: LocalWindowTotals,
+    pub unpriced_records: usize,
+    pub undated_excluded_records: usize,
+    pub excluded_non_native_records: usize,
+    pub repos: Vec<RepoBreakdown>,
+    pub folders: Vec<FolderBreakdown>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProviderQuotaReport {
+    pub provider: String,
+    pub label: String,
+    pub reported: ReportedSampleSummary,
+    pub local_window_activity: Vec<WindowLocalActivity>,
+}
+
+pub fn window_key(window: &Window) -> String {
+    format!(
+        "{}:{}",
+        window.scope.as_deref().unwrap_or("account"),
+        window.duration_minutes.unwrap_or(0)
+    )
+}
+
+pub fn provider_id(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Codex => "codex",
+        Provider::Claude => "claude",
+        Provider::Antigravity => "antigravity",
+    }
+}
+
+pub fn provider_label(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Codex => "OpenAI · Codex",
+        Provider::Claude => "Claude",
+        Provider::Antigravity => "Antigravity",
+    }
+}
+
+pub fn provider_client_ids(provider: Provider) -> &'static [&'static str] {
+    match provider {
+        Provider::Codex => &["codex"],
+        Provider::Claude => &["claude"],
+        Provider::Antigravity => &["antigravity", "antigravity-cli", "antigravity-extension"],
+    }
+}
+
+pub fn matches_provider_client(provider: Provider, client: &str) -> bool {
+    provider_client_ids(provider).contains(&client)
+}
+
+pub fn summarize_reported_window(
+    window: &Window,
+    checked_at: i64,
+    sample_stale: bool,
+    now_sec: i64,
+) -> ReportedWindowSummary {
+    let stale = sample_stale || now_sec.saturating_sub(checked_at) > 300;
+    let remaining_percent = window.used_percent.map(|u| (100.0 - u).clamp(0.0, 100.0));
+    let status = if window.used_percent.is_none() {
+        ReportedWindowStatus::Unavailable
+    } else if window.resets_at.is_some_and(|ts| ts <= now_sec) {
+        ReportedWindowStatus::Elapsed
+    } else if stale {
+        ReportedWindowStatus::Stale
+    } else {
+        ReportedWindowStatus::Measured
+    };
+    ReportedWindowSummary {
+        window_key: window_key(window),
+        scope: window.scope.clone(),
+        duration_minutes: window.duration_minutes,
+        used_percent: window.used_percent,
+        remaining_percent,
+        status,
+        resets_at: window.resets_at,
+    }
+}
+
+pub fn summarize_reported_sample(
+    sample: &Sample,
+    filter: WindowFilter,
+    now_sec: i64,
+) -> ReportedSampleSummary {
+    let stale = sample.stale || now_sec.saturating_sub(sample.checked_at) > 300;
+    let windows = sample
+        .windows
+        .iter()
+        .filter(|w| filter.matches(w.duration_minutes))
+        .map(|w| summarize_reported_window(w, sample.checked_at, sample.stale, now_sec))
+        .collect();
+    let credits = sample.credits.as_ref().map(|items| {
+        items
+            .iter()
+            .map(|c: &Credit| ReportedCreditSummary {
+                kind: c.kind.clone(),
+                expires_at: c.expires_at,
+                expired: c.expired || c.expires_at.is_some_and(|ts| ts <= now_sec),
+            })
+            .collect()
+    });
+    ReportedSampleSummary {
+        account_short: sample
+            .account
+            .as_deref()
+            .map(|a| a.chars().take(6).collect()),
+        plan: sample.plan.clone(),
+        checked_at: sample.checked_at,
+        stale,
+        windows,
+        banked_resets: sample.banked,
+        credits,
+    }
+}
+
+/// Pair provider-reported subscription windows with strictly separate observed
+/// local activity breakdowns across repositories, worktrees, and folders.
+pub fn analyze_provider(
+    records: &[Record],
+    lookup: &WorkspaceLookup,
+    provider: Provider,
+    sample: &Sample,
+    window_filter: WindowFilter,
+    requested_basis: AttributionBasis,
+    now_sec: i64,
+) -> ProviderQuotaReport {
+    let reported = summarize_reported_sample(sample, window_filter, now_sec);
+    let local_window_activity = sample
+        .windows
+        .iter()
+        .filter(|w| window_filter.matches(w.duration_minutes))
+        .map(|win| {
+            analyze_window_local_activity(
+                records,
+                lookup,
+                provider,
+                win,
+                sample.checked_at,
+                sample.stale,
+                requested_basis,
+                now_sec,
+            )
+        })
+        .collect();
+    ProviderQuotaReport {
+        provider: provider_id(provider).into(),
+        label: provider_label(provider).into(),
+        reported,
+        local_window_activity,
+    }
+}
+
+/// Compute strictly local activity share during a single provider quota window.
+/// Never multiplies by or fabricates provider quota consumption.
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_window_local_activity(
+    records: &[Record],
+    lookup: &WorkspaceLookup,
+    provider: Provider,
+    window: &Window,
+    checked_at: i64,
+    stale: bool,
+    requested_basis: AttributionBasis,
+    now_sec: i64,
+) -> WindowLocalActivity {
+    let wkey = window_key(window);
+    let scope_status = classify_scope(provider, window.scope.as_deref());
+    let bounds = compute_window_bounds(
+        window.duration_minutes,
+        window.resets_at,
+        checked_at,
+        stale,
+        now_sec,
+    );
+
+    let empty_totals = LocalWindowTotals {
+        tokens: 0,
+        cost_usd: None,
+        messages: 0,
+        sessions: 0,
+    };
+
+    if bounds.is_none() {
+        return WindowLocalActivity {
+            window_key: wkey,
+            scope: window.scope.clone(),
+            duration_minutes: window.duration_minutes,
+            direct_quota_attribution: false,
+            status: LocalActivityStatus::DurationUnavailable,
+            scope_status,
+            bounds: None,
+            basis: BasisResolution {
+                requested: requested_basis,
+                effective: requested_basis,
+                fallback_reason: None,
+            },
+            local_totals: empty_totals,
+            unpriced_records: 0,
+            undated_excluded_records: 0,
+            excluded_non_native_records: 0,
+            repos: Vec::new(),
+            folders: Vec::new(),
+        };
+    }
+
+    if matches!(scope_status, ScopeMatchStatus::UnmappableScope { .. }) {
+        return WindowLocalActivity {
+            window_key: wkey,
+            scope: window.scope.clone(),
+            duration_minutes: window.duration_minutes,
+            direct_quota_attribution: false,
+            status: LocalActivityStatus::ScopeUnmappable,
+            scope_status,
+            bounds,
+            basis: BasisResolution {
+                requested: requested_basis,
+                effective: requested_basis,
+                fallback_reason: None,
+            },
+            local_totals: empty_totals,
+            unpriced_records: 0,
+            undated_excluded_records: 0,
+            excluded_non_native_records: 0,
+            repos: Vec::new(),
+            folders: Vec::new(),
+        };
+    }
+
+    let bounds = bounds.unwrap();
+
+    let mut matched: Vec<&Record> = Vec::new();
+    let mut undated_excluded_records = 0usize;
+    let mut excluded_non_native_records = 0usize;
+    let mut unpriced_records = 0usize;
+    let mut total_tokens: i64 = 0;
+    let mut total_messages: i64 = 0;
+    let mut total_cost = 0.0f64;
+    let mut any_priced = false;
+    let mut all_sessions: HashSet<(&str, &str)> = HashSet::new();
+
+    for rec in records {
+        if rec.aggregate || !matches_provider_client(provider, &rec.client) {
+            continue;
+        }
+        let Some(at_ms) = rec.at else {
+            undated_excluded_records += 1;
+            continue;
+        };
+        if at_ms < bounds.start_ms || at_ms > bounds.end_ms {
+            continue;
+        }
+        if !is_native_billing_provider(provider, &rec.provider) {
+            excluded_non_native_records += 1;
+            continue;
+        }
+        if !matches_model_scope(provider, &scope_status, &rec.model) {
+            continue;
+        }
+        let toks = record_tokens(rec);
+        if toks <= 0 && rec.messages <= 0 {
+            continue;
+        }
+        total_tokens = total_tokens.saturating_add(toks);
+        total_messages = total_messages.saturating_add(rec.messages.max(0));
+        if let Some(sid) = rec.session.as_deref() {
+            all_sessions.insert((rec.client.as_str(), sid));
+        }
+        let is_fully_priced =
+            rec.cost.is_some() && !matches!(rec.price.as_str(), "unpriced" | "partial");
+        if is_fully_priced {
+            if let Some(c) = rec.cost {
+                total_cost += c.max(0.0);
+                any_priced = true;
+            }
+        } else {
+            unpriced_records += 1;
+            if let Some(c) = rec.cost {
+                total_cost += c.max(0.0);
+                any_priced = true;
+            }
+        }
+        matched.push(rec);
+    }
+
+    let basis = resolve_basis(requested_basis, unpriced_records, total_cost, total_tokens);
+
+    if matched.is_empty() || total_tokens <= 0 {
+        return WindowLocalActivity {
+            window_key: wkey,
+            scope: window.scope.clone(),
+            duration_minutes: window.duration_minutes,
+            direct_quota_attribution: false,
+            status: LocalActivityStatus::NoLocalActivity,
+            scope_status,
+            bounds: Some(bounds),
+            basis,
+            local_totals: empty_totals,
+            unpriced_records: 0,
+            undated_excluded_records,
+            excluded_non_native_records,
+            repos: Vec::new(),
+            folders: Vec::new(),
+        };
+    }
+
+    let total_weight = match basis.effective {
+        AttributionBasis::EstimatedCost => total_cost,
+        AttributionBasis::Tokens => total_tokens as f64,
+    };
+
+    let mut repo_map: HashMap<String, RepoAcc<'_>> = HashMap::new();
+    let mut folder_map: HashMap<Option<String>, FolderAcc<'_>> = HashMap::new();
+
+    for rec in matched {
+        let weight = match basis.effective {
+            AttributionBasis::EstimatedCost => rec.cost.unwrap_or(0.0).max(0.0),
+            AttributionBasis::Tokens => record_tokens(rec).max(0) as f64,
+        };
+
+        if let Some((entry, branch)) = lookup.resolve_record(rec) {
+            let effective_branch = branch.or(entry.last_branch.as_deref());
+            if let Some(repo_id) = entry.repo_id.as_deref() {
+                let repo_name = lookup
+                    .repo_display_name(repo_id)
+                    .or(entry.repo_name.as_deref())
+                    .unwrap_or(&entry.folder_label)
+                    .to_owned();
+                let repo = repo_map
+                    .entry(repo_id.to_owned())
+                    .or_insert_with(|| RepoAcc {
+                        kind: RepoBucketKind::Repository,
+                        repo_id: repo_id.to_owned(),
+                        repo_name: repo_name.clone(),
+                        repo_root: entry.repo_root.clone(),
+                        remote_url_norm: entry.remote_url_norm.clone(),
+                        totals: TotalsAcc::default(),
+                        worktrees: HashMap::new(),
+                        cwd_hashes: BTreeSet::new(),
+                    });
+                repo.totals.add(rec, weight);
+                repo.cwd_hashes.insert(entry.cwd_hash.clone());
+
+                let wt_id = entry
+                    .worktree_id
+                    .clone()
+                    .unwrap_or_else(|| entry.cwd_hash.clone());
+                let wt_name = entry
+                    .worktree_name
+                    .clone()
+                    .unwrap_or_else(|| entry.folder_label.clone());
+                let wt = repo
+                    .worktrees
+                    .entry(wt_id.clone())
+                    .or_insert_with(|| WorktreeAcc {
+                        worktree_id: wt_id,
+                        worktree_name: wt_name,
+                        worktree_root: entry
+                            .worktree_root
+                            .clone()
+                            .or_else(|| Some(entry.cwd.clone())),
+                        is_main_worktree: entry.is_main_worktree,
+                        deleted: entry.deleted,
+                        last_branch: effective_branch.map(str::to_owned),
+                        totals: TotalsAcc::default(),
+                        cwd_hashes: BTreeSet::new(),
+                    });
+                if wt.last_branch.is_none() {
+                    wt.last_branch = effective_branch.map(str::to_owned);
+                }
+                wt.deleted &= entry.deleted;
+                wt.totals.add(rec, weight);
+                wt.cwd_hashes.insert(entry.cwd_hash.clone());
+
+                let folder = folder_map
+                    .entry(Some(entry.cwd_hash.clone()))
+                    .or_insert_with(|| FolderAcc {
+                        cwd_hash: Some(entry.cwd_hash.clone()),
+                        folder_label: entry.folder_label.clone(),
+                        cwd: Some(entry.cwd.clone()),
+                        repo_id: Some(repo_id.to_owned()),
+                        repo_name: Some(repo_name),
+                        worktree_name: entry.worktree_name.clone(),
+                        is_main_worktree: entry.is_main_worktree,
+                        deleted: entry.deleted,
+                        last_branch: effective_branch.map(str::to_owned),
+                        totals: TotalsAcc::default(),
+                    });
+                folder.totals.add(rec, weight);
+            } else {
+                let repo = repo_map
+                    .entry(NON_GIT_REPO_ID.to_owned())
+                    .or_insert_with(|| RepoAcc {
+                        kind: RepoBucketKind::NonGitFolders,
+                        repo_id: NON_GIT_REPO_ID.to_owned(),
+                        repo_name: "Non-git folders".into(),
+                        repo_root: None,
+                        remote_url_norm: None,
+                        totals: TotalsAcc::default(),
+                        worktrees: HashMap::new(),
+                        cwd_hashes: BTreeSet::new(),
+                    });
+                repo.totals.add(rec, weight);
+                repo.cwd_hashes.insert(entry.cwd_hash.clone());
+
+                let child = repo
+                    .worktrees
+                    .entry(entry.cwd_hash.clone())
+                    .or_insert_with(|| WorktreeAcc {
+                        worktree_id: entry.cwd_hash.clone(),
+                        worktree_name: entry.folder_label.clone(),
+                        worktree_root: Some(entry.cwd.clone()),
+                        is_main_worktree: None,
+                        deleted: entry.deleted,
+                        last_branch: effective_branch.map(str::to_owned),
+                        totals: TotalsAcc::default(),
+                        cwd_hashes: BTreeSet::new(),
+                    });
+                child.totals.add(rec, weight);
+                child.cwd_hashes.insert(entry.cwd_hash.clone());
+
+                let folder = folder_map
+                    .entry(Some(entry.cwd_hash.clone()))
+                    .or_insert_with(|| FolderAcc {
+                        cwd_hash: Some(entry.cwd_hash.clone()),
+                        folder_label: entry.folder_label.clone(),
+                        cwd: Some(entry.cwd.clone()),
+                        repo_id: None,
+                        repo_name: None,
+                        worktree_name: None,
+                        is_main_worktree: None,
+                        deleted: entry.deleted,
+                        last_branch: effective_branch.map(str::to_owned),
+                        totals: TotalsAcc::default(),
+                    });
+                folder.totals.add(rec, weight);
+            }
+        } else if let Some((hash, label)) = rec.project.as_ref() {
+            let repo = repo_map
+                .entry(NON_GIT_REPO_ID.to_owned())
+                .or_insert_with(|| RepoAcc {
+                    kind: RepoBucketKind::NonGitFolders,
+                    repo_id: NON_GIT_REPO_ID.to_owned(),
+                    repo_name: "Non-git folders".into(),
+                    repo_root: None,
+                    remote_url_norm: None,
+                    totals: TotalsAcc::default(),
+                    worktrees: HashMap::new(),
+                    cwd_hashes: BTreeSet::new(),
+                });
+            repo.totals.add(rec, weight);
+            repo.cwd_hashes.insert(hash.clone());
+
+            let child = repo
+                .worktrees
+                .entry(hash.clone())
+                .or_insert_with(|| WorktreeAcc {
+                    worktree_id: hash.clone(),
+                    worktree_name: label.clone(),
+                    worktree_root: None,
+                    is_main_worktree: None,
+                    deleted: false,
+                    last_branch: None,
+                    totals: TotalsAcc::default(),
+                    cwd_hashes: BTreeSet::new(),
+                });
+            child.totals.add(rec, weight);
+            child.cwd_hashes.insert(hash.clone());
+
+            let folder = folder_map
+                .entry(Some(hash.clone()))
+                .or_insert_with(|| FolderAcc {
+                    cwd_hash: Some(hash.clone()),
+                    folder_label: label.clone(),
+                    cwd: None,
+                    repo_id: None,
+                    repo_name: None,
+                    worktree_name: None,
+                    is_main_worktree: None,
+                    deleted: false,
+                    last_branch: None,
+                    totals: TotalsAcc::default(),
+                });
+            folder.totals.add(rec, weight);
+        } else {
+            let repo = repo_map
+                .entry(UNKNOWN_FOLDER_REPO_ID.to_owned())
+                .or_insert_with(|| RepoAcc {
+                    kind: RepoBucketKind::UnknownFolder,
+                    repo_id: UNKNOWN_FOLDER_REPO_ID.to_owned(),
+                    repo_name: "Unknown folder".into(),
+                    repo_root: None,
+                    remote_url_norm: None,
+                    totals: TotalsAcc::default(),
+                    worktrees: HashMap::new(),
+                    cwd_hashes: BTreeSet::new(),
+                });
+            repo.totals.add(rec, weight);
+
+            let folder = folder_map.entry(None).or_insert_with(|| FolderAcc {
+                cwd_hash: None,
+                folder_label: "Unknown folder".into(),
+                cwd: None,
+                repo_id: None,
+                repo_name: None,
+                worktree_name: None,
+                is_main_worktree: None,
+                deleted: false,
+                last_branch: None,
+                totals: TotalsAcc::default(),
+            });
+            folder.totals.add(rec, weight);
+        }
+    }
+
+    let share_pct = |weight: f64| -> f64 {
+        if total_weight > 0.0 {
+            ((weight / total_weight) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        }
+    };
+
+    let mut repos: Vec<RepoBreakdown> = repo_map
+        .into_values()
+        .map(|acc| {
+            let mut worktrees: Vec<WorktreeBreakdown> = acc
+                .worktrees
+                .into_values()
+                .map(|w| WorktreeBreakdown {
+                    worktree_id: w.worktree_id,
+                    worktree_name: w.worktree_name,
+                    worktree_root: w.worktree_root,
+                    is_main_worktree: w.is_main_worktree,
+                    deleted: w.deleted,
+                    last_branch: w.last_branch,
+                    local_share_percent: share_pct(w.totals.weight),
+                    tokens: w.totals.tokens,
+                    cost_usd: w.totals.cost_usd(),
+                    messages: w.totals.messages,
+                    sessions: w.totals.sessions.len(),
+                    cwd_hashes: w.cwd_hashes.into_iter().collect(),
+                })
+                .collect();
+            worktrees.sort_by(|a, b| {
+                b.local_share_percent
+                    .total_cmp(&a.local_share_percent)
+                    .then_with(|| b.tokens.cmp(&a.tokens))
+                    .then_with(|| a.worktree_name.cmp(&b.worktree_name))
+            });
+            let deleted_worktrees = worktrees.iter().filter(|w| w.deleted).count();
+            RepoBreakdown {
+                kind: acc.kind,
+                repo_id: acc.repo_id,
+                repo_name: acc.repo_name,
+                repo_root: acc.repo_root,
+                remote_url_norm: acc.remote_url_norm,
+                local_share_percent: share_pct(acc.totals.weight),
+                tokens: acc.totals.tokens,
+                cost_usd: acc.totals.cost_usd(),
+                messages: acc.totals.messages,
+                sessions: acc.totals.sessions.len(),
+                deleted_worktrees,
+                worktrees,
+                cwd_hashes: acc.cwd_hashes.into_iter().collect(),
+            }
+        })
+        .collect();
+    repos.sort_by(|a, b| {
+        let bucket_rank = |k: RepoBucketKind| match k {
+            RepoBucketKind::Repository => 0u8,
+            RepoBucketKind::NonGitFolders => 1u8,
+            RepoBucketKind::UnknownFolder => 2u8,
+        };
+        bucket_rank(a.kind)
+            .cmp(&bucket_rank(b.kind))
+            .then_with(|| b.local_share_percent.total_cmp(&a.local_share_percent))
+            .then_with(|| b.tokens.cmp(&a.tokens))
+            .then_with(|| a.repo_name.cmp(&b.repo_name))
+    });
+
+    let mut folders: Vec<FolderBreakdown> = folder_map
+        .into_values()
+        .map(|f| FolderBreakdown {
+            cwd_hash: f.cwd_hash,
+            folder_label: f.folder_label,
+            cwd: f.cwd,
+            repo_id: f.repo_id,
+            repo_name: f.repo_name,
+            worktree_name: f.worktree_name,
+            is_main_worktree: f.is_main_worktree,
+            deleted: f.deleted,
+            last_branch: f.last_branch,
+            local_share_percent: share_pct(f.totals.weight),
+            tokens: f.totals.tokens,
+            cost_usd: f.totals.cost_usd(),
+            messages: f.totals.messages,
+            sessions: f.totals.sessions.len(),
+        })
+        .collect();
+    folders.sort_by(|a, b| {
+        a.cwd_hash
+            .is_none()
+            .cmp(&b.cwd_hash.is_none())
+            .then_with(|| b.local_share_percent.total_cmp(&a.local_share_percent))
+            .then_with(|| b.tokens.cmp(&a.tokens))
+            .then_with(|| a.folder_label.cmp(&b.folder_label))
+    });
+
+    WindowLocalActivity {
+        window_key: wkey,
+        scope: window.scope.clone(),
+        duration_minutes: window.duration_minutes,
+        direct_quota_attribution: false,
+        status: LocalActivityStatus::Observed,
+        scope_status,
+        bounds: Some(bounds),
+        basis,
+        local_totals: LocalWindowTotals {
+            tokens: total_tokens,
+            cost_usd: any_priced.then_some(total_cost),
+            messages: total_messages,
+            sessions: all_sessions.len(),
+        },
+        unpriced_records,
+        undated_excluded_records,
+        excluded_non_native_records,
+        repos,
+        folders,
+    }
+}
+
+#[derive(Default)]
+struct TotalsAcc<'a> {
+    weight: f64,
+    tokens: i64,
+    cost: f64,
+    any_priced: bool,
+    messages: i64,
+    sessions: HashSet<(&'a str, &'a str)>,
+}
+
+impl<'a> TotalsAcc<'a> {
+    fn add(&mut self, rec: &'a Record, weight: f64) {
+        self.weight += weight;
+        self.tokens = self.tokens.saturating_add(record_tokens(rec));
+        self.messages = self.messages.saturating_add(rec.messages.max(0));
+        if let Some(c) = rec.cost {
+            self.cost += c.max(0.0);
+            self.any_priced = true;
+        }
+        if let Some(s) = rec.session.as_deref() {
+            self.sessions.insert((rec.client.as_str(), s));
+        }
+    }
+
+    fn cost_usd(&self) -> Option<f64> {
+        self.any_priced.then_some(self.cost)
+    }
+}
+
+struct RepoAcc<'a> {
+    kind: RepoBucketKind,
+    repo_id: String,
+    repo_name: String,
+    repo_root: Option<String>,
+    remote_url_norm: Option<String>,
+    totals: TotalsAcc<'a>,
+    worktrees: HashMap<String, WorktreeAcc<'a>>,
+    cwd_hashes: BTreeSet<String>,
+}
+
+struct WorktreeAcc<'a> {
+    worktree_id: String,
+    worktree_name: String,
+    worktree_root: Option<String>,
+    is_main_worktree: Option<bool>,
+    deleted: bool,
+    last_branch: Option<String>,
+    totals: TotalsAcc<'a>,
+    cwd_hashes: BTreeSet<String>,
+}
+
+struct FolderAcc<'a> {
+    cwd_hash: Option<String>,
+    folder_label: String,
+    cwd: Option<String>,
+    repo_id: Option<String>,
+    repo_name: Option<String>,
+    worktree_name: Option<String>,
+    is_main_worktree: Option<bool>,
+    deleted: bool,
+    last_branch: Option<String>,
+    totals: TotalsAcc<'a>,
+}
+
+fn record_tokens(rec: &Record) -> i64 {
+    rec.input
+        .saturating_add(rec.output)
+        .saturating_add(rec.cache_read)
+        .saturating_add(rec.cache_write)
+        .saturating_add(rec.reasoning.unwrap_or(0))
+}
+
+fn resolve_basis(
+    requested: AttributionBasis,
+    unpriced_records: usize,
+    total_cost: f64,
+    total_tokens: i64,
+) -> BasisResolution {
+    match requested {
+        AttributionBasis::Tokens => BasisResolution {
+            requested,
+            effective: AttributionBasis::Tokens,
+            fallback_reason: None,
+        },
+        AttributionBasis::EstimatedCost => {
+            if unpriced_records > 0 {
+                BasisResolution {
+                    requested,
+                    effective: AttributionBasis::Tokens,
+                    fallback_reason: Some(BasisFallbackReason::UnpricedRecords {
+                        count: unpriced_records,
+                    }),
+                }
+            } else if total_cost <= 0.0 && total_tokens > 0 {
+                BasisResolution {
+                    requested,
+                    effective: AttributionBasis::Tokens,
+                    fallback_reason: Some(BasisFallbackReason::ZeroTotalCost),
+                }
+            } else {
+                BasisResolution {
+                    requested,
+                    effective: AttributionBasis::EstimatedCost,
+                    fallback_reason: None,
+                }
+            }
+        }
+    }
+}
+
+fn compute_window_bounds(
+    duration_minutes: Option<i64>,
+    resets_at: Option<i64>,
+    checked_at: i64,
+    stale: bool,
+    now_sec: i64,
+) -> Option<WindowBounds> {
+    let duration_minutes = duration_minutes.filter(|&m| m > 0)?;
+    let duration_ms = duration_minutes.checked_mul(60_000)?;
+    match resets_at {
+        Some(reset) => {
+            let elapsed = reset <= now_sec;
+            let start_ms = reset.saturating_mul(1000).saturating_sub(duration_ms);
+            let upper_sec = if reset <= checked_at {
+                reset
+            } else if stale {
+                checked_at
+            } else {
+                checked_at.max(now_sec.min(reset))
+            };
+            let end_ms = upper_sec.saturating_mul(1000).saturating_add(999);
+            Some(WindowBounds {
+                start_ms,
+                end_ms: end_ms.max(start_ms),
+                duration_minutes,
+                resets_at_sec: Some(reset),
+                used_rolling_fallback: false,
+                elapsed,
+            })
+        }
+        None => {
+            let anchor = if stale {
+                checked_at
+            } else {
+                checked_at.max(now_sec)
+            };
+            let end_ms = anchor.saturating_mul(1000).saturating_add(999);
+            let start_ms = end_ms.saturating_sub(duration_ms);
+            Some(WindowBounds {
+                start_ms,
+                end_ms,
+                duration_minutes,
+                resets_at_sec: None,
+                used_rolling_fallback: true,
+                elapsed: false,
+            })
+        }
+    }
+}
+
+fn is_native_billing_provider(provider: Provider, record_provider: &str) -> bool {
+    let p = record_provider.trim().to_ascii_lowercase();
+    match provider {
+        Provider::Codex => matches!(p.as_str(), "openai" | "unknown" | ""),
+        Provider::Claude => matches!(p.as_str(), "anthropic" | "unknown" | ""),
+        // Antigravity bills Gemini, Claude, and GPT models through the Antigravity
+        // subscription; client isolation (`antigravity*`) prevents cross-client mixing.
+        Provider::Antigravity => matches!(
+            p.as_str(),
+            "antigravity" | "google" | "anthropic" | "openai" | "unknown" | ""
+        ),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AntigravityScopeSpec {
+    gemini_any: bool,
+    gemini_pro: bool,
+    gemini_flash: bool,
+    gemini_neon: bool,
+    claude_any: bool,
+    claude_opus: bool,
+    claude_sonnet: bool,
+    claude_haiku: bool,
+    gpt_any: bool,
+}
+
+impl AntigravityScopeSpec {
+    fn any(self) -> bool {
+        self.gemini_any
+            || self.gemini_pro
+            || self.gemini_flash
+            || self.gemini_neon
+            || self.claude_any
+            || self.claude_opus
+            || self.claude_sonnet
+            || self.claude_haiku
+            || self.gpt_any
+    }
+
+    fn matches(self, model_norm: &str) -> bool {
+        if (self.gemini_any && model_norm.contains("gemini"))
+            || (self.gemini_pro && model_norm.contains("gemini") && model_norm.contains("pro"))
+            || (self.gemini_flash && model_norm.contains("gemini") && model_norm.contains("flash"))
+            || (self.gemini_neon && model_norm.contains("gemini") && model_norm.contains("neon"))
+        {
+            return true;
+        }
+        if (self.claude_any
+            && (model_norm.contains("claude")
+                || model_norm.contains("opus")
+                || model_norm.contains("sonnet")
+                || model_norm.contains("haiku")))
+            || (self.claude_opus && model_norm.contains("opus"))
+            || (self.claude_sonnet && model_norm.contains("sonnet"))
+            || (self.claude_haiku && model_norm.contains("haiku"))
+        {
+            return true;
+        }
+        if self.gpt_any
+            && (model_norm.contains("gpt")
+                || model_norm.contains("openai")
+                || model_norm.contains("codex")
+                || model_norm.starts_with("o1")
+                || model_norm.starts_with("o3")
+                || model_norm.starts_with("o4"))
+        {
+            return true;
+        }
+        false
+    }
+}
+
+fn parse_antigravity_scope(raw: &str) -> Option<AntigravityScopeSpec> {
+    let tokens: Vec<String> = raw
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let has = |needle: &str| tokens.iter().any(|t| t == needle);
+    let has_gemini = has("gemini");
+    let has_pro = has("pro");
+    let has_flash = has("flash");
+    let has_neon = has("neon");
+    let has_claude = has("claude");
+    let has_opus = has("opus");
+    let has_sonnet = has("sonnet");
+    let has_haiku = has("haiku");
+    let has_gpt =
+        has("gpt") || has("openai") || has("codex") || has("o1") || has("o3") || has("o4");
+
+    // Reject groups containing unrecognized non-filler words (e.g. "Partner", "Image",
+    // "Experimental") so we never silently mis-attribute an unmappable group.
+    const FILLERS: &[&str] = &[
+        "models",
+        "model",
+        "group",
+        "quota",
+        "limit",
+        "tier",
+        "oss",
+        "xhigh",
+        "high",
+        "low",
+        "medium",
+        "thinking",
+        "and",
+        "or",
+        "plus",
+        "antigravity",
+        "google",
+        "anthropic",
+        "gemini",
+        "pro",
+        "flash",
+        "neon",
+        "claude",
+        "opus",
+        "sonnet",
+        "haiku",
+        "gpt",
+        "openai",
+        "codex",
+        "o1",
+        "o3",
+        "o4",
+    ];
+    let has_unknown_word = tokens
+        .iter()
+        .any(|t| !t.chars().all(|c| c.is_ascii_digit()) && !FILLERS.contains(&t.as_str()));
+    if has_unknown_word {
+        return None;
+    }
+
+    let mut spec = AntigravityScopeSpec::default();
+    if has_gemini || has_neon {
+        let sub_count = usize::from(has_pro) + usize::from(has_flash) + usize::from(has_neon);
+        if sub_count == 1 {
+            spec.gemini_pro = has_pro;
+            spec.gemini_flash = has_flash;
+            spec.gemini_neon = has_neon;
+        } else {
+            spec.gemini_any = true;
+        }
+    }
+    if has_claude || has_opus || has_sonnet || has_haiku {
+        if has_opus && !has_sonnet && !has_haiku && !has_claude {
+            spec.claude_opus = true;
+        } else if has_sonnet && !has_opus && !has_haiku && !has_claude {
+            spec.claude_sonnet = true;
+        } else if has_haiku && !has_opus && !has_sonnet && !has_claude {
+            spec.claude_haiku = true;
+        } else if has_claude && (has_opus ^ has_sonnet ^ has_haiku) && !(has_opus && has_sonnet) {
+            spec.claude_opus = has_opus;
+            spec.claude_sonnet = has_sonnet;
+            spec.claude_haiku = has_haiku;
+        } else {
+            spec.claude_any = true;
+        }
+    }
+    if has_gpt {
+        spec.gpt_any = true;
+    }
+
+    spec.any().then_some(spec)
+}
+
+fn classify_scope(provider: Provider, scope: Option<&str>) -> ScopeMatchStatus {
+    let Some(raw) = scope.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ScopeMatchStatus::AccountWide;
+    };
+    let lower = raw.to_ascii_lowercase();
+    match provider {
+        Provider::Codex => {
+            if matches!(
+                lower.as_str(),
+                "codex"
+                    | "default"
+                    | "all"
+                    | "all-models"
+                    | "all_models"
+                    | "all models"
+                    | "chatgpt"
+            ) {
+                ScopeMatchStatus::AccountWide
+            } else if lower.contains("gpt")
+                || lower.contains("codex")
+                || lower.contains("spark")
+                || lower.starts_with("o1")
+                || lower.starts_with("o3")
+                || lower.starts_with("o4")
+            {
+                ScopeMatchStatus::ModelScoped {
+                    scope_label: raw.to_owned(),
+                }
+            } else {
+                ScopeMatchStatus::UnmappableScope {
+                    scope_label: raw.to_owned(),
+                }
+            }
+        }
+        Provider::Claude => {
+            if matches!(
+                lower.as_str(),
+                "session"
+                    | "weekly"
+                    | "all"
+                    | "all models"
+                    | "all-models"
+                    | "all_models"
+                    | "default"
+                    | "claude"
+            ) {
+                ScopeMatchStatus::AccountWide
+            } else if lower.contains("opus")
+                || lower.contains("sonnet")
+                || lower.contains("haiku")
+                || lower.starts_with("claude-")
+            {
+                ScopeMatchStatus::ModelScoped {
+                    scope_label: raw.to_owned(),
+                }
+            } else {
+                ScopeMatchStatus::UnmappableScope {
+                    scope_label: raw.to_owned(),
+                }
+            }
+        }
+        Provider::Antigravity => {
+            if matches!(
+                lower.as_str(),
+                "all" | "all models" | "all-models" | "all_models" | "default" | "antigravity"
+            ) {
+                ScopeMatchStatus::AccountWide
+            } else if parse_antigravity_scope(raw).is_some() {
+                ScopeMatchStatus::ModelScoped {
+                    scope_label: raw.to_owned(),
+                }
+            } else {
+                ScopeMatchStatus::UnmappableScope {
+                    scope_label: raw.to_owned(),
+                }
+            }
+        }
+    }
+}
+
+fn matches_model_scope(provider: Provider, scope: &ScopeMatchStatus, model: &str) -> bool {
+    let ScopeMatchStatus::ModelScoped { scope_label } = scope else {
+        return true;
+    };
+    let model_norm = normalize_model_token(model);
+    let scope_norm = normalize_model_token(scope_label);
+    match provider {
+        Provider::Claude => {
+            for family in ["opus", "sonnet", "haiku"] {
+                if scope_norm == family {
+                    return model_norm.contains(family);
+                }
+            }
+            model_norm == scope_norm
+                || model_norm.starts_with(&format!("{scope_norm}-"))
+                || model_norm.contains(&scope_norm)
+        }
+        Provider::Codex => {
+            model_norm == scope_norm
+                || model_norm.starts_with(&format!("{scope_norm}-"))
+                || model_norm.starts_with(&format!("{scope_norm}."))
+        }
+        Provider::Antigravity => {
+            parse_antigravity_scope(scope_label).is_some_and(|spec| spec.matches(&model_norm))
+        }
+    }
+}
+
+fn normalize_model_token(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let stripped = lower.rsplit('/').next().unwrap_or(&lower);
+    stripped.replace([' ', '_'], "-")
+}
+
+// ── CLI command: `aitm usage subscriptions` ──
+
+#[derive(Serialize)]
+struct CliSubscriptionsDocument {
+    version: u8,
+    collected_at_ms: Option<i64>,
+    local_fallback: bool,
+    status: super::Status,
+    window_filter: WindowFilter,
+    group: BreakdownGroup,
+    requested_basis: AttributionBasis,
+    providers: Vec<CliProviderSection>,
+}
+
+#[derive(Serialize)]
+struct CliProviderSection {
+    provider: String,
+    label: String,
+    failure: Option<String>,
+    reported: Option<ReportedSampleSummary>,
+    local_window_activity: Option<Vec<WindowLocalActivity>>,
+}
+
+fn failure_code(f: Failure) -> &'static str {
+    match f {
+        Failure::MissingCli => "missing_cli",
+        Failure::Unsupported => "unsupported",
+        Failure::NoAccount => "no_account",
+        Failure::NoSubscription => "no_subscription",
+        Failure::Unavailable => "unavailable",
+        Failure::ServerUnavailable => "server_unavailable",
+        Failure::Request => "request",
+        Failure::Timeout => "timeout",
+        Failure::Cancelled => "cancelled",
+        Failure::AccountChanged => "account_changed",
+    }
+}
+
+pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
+    use anyhow::{Context, bail, ensure};
+
+    let mut providers = vec![Provider::Codex, Provider::Claude, Provider::Antigravity];
+    let mut provider_set = false;
+    let mut window_filter = WindowFilter::All;
+    let mut group = BreakdownGroup::Repo;
+    let mut basis = AttributionBasis::EstimatedCost;
+    let mut refresh = false;
+    let mut wait: Option<Duration> = None;
+    let mut json_output = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: aitm usage subscriptions [--provider codex|claude|antigravity|agy|all] [--window 5h|weekly|all] [--by repo|worktree|folder] [--basis cost|tokens] [--refresh [--wait SECONDS]] [--json]"
+                );
+                return Ok(());
+            }
+            "--provider" => {
+                ensure!(!provider_set, "--provider can only be specified once");
+                provider_set = true;
+                let value = args.next().context("missing --provider value")?;
+                providers = match value.to_ascii_lowercase().as_str() {
+                    "codex" => vec![Provider::Codex],
+                    "claude" => vec![Provider::Claude],
+                    "antigravity" | "agy" => vec![Provider::Antigravity],
+                    "all" => vec![Provider::Codex, Provider::Claude, Provider::Antigravity],
+                    _ => bail!(
+                        "invalid --provider `{value}`; expected codex, claude, antigravity, agy, or all"
+                    ),
+                };
+            }
+            "--window" => {
+                let value = args.next().context("missing --window value")?;
+                window_filter = match value.to_ascii_lowercase().as_str() {
+                    "5h" | "5hour" | "session" => WindowFilter::FiveHour,
+                    "weekly" | "week" | "7d" => WindowFilter::Weekly,
+                    "all" => WindowFilter::All,
+                    _ => bail!("invalid --window `{value}`; expected 5h, weekly, or all"),
+                };
+            }
+            "--by" => {
+                let value = args.next().context("missing --by value")?;
+                group = match value.to_ascii_lowercase().as_str() {
+                    "repo" | "repository" => BreakdownGroup::Repo,
+                    "worktree" => BreakdownGroup::Worktree,
+                    "folder" => BreakdownGroup::Folder,
+                    _ => bail!("invalid --by `{value}`; expected repo, worktree, or folder"),
+                };
+            }
+            "--basis" => {
+                let value = args.next().context("missing --basis value")?;
+                basis = match value.to_ascii_lowercase().as_str() {
+                    "cost" | "estimated_cost" => AttributionBasis::EstimatedCost,
+                    "tokens" | "token" => AttributionBasis::Tokens,
+                    _ => bail!("invalid --basis `{value}`; expected cost or tokens"),
+                };
+            }
+            "--refresh" => refresh = true,
+            "--wait" => {
+                ensure!(wait.is_none(), "--wait can only be specified once");
+                let seconds = args
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|s| (1..=240).contains(s))
+                    .context("--wait requires a whole number of seconds from 1 to 240")?;
+                wait = Some(Duration::from_secs(seconds));
+            }
+            "--json" => json_output = true,
+            other => bail!(
+                "unknown option `{other}`; usage: aitm usage subscriptions [--provider codex|claude|antigravity|agy|all] [--window 5h|weekly|all] [--by repo|worktree|folder] [--basis cost|tokens] [--refresh [--wait SECONDS]] [--json]"
+            ),
+        }
+    }
+    ensure!(wait.is_none() || refresh, "--wait requires --refresh");
+
+    // Capture sidecar workspaces if we fall back to a local helper scan.
+    let local_sidecar_data = Arc::new(std::sync::Mutex::new((Vec::new(), Vec::new())));
+    let sidecar_capture = local_sidecar_data.clone();
+    let on_sidecar = Arc::new(move |path: &std::path::Path| {
+        let resolved = crate::workspace::resolve_sidecar_file(path);
+        *sidecar_capture.lock().unwrap() = resolved;
+    });
+
+    let (page, fallback) = match wait {
+        Some(limit) => events::cli_wait_snapshot_with_sidecar(limit, Some(on_sidecar.clone()))?,
+        None => events::cli_snapshot_with_sidecar(refresh, Some(on_sidecar.clone()))?,
+    };
+
+    // Load durable WorkspaceCatalog from daemon IPC; fallback to local SQLite store + sidecar.
+    let catalog = load_workspace_catalog_for_cli(&local_sidecar_data);
+    let lookup = WorkspaceLookup::from_catalog(&catalog);
+    let now_sec = chrono::Utc::now().timestamp();
+
+    let mut sections = Vec::with_capacity(providers.len());
+    for provider in providers {
+        let outcome = subscriptions::read(provider, None, Cancel::default());
+        let (reported, local_window_activity) = if let Some(sample) = outcome.sample {
+            let report = analyze_provider(
+                &page.rows,
+                &lookup,
+                provider,
+                &sample,
+                window_filter,
+                basis,
+                now_sec,
+            );
+            (Some(report.reported), Some(report.local_window_activity))
+        } else {
+            (None, None)
+        };
+        sections.push(CliProviderSection {
+            provider: provider_id(provider).into(),
+            label: provider_label(provider).into(),
+            failure: outcome.failure.map(|f| failure_code(f).into()),
+            reported,
+            local_window_activity,
+        });
+    }
+
+    let doc = CliSubscriptionsDocument {
+        version: 1,
+        collected_at_ms: page.revision,
+        local_fallback: fallback,
+        status: page.status,
+        window_filter,
+        group,
+        requested_basis: basis,
+        providers: sections,
+    };
+
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&doc)?);
+    } else {
+        print_human_report(&doc);
+    }
+    Ok(())
+}
+
+fn load_workspace_catalog_for_cli(
+    sidecar_data: &Arc<
+        std::sync::Mutex<(
+            Vec<crate::workspace::WorkspaceUpsert>,
+            Vec<crate::workspace::SessionWorkspaceUpsert>,
+        )>,
+    >,
+) -> WorkspaceCatalog {
+    if let Ok(reply) = crate::ipc::send(crate::ipc::Request::WorkspaceCatalog)
+        && let Some(catalog) = reply.workspace_catalog
+    {
+        return catalog;
+    }
+    if let Ok(dir) = crate::ipc::dir()
+        && let Ok(mut store) = crate::store::Store::open(&dir.join("events.sqlite3"))
+    {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (ws, sw) = sidecar_data.lock().unwrap().clone();
+        if !ws.is_empty() || !sw.is_empty() {
+            let _ = store.upsert_workspace_identities(&ws, &sw, now_ms);
+        }
+        let (bf_ws, bf_sw) = crate::workspace::collect_default_provider_backfill();
+        if !bf_ws.is_empty() || !bf_sw.is_empty() {
+            let _ = store.upsert_workspace_identities(&bf_ws, &bf_sw, now_ms);
+        }
+        if let Ok(catalog) = store.workspace_catalog() {
+            return catalog;
+        }
+    }
+    WorkspaceCatalog::default()
+}
+
+fn format_window_name(minutes: Option<i64>) -> String {
+    match minutes {
+        Some(300) => "5h".into(),
+        Some(10080) => "weekly".into(),
+        Some(n) if n % 60 == 0 => format!("{}h", n / 60),
+        Some(n) => format!("{n}m"),
+        None => "unknown".into(),
+    }
+}
+
+fn print_human_report(doc: &CliSubscriptionsDocument) {
+    for section in &doc.providers {
+        println!("== {} ==", section.label);
+        if let Some(fail) = &section.failure {
+            println!("  status: {fail}");
+        }
+        let Some(reported) = &section.reported else {
+            continue;
+        };
+        if let Some(plan) = &reported.plan {
+            println!("  plan: {plan}");
+        }
+        if let Some(banked) = reported.banked_resets {
+            println!("  banked resets: {banked}");
+        }
+        let activities = section.local_window_activity.as_deref().unwrap_or(&[]);
+        for (idx, rwin) in reported.windows.iter().enumerate() {
+            let scope = rwin.scope.as_deref().unwrap_or("Account");
+            let used_str = match (rwin.used_percent, rwin.remaining_percent) {
+                (Some(u), Some(rem)) => format!("{u:.1}% used ({rem:.1}% remaining)"),
+                _ => "unavailable".into(),
+            };
+            let status_str = match rwin.status {
+                ReportedWindowStatus::Measured => "measured",
+                ReportedWindowStatus::Stale => "stale",
+                ReportedWindowStatus::Elapsed => "elapsed",
+                ReportedWindowStatus::Unavailable => "unavailable",
+            };
+            println!(
+                "  [{} · {}] reported: {} ({})",
+                scope,
+                format_window_name(rwin.duration_minutes),
+                used_str,
+                status_str
+            );
+            let Some(act) = activities.get(idx) else {
+                continue;
+            };
+            match act.status {
+                LocalActivityStatus::DurationUnavailable => {
+                    println!("    local activity: window duration unavailable");
+                }
+                LocalActivityStatus::ScopeUnmappable => {
+                    println!("    local activity: model scope mapping unavailable");
+                }
+                LocalActivityStatus::NoLocalActivity => {
+                    if rwin.used_percent.is_some_and(|p| p > 0.0) {
+                        println!(
+                            "    local activity: none observed in window (external or unobserved usage)"
+                        );
+                    } else {
+                        println!("    local activity: none observed in window");
+                    }
+                }
+                LocalActivityStatus::Observed => {
+                    let basis_label = match act.basis.effective {
+                        AttributionBasis::EstimatedCost => "est_cost",
+                        AttributionBasis::Tokens => "tokens",
+                    };
+                    println!(
+                        "    local activity share during window (basis: {basis_label}; provider does not attribute quota by repo/folder):"
+                    );
+                    match doc.group {
+                        BreakdownGroup::Folder => {
+                            for f in &act.folders {
+                                let del = if f.deleted { " [deleted]" } else { "" };
+                                println!(
+                                    "      {:28} {:5.1}% local  {:>9} tok  {}",
+                                    format!("{}{del}", f.folder_label),
+                                    f.local_share_percent,
+                                    f.tokens,
+                                    f.cost_usd
+                                        .map(|c| format!("${c:.2}"))
+                                        .unwrap_or_else(|| "—".into())
+                                );
+                            }
+                        }
+                        BreakdownGroup::Worktree => {
+                            for r in &act.repos {
+                                if r.worktrees.is_empty() {
+                                    println!(
+                                        "      {:28} {:5.1}% local  {:>9} tok  {}",
+                                        r.repo_name,
+                                        r.local_share_percent,
+                                        r.tokens,
+                                        r.cost_usd
+                                            .map(|c| format!("${c:.2}"))
+                                            .unwrap_or_else(|| "—".into())
+                                    );
+                                }
+                                for w in &r.worktrees {
+                                    let del = if w.deleted { " [deleted]" } else { "" };
+                                    println!(
+                                        "      {:28} {:5.1}% local  {:>9} tok  {}",
+                                        format!("{}/{}{del}", r.repo_name, w.worktree_name),
+                                        w.local_share_percent,
+                                        w.tokens,
+                                        w.cost_usd
+                                            .map(|c| format!("${c:.2}"))
+                                            .unwrap_or_else(|| "—".into())
+                                    );
+                                }
+                            }
+                        }
+                        BreakdownGroup::Repo => {
+                            for r in &act.repos {
+                                println!(
+                                    "      {:28} {:5.1}% local  {:>9} tok  {}",
+                                    r.repo_name,
+                                    r.local_share_percent,
+                                    r.tokens,
+                                    r.cost_usd
+                                        .map(|c| format!("${c:.2}"))
+                                        .unwrap_or_else(|| "—".into())
+                                );
+                                for w in &r.worktrees {
+                                    let del = if w.deleted { " [deleted]" } else { "" };
+                                    let main = if w.is_main_worktree == Some(true) {
+                                        " [main]"
+                                    } else {
+                                        ""
+                                    };
+                                    println!(
+                                        "        - {:24} {:5.1}% local  {:>9} tok",
+                                        format!("{}{main}{del}", w.worktree_name),
+                                        w.local_share_percent,
+                                        w.tokens
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::{SessionWorkspace, WorkspaceEntry};
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_record(
+        client: &str,
+        provider: &str,
+        model: &str,
+        session: Option<&str>,
+        project: Option<(&str, &str)>,
+        at_ms: Option<i64>,
+        input: i64,
+        output: i64,
+        cost: Option<f64>,
+    ) -> Record {
+        Record {
+            client: client.into(),
+            provider: provider.into(),
+            model: model.into(),
+            session: session.map(str::to_owned),
+            project: project.map(|(h, l)| (h.to_owned(), l.to_owned())),
+            at: at_ms,
+            input,
+            output,
+            messages: 1,
+            cost,
+            price: if cost.is_some() {
+                "estimated".into()
+            } else {
+                "unpriced".into()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn strictly_separates_40pct_provider_quota_from_75pct_repo_local_activity_without_deriving_30pct()
+     {
+        let now_sec = 1_765_800_000i64;
+        let reset_5h = now_sec + 3_600;
+        let in_5h_ms = (now_sec - 1_800) * 1000;
+
+        let main_cwd = "/Users/dev/code/repo-a";
+        let wt_cwd = "/Users/dev/orca/workspaces/repo-a/feat-deleted";
+        let other_cwd = "/Users/dev/code/repo-b";
+        let main_hash = crate::workspace::cwd_hash(main_cwd);
+        let wt_hash = crate::workspace::cwd_hash(wt_cwd);
+        let other_hash = crate::workspace::cwd_hash(other_cwd);
+        let repo_a_id = crate::workspace::sha256_hex("git:/Users/dev/code/repo-a/.git");
+        let repo_b_id = crate::workspace::sha256_hex("git:/Users/dev/code/repo-b/.git");
+
+        let catalog = WorkspaceCatalog {
+            revision: 1,
+            entries: vec![
+                WorkspaceEntry {
+                    cwd_hash: main_hash.clone(),
+                    claude_slug_hash: None,
+                    cwd: main_cwd.into(),
+                    folder_label: "repo-a".into(),
+                    repo_id: Some(repo_a_id.clone()),
+                    repo_name: Some("repo-a".into()),
+                    repo_root: Some(main_cwd.into()),
+                    git_common_dir: Some(format!("{main_cwd}/.git")),
+                    remote_url_norm: Some("github.com/org/repo-a".into()),
+                    worktree_id: Some(crate::workspace::sha256_hex("wt:main")),
+                    worktree_root: Some(main_cwd.into()),
+                    worktree_name: Some("repo-a".into()),
+                    is_main_worktree: Some(true),
+                    last_branch: Some("main".into()),
+                    resolution_source: "git_fs".into(),
+                    deleted: false,
+                },
+                WorkspaceEntry {
+                    cwd_hash: wt_hash.clone(),
+                    claude_slug_hash: None,
+                    cwd: wt_cwd.into(),
+                    folder_label: "feat-deleted".into(),
+                    repo_id: Some(repo_a_id.clone()),
+                    repo_name: Some("repo-a".into()),
+                    repo_root: Some(main_cwd.into()),
+                    git_common_dir: Some(format!("{main_cwd}/.git")),
+                    remote_url_norm: Some("github.com/org/repo-a".into()),
+                    worktree_id: Some(crate::workspace::sha256_hex("wt:deleted")),
+                    worktree_root: Some(wt_cwd.into()),
+                    worktree_name: Some("feat-deleted".into()),
+                    is_main_worktree: Some(false),
+                    last_branch: Some("feat/deleted".into()),
+                    resolution_source: "git_fs".into(),
+                    deleted: true,
+                },
+                WorkspaceEntry {
+                    cwd_hash: other_hash.clone(),
+                    claude_slug_hash: None,
+                    cwd: other_cwd.into(),
+                    folder_label: "repo-b".into(),
+                    repo_id: Some(repo_b_id.clone()),
+                    repo_name: Some("repo-b".into()),
+                    repo_root: Some(other_cwd.into()),
+                    git_common_dir: Some(format!("{other_cwd}/.git")),
+                    remote_url_norm: Some("github.com/org/repo-b".into()),
+                    worktree_id: Some(crate::workspace::sha256_hex("wt:repo-b")),
+                    worktree_root: Some(other_cwd.into()),
+                    worktree_name: Some("repo-b".into()),
+                    is_main_worktree: Some(true),
+                    last_branch: Some("main".into()),
+                    resolution_source: "git_fs".into(),
+                    deleted: false,
+                },
+            ],
+            sessions: vec![],
+        };
+        let lookup = WorkspaceLookup::from_catalog(&catalog);
+
+        // Repo A has $7.50 ($5.00 main + $2.50 deleted worktree) = 75.0% of local $10.00.
+        // Repo B has $2.50 = 25.0% of local $10.00.
+        let records = vec![
+            make_record(
+                "codex",
+                "openai",
+                "gpt-5",
+                Some("s1"),
+                Some((&main_hash, "repo-a")),
+                Some(in_5h_ms),
+                500,
+                100,
+                Some(5.0),
+            ),
+            make_record(
+                "codex",
+                "openai",
+                "gpt-5",
+                Some("s2"),
+                Some((&wt_hash, "feat-deleted")),
+                Some(in_5h_ms),
+                250,
+                50,
+                Some(2.5),
+            ),
+            make_record(
+                "codex",
+                "openai",
+                "gpt-5",
+                Some("s3"),
+                Some((&other_hash, "repo-b")),
+                Some(in_5h_ms),
+                250,
+                50,
+                Some(2.5),
+            ),
+        ];
+
+        let sample = Sample {
+            account: Some("abcdef123456".into()),
+            plan: Some("plus".into()),
+            checked_at: now_sec,
+            stale: false,
+            windows: vec![Window {
+                scope: Some("Codex".into()),
+                duration_minutes: Some(300),
+                used_percent: Some(40.0),
+                resets_at: Some(reset_5h),
+            }],
+            banked: Some(2),
+            credits: None,
+        };
+
+        let report = analyze_provider(
+            &records,
+            &lookup,
+            Provider::Codex,
+            &sample,
+            WindowFilter::All,
+            AttributionBasis::EstimatedCost,
+            now_sec,
+        );
+
+        // Section A: provider-reported 40.0% used / 60.0% remaining.
+        assert_eq!(report.reported.windows.len(), 1);
+        let rwin = &report.reported.windows[0];
+        assert_eq!(rwin.used_percent, Some(40.0));
+        assert_eq!(rwin.remaining_percent, Some(60.0));
+        assert_eq!(rwin.status, ReportedWindowStatus::Measured);
+
+        // Section B: local activity share is strictly 75.0% / 25.0% (deleted worktree 25.0%).
+        let act = &report.local_window_activity[0];
+        assert!(!act.direct_quota_attribution);
+        assert_eq!(act.status, LocalActivityStatus::Observed);
+        assert_eq!(act.repos.len(), 2);
+        let repo_a = &act.repos[0];
+        assert_eq!(repo_a.repo_name, "repo-a");
+        assert!((repo_a.local_share_percent - 75.0).abs() < 1e-6);
+        assert_eq!(repo_a.deleted_worktrees, 1);
+        assert_eq!(repo_a.worktrees.len(), 2);
+        let deleted_wt = repo_a
+            .worktrees
+            .iter()
+            .find(|w| w.worktree_name == "feat-deleted")
+            .unwrap();
+        assert!(deleted_wt.deleted);
+        assert!((deleted_wt.local_share_percent - 25.0).abs() < 1e-6);
+
+        // Regression guard: serialized JSON must NEVER contain derived quota conversion (30% / est_quota).
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains("estimated_quota_percent"));
+        assert!(!json.contains("est_quota"));
+        assert!(!json.contains("30.0"));
+        assert!(!json.contains("/Users/dev"));
+    }
+
+    #[test]
+    fn distinguishes_measured_zero_unavailable_stale_and_elapsed_states() {
+        let now_sec = 1_765_800_000i64;
+        let sample_live = Sample {
+            account: None,
+            plan: None,
+            checked_at: now_sec,
+            stale: false,
+            windows: vec![
+                // Measured 0.0%
+                Window {
+                    scope: Some("Codex".into()),
+                    duration_minutes: Some(300),
+                    used_percent: Some(0.0),
+                    resets_at: Some(now_sec + 3600),
+                },
+                // Unavailable (null used_percent)
+                Window {
+                    scope: Some("Weekly".into()),
+                    duration_minutes: Some(10080),
+                    used_percent: None,
+                    resets_at: Some(now_sec + 86400),
+                },
+                // Elapsed (resets_at <= now)
+                Window {
+                    scope: Some("Elapsed".into()),
+                    duration_minutes: Some(300),
+                    used_percent: Some(55.0),
+                    resets_at: Some(now_sec - 60),
+                },
+            ],
+            banked: Some(0),
+            credits: None,
+        };
+        let live_summary = summarize_reported_sample(&sample_live, WindowFilter::All, now_sec);
+        assert_eq!(
+            live_summary.windows[0].status,
+            ReportedWindowStatus::Measured
+        );
+        assert_eq!(live_summary.windows[0].used_percent, Some(0.0));
+        assert_eq!(live_summary.windows[0].remaining_percent, Some(100.0));
+
+        assert_eq!(
+            live_summary.windows[1].status,
+            ReportedWindowStatus::Unavailable
+        );
+        assert_eq!(live_summary.windows[1].used_percent, None);
+        assert_eq!(live_summary.windows[1].remaining_percent, None);
+
+        assert_eq!(
+            live_summary.windows[2].status,
+            ReportedWindowStatus::Elapsed
+        );
+        assert_eq!(live_summary.windows[2].used_percent, Some(55.0));
+        assert_eq!(live_summary.windows[2].remaining_percent, Some(45.0));
+
+        // Stale sample
+        let sample_stale = Sample {
+            stale: true,
+            windows: vec![Window {
+                scope: Some("Codex".into()),
+                duration_minutes: Some(300),
+                used_percent: Some(22.0),
+                resets_at: Some(now_sec + 3600),
+            }],
+            ..sample_live
+        };
+        let stale_summary = summarize_reported_sample(&sample_stale, WindowFilter::All, now_sec);
+        assert_eq!(stale_summary.windows[0].status, ReportedWindowStatus::Stale);
+        assert_eq!(stale_summary.windows[0].used_percent, Some(22.0));
+        assert_eq!(stale_summary.windows[0].remaining_percent, Some(78.0));
+    }
+
+    #[test]
+    fn antigravity_model_groups_isolate_from_codex_and_claude_and_handle_unmappable_scopes() {
+        let now_sec = 1_765_800_000i64;
+        let in_win_ms = (now_sec - 1200) * 1000;
+        let repo_cwd = "/Users/dev/code/ai-taskmanager";
+        let repo_hash = crate::workspace::cwd_hash(repo_cwd);
+        let repo_id = crate::workspace::sha256_hex("git:/Users/dev/code/ai-taskmanager/.git");
+
+        let catalog = WorkspaceCatalog {
+            revision: 1,
+            entries: vec![WorkspaceEntry {
+                cwd_hash: repo_hash.clone(),
+                claude_slug_hash: None,
+                cwd: repo_cwd.into(),
+                folder_label: "ai-taskmanager".into(),
+                repo_id: Some(repo_id.clone()),
+                repo_name: Some("ai-taskmanager".into()),
+                repo_root: Some(repo_cwd.into()),
+                git_common_dir: Some(format!("{repo_cwd}/.git")),
+                remote_url_norm: None,
+                worktree_id: Some(crate::workspace::sha256_hex("wt:main")),
+                worktree_root: Some(repo_cwd.into()),
+                worktree_name: Some("ai-taskmanager".into()),
+                is_main_worktree: Some(true),
+                last_branch: Some("main".into()),
+                resolution_source: "git_fs".into(),
+                deleted: false,
+            }],
+            sessions: vec![SessionWorkspace {
+                client: "antigravity".into(),
+                session_id: "orca-agy-1".into(),
+                cwd_hash: repo_hash.clone(),
+                git_branch: Some("main".into()),
+            }],
+        };
+        let lookup = WorkspaceLookup::from_catalog(&catalog);
+
+        let records = vec![
+            // Antigravity CLI Gemini turn
+            make_record(
+                "antigravity-cli",
+                "google",
+                "gemini-3-pro",
+                Some("orca-agy-1"),
+                Some((&repo_hash, "ai-taskmanager")),
+                Some(in_win_ms),
+                1000,
+                200,
+                Some(2.0),
+            ),
+            // Antigravity CLI Gemini 4 Neon (XHigh) turn
+            make_record(
+                "antigravity-cli",
+                "google",
+                "gemini-4-neon",
+                Some("orca-agy-1"),
+                Some((&repo_hash, "ai-taskmanager")),
+                Some(in_win_ms),
+                500,
+                100,
+                Some(1.0),
+            ),
+            // Antigravity CLI Claude turn (must stay in Antigravity Claude/GPT group, NEVER in Claude Code!)
+            make_record(
+                "antigravity-cli",
+                "anthropic",
+                "claude-sonnet-4-6",
+                Some("orca-agy-1"),
+                Some((&repo_hash, "ai-taskmanager")),
+                Some(in_win_ms),
+                800,
+                200,
+                Some(4.0),
+            ),
+            // Antigravity IDE extension GPT turn
+            make_record(
+                "antigravity-extension",
+                "openai",
+                "gpt-5",
+                Some("ide-1"),
+                Some((&repo_hash, "ai-taskmanager")),
+                Some(in_win_ms),
+                500,
+                100,
+                Some(1.0),
+            ),
+            // Claude Code turn (must NEVER mix into Antigravity!)
+            make_record(
+                "claude",
+                "anthropic",
+                "claude-sonnet-4-6",
+                Some("cc-1"),
+                Some((&repo_hash, "ai-taskmanager")),
+                Some(in_win_ms),
+                9000,
+                1000,
+                Some(90.0),
+            ),
+            // Codex CLI turn (must NEVER mix into Antigravity!)
+            make_record(
+                "codex",
+                "openai",
+                "gpt-5",
+                Some("cx-1"),
+                Some((&repo_hash, "ai-taskmanager")),
+                Some(in_win_ms),
+                9000,
+                1000,
+                Some(90.0),
+            ),
+        ];
+
+        // 1. Antigravity "Gemini Models" matches gemini-3-pro ($2.00) + gemini-4-neon ($1.00) = $3.00
+        let agy_gemini = analyze_window_local_activity(
+            &records,
+            &lookup,
+            Provider::Antigravity,
+            &Window {
+                scope: Some("Gemini Models".into()),
+                duration_minutes: Some(300),
+                used_percent: Some(15.0),
+                resets_at: Some(now_sec + 3600),
+            },
+            now_sec,
+            false,
+            AttributionBasis::EstimatedCost,
+            now_sec,
+        );
+        assert_eq!(agy_gemini.status, LocalActivityStatus::Observed);
+        assert_eq!(agy_gemini.local_totals.tokens, 1800);
+        assert_eq!(agy_gemini.local_totals.cost_usd, Some(3.0));
+
+        // 1b. Antigravity "Gemini 4 Neon (XHigh)" matches ONLY gemini-4-neon ($1.00)
+        let agy_neon = analyze_window_local_activity(
+            &records,
+            &lookup,
+            Provider::Antigravity,
+            &Window {
+                scope: Some("Gemini 4 Neon (XHigh)".into()),
+                duration_minutes: Some(300),
+                used_percent: Some(10.0),
+                resets_at: Some(now_sec + 3600),
+            },
+            now_sec,
+            false,
+            AttributionBasis::EstimatedCost,
+            now_sec,
+        );
+        assert_eq!(agy_neon.status, LocalActivityStatus::Observed);
+        assert_eq!(agy_neon.local_totals.tokens, 600);
+        assert_eq!(agy_neon.local_totals.cost_usd, Some(1.0));
+
+        // 2. Antigravity "Claude / GPT Models" matches ONLY Antigravity's Claude + GPT ($4 + $1 = $5)
+        let agy_cg = analyze_window_local_activity(
+            &records,
+            &lookup,
+            Provider::Antigravity,
+            &Window {
+                scope: Some("Claude / GPT Models".into()),
+                duration_minutes: Some(300),
+                used_percent: Some(35.0),
+                resets_at: Some(now_sec + 3600),
+            },
+            now_sec,
+            false,
+            AttributionBasis::EstimatedCost,
+            now_sec,
+        );
+        assert_eq!(agy_cg.status, LocalActivityStatus::Observed);
+        assert_eq!(agy_cg.local_totals.cost_usd, Some(5.0));
+
+        // 3. Unmappable Antigravity group reports ScopeUnmappable honestly
+        let agy_unmapped = analyze_window_local_activity(
+            &records,
+            &lookup,
+            Provider::Antigravity,
+            &Window {
+                scope: Some("Partner Experimental".into()),
+                duration_minutes: Some(300),
+                used_percent: Some(20.0),
+                resets_at: Some(now_sec + 3600),
+            },
+            now_sec,
+            false,
+            AttributionBasis::EstimatedCost,
+            now_sec,
+        );
+        assert_eq!(agy_unmapped.status, LocalActivityStatus::ScopeUnmappable);
+
+        // 4. Claude Code sees ONLY cc-1 ($90), NOT Antigravity's claude-sonnet-4-6!
+        let claude_act = analyze_window_local_activity(
+            &records,
+            &lookup,
+            Provider::Claude,
+            &Window {
+                scope: Some("Session".into()),
+                duration_minutes: Some(300),
+                used_percent: Some(50.0),
+                resets_at: Some(now_sec + 3600),
+            },
+            now_sec,
+            false,
+            AttributionBasis::EstimatedCost,
+            now_sec,
+        );
+        assert_eq!(claude_act.local_totals.cost_usd, Some(90.0));
+
+        // 5. Codex sees ONLY cx-1 ($90), NOT Antigravity's gpt-5!
+        let codex_act = analyze_window_local_activity(
+            &records,
+            &lookup,
+            Provider::Codex,
+            &Window {
+                scope: Some("Codex".into()),
+                duration_minutes: Some(300),
+                used_percent: Some(50.0),
+                resets_at: Some(now_sec + 3600),
+            },
+            now_sec,
+            false,
+            AttributionBasis::EstimatedCost,
+            now_sec,
+        );
+        assert_eq!(codex_act.local_totals.cost_usd, Some(90.0));
+    }
+
+    #[test]
+    fn falls_back_to_tokens_when_unpriced_and_handles_no_local_activity_and_rolling_bounds() {
+        let now_sec = 1_765_800_000i64;
+        let in_win_ms = (now_sec - 1200) * 1000;
+        let lookup = WorkspaceLookup::default();
+
+        // Unpriced record triggers automatic transparent fallback to Tokens.
+        let records = vec![
+            make_record(
+                "claude",
+                "anthropic",
+                "claude-opus-4-6",
+                Some("s1"),
+                Some(("h1", "proj-a")),
+                Some(in_win_ms),
+                300,
+                0,
+                Some(3.0),
+            ),
+            make_record(
+                "claude",
+                "anthropic",
+                "claude-opus-4-6",
+                Some("s2"),
+                Some(("h2", "proj-b")),
+                Some(in_win_ms),
+                100,
+                0,
+                None,
+            ),
+            // Undated record excluded and counted.
+            make_record(
+                "claude",
+                "anthropic",
+                "claude-opus-4-6",
+                Some("s3"),
+                None,
+                None,
+                500,
+                0,
+                Some(5.0),
+            ),
+        ];
+
+        let act = analyze_window_local_activity(
+            &records,
+            &lookup,
+            Provider::Claude,
+            &Window {
+                scope: Some("Opus".into()),
+                duration_minutes: Some(10080),
+                used_percent: Some(40.0),
+                resets_at: None, // rolling fallback!
+            },
+            now_sec,
+            false,
+            AttributionBasis::EstimatedCost,
+            now_sec,
+        );
+        assert_eq!(act.status, LocalActivityStatus::Observed);
+        assert_eq!(act.basis.effective, AttributionBasis::Tokens);
+        assert_eq!(
+            act.basis.fallback_reason,
+            Some(BasisFallbackReason::UnpricedRecords { count: 1 })
+        );
+        assert!(act.bounds.as_ref().unwrap().used_rolling_fallback);
+        assert_eq!(act.undated_excluded_records, 1);
+        assert!((act.folders[0].local_share_percent - 75.0).abs() < 1e-6);
+        assert!((act.folders[1].local_share_percent - 25.0).abs() < 1e-6);
+
+        // No local activity when window has zero records.
+        let empty = analyze_window_local_activity(
+            &[],
+            &lookup,
+            Provider::Codex,
+            &Window {
+                scope: Some("Codex".into()),
+                duration_minutes: Some(300),
+                used_percent: Some(40.0),
+                resets_at: Some(now_sec + 3600),
+            },
+            now_sec,
+            false,
+            AttributionBasis::EstimatedCost,
+            now_sec,
+        );
+        assert_eq!(empty.status, LocalActivityStatus::NoLocalActivity);
+        assert!(empty.repos.is_empty());
+    }
+}

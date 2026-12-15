@@ -1400,7 +1400,7 @@ fn recover_offline(
     Ok(())
 }
 
-pub(crate) fn default_codex_homes() -> Vec<PathBuf> {
+pub fn default_codex_homes() -> Vec<PathBuf> {
     let mut codex_homes: Vec<_> = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .into_iter()
@@ -1413,13 +1413,13 @@ pub(crate) fn default_codex_homes() -> Vec<PathBuf> {
     codex_homes
 }
 
-fn default_hermes_home() -> Option<PathBuf> {
+pub fn default_hermes_home() -> Option<PathBuf> {
     std::env::var_os("HERMES_HOME")
         .map(PathBuf::from)
         .or_else(|| base_home().map(|h| h.join(".hermes")))
 }
 
-fn default_opencode_home() -> Option<PathBuf> {
+pub fn default_opencode_home() -> Option<PathBuf> {
     std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -1505,7 +1505,7 @@ pub(crate) fn default_antigravity_homes() -> Vec<PathBuf> {
     homes
 }
 
-pub(crate) fn default_orca_domain_db() -> Option<PathBuf> {
+pub fn default_orca_domain_db() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("ORCA_DATA_DIR")
         && !dir.is_empty()
     {
@@ -1870,6 +1870,9 @@ pub fn start(
         let mut known = BTreeSet::new();
         let mut orca_seen = OrcaSessions::new();
         let mut cache = Cache::default();
+        let mut workspace_seen: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut session_ws_seen: BTreeMap<(String, String), (String, Option<String>)> =
+            BTreeMap::new();
         let mut next_recovery = Instant::now();
         let codex_homes = default_codex_homes();
         let mut agy_homes = default_antigravity_homes();
@@ -1894,6 +1897,8 @@ pub fn start(
         {
             if force_recovery {
                 cache.clear();
+                workspace_seen.clear();
+                session_ws_seen.clear();
             }
             let run_recovery = force_recovery || Instant::now() >= next_recovery;
             if run_recovery {
@@ -1964,6 +1969,66 @@ pub fn start(
                 found.entry(*source).or_default();
             }
             let now_ms = chrono::Utc::now().timestamp_millis();
+            // Resolve newly observed live workspace paths outside Store's lock so
+            // canonical repo/worktree identity is captured before worktree deletion.
+            let mut ws_upserts = Vec::new();
+            let mut ws_sessions = Vec::new();
+            for (source, group) in &found {
+                let client = crate::monitor_clients::client_id(source);
+                for row in group.rows.values() {
+                    let Some(details) = row.details.as_ref() else {
+                        continue;
+                    };
+                    let Some(project) = details.project.as_deref() else {
+                        continue;
+                    };
+                    let Some(norm) = crate::workspace::normalize_path(project) else {
+                        continue;
+                    };
+                    let branch = details.branch.clone();
+                    let needs_ws = workspace_seen
+                        .get(&norm)
+                        .is_none_or(|prev_branch| prev_branch != &branch);
+                    if needs_ws
+                        && let Some(mut resolved) = crate::workspace::resolve_workspace_path(&norm)
+                    {
+                        if resolved.last_branch.is_none() {
+                            resolved.last_branch.clone_from(&branch);
+                        }
+                        workspace_seen.insert(norm.clone(), resolved.last_branch.clone());
+                        ws_upserts.push(resolved);
+                    }
+                    if let Some(client) = client {
+                        let hash = crate::workspace::cwd_hash(&norm);
+                        let key = (client.to_owned(), row.id.clone());
+                        let val = (hash.clone(), branch.clone());
+                        if session_ws_seen.get(&key) != Some(&val) {
+                            session_ws_seen.insert(key, val);
+                            ws_sessions.push(crate::workspace::SessionWorkspaceUpsert {
+                                client: client.to_owned(),
+                                session_id: row.id.clone(),
+                                cwd_hash: hash,
+                                git_branch: branch,
+                            });
+                        }
+                    }
+                }
+            }
+            if workspace_seen.len() > 2048 {
+                workspace_seen.clear();
+            }
+            if session_ws_seen.len() > 4096 {
+                session_ws_seen.clear();
+            }
+            if (!ws_upserts.is_empty() || !ws_sessions.is_empty())
+                && let Err(e) = db.lock().unwrap().upsert_workspace_identities(
+                    &ws_upserts,
+                    &ws_sessions,
+                    now_ms,
+                )
+            {
+                eprintln!("workspace identity persistence: {e}");
+            }
             for (source, group) in found {
                 if !group.present
                     && (!known.contains(source) || group.partial || orca_partial(orca.as_ref()))

@@ -1,6 +1,7 @@
 //! Read the bundled Tokscale CLI's local, offline usage report on demand.
 pub mod dashboard;
 pub mod events;
+pub mod quota_attribution;
 pub mod subscriptions;
 
 use crate::monitor_clients::catalog as clients;

@@ -1,6 +1,10 @@
 //! Filter and group immutable local observations. Dates always belong to the
 //! requested display zone, while repeated hours keep their original UTC offset.
-use super::events::Record;
+use super::{
+    events::Record,
+    quota_attribution::{NON_GIT_REPO_ID, UNKNOWN_FOLDER_REPO_ID},
+};
+use crate::workspace::WorkspaceLookup;
 use chrono::{Datelike, Days, Months, NaiveDate, Offset, Timelike, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
@@ -63,6 +67,9 @@ pub enum Key {
     ClientModel(String, String, String),
     Agent(String),
     Project(Option<(String, String)>),
+    Repo(Option<(String, String)>),
+    Worktree(String, String, bool),
+    Folder(Option<(String, String)>, bool),
     Session(String, Option<String>),
     Account(String, Option<(String, String)>),
 }
@@ -79,6 +86,27 @@ impl Key {
             (Self::Project(Some((id, n))), Self::Project(Some((other_id, other_n)))) => {
                 (n, id).cmp(&(other_n, other_id))
             }
+            (Self::Repo(Some((id, n))), Self::Repo(Some((other_id, other_n)))) => {
+                let a_non_git = id == NON_GIT_REPO_ID;
+                let b_non_git = other_id == NON_GIT_REPO_ID;
+                a_non_git
+                    .cmp(&b_non_git)
+                    .then_with(|| (n, id).cmp(&(other_n, other_id)))
+            }
+            (Self::Repo(Some(_)), Self::Repo(None)) => Ordering::Less,
+            (Self::Repo(None), Self::Repo(Some(_))) => Ordering::Greater,
+            (Self::Worktree(id, n, _), Self::Worktree(other_id, other_n, _)) => {
+                let a_unk = id == UNKNOWN_FOLDER_REPO_ID;
+                let b_unk = other_id == UNKNOWN_FOLDER_REPO_ID;
+                a_unk
+                    .cmp(&b_unk)
+                    .then_with(|| (n, id).cmp(&(other_n, other_id)))
+            }
+            (Self::Folder(Some((id, n)), _), Self::Folder(Some((other_id, other_n)), _)) => {
+                (n, id).cmp(&(other_n, other_id))
+            }
+            (Self::Folder(Some(_), _), Self::Folder(None, _)) => Ordering::Less,
+            (Self::Folder(None, _), Self::Folder(Some(_), _)) => Ordering::Greater,
             (Self::ClientModel(c, p, m), Self::ClientModel(other_c, other_p, other_m)) => {
                 (m, p, c).cmp(&(other_m, other_p, other_c))
             }
@@ -102,6 +130,15 @@ impl Key {
             Self::Provider(p) | Self::Agent(p) => p.clone(),
             Self::Project(Some((id, p))) => format!("{p} · {}", id.get(..6).unwrap_or(id)),
             Self::Project(None) => "Unknown project".into(),
+            Self::Repo(Some((id, _))) if id == NON_GIT_REPO_ID => "Non-git folders".into(),
+            Self::Repo(Some((_, name))) => name.clone(),
+            Self::Repo(None) => "Unknown folder".into(),
+            Self::Worktree(id, _, _) if id == UNKNOWN_FOLDER_REPO_ID => "Unknown folder".into(),
+            Self::Worktree(_, name, true) => format!("{name} (deleted)"),
+            Self::Worktree(_, name, false) => name.clone(),
+            Self::Folder(Some((_, name)), true) => format!("{name} (deleted)"),
+            Self::Folder(Some((_, name)), false) => name.clone(),
+            Self::Folder(None, _) => "Unknown folder".into(),
             Self::Session(c, id) => {
                 format!("{} · {c}", id.as_deref().unwrap_or("Unidentified session"))
             }
@@ -126,6 +163,9 @@ pub enum Group {
     ClientModel,
     Agent,
     Project,
+    Repo,
+    Worktree,
+    Folder,
     Session,
 }
 impl Group {
@@ -292,7 +332,7 @@ pub struct Report {
     pub unknown_date: Metrics,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Choices {
     pub clients: BTreeSet<String>,
     pub providers: BTreeSet<String>,
@@ -307,7 +347,9 @@ struct Bucket {
 pub struct Index {
     pub timezone: Tz,
     pub choices: Choices,
-    events: Vec<(Record, Option<Bucket>)>,
+    records: Arc<[Record]>,
+    buckets: Arc<[Option<Bucket>]>,
+    workspaces: Arc<WorkspaceLookup>,
     grouped: Mutex<VecDeque<cache::GroupReport>>,
 }
 pub fn system_zone() -> Option<Tz> {
@@ -318,35 +360,64 @@ pub fn system_zone() -> Option<Tz> {
 }
 impl Index {
     pub fn new(records: Vec<Record>, timezone: Tz) -> Self {
+        Self::with_workspaces(records, timezone, Arc::new(WorkspaceLookup::default()))
+    }
+
+    pub fn with_workspaces(
+        records: Vec<Record>,
+        timezone: Tz,
+        workspaces: Arc<WorkspaceLookup>,
+    ) -> Self {
         let mut choices = Choices::default();
-        let events = records
-            .into_iter()
-            .map(|e| {
-                choices.clients.insert(e.client.clone());
-                choices.providers.insert(e.provider.clone());
-                choices.models.insert((e.provider.clone(), e.model.clone()));
-                let bucket =
-                    e.at.and_then(chrono::DateTime::<Utc>::from_timestamp_millis)
-                        .map(|instant| {
-                            let local = instant.with_timezone(&timezone);
-                            Bucket {
-                                day: local.date_naive(),
-                                hour: local.hour() as u8,
-                                offset: local.offset().fix().local_minus_utc(),
-                            }
-                        });
-                (e, bucket)
-            })
-            .collect();
+        let mut buckets = Vec::with_capacity(records.len());
+        for e in &records {
+            choices.clients.insert(e.client.clone());
+            choices.providers.insert(e.provider.clone());
+            choices.models.insert((e.provider.clone(), e.model.clone()));
+            let bucket =
+                e.at.and_then(chrono::DateTime::<Utc>::from_timestamp_millis)
+                    .map(|instant| {
+                        let local = instant.with_timezone(&timezone);
+                        Bucket {
+                            day: local.date_naive(),
+                            hour: local.hour() as u8,
+                            offset: local.offset().fix().local_minus_utc(),
+                        }
+                    });
+            buckets.push(bucket);
+        }
         Self {
             timezone,
             choices,
-            events,
+            records: records.into(),
+            buckets: buckets.into(),
+            workspaces,
             grouped: Mutex::default(),
         }
     }
+
+    /// Cheaply re-bind this index to an updated `WorkspaceLookup` without recloning records.
+    pub fn with_workspace_lookup(&self, workspaces: Arc<WorkspaceLookup>) -> Self {
+        Self {
+            timezone: self.timezone,
+            choices: self.choices.clone(),
+            records: self.records.clone(),
+            buckets: self.buckets.clone(),
+            workspaces,
+            grouped: Mutex::default(),
+        }
+    }
+
+    pub fn records(&self) -> &[Record] {
+        &self.records
+    }
+
+    pub fn workspaces(&self) -> &Arc<WorkspaceLookup> {
+        &self.workspaces
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.events.is_empty()
+        self.records.is_empty()
     }
 
     fn group(&self, q: &Query, today: NaiveDate) -> Report {
@@ -363,18 +434,21 @@ impl Index {
         let mut agent_models = HashMap::<(&str, &str), i64>::new();
         let mut days = BTreeSet::new();
         let mut unknown = Accumulator::default();
-        for (v, b) in &self.events {
+        for (v, b) in self.records.iter().zip(self.buckets.iter().copied()) {
             if dates.is_some_and(|(s, e)| b.is_none_or(|b| b.day < s || b.day > e))
                 || (!q.clients.is_empty() && !q.clients.contains(&v.client))
                 || (!q.providers.is_empty() && !q.providers.contains(&v.provider))
                 || (!model_filter.is_empty()
                     && !model_filter.contains(&(v.provider.as_str(), v.model.as_str())))
-                || !q.scope.iter().all(|k| matches_scope(k, v, *b))
+                || !q
+                    .scope
+                    .iter()
+                    .all(|k| matches_scope(k, v, b, &self.workspaces))
             {
                 continue;
             }
             all.add(v);
-            let key = group_key(q.group, v, *b);
+            let key = group_key(q.group, v, b, &self.workspaces);
             groups.entry(key).or_default().add(v);
             models.entry((&v.provider, &v.model)).or_default().add(v);
             agents.entry(&v.client).or_default().add(v);
@@ -513,7 +587,73 @@ impl<'a> Accumulator<'a> {
     }
 }
 
-fn matches_scope(k: &Key, v: &Record, b: Option<Bucket>) -> bool {
+fn record_repo_key(v: &Record, lookup: &WorkspaceLookup) -> Key {
+    if let Some((entry, _)) = lookup.resolve_record(v) {
+        if let Some(repo_id) = entry.repo_id.as_deref() {
+            let name = lookup
+                .repo_display_name(repo_id)
+                .or(entry.repo_name.as_deref())
+                .unwrap_or(&entry.folder_label)
+                .to_owned();
+            return Key::Repo(Some((repo_id.to_owned(), name)));
+        }
+        return Key::Repo(Some((
+            NON_GIT_REPO_ID.to_owned(),
+            "Non-git folders".to_owned(),
+        )));
+    }
+    if v.project.is_some() {
+        return Key::Repo(Some((
+            NON_GIT_REPO_ID.to_owned(),
+            "Non-git folders".to_owned(),
+        )));
+    }
+    Key::Repo(None)
+}
+
+fn record_worktree_key(v: &Record, lookup: &WorkspaceLookup) -> Key {
+    if let Some((entry, _)) = lookup.resolve_record(v) {
+        if entry.repo_id.is_some() {
+            let wt_id = entry
+                .worktree_id
+                .clone()
+                .unwrap_or_else(|| entry.cwd_hash.clone());
+            let wt_name = entry
+                .worktree_name
+                .clone()
+                .unwrap_or_else(|| entry.folder_label.clone());
+            return Key::Worktree(wt_id, wt_name, entry.deleted);
+        }
+        return Key::Worktree(
+            entry.cwd_hash.clone(),
+            entry.folder_label.clone(),
+            entry.deleted,
+        );
+    }
+    if let Some((hash, label)) = v.project.as_ref() {
+        return Key::Worktree(hash.clone(), label.clone(), false);
+    }
+    Key::Worktree(
+        UNKNOWN_FOLDER_REPO_ID.to_owned(),
+        "Unknown folder".to_owned(),
+        false,
+    )
+}
+
+fn record_folder_key(v: &Record, lookup: &WorkspaceLookup) -> Key {
+    if let Some((entry, _)) = lookup.resolve_record(v) {
+        return Key::Folder(
+            Some((entry.cwd_hash.clone(), entry.folder_label.clone())),
+            entry.deleted,
+        );
+    }
+    if let Some((hash, label)) = v.project.as_ref() {
+        return Key::Folder(Some((hash.clone(), label.clone())), false);
+    }
+    Key::Folder(None, false)
+}
+
+fn matches_scope(k: &Key, v: &Record, b: Option<Bucket>, lookup: &WorkspaceLookup) -> bool {
     match k {
         Key::UnknownDate => b.is_none(),
         Key::Day(d) => b.is_some_and(|x| x.day == *d),
@@ -526,13 +666,45 @@ fn matches_scope(k: &Key, v: &Record, b: Option<Bucket>) -> bool {
         Key::Provider(p) => v.provider == *p,
         Key::Agent(c) => v.client == *c,
         Key::Project(p) => &v.project == p,
+        Key::Repo(target) => {
+            if v.aggregate {
+                return false;
+            }
+            match (record_repo_key(v, lookup), target) {
+                (Key::Repo(Some((got, _))), Some((want, _))) => got == *want,
+                (Key::Repo(None), None) => true,
+                _ => false,
+            }
+        }
+        Key::Worktree(target_id, _, _) => {
+            if v.aggregate {
+                return false;
+            }
+            matches!(record_worktree_key(v, lookup), Key::Worktree(id, _, _) if id == *target_id)
+        }
+        Key::Folder(target, _) => {
+            if v.aggregate {
+                return false;
+            }
+            match (record_folder_key(v, lookup), target) {
+                (Key::Folder(Some((got, _)), _), Some((want, _))) => got == *want,
+                (Key::Folder(None, _), None) => true,
+                _ => false,
+            }
+        }
         Key::Session(c, s) => v.client == *c && &v.session == s && !v.aggregate,
         Key::Account(c, p) => v.aggregate && v.client == *c && v.project == *p,
     }
 }
 
-fn group_key(group: Group, v: &Record, b: Option<Bucket>) -> Key {
-    if v.aggregate && (group.time() || matches!(group, Group::Session | Group::Project)) {
+fn group_key(group: Group, v: &Record, b: Option<Bucket>, lookup: &WorkspaceLookup) -> Key {
+    if v.aggregate
+        && (group.time()
+            || matches!(
+                group,
+                Group::Session | Group::Project | Group::Repo | Group::Worktree | Group::Folder
+            ))
+    {
         return Key::Account(v.client.clone(), v.project.clone());
     }
     match group {
@@ -544,6 +716,9 @@ fn group_key(group: Group, v: &Record, b: Option<Bucket>) -> Key {
         }
         Group::Session => Key::Session(v.client.clone(), v.session.clone()),
         Group::Project => Key::Project(v.project.clone()),
+        Group::Repo => record_repo_key(v, lookup),
+        Group::Worktree => record_worktree_key(v, lookup),
+        Group::Folder => record_folder_key(v, lookup),
         _ => match b {
             None => Key::UnknownDate,
             Some(b) => match group {
@@ -633,8 +808,22 @@ pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()
         Some(wait) => super::events::cli_wait_snapshot(wait)?,
         None => super::events::cli_snapshot(refresh)?,
     };
+    let needs_workspaces = matches!(query.group, Group::Repo | Group::Worktree | Group::Folder)
+        || query
+            .scope
+            .iter()
+            .any(|k| matches!(k, Key::Repo(_) | Key::Worktree(..) | Key::Folder(..)));
+    let workspaces = if !fallback && needs_workspaces {
+        crate::ipc::send(crate::ipc::Request::WorkspaceCatalog)
+            .ok()
+            .and_then(|reply| reply.workspace_catalog)
+            .map(|catalog| Arc::new(WorkspaceLookup::from_catalog(&catalog)))
+            .unwrap_or_default()
+    } else {
+        Arc::new(WorkspaceLookup::default())
+    };
     let report = page.revision.map(|_| {
-        Index::new(page.rows, zone)
+        Index::with_workspaces(page.rows, zone, workspaces)
             .report(&query, chrono::Utc::now().with_timezone(&zone).date_naive())
     });
     println!(

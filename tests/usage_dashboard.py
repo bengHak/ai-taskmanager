@@ -331,9 +331,321 @@ def exercise(bins, root):
         daemon.wait(timeout=10)
 
 
+def _pb_varint(v):
+    out = bytearray()
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            b |= 0x80
+        out.append(b)
+        if not v:
+            break
+    return bytes(out)
+
+
+def _pb_ld(field_num, data):
+    return _pb_varint((field_num << 3) | 2) + _pb_varint(len(data)) + data
+
+
+def _pb_vf(field_num, val):
+    return _pb_varint(field_num << 3) + _pb_varint(val)
+
+
+def _write_agy_db(path, workspace_uri, created_sec, turns):
+    import sqlite3
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    folder = _pb_ld(1, workspace_uri.encode("utf-8"))
+    ts = _pb_vf(1, created_sec)
+    traj = _pb_ld(1, folder) + _pb_ld(2, ts)
+
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute("CREATE TABLE trajectory_metadata_blob (data BLOB)")
+        conn.execute("CREATE TABLE gen_metadata (idx INTEGER, data BLOB)")
+        conn.execute("CREATE TABLE steps (step_type INTEGER, metadata BLOB)")
+        conn.execute("INSERT INTO trajectory_metadata_blob VALUES (?)", (traj,))
+        for idx, (model, resp_id, inp, out_tok) in enumerate(turns):
+            usage = (
+                _pb_vf(2, inp)
+                + _pb_vf(3, out_tok)
+                + _pb_vf(10, out_tok)
+                + _pb_ld(11, resp_id.encode("utf-8"))
+            )
+            gen_time = _pb_ld(4, ts)
+            chat = _pb_ld(4, usage) + _pb_ld(9, gen_time) + _pb_ld(19, model.encode("utf-8"))
+            gen_blob = _pb_ld(1, chat)
+            conn.execute("INSERT INTO gen_metadata VALUES (?, ?)", (idx, gen_blob))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def exercise_subscriptions_quota_breakdown(bins, root):
+    """Verify aitm usage subscriptions --json: strict separation (40% quota / 75% local share != 30%),
+    worktree deletion survival, Antigravity (agy) Orca agy-sessions coverage, and zero path leaks."""
+    from datetime import datetime, timedelta, timezone
+
+    sub_root = root / "sub-quota"
+    profile = sub_root / "profile"
+    data = sub_root / "data"
+    fake_bin = sub_root / "fake-bin"
+    fake_bin.mkdir(parents=True)
+    shutil.copy2(bins / ("aitm-usage-events" + EXE), fake_bin / ("aitm-usage-events" + EXE))
+
+    # Copy real aitm-usage-events next to fake tokscale so aitm-daemon finds it alongside aitm.
+    # Actually aitm-daemon looks next to current_exe() for aitm-usage-events, and AITM_TOKSCALE_BIN for tokscale.
+    config = profile / ("AppData/Roaming/tokscale" if os.name == "nt" else ".config/tokscale")
+    prices = {
+        m: {
+            "input_cost_per_token": 0.00001,
+            "output_cost_per_token": 0.00001,
+            "cache_read_input_token_cost": 0.000001,
+            "cache_creation_input_token_cost": 0.000003,
+        }
+        for m in ["gpt-5", "claude-sonnet-4-6", "gemini-3-pro", "gemini-4-neon"]
+    }
+    for name in ["litellm", "models-dev", "openrouter"]:
+        put(config / "cache" / f"pricing-{name}.json", json.dumps({"timestamp": int(time.time()), "data": prices}))
+    put(config / "settings.json", json.dumps({"scanner": {"bucketTimezone": "UTC"}}))
+
+    # Build real git repo + linked worktree + non-git folder.
+    repos_dir = sub_root / "secret-owner-repos"
+    main_repo = repos_dir / "demo-repo"
+    wt_dir = repos_dir / "wt-to-delete"
+    nongit_dir = repos_dir / "scratch-notes"
+    main_repo.mkdir(parents=True)
+    nongit_dir.mkdir(parents=True)
+    git = lambda cwd, *a: subprocess.run(["git", *a], cwd=cwd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    git(main_repo, "init")
+    git(main_repo, "config", "user.email", "dev@example.test")
+    git(main_repo, "config", "user.name", "Dev")
+    put(main_repo / "README.md", "demo\n")
+    git(main_repo, "add", "README.md")
+    git(main_repo, "commit", "-m", "init")
+    git(main_repo, "remote", "add", "origin", "https://github.com/org/demo-repo.git")
+    git(main_repo, "worktree", "add", "-b", "feat/deleted-wt", str(wt_dir))
+
+    now_dt = datetime.now(timezone.utc)
+    now_sec = int(now_dt.timestamp())
+
+    # Codex sessions: main=$5.00 (500k tok), deleted_wt=$2.50 (250k tok), non-git=$2.50 (250k tok)
+    # -> demo-repo = 75.0% of local $10.00 (50% main + 25% deleted-wt), Non-git = 25.0%.
+    def write_codex(tid, cwd, tokens_in, minutes_ago):
+        stamp = (now_dt - timedelta(minutes=minutes_ago)).isoformat().replace("+00:00", "Z")
+        rows = [
+            dict(type="session_meta", payload=dict(id=tid, cwd=str(cwd), model_provider="openai")),
+            dict(type="turn_context", timestamp=stamp, payload=dict(model="gpt-5")),
+            dict(type="event_msg", timestamp=stamp, payload=dict(
+                type="token_count",
+                info=dict(last_token_usage=dict(input_tokens=tokens_in, output_tokens=0)),
+            )),
+        ]
+        put(profile / f".codex/sessions/rollout-2026-12-15T00-00-00-{tid}.jsonl",
+            "".join(json.dumps(r) + "\n" for r in rows))
+
+    write_codex("019af000-0000-7000-8000-000000000011", main_repo, 500_000, 30)
+    write_codex("019af000-0000-7000-8000-000000000012", wt_dir, 250_000, 29)
+    write_codex("019af000-0000-7000-8000-000000000013", nongit_dir, 250_000, 28)
+
+    # Orca-managed agy-sessions conversation DB under profile-isolated AppData (v0.1.75)
+    # with Gemini 3 Pro, Gemini 4 Neon (XHigh), and Claude turns.
+    agy_db = orca_session_root(profile) / "sess-orca-1" / "conversations" / "conv-agy-1.db"
+    _write_agy_db(
+        agy_db,
+        main_repo.resolve().as_uri(),
+        now_sec - 1200,
+        [
+            ("gemini-3-pro", "agy-resp-1", 100_000, 20_000),
+            ("gemini-4-neon", "agy-resp-neon", 40_000, 10_000),
+            ("claude-sonnet-4-6", "agy-resp-2", 60_000, 10_000),
+        ],
+    )
+
+    # Fake codex + tokscale CLIs for deterministic subscription checks.
+    def make_exec(name, body):
+        p = fake_bin / (name + (".py" if os.name == "nt" else ""))
+        put(p, f"#!{sys.executable}\n" + body)
+        p.chmod(0o755)
+        if os.name == "nt":
+            bat = fake_bin / f"{name}.cmd"
+            put(bat, f'@"{sys.executable}" -u "{p}" %*\r\n')
+            return bat
+        return p
+
+    make_exec("codex", f"""import sys, json
+assert sys.argv[1:] == ['app-server']
+now = {now_sec}
+for line in sys.stdin:
+    r = json.loads(line)
+    m = r['method']
+    if m == 'initialized': continue
+    if m == 'initialize': out = {{}}
+    elif m == 'account/read':
+        out = {{'account': {{'type': 'chatgpt', 'email': 'owner@example.test', 'planType': 'plus'}}}}
+    elif m == 'account/rateLimits/read':
+        out = {{
+            'rateLimits': {{
+                'limitId': 'codex',
+                'primary': {{'windowDurationMins': 300, 'usedPercent': 40, 'resetsAt': now + 7200}},
+                'secondary': {{'windowDurationMins': 10080, 'usedPercent': 0, 'resetsAt': now + 172800}},
+            }},
+            'rateLimitResetCredits': {{'availableCount': 0, 'credits': []}},
+        }}
+    else:
+        raise RuntimeError(m)
+    print(json.dumps({{'id': r['id'], 'result': out}}), flush=True)
+""")
+    tokscale_fake = make_exec("tokscale", f"""import os, sys, json, pathlib
+if sys.argv[1:] == ['--version']:
+    print('tokscale 4.23.1')
+    sys.exit(0)
+assert sys.argv[1:] == ['usage', '--json']
+if os.environ.get('AITM_TEST_AGY_DOWN') == '1':
+    print('[]')
+    sys.exit(0)
+cfg = json.loads((pathlib.Path(os.environ['TOKSCALE_CONFIG_DIR']) / 'settings.json').read_text())
+disabled = set(cfg['usage']['disabledProviders'])
+assert len(disabled) == 14
+if 'antigravity' not in disabled:
+    print(json.dumps([
+        {{
+            'provider': 'Antigravity',
+            'account': {{'id': 'gemini-models', 'label': 'Gemini Models', 'is_active': True}},
+            'plan': None,
+            'email': None,
+            'freshness': {{'fetched_at': {now_sec}, 'stale': False}},
+            'metrics': [
+                {{'label': '5h', 'used_percent': 15.0, 'remaining_percent': 85.0, 'resets_at': '{(now_dt + timedelta(hours=3)).isoformat().replace("+00:00", "Z")}'}},
+            ],
+        }},
+        {{
+            'provider': 'Antigravity',
+            'account': {{'id': 'claude-gpt-models', 'label': 'Claude / GPT Models', 'is_active': True}},
+            'plan': None,
+            'email': None,
+            'freshness': {{'fetched_at': {now_sec}, 'stale': False}},
+            'metrics': [
+                {{'label': 'weekly', 'used_percent': 55.0, 'remaining_percent': 45.0, 'resets_at': '{(now_dt - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")}'}},
+            ],
+        }},
+    ]))
+else:
+    print(json.dumps([
+        {{'provider': 'Claude', 'plan': 'Max', 'freshness': {{'fetched_at': {now_sec}, 'stale': False}},
+          'metrics': [{{'label': 'Session', 'used_percent': 12.0}}]}}
+    ]))
+""")
+
+    env = dict(
+        os.environ,
+        TZ="UTC",
+        AITM_HOME=str(data),
+        AITM_AUTO_DISCOVERY="0",
+        AITM_TOKSCALE="1",
+        AITM_TOKSCALE_HOME=str(profile),
+        AITM_TOKSCALE_BIN=str(tokscale_fake),
+        TOKSCALE_CONFIG_DIR=str(config),
+        ORCA_DATA_DIR=str(sub_root / "unrelated-orca"),
+        CODEX_HOME=str(profile / ".codex"),
+        PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+    )
+
+    daemon = subprocess.Popen([bins / ("aitm-daemon" + EXE)], env=env, stderr=subprocess.DEVNULL)
+    try:
+        # Step 1: initial scan while worktree exists on disk so workspace_identities captures it.
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            p = subprocess.run(
+                [bins / ("aitm" + EXE), "usage", "dashboard", "--query", json.dumps({"group": "Repo", "period": "All"})],
+                env=env, capture_output=True, timeout=15,
+            )
+            if p.returncode == 0 and json.loads(p.stdout)["status"] == "ready":
+                break
+            time.sleep(0.2)
+        else:
+            raise AssertionError("Subscription quota daemon did not reach ready")
+
+        # Step 2: remove the linked worktree from disk and re-scan.
+        git(main_repo, "worktree", "remove", "--force", str(wt_dir))
+        assert not wt_dir.exists()
+        subprocess.check_output(
+            [bins / ("aitm" + EXE), "usage", "dashboard", "--refresh", "--wait", "20", "--query", json.dumps({"group": "Repo", "period": "All"})],
+            env=env, timeout=30,
+        )
+
+        # Step 3: Codex 5h + weekly check -> 40% quota + 75% local share MUST NEVER derive 30%!
+        codex_raw = subprocess.check_output(
+            [bins / ("aitm" + EXE), "usage", "subscriptions", "--provider", "codex", "--json"],
+            env=env, timeout=30,
+        )
+        for forbidden in [b"secret-owner-repos", b"estimated_quota_percent", b"est_quota", b"owner@example.test", str(main_repo).encode()]:
+            assert forbidden not in codex_raw, f"Forbidden token {forbidden!r} leaked in subscriptions JSON"
+        codex_doc = json.loads(codex_raw)
+        assert codex_doc["version"] == 1
+        sec = codex_doc["providers"][0]
+        assert sec["provider"] == "codex"
+        assert sec["reported"]["windows"][0]["used_percent"] == 40.0
+        assert sec["reported"]["windows"][0]["remaining_percent"] == 60.0
+        assert sec["reported"]["windows"][0]["status"] == "measured"
+        assert sec["reported"]["windows"][1]["used_percent"] == 0.0
+        assert sec["reported"]["windows"][1]["remaining_percent"] == 100.0
+        assert sec["reported"]["windows"][1]["status"] == "measured"
+        assert sec["reported"]["banked_resets"] == 0
+
+        act_5h = sec["local_window_activity"][0]
+        assert act_5h["direct_quota_attribution"] is False
+        assert act_5h["status"] == "observed"
+        assert "30.0" not in json.dumps(act_5h), "Derived 30.0% quota conversion must never appear"
+        demo_repo = next(r for r in act_5h["repos"] if r["repo_name"] == "demo-repo")
+        assert abs(demo_repo["local_share_percent"] - 75.0) < 0.1, demo_repo
+        assert demo_repo["deleted_worktrees"] == 1, demo_repo
+        deleted_wt = next(w for w in demo_repo["worktrees"] if w["deleted"])
+        assert deleted_wt["worktree_name"] == "wt-to-delete"
+        assert abs(deleted_wt["local_share_percent"] - 25.0) < 0.1, deleted_wt
+
+        # Step 4: Antigravity (`antigravity` and `agy` alias) with Orca agy-sessions DB!
+        for alias in ["antigravity", "agy"]:
+            agy_raw = subprocess.check_output(
+                [bins / ("aitm" + EXE), "usage", "subscriptions", "--provider", alias, "--json"],
+                env=env, timeout=30,
+            )
+            assert b"secret-owner-repos" not in agy_raw
+            assert b"estimated_quota_percent" not in agy_raw
+            agy_doc = json.loads(agy_raw)
+            agy_sec = agy_doc["providers"][0]
+            assert agy_sec["provider"] == "antigravity"
+            assert agy_sec["reported"]["account_short"] is None
+            assert agy_sec["reported"]["plan"] is None
+            assert len(agy_sec["reported"]["windows"]) == 2
+            assert agy_sec["reported"]["windows"][0]["scope"] == "Gemini Models"
+            assert agy_sec["reported"]["windows"][0]["used_percent"] == 15.0
+            assert agy_sec["reported"]["windows"][0]["remaining_percent"] == 85.0
+            assert agy_sec["reported"]["windows"][0]["status"] == "measured"
+            assert agy_sec["reported"]["windows"][1]["scope"] == "Claude / GPT Models"
+            assert agy_sec["reported"]["windows"][1]["status"] == "elapsed"
+            assert agy_sec["local_window_activity"][0]["local_totals"]["tokens"] == 170_000
+            assert agy_sec["local_window_activity"][1]["local_totals"]["tokens"] == 70_000
+            assert agy_sec["local_window_activity"][0]["repos"][0]["repo_name"] == "demo-repo"
+
+        # Step 5: Antigravity server unavailable reports explicit server_unavailable, never 0%.
+        down_doc = json.loads(subprocess.check_output(
+            [bins / ("aitm" + EXE), "usage", "subscriptions", "--provider", "antigravity", "--json"],
+            env=dict(env, AITM_TEST_AGY_DOWN="1"), timeout=30,
+        ))
+        assert down_doc["providers"][0]["failure"] == "server_unavailable"
+        assert down_doc["providers"][0]["reported"] is None
+        print("Passed subscriptions quota separation, deleted-worktree survival, Antigravity (agy) Orca coverage, and privacy checks.")
+    finally:
+        daemon.terminate()
+        daemon.wait(timeout=10)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=ROOT/"target/debug")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="aitm-dashboard-") as directory:
         exercise(args.bin_dir.resolve(), Path(directory))
+        exercise_subscriptions_quota_breakdown(args.bin_dir.resolve(), Path(directory))
