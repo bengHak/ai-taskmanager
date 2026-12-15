@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "aitm"
-version = "0.1.68"
+version = "0.1.69"
 dependencies = [
  "anyhow",
  "chrono",
@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "aitm-desktop"
-version = "0.1.68"
+version = "0.1.69"
 dependencies = [
  "aitm",
  "anyhow",
@@ -176,6 +176,7 @@ dependencies = [
  "chrono",
  "embed-resource",
  "gpui-kit",
+ "gpui-pre",
  "gpui-pre-macos",
  "open",
  "serde",

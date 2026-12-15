@@ -976,6 +976,16 @@ fn call_detail_drawer(rec: &ToolCallRecord, show_tool_targets: bool, loc: Locale
     )
 }
 
+fn isolate_tool_call_scroll(viewport: Stateful<Div>) -> Stateful<Div> {
+    // GPUI handles the viewport's own scroll before this bubble listener. Stop
+    // the event here even if the content fits or the offset is at either edge.
+    viewport.on_scroll(|_, _, c| c.stop_propagation())
+}
+
+fn tool_calls_scroll(id: &'static str, content: Div) -> Stateful<Div> {
+    isolate_tool_call_scroll(scroll(id, content))
+}
+
 impl Board {
     pub(super) fn open_tool_calls_for_session(
         &mut self,
@@ -1620,57 +1630,67 @@ impl Board {
             card = card.child(toolbar);
         }
 
+        let list = isolate_tool_call_scroll(
+            div()
+                .id("session-tool-calls-list")
+                .debug_selector(|| "session-tool-calls-list".into())
+                .w_full()
+                .max_h(px(340.))
+                .overflow_y_scroll(),
+        );
+
         // Full paginated list
         if state.list.items.is_empty() {
             let loading = state.list_task.is_some() || state.stats_task.is_some();
-            if loading {
-                card = card.child(txt(
+            let message = if loading {
+                div().child(txt(
                     loc.pick("툴콜을 불러오는 중…", "Loading tool calls…"),
                     11.5,
                     MUTED,
-                ));
+                ))
             } else if has_filters {
-                card = card.child(
-                    row()
-                        .flex_wrap()
-                        .gap(px(6.))
-                        .child(txt(
-                            loc.pick(
-                                "필터와 일치하는 툴콜이 없습니다",
-                                "No tool calls match the current filter",
-                            ),
-                            11.5,
-                            MUTED,
-                        ))
-                        .child(
-                            button(
-                                "session-tc-clear-filters",
-                                loc.pick("필터 초기화", "Clear filters"),
-                                false,
-                                c,
-                                |b, w, c| {
-                                    b.tool_calls.session.tool_filter = None;
-                                    b.tool_calls.session.status_filter = StatusFilter::All;
-                                    b.session_tool_calls_search
-                                        .update(c, |input, c| input.set_value("", w, c));
-                                },
-                            )
-                            .h(px(22.))
-                            .px(px(7.))
-                            .text_size(px(11.)),
+                row()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child(txt(
+                        loc.pick(
+                            "필터와 일치하는 툴콜이 없습니다",
+                            "No tool calls match the current filter",
                         ),
-                );
+                        11.5,
+                        MUTED,
+                    ))
+                    .child(
+                        button(
+                            "session-tc-clear-filters",
+                            loc.pick("필터 초기화", "Clear filters"),
+                            false,
+                            c,
+                            |b, w, c| {
+                                b.tool_calls.session.tool_filter = None;
+                                b.tool_calls.session.status_filter = StatusFilter::All;
+                                b.session_tool_calls_search
+                                    .update(c, |input, c| input.set_value("", w, c));
+                            },
+                        )
+                        .h(px(22.))
+                        .px(px(7.))
+                        .text_size(px(11.)),
+                    )
             } else {
-                card = card.child(txt(
+                div().child(txt(
                     loc.pick("관측된 툴콜이 없습니다", "No tool calls recorded yet"),
                     11.5,
                     MUTED,
-                ));
-            }
-            return card;
+                ))
+            };
+            return card.child(list.child(message));
         }
 
-        let mut list_rows = col().w_full().gap(px(2.));
+        let mut list_rows = col()
+            .w_full()
+            .gap(px(2.))
+            .debug_selector(|| "session-tool-call-rows".into());
         for (idx, rec) in state.list.items.iter().enumerate() {
             let expanded = state.expanded_call.as_deref() == Some(rec.call_uid.as_str());
             let uid = rec.call_uid.clone();
@@ -1699,6 +1719,7 @@ impl Board {
                     }
                 },
             )
+            .debug_selector(|| format!("session-tc-row-{idx}"))
             .w_full()
             .min_w_0()
             .h(px(28.))
@@ -1773,14 +1794,7 @@ impl Board {
             );
         }
 
-        card.child(
-            div()
-                .id("session-tool-calls-list")
-                .w_full()
-                .max_h(px(340.))
-                .overflow_y_scroll()
-                .child(list_rows),
-        )
+        card.child(list.child(list_rows))
     }
 
     /// Top-level Tool Calls page with a KPI strip and tool/command/source/model
@@ -2370,13 +2384,10 @@ impl Board {
             } else {
                 loc.pick("관측된 툴콜이 없습니다", "No tool calls recorded yet")
             };
-            return col().min_w_0().child(tab_bar).child(
-                div()
-                    .flex_1()
-                    .px(px(pad_x))
-                    .py(px(12.))
-                    .child(txt(msg, 12., MUTED)),
-            );
+            return col().min_w_0().child(tab_bar).child(tool_calls_scroll(
+                "tool-calls-stats-scroll",
+                div().px(px(pad_x)).py(px(12.)).child(txt(msg, 12., MUTED)),
+            ));
         };
 
         let (header, rows) = match self.tool_calls.global.stats_tab {
@@ -2411,7 +2422,7 @@ impl Board {
             .min_w_0()
             .child(tab_bar)
             .child(header)
-            .child(scroll("tool-calls-stats-scroll", rows))
+            .child(tool_calls_scroll("tool-calls-stats-scroll", rows))
     }
 
     fn stats_by_tool_table(
@@ -3196,26 +3207,31 @@ impl Board {
             } else {
                 loc.pick("관측된 툴콜이 없습니다.", "No tool calls recorded yet.")
             };
-            return col().min_w_0().child(toolbar).child(header).child(
-                row()
-                    .px(px(pad_x))
-                    .py(px(14.))
-                    .gap(px(8.))
-                    .child(txt(empty_msg, 12., MUTED))
-                    .when(has_filters, |r| {
-                        r.child(button(
-                            "tc-log-empty-reset",
-                            loc.pick("필터 초기화", "Reset filters"),
-                            false,
-                            c,
-                            |b, w, c| {
-                                b.tool_calls.global.reset_filters();
-                                b.tool_calls_search
-                                    .update(c, |input, c| input.set_value("", w, c));
-                            },
-                        ))
-                    }),
-            );
+            return col()
+                .min_w_0()
+                .child(toolbar)
+                .child(header)
+                .child(tool_calls_scroll(
+                    "tool-calls-log-scroll",
+                    row()
+                        .px(px(pad_x))
+                        .py(px(14.))
+                        .gap(px(8.))
+                        .child(txt(empty_msg, 12., MUTED))
+                        .when(has_filters, |r| {
+                            r.child(button(
+                                "tc-log-empty-reset",
+                                loc.pick("필터 초기화", "Reset filters"),
+                                false,
+                                c,
+                                |b, w, c| {
+                                    b.tool_calls.global.reset_filters();
+                                    b.tool_calls_search
+                                        .update(c, |input, c| input.set_value("", w, c));
+                                },
+                            ))
+                        }),
+                ));
         }
 
         let mut rows_col = col().w_full();
@@ -3419,7 +3435,7 @@ impl Board {
             .min_w_0()
             .child(toolbar)
             .child(header)
-            .child(scroll("tool-calls-log-scroll", rows_col))
+            .child(tool_calls_scroll("tool-calls-log-scroll", rows_col))
     }
 }
 
@@ -3444,6 +3460,143 @@ mod tests {
         rec.started_at = Some(1_750_000_000_000);
         rec.duration_ms = Some(125);
         rec
+    }
+
+    #[cfg(debug_assertions)]
+    #[core::prelude::v1::test]
+    fn session_tool_calls_scroll_without_moving_the_inspector() {
+        let mut app = TestAppContext::single();
+        app.update(gpui::init);
+        let window = app.open_window(size(px(820.), px(540.)), |w, c| {
+            let feed = c.new(|_| Feed::new());
+            let updater = c.new(|_| update::Updater::new());
+            let mut board = Board::new(w, c, &feed, &updater);
+            let session = Session {
+                source: "Codex".into(),
+                id: "sess-1".into(),
+                title: Some("Tool call scroll fixture".into()),
+                ..Default::default()
+            };
+            board.data = Rc::new(feed::FeedSnapshot::from_snapshot(Snapshot {
+                sessions: vec![session],
+                ..Default::default()
+            }));
+            board.page = Page::Monitor;
+            let key = ("Codex".into(), "sess-1".into());
+            board.select(key.clone());
+            board.status = Some("Fixture collector is disconnected".into());
+            board.tool_calls.session.key = Some(key);
+            board.tool_calls.session.list.items = (0..30)
+                .map(|i| make_record(&format!("call-{i}"), "exec_command", Some("git status")))
+                .collect();
+            board
+        });
+        let board = window.root(&mut app).unwrap();
+        let outer = app.read(|c| board.read(c).inspector_scroll.clone());
+        let mut cx = VisualTestContext::from_window(window.into(), &app);
+        let draw = |cx: &mut VisualTestContext| cx.update(|w, c| w.draw(c).clear(c));
+        draw(&mut cx);
+        let list = cx.debug_bounds("session-tool-calls-list").unwrap();
+        let show_list = outer.bounds().top() + px(80.) - list.top();
+        assert!(show_list < px(-20.) && show_list > -outer.max_offset().y + px(20.));
+        outer.set_offset(point(px(0.), show_list));
+        draw(&mut cx);
+
+        let first = cx.debug_bounds("session-tc-row-0").unwrap();
+        cx.simulate_click(first.center(), Modifiers::default());
+        draw(&mut cx);
+        assert_eq!(
+            app.read(|c| board.read(c).tool_calls.session.expanded_call.clone()),
+            Some("call-0".into())
+        );
+
+        let wheel = |cx: &mut VisualTestContext, position, delta, touch_phase| {
+            cx.update(|w, c| {
+                w.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position,
+                        delta,
+                        touch_phase,
+                        ..Default::default()
+                    }),
+                    c,
+                );
+                w.draw(c).clear(c);
+            });
+        };
+        let offsets = |cx: &mut VisualTestContext| {
+            let list = cx.debug_bounds("session-tool-calls-list").unwrap();
+            let rows = cx.debug_bounds("session-tool-call-rows").unwrap();
+            (rows.top() - list.top(), outer.offset().y)
+        };
+        let (top, inspector) = offsets(&mut cx);
+        assert_eq!(top, px(0.));
+        wheel(
+            &mut cx,
+            first.center(),
+            ScrollDelta::Lines(point(0., 1.)),
+            TouchPhase::Moved,
+        );
+        assert_eq!(offsets(&mut cx), (top, inspector));
+
+        // A notch over the expanded drawer scrolls its list in place.
+        let position = point(first.center().x, first.bottom() + px(10.));
+        wheel(
+            &mut cx,
+            position,
+            ScrollDelta::Lines(point(0., -1.)),
+            TouchPhase::Moved,
+        );
+        let (interior, outer_after) = offsets(&mut cx);
+        assert!(interior < top, "the Tool Calls list must scroll down");
+        assert_eq!(
+            outer_after, inspector,
+            "the inspector moved while scrolling Tool Calls"
+        );
+
+        // Precise trackpad deltas also stay in the list during and after a gesture.
+        let precise = |dy| ScrollDelta::Pixels(point(px(0.), px(dy)));
+        wheel(&mut cx, position, precise(8.), TouchPhase::Started);
+        assert_eq!(offsets(&mut cx), (interior + px(8.), inspector));
+        wheel(&mut cx, position, precise(4000.), TouchPhase::Moved);
+        assert_eq!(offsets(&mut cx), (top, inspector));
+        wheel(&mut cx, position, precise(64.), TouchPhase::Ended);
+        assert_eq!(offsets(&mut cx), (top, inspector));
+
+        wheel(&mut cx, position, precise(-4000.), TouchPhase::Started);
+        let (bottom, outer_after) = offsets(&mut cx);
+        assert!(bottom < interior, "the list must reach its bottom edge");
+        assert_eq!(outer_after, inspector);
+        wheel(&mut cx, position, precise(-64.), TouchPhase::Moved);
+        assert_eq!(offsets(&mut cx), (bottom, inspector));
+
+        // The inspector's gutter is outside the Tool Calls scroll region.
+        let gutter = point(outer.bounds().left() + px(2.), position.y);
+        wheel(&mut cx, gutter, precise(-12.), TouchPhase::Moved);
+        assert_eq!(offsets(&mut cx), (bottom, inspector - px(12.)));
+
+        for count in [1, 0] {
+            cx.update(|_, c| {
+                board.update(c, |b, c| {
+                    b.tool_calls.session.list.items.truncate(count);
+                    b.tool_calls.session.expanded_call = None;
+                    c.notify();
+                });
+            });
+            draw(&mut cx);
+            let list = cx.debug_bounds("session-tool-calls-list").unwrap();
+            let position = list.intersect(&outer.bounds()).center();
+            assert!(list.contains(&position) && outer.bounds().contains(&position));
+            let inspector = outer.offset().y;
+            assert!(inspector < px(-20.), "the inspector can scroll back up");
+            wheel(&mut cx, position, precise(12.), TouchPhase::Moved);
+            assert_eq!(outer.offset().y, inspector, "list of length {count}");
+            if count == 1 {
+                assert_eq!(offsets(&mut cx), (top, inspector));
+            }
+            wheel(&mut cx, gutter, precise(12.), TouchPhase::Moved);
+            assert_eq!(outer.offset().y, inspector + px(12.));
+        }
     }
 
     #[core::prelude::v1::test]

@@ -1,6 +1,6 @@
 [package]
 name = "aitm-desktop"
-version = "0.1.68"
+version = "0.1.69"
 edition = "2024"
 license = "MIT"
 
@@ -24,3 +24,6 @@ sysinfo = "0.36"
 [build-dependencies]
 cc = "1"
 embed-resource = "3"
+
+[dev-dependencies]
+gpui-pre = { version = "=0.3.14", features = ["test-support"] }

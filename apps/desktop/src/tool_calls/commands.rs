@@ -260,15 +260,19 @@ impl Board {
                     "Command details are unavailable for these shell calls. See By Tool for their tool names.",
                 )
             };
-            return col().min_h_0().flex_1().child(coverage).child(scroll(
-                "tool-calls-command-scroll",
-                body.child(
-                    div()
-                        .px(px(pad_x))
-                        .py(px(12.))
-                        .child(txt(message, 12., MUTED).whitespace_normal()),
-                ),
-            ));
+            return col()
+                .min_h_0()
+                .flex_1()
+                .child(coverage)
+                .child(tool_calls_scroll(
+                    "tool-calls-command-scroll",
+                    body.child(
+                        div()
+                            .px(px(pad_x))
+                            .py(px(12.))
+                            .child(txt(message, 12., MUTED).whitespace_normal()),
+                    ),
+                ));
         }
 
         let sort = if !comparing && state.command_sort == Sort::Change {
@@ -402,6 +406,6 @@ impl Board {
             .flex_1()
             .child(coverage)
             .child(header)
-            .child(scroll("tool-calls-command-scroll", body))
+            .child(tool_calls_scroll("tool-calls-command-scroll", body))
     }
 }
