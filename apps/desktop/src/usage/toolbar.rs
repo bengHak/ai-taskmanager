@@ -304,6 +304,7 @@ impl Board {
                     b.dismiss_usage_dates();
                     b.usage.location.query.scope.remove(i);
                     b.usage.location.page = 0;
+                    b.usage.location.chart_zoom = None;
                     b.usage.location.selected = None;
                 },
             ));
@@ -353,6 +354,7 @@ impl Board {
             _ => return,
         }
         self.usage.location.page = 0;
+        self.usage.location.chart_zoom = None;
         self.usage.location.selected = None;
     }
     fn usage_menu(&self, menu: &Menu, c: &Context<Self>) -> Div {

@@ -139,6 +139,10 @@ Browser chat observations and other sources that only report session activity or
 
 **Usage** opens on the last seven local calendar days. Select a day in Overview to inspect its hours, then choose a model or agent to find the contributing sessions. The 24-hour profile combines the same wall-clock hour across dates. The timeline distinguishes repeated hours by UTC offset. The Activity calendar covers the latest twelve months.
 
+Hover over a bar or use **Tab** and the arrow keys to read the exact time, tokens, cost and session count. A hollow circle marks an observed zero, a triangle marks a positive bar shorter than one pixel, and a dash or gap means no records. The summary counts sessions observed in the selected period. The footer counts sessions in Monitor.
+
+For longer periods, **Zoom recent range** opens the latest segment. Use the overview strip or the older and newer range buttons to move through the timeline on the same scale. **Full trend** restores the overview. Dense overviews show the peak observation in each displayed interval. **Jump to table** brings the underlying rows into view.
+
 Client, model and provider filters apply across views. Search narrows the current table. CSV and JSON include every matching row and preserve the reporting zone and cost coverage. Session detail shows the selected period's model breakdown and opens Session Explorer when the source and native ID match. Press **T** for today, **⌘K / Ctrl+K** to search, **↑ / ↓** to select a row, **Enter** to open it and **Esc** to return.
 
 Both release bundles include Tokscale 4.23.1 and an offline companion built from the same parser revision. Sources that synchronize separately appear after their local cache is populated. Missing prices and token counters display as **—**. Warp reports account or workspace requests and spend in All time because its cache omits the start of the billing period. Reconstructed daily estimates are excluded. Codex and Claude transcript times that coincide with a possible file-modification fallback remain undated.

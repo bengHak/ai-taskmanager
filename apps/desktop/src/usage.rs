@@ -12,7 +12,9 @@ mod comparison;
 mod legacy;
 mod subscriptions;
 mod table;
+mod timeline;
 mod toolbar;
+mod trend;
 
 #[derive(Copy, Clone, Default, Eq, PartialEq, Debug)]
 enum Screen {
@@ -53,7 +55,7 @@ struct Location {
     query: Query,
     selected: Option<usize>,
     page: usize,
-    chart_page: usize,
+    chart_zoom: Option<usize>,
     cost_chart: bool,
     breakdown: bool,
     compare: bool,
@@ -74,6 +76,7 @@ struct Results {
     main: Report,
     detail: Option<Report>,
     timeline: Vec<Arc<Row>>,
+    chart: Option<timeline::Timeline>,
     projects: Vec<Arc<Row>>,
     comparison: Option<comparison::State>,
 }
@@ -116,8 +119,10 @@ pub(super) struct View {
     detail: Option<Bucket>,
     return_focus: Option<FocusHandle>,
     scroll: ScrollHandle,
+    table_focus: Option<FocusHandle>,
     chart_focus: std::cell::RefCell<Vec<FocusHandle>>,
     chart_count: std::cell::Cell<usize>,
+    chart_hover: Option<Bucket>,
     menu: Option<toolbar::Menu>,
     hint: String,
     status: Option<Status>,
@@ -304,6 +309,21 @@ impl Board {
                         } else {
                             vec![]
                         };
+                        let chart =
+                            matches!(key.screen, Screen::Overview | Screen::Time | Screen::Models)
+                                .then(|| {
+                                    timeline::Timeline::new(
+                                        &timeline,
+                                        trend.group,
+                                        trend.period.dates(key.today).or_else(|| {
+                                            (trend.group == Group::Week)
+                                                .then(|| main.first_day.zip(main.last_day))
+                                                .flatten()
+                                        }),
+                                        index.timezone,
+                                    )
+                                })
+                                .flatten();
                         let detail = key.detail.as_ref().map(|session| {
                             let mut q = key.query.clone();
                             q.search.clear();
@@ -327,6 +347,7 @@ impl Board {
                             main,
                             detail,
                             timeline,
+                            chart,
                             projects,
                             comparison,
                         })
@@ -361,7 +382,8 @@ impl Board {
         v.query.ascending = group == Group::Profile;
         v.page = 0;
         v.selected = None;
-        v.chart_page = 0;
+        v.chart_zoom = None;
+        self.usage.chart_hover = None;
         self.usage.scroll.set_offset(Point::default());
     }
     fn usage_screen(&mut self, screen: Screen, w: &mut Window, c: &mut Context<Self>) {
@@ -475,7 +497,9 @@ impl Board {
             )
         });
         self.usage.location.page = 0;
-        self.usage.location.chart_page = 0;
+        self.usage.location.chart_zoom = None;
+        self.usage.chart_hover = None;
+        self.usage.scroll.set_offset(Point::default());
         self.usage.location.selected = None;
         self.usage.menu = None;
         self.usage.detail = None;
@@ -518,7 +542,7 @@ impl Board {
         {
             return false;
         }
-        if self.usage.location.screen == Screen::Models && k == "tab" {
+        if k == "tab" && !editing_dates {
             if e.keystroke.modifiers.shift {
                 w.focus_prev(c);
             } else {
@@ -611,7 +635,13 @@ impl Board {
         true
     }
 
-    pub(super) fn usage_page(&mut self, width: f32, compact: bool, c: &mut Context<Self>) -> Div {
+    pub(super) fn usage_page(
+        &mut self,
+        width: f32,
+        compact: bool,
+        w: &Window,
+        c: &mut Context<Self>,
+    ) -> Div {
         self.usage.chart_count.set(0);
         if self.usage.show_legacy {
             let body = self.legacy_usage_page(width, compact, c);
@@ -677,7 +707,10 @@ impl Board {
                 );
             }
             if let Some(results) = &results {
-                let body = self.usage_body(results, remaining, c);
+                self.usage
+                    .table_focus
+                    .get_or_insert_with(|| c.focus_handle().tab_stop(true));
+                let body = self.usage_body(results, remaining, w, c);
                 panel = panel.child(
                     div()
                         .id("usage-content")

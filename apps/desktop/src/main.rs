@@ -1377,7 +1377,7 @@ impl Render for Board {
                 Page::Monitor => self.monitor(compact, w, c),
                 Page::History => self.history(compact, c),
                 Page::Performance => self.performance(viewport_width, compact, c),
-                Page::Usage => self.usage_page(viewport_width, compact, c),
+                Page::Usage => self.usage_page(viewport_width, compact, w, c),
                 Page::ToolCalls => {
                     self.tool_calls_page(viewport_width, viewport_height, compact, c)
                 }
@@ -1448,7 +1448,9 @@ impl Render for Board {
         let show_timeline_legend = self.page == Page::Monitor && self.timeline && !full_detail;
         let session_count = {
             let n = self.data.sessions.len();
-            if locale().is_en() {
+            if self.page == Page::Usage {
+                format!("{} {n}", t("모니터 세션", "Monitor sessions"))
+            } else if locale().is_en() {
                 if n == 1 {
                     "1 session".into()
                 } else {
@@ -1658,11 +1660,13 @@ fn open_new_board(c: &mut App, route: Option<Route>) {
         dimensions
     };
     let bounds = Bounds::centered(None, dimensions, c);
+    let passive = background_qa();
     let board = gpui::open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(820.), px(540.))),
-            focus: !background_qa(),
+            focus: !passive,
+            show: !passive,
             titlebar: Some(TitlebarOptions {
                 title: Some("AITM".into()),
                 ..Default::default()
@@ -1671,6 +1675,22 @@ fn open_new_board(c: &mut App, route: Option<Route>) {
         },
         c,
         |w, c| {
+            #[cfg(target_os = "macos")]
+            if passive {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                unsafe extern "C" {
+                    fn aitm_show_passive_window(view: *mut std::ffi::c_void) -> bool;
+                }
+                let handle = HasWindowHandle::window_handle(w).expect("QA window handle");
+                let RawWindowHandle::AppKit(view) = handle.as_raw() else {
+                    panic!("Expected an AppKit QA window");
+                };
+                // The borrowed GPUI view is live on AppKit's main thread.
+                assert!(
+                    unsafe { aitm_show_passive_window(view.ns_view.as_ptr()) },
+                    "Cannot guarantee a passive QA window"
+                );
+            }
             c.new(|c| {
                 let mut board = Board::new(w, c, &feed, &updater);
                 if let Some(route) = route {

@@ -1,6 +1,6 @@
 use super::*;
 use super::{
-    charts::{amount, cost},
+    charts::{amount, cost, detailed_cost, exact_amount, sessions},
     toolbar::{compact_button, group_name, label, strip},
 };
 
@@ -64,13 +64,16 @@ impl Board {
             .child(txt(group_name(q.group), 13., TEXT).font_weight(FontWeight::SEMIBOLD))
             .child(txt(meta, 11., SUB))
             .child(div().flex_1())
-            .child(compact_button(
-                "usage-breakdown",
-                t("토큰 내역", "Token breakdown"),
-                loc.breakdown,
-                c,
-                |b, _, _| b.usage.location.breakdown ^= true,
-            ));
+            .child(
+                compact_button(
+                    "usage-breakdown",
+                    t("토큰 내역", "Token breakdown"),
+                    loc.breakdown,
+                    c,
+                    |b, _, _| b.usage.location.breakdown ^= true,
+                )
+                .track_focus(self.usage.table_focus.as_ref().unwrap()),
+            );
         if count > PAGE {
             head = head
                 .child(compact_button(
@@ -203,6 +206,7 @@ impl Board {
                                     q.models.clear();
                                     q.clients.clear();
                                     q.providers.clear();
+                                    b.usage.location.chart_zoom = None;
                                 } else {
                                     b.usage_period(Period::All);
                                 }
@@ -251,6 +255,15 @@ impl Board {
             } else {
                 name.clone()
             };
+            let detail = format!(
+                "{accessible_name} · {} {} · {} {} · {} {}",
+                t("토큰", "Tokens"),
+                exact_amount(v.tokens),
+                t("비용 (USD)", "Cost (USD)"),
+                detailed_cost(v),
+                t("세션", "Sessions"),
+                sessions(v),
+            );
             let mut name_cell = col()
                 .flex_1()
                 .min_w_0()
@@ -290,7 +303,9 @@ impl Board {
             .gap(px(8.))
             .child(icon(&item.key))
             .child(name_cell)
-            .when(comparison.is_some(), |button| button.tooltip(tip(name)));
+            .when(q.group.time(), |b| b.aria_label(detail.clone()))
+            .when(!q.group.time(), |b| b.aria_description(detail.clone()))
+            .tooltip(tip(detail));
             let records = match (v.messages, v.requests) {
                 (Some(n), Some(a)) => format!("{n} + {a}r"),
                 (Some(n), None) => n.to_string(),

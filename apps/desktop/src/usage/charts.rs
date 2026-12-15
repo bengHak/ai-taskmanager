@@ -6,11 +6,57 @@ pub(super) fn amount(n: Option<i64>) -> String {
     n.map(|n| tokens(n.max(0) as u64))
         .unwrap_or_else(|| "—".into())
 }
+pub(super) fn exact_amount(n: Option<i64>) -> String {
+    n.map_or_else(|| "—".into(), |n| exact_tokens(n.max(0) as u64))
+}
+pub(super) fn exact_cost(n: f64) -> String {
+    // Report decimal precision without the f64 accumulation tail.
+    if n == 0. {
+        return "$0.00".into();
+    }
+    if n.abs() < 1e-12 || n.abs() >= 1e15 {
+        let scientific = format!("{n:.14e}");
+        let (mantissa, power) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+        return format!(
+            "${}e{power}",
+            mantissa.trim_end_matches('0').trim_end_matches('.')
+        );
+    }
+    let precision = (14. - n.abs().log10().floor()).max(2.) as usize;
+    let mut decimal = format!("{n:.precision$}");
+    let point = decimal.find('.').unwrap_or(decimal.len());
+    while decimal.ends_with('0') && decimal.len() > point + 3 {
+        decimal.pop();
+    }
+    format!("${decimal}")
+}
+pub(super) fn sessions(v: &Metrics) -> String {
+    v.observed_sessions().map_or_else(
+        || "—".into(),
+        |n| {
+            if v.unidentified_session {
+                format!("{n}+")
+            } else {
+                n.to_string()
+            }
+        },
+    )
+}
 pub(super) fn cost(v: &Metrics) -> String {
+    format_cost(v, false)
+}
+pub(super) fn detailed_cost(v: &Metrics) -> String {
+    format_cost(v, true)
+}
+fn format_cost(v: &Metrics, exact: bool) -> String {
     let Some(n) = v.cost_usd else {
         return "—".into();
     };
-    let value = if n == 0. || n >= 0.01 {
+    let value = if exact {
+        exact_cost(n)
+    } else if n > 0. && n < 0.00001 {
+        "<$0.00001".into()
+    } else if n == 0. || n >= 0.01 {
         format!("${n:.2}")
     } else {
         format!("${n:.5}")
@@ -25,17 +71,16 @@ pub(super) fn cost(v: &Metrics) -> String {
 }
 pub(super) fn measures(v: &Metrics) -> Div {
     let mut bar = strip().bg(rgb(SURFACE)).gap(px(24.)).py(px(9.));
-    let sessions = if v.sessions == 0 && (v.unidentified_session || v.requests.is_some()) {
-        "—".into()
-    } else if v.unidentified_session {
-        format!("{}+", v.sessions)
-    } else {
-        v.sessions.to_string()
-    };
     for (name, value) in [
-        (t("총 토큰", "Total tokens"), amount(v.tokens)),
-        (t("추정 비용 (USD)", "Estimated cost (USD)"), cost(v)),
-        (t("관측 세션", "Observed sessions"), sessions),
+        (t("총 토큰", "Total tokens"), exact_amount(v.tokens)),
+        (
+            t("추정 비용 (USD)", "Estimated cost (USD)"),
+            detailed_cost(v),
+        ),
+        (
+            t("기간 내 관측 세션", "Observed sessions in period"),
+            sessions(v),
+        ),
     ] {
         bar = bar.child(
             row()
@@ -68,7 +113,13 @@ pub(super) fn measures(v: &Metrics) -> Div {
 }
 
 impl Board {
-    pub(super) fn usage_body(&self, r: &Results, width: f32, c: &Context<Self>) -> Vec<Div> {
+    pub(super) fn usage_body(
+        &self,
+        r: &Results,
+        width: f32,
+        w: &Window,
+        c: &Context<Self>,
+    ) -> Vec<Div> {
         let screen = r.key.screen;
         let mut body = col()
             .w_full()
@@ -103,16 +154,26 @@ impl Board {
                 move |b, _, _| b.set_usage_group(g),
             ));
         }
+        heading = heading.child(compact_button(
+            "usage-jump-table",
+            t("표로 이동", "Jump to table"),
+            false,
+            c,
+            |b, w, c| {
+                b.usage.scroll.scroll_to_top_of_item(1);
+                b.usage.table_focus.as_ref().unwrap_or(&b.root).focus(w, c);
+            },
+        ));
         body = body.child(heading);
         if let Some(comparison) = &r.comparison {
             body = body.child(comparison.banner(&r.key));
         }
-        let show_chart = matches!(screen, Screen::Overview | Screen::Time | Screen::Models)
-            && !r.timeline.is_empty();
         if screen == Screen::Activity {
             body = body.child(self.usage_activity(r, c));
-        } else if show_chart && !compare {
-            body = body.child(self.usage_chart(r, width, c));
+        } else if let Some(chart) = &r.chart
+            && !compare
+        {
+            body = body.child(self.usage_chart(chart, screen, width, w, c));
         }
         if screen == Screen::Overview {
             let a =
@@ -154,8 +215,10 @@ impl Board {
         }
         let mut items = vec![body];
         items.extend(self.usage_table(r, width, c));
-        if show_chart && compare {
-            items.push(self.usage_chart(r, width, c));
+        if let Some(chart) = &r.chart
+            && compare
+        {
+            items.push(self.usage_chart(chart, screen, width, w, c));
         }
         items.push(txt(t("Tokscale 4.23.1 · 로컬 기록 및 캐시 가격 · — 미제공 · 재구성된 일별 추정 제외",
             "Tokscale 4.23.1 · local records and cached prices · — unavailable · reconstructed daily estimates excluded"),11.,MUTED).px(px(14.)).py(px(8.)));
@@ -207,155 +270,6 @@ impl Board {
             );
         }
         list
-    }
-    fn usage_chart(&self, r: &Results, width: f32, c: &Context<Self>) -> Div {
-        let costs = self.usage.location.cost_chart;
-        let mut rows: Vec<_> = r
-            .timeline
-            .iter()
-            .map(|v| {
-                (
-                    v.key.clone(),
-                    if costs {
-                        v.values.cost_usd
-                    } else {
-                        v.values.tokens.map(|n| n as f64)
-                    },
-                )
-            })
-            .collect();
-        // Explicit empty local days keep gaps visible on short calendar ranges.
-        if rows
-            .first()
-            .is_some_and(|(k, _)| matches!(k, Bucket::Day(_)))
-            && let Some((a, b)) = r.key.query.period.dates(r.key.today)
-            && (b - a).num_days() <= 90
-        {
-            let mut values: BTreeMap<_, _> = rows.into_iter().collect();
-            for day in a.iter_days().take_while(|d| *d <= b) {
-                values.entry(Bucket::Day(day)).or_insert(None);
-            }
-            rows = values.into_iter().collect();
-        }
-        let max_bars = if width >= 900. { 48 } else { 24 };
-        let pages = rows.len().div_ceil(max_bars);
-        let page = self.usage.location.chart_page.min(pages.saturating_sub(1));
-        let bars = &rows[page * max_bars..((page + 1) * max_bars).min(rows.len())];
-        let max = rows.iter().filter_map(|(_, n)| *n).fold(0f64, f64::max);
-        let name = if r.key.screen == Screen::Models {
-            t("모델 추이", "Model trend")
-        } else if rows
-            .first()
-            .is_some_and(|(k, _)| matches!(k, Bucket::Week(_)))
-        {
-            t("주별 추이", "Weekly trend")
-        } else {
-            group_name(r.key.query.group)
-        };
-        let mut head = row()
-            .gap(px(7.))
-            .child(txt(name, 12., TEXT).font_weight(FontWeight::SEMIBOLD))
-            .child(div().flex_1());
-        if pages > 1 {
-            head = head
-                .child(compact_button(
-                    "chart-previous",
-                    t("이전 구간", "Previous range"),
-                    false,
-                    c,
-                    move |b, _, _| b.usage.location.chart_page = page.saturating_sub(1),
-                ))
-                .child(mono(format!("{} / {pages}", page + 1), 10.5, SUB))
-                .child(compact_button(
-                    "chart-next",
-                    t("다음 구간", "Next range"),
-                    false,
-                    c,
-                    move |b, _, _| b.usage.location.chart_page = (page + 1).min(pages - 1),
-                ));
-        }
-        for (on, title) in [
-            (false, t("토큰", "Tokens")),
-            (true, t("비용 (USD)", "Cost (USD)")),
-        ] {
-            head = head.child(compact_button(
-                format!("usage-chart-{on}"),
-                title,
-                costs == on,
-                c,
-                move |b, _, _| b.usage.location.cost_chart = on,
-            ));
-        }
-        let mut plot = row().items_end().gap(px(3.)).h(px(105.)).w_full();
-        let labeled = bars.len() < 12;
-        for (i, (key, value)) in bars.iter().enumerate() {
-            let key = key.clone();
-            let height = value
-                .filter(|_| max > 0.)
-                .map_or(0., |v| (v / max * if labeled { 69. } else { 89. }) as f32);
-            let display = match value {
-                Some(v) if costs => format!("${v:.4}"),
-                Some(v) => exact_tokens(*v as u64),
-                None => "—".into(),
-            };
-            let tick = match &key {
-                Bucket::Day(day) | Bucket::Week(day) => day.format("%m-%d").to_string(),
-                Bucket::Hour(_, h, _) => format!("{h:02}:00"),
-                _ => label(&key),
-            };
-            let tooltip = format!("{} · {display}", label(&key));
-            let color = if costs { VIOLET } else { ACCENT };
-            let mut cell = raw_control(
-                format!("usage-chart-bar-{i}"),
-                tooltip.clone(),
-                false,
-                c,
-                move |b, w, c| b.open_usage_bucket(key.clone(), w, c),
-            )
-            .track_focus(&self.usage_bucket_focus(c))
-            .tooltip(tip(tooltip))
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex_col()
-            .justify_end()
-            .items_center()
-            .bg(rgb(SURFACE))
-            .rounded(px(0.))
-            .border_color(rgb(BORDER_SUBTLE))
-            .hover(|s| s.bg(rgb(HOVER)));
-            if labeled {
-                cell = cell.child(mono(display, 10., SUB).truncate());
-            }
-            cell = cell.child(
-                div()
-                    .w(relative(0.70))
-                    .max_w(px(92.))
-                    .h(px(height.max(1.)))
-                    .bg(rgb(if value.is_some() { color } else { LINE })),
-            );
-            if labeled {
-                cell = cell.child(mono(tick, 10., SUB).truncate());
-            }
-            plot = plot.child(cell);
-        }
-        let end = |n: Option<&(Bucket, Option<f64>)>| n.map(|(k, _)| label(k)).unwrap_or_default();
-        col()
-            .mx(px(14.))
-            .mb(px(6.))
-            .p(px(9.))
-            .gap(px(5.))
-            .bg(rgb(SURFACE))
-            .border_1()
-            .border_color(rgb(BORDER_SUBTLE))
-            .child(head)
-            .child(plot)
-            .child(
-                row()
-                    .child(mono(end(bars.first()), 10.5, SUB))
-                    .child(div().flex_1())
-                    .child(mono(end(bars.last()), 10.5, SUB)),
-            )
     }
     fn usage_activity(&self, r: &Results, c: &Context<Self>) -> Div {
         let (start, end) = Period::Year.dates(r.key.today).unwrap();
@@ -463,5 +377,28 @@ impl Board {
                     .child(div().flex_1())
                     .child(mono(end.to_string(), 11., SUB)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn currency_preserves_positive_micropayments_in_compact_and_exact_views() {
+        let price = |cost_usd| Metrics {
+            cost_usd,
+            ..Metrics::default()
+        };
+        assert_eq!(cost(&price(None)), "—");
+        assert_eq!(cost(&price(Some(0.))), "$0.00");
+        assert_eq!(cost(&price(Some(0.000002))), "<$0.00001");
+        assert_eq!(detailed_cost(&price(Some(0.000002))), "$0.000002");
+        assert_eq!(
+            detailed_cost(&price(Some(0.020201999999999998))),
+            "$0.020202"
+        );
+        assert_eq!(detailed_cost(&price(Some(10_100. * 0.000002))), "$0.0202");
+        assert_eq!(detailed_cost(&price(Some(0.000000000000000001))), "$1e-18");
     }
 }

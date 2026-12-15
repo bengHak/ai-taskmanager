@@ -1,6 +1,6 @@
 [package]
 name = "aitm-desktop"
-version = "0.1.72"
+version = "0.1.73"
 edition = "2024"
 license = "MIT"
 
@@ -9,6 +9,7 @@ aitm = { path = "../../crates/aitm" }
 anyhow = "1"
 gpui-kit = "=0.11.0"
 chrono = "0.4"
+chrono-tz = "0.10"
 open = "5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -19,6 +20,7 @@ visual-tests = ["dep:gpui-pre-macos"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui-pre-macos = { version = "=0.3.14", features = ["test-support"], optional = true }
+raw-window-handle = "0.6"
 sysinfo = "0.36"
 
 [build-dependencies]
