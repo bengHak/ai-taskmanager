@@ -270,6 +270,7 @@ impl Board {
             .h(px(21.))
             .w(px(width))
             .flex_none()
+            .overflow_hidden()
             .px(px(4.))
             .text_size(px(11.))
             .justify_start()

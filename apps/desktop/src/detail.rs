@@ -1272,7 +1272,7 @@ impl Board {
         } else {
             density::PAGE_PAD_X
         };
-        let status_col = if locale().is_cjk() { 84. } else { 116. };
+        let status_col = if locale().is_cjk() { 84. } else { 124. };
         let source_col = if locale().is_cjk() { 172. } else { 184. };
         let heading = (!marks.is_empty()).then(|| {
             table_heading()
@@ -1402,10 +1402,15 @@ impl Board {
                     row()
                         .w(px(status_col))
                         .flex_none()
+                        .overflow_hidden()
                         .gap(px(5.))
                         .min_w_0()
                         .child(dot(tone(m.phase)))
-                        .child(txt(m.phase.label(), 11.5, tone(m.phase)).truncate()),
+                        .child(
+                            txt(m.phase.label(), 11.5, tone(m.phase))
+                                .min_w_0()
+                                .truncate(),
+                        ),
                 )
                 .child(txt(n.clone(), 12.5, TEXT).flex_1().min_w_0().truncate())
                 .child(provider_icon::history_source_cell(s, source_col))

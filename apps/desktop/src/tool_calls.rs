@@ -3219,6 +3219,13 @@ impl Board {
         }
 
         let column_gap = 8.;
+        let status_width = if loc.is_cjk() {
+            78.
+        } else if compact {
+            88.
+        } else {
+            96.
+        };
         let session_width = if compact { 120. } else { 156. };
         let source_width = 144.;
         let duration_width = 60.;
@@ -3235,7 +3242,7 @@ impl Board {
             .child(
                 txt(tr_for(loc, Msg::CommonStatus), 11., MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(if compact { 78. } else { 82. }))
+                    .w(px(status_width))
                     .flex_none(),
             )
             .child(
@@ -3406,7 +3413,13 @@ impl Board {
             .child(mono(record_clock(rec), 11., MUTED).w(px(64.)).flex_none())
             .child(
                 row()
-                    .w(px(if compact { 78. } else { 82. }))
+                    .w(px(if loc.is_cjk() {
+                        78.
+                    } else if compact {
+                        88.
+                    } else {
+                        96.
+                    }))
                     .flex_none()
                     .overflow_hidden()
                     .gap(px(5.))
@@ -3414,6 +3427,7 @@ impl Board {
                     .child(
                         txt(status_label_for(rec.status, loc), 11., st_color)
                             .font_weight(FontWeight::MEDIUM)
+                            .min_w_0()
                             .truncate(),
                     ),
             )

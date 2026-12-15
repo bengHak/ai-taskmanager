@@ -524,6 +524,29 @@ impl Board {
             }
         }
     }
+    fn refresh_localized_placeholders(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        self.search.update(c, |input, c| {
+            input.set_placeholder(tr(Msg::NavSearchSessions), w, c);
+        });
+        self.rename.update(c, |input, c| {
+            input.set_placeholder(tr(Msg::MainPlaceholderSessionName), w, c);
+        });
+        self.usage_search.update(c, |input, c| {
+            input.set_placeholder(tr(Msg::NavSearchUsage), w, c);
+        });
+        self.tool_calls_search.update(c, |input, c| {
+            input.set_placeholder(tr(Msg::NavSearchToolCalls), w, c);
+        });
+        self.session_tool_calls_search.update(c, |input, c| {
+            input.set_placeholder(tr(Msg::MainPlaceholderFilterToolTarget), w, c);
+        });
+        self.extension.update(c, |input, c| {
+            input.set_placeholder(tr(Msg::MainPlaceholderChromeExtId), w, c);
+        });
+        self.observation_search.update(c, |input, c| {
+            input.set_placeholder(tr(Msg::ConnectionsSearchSources), w, c);
+        });
+    }
     fn set_locale_preference(
         &mut self,
         next: LocalePreference,
@@ -534,31 +557,13 @@ impl Board {
             Ok(_) => {
                 self.notice.clear();
                 self.collector_notice_active = false;
-                self.search.update(c, |input, c| {
-                    input.set_placeholder(tr(Msg::NavSearchSessions), w, c);
-                });
-                self.rename.update(c, |input, c| {
-                    input.set_placeholder(tr(Msg::MainPlaceholderSessionName), w, c);
-                });
-                self.usage_search.update(c, |input, c| {
-                    input.set_placeholder(tr(Msg::NavSearchUsage), w, c);
-                });
-                self.tool_calls_search.update(c, |input, c| {
-                    input.set_placeholder(tr(Msg::NavSearchToolCalls), w, c);
-                });
-                self.session_tool_calls_search.update(c, |input, c| {
-                    input.set_placeholder(tr(Msg::MainPlaceholderFilterToolTarget), w, c);
-                });
-                self.extension.update(c, |input, c| {
-                    input.set_placeholder(tr(Msg::MainPlaceholderChromeExtId), w, c);
-                });
-                self.observation_search.update(c, |input, c| {
-                    input.set_placeholder(tr(Msg::ConnectionsSearchSources), w, c);
-                });
+                self.refresh_localized_placeholders(w, c);
                 #[cfg(target_os = "macos")]
                 {
-                    let feed = c.global::<Desktop>().feed.clone();
-                    top_bar::refresh(feed.read(c));
+                    if c.has_global::<Desktop>() {
+                        let feed = c.global::<Desktop>().feed.clone();
+                        top_bar::refresh(feed.read(c));
+                    }
                     attention::refresh_locale(c);
                 }
                 c.notify();
@@ -1211,11 +1216,12 @@ impl Board {
                         | Page::Performance
                 ),
                 |bar| {
-                    let search_w = match (compact, loc.is_cjk(), self.page) {
-                        (false, _, _) => 204.,
-                        (true, true, _) => 134.,
-                        (true, false, Page::Monitor | Page::ToolCalls | Page::Usage) => 140.,
-                        (true, false, _) => 124.,
+                    let search_w = match (compact, loc.is_cjk(), compact_latin_euro, self.page) {
+                        (false, _, _, _) => 204.,
+                        (true, true, _, _) => 148.,
+                        (true, false, true, _) => 162.,
+                        (true, false, false, Page::Monitor | Page::ToolCalls | Page::Usage) => 140.,
+                        (true, false, false, _) => 124.,
                     };
                     let mut input = Input::new(self.active_search())
                         .small()
