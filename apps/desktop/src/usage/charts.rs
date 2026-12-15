@@ -1205,6 +1205,32 @@ mod tests {
                         traj_plot.size.height >= px(110.) && traj_plot.right() <= px(vw + 0.5),
                         "quota trajectory crushed or overflowed for {loc:?} at {vw}x{vh}: {traj_plot:?}"
                     );
+                    // Allow 8 pt above and 6 pt below, then center on the 1 pt gridline.
+                    let span = f32::from(traj_plot.size.height) - 14.;
+                    let grid_y =
+                        |pct: u8| traj_plot.top() + px(8.5 + span * f32::from(100 - pct) / 100.);
+                    for (pct, id) in [
+                        (100, "quota-traj-tick-Codex-100"),
+                        (80, "quota-traj-tick-Codex-80"),
+                        (50, "quota-traj-tick-Codex-50"),
+                        (0, "quota-traj-tick-Codex-0"),
+                    ] {
+                        let tick = cx.debug_bounds(id).unwrap();
+                        assert!(
+                            tick.top() >= traj_plot.top() && tick.bottom() <= traj_plot.bottom(),
+                            "{pct}% label outside plot for {loc:?} at {vw}x{vh}: {tick:?}"
+                        );
+                        assert!(
+                            (tick.center().y - grid_y(pct)).abs() <= px(0.5),
+                            "{pct}% label misaligned for {loc:?} at {vw}x{vh}: {tick:?} vs {traj_plot:?}"
+                        );
+                        if pct == 50 {
+                            assert!(
+                                grid_y(40) > tick.bottom(),
+                                "40% must be below the 50% label"
+                            );
+                        }
+                    }
 
                     // 4. Chart 2-2: Session 3D Cluster Scatter
                     cx.update(|_, c| {

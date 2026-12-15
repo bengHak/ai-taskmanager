@@ -41,6 +41,15 @@ pub struct WindowTab {
     pub label: String,
 }
 
+const PLOT_TOP: f32 = 8.;
+const PLOT_BOTTOM: f32 = 6.;
+const GRIDLINE_HEIGHT: f32 = 1.;
+
+fn quota_y(height: f32, percent: f32) -> f32 {
+    let span = (height - PLOT_TOP - PLOT_BOTTOM).max(1.);
+    PLOT_TOP + span * (1. - (percent / 100.).clamp(0., 1.))
+}
+
 fn format_clock_short(ts_sec: i64, span_minutes: i64) -> String {
     chrono::DateTime::from_timestamp(ts_sec, 0)
         .map(|dt| {
@@ -393,15 +402,12 @@ pub fn render_quota_trajectory(
                 return;
             }
             let origin = bounds.origin;
-            let pad_top = 8.0_f32;
-            let pad_bot = 6.0_f32;
-            let ph = (bh - pad_top - pad_bot).max(1.0);
+            let ph = quota_y(bh, 0.) - PLOT_TOP;
             let xy = |frac_x: f32, pct_y: f32| -> Point<Pixels> {
                 let x = frac_x.clamp(0.0, 1.0) * bw;
-                let y = pad_top + ph * (1.0 - (pct_y / 100.0).clamp(0.0, 1.0));
-                origin + point(px(x), px(y))
+                origin + point(px(x), px(quota_y(bh, pct_y)))
             };
-            let base_y = origin.y + px(pad_top + ph);
+            let base_y = xy(0., 0.).y;
 
             // 1. Horizontal grid hairlines (0%, 50%, 80% warning, 100%)
             for (pct, col_hex, alpha) in [
@@ -410,9 +416,8 @@ pub fn render_quota_trajectory(
                 (80.0, AMBER, 0.28),
                 (100.0, BORDER_SUBTLE, 0.8),
             ] {
-                let y = pad_top + ph * (1.0 - pct / 100.0);
                 w.paint_quad(fill(
-                    Bounds::new(origin + point(px(0.0), px(y)), size(px(bw), px(1.0))),
+                    Bounds::new(xy(0., pct), size(px(bw), px(GRIDLINE_HEIGHT))),
                     rgba_with_alpha(col_hex, alpha),
                 ));
             }
@@ -429,7 +434,7 @@ pub fn render_quota_trajectory(
             let now_x = elapsed_frac.clamp(0.0, 1.0) * bw;
             w.paint_quad(fill(
                 Bounds::new(
-                    origin + point(px(now_x), px(pad_top)),
+                    origin + point(px(now_x), px(PLOT_TOP)),
                     size(px(1.0), px(ph)),
                 ),
                 rgba_with_alpha(ACCENT, 0.38),
@@ -540,8 +545,7 @@ pub fn render_quota_trajectory(
                 let last_fresh_idx = fresh.last().map(|(i, _)| *i);
                 for (i, pt) in points_draw.iter().enumerate() {
                     let cx = pt.elapsed_fraction as f32 * bw;
-                    let cy =
-                        pad_top + ph * (1.0 - (pt.used_percent as f32 / 100.0).clamp(0.0, 1.0));
+                    let cy = quota_y(bh, pt.used_percent as f32);
                     let is_hov = hovered_pt == Some(i);
                     if pt.stale {
                         w.paint_quad(quad(
@@ -568,7 +572,10 @@ pub fn render_quota_trajectory(
                     if is_hov {
                         // Crisp vertical hover guide
                         w.paint_quad(fill(
-                            Bounds::new(origin + point(px(cx), px(pad_top)), size(px(1.0), px(ph))),
+                            Bounds::new(
+                                origin + point(px(cx), px(PLOT_TOP)),
+                                size(px(1.0), px(ph)),
+                            ),
                             rgba_with_alpha(TEXT_SOFT, 0.35 * target_opacity),
                         ));
                     }
@@ -622,18 +629,30 @@ pub fn render_quota_trajectory(
         }))
         .child(graph);
 
-    // Y-axis percentage ticks
+    // The 80% warning tick makes the intervals unequal. Center each label on its gridline.
+    let tick_height = 11.;
     let y_axis = col()
+        .relative()
         .w(px(36.))
         .h(px(plot_h))
         .flex_none()
-        .justify_between()
-        .pr(px(5.))
-        .py(px(2.))
-        .child(mono("100%", 10., MUTED).w_full().text_right())
-        .child(mono("80%", 10., AMBER).w_full().text_right())
-        .child(mono("50%", 10., MUTED).w_full().text_right())
-        .child(mono("0%", 10., MUTED).w_full().text_right());
+        .children([100, 80, 50, 0].map(|pct| {
+            mono(
+                format!("{pct}%"),
+                10.,
+                if pct == 80 { AMBER } else { MUTED },
+            )
+            .debug_selector(move || format!("quota-traj-tick-{provider:?}-{pct}"))
+            .absolute()
+            .left_0()
+            .right(px(5.))
+            .top(px(
+                quota_y(plot_h, pct as f32) + (GRIDLINE_HEIGHT - tick_height) / 2.
+            ))
+            .h(px(tick_height))
+            .line_height(px(tick_height))
+            .text_right()
+        }));
 
     // X-axis window start / Now / Reset labels
     let x_axis = row()
@@ -754,4 +773,24 @@ pub fn render_quota_trajectory(
     }
 
     card
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quota_y;
+
+    #[test]
+    fn quota_grid_and_observed_values_share_the_padded_scale() {
+        for (height, expected) in [
+            (152., [8., 35.6, 77., 90.8, 146.]),
+            (118., [8., 28.8, 60., 70.4, 112.]),
+        ] {
+            for (pct, y) in [100., 80., 50., 40., 0.].into_iter().zip(expected) {
+                assert!(
+                    (quota_y(height, pct) - y).abs() < 0.001,
+                    "{pct}% at {height}pt"
+                );
+            }
+        }
+    }
 }

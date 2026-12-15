@@ -62,7 +62,7 @@
   "charts.scatter.color_status": "按状态",
   "charts.scatter.empty": "没有会话在所选三个轴上均有观测值。请尝试其他预设或坐标轴。",
   "charts.scatter.excluded_missing": "已排除缺失轴",
-  "charts.scatter.hint": "拖动旋转 · 滚轮缩放 · 点击数据点打开右侧会话详情",
+  "charts.scatter.hint": "拖动旋转 · 滚轮缩放 · 点击数据点打开会话详情",
   "charts.scatter.overflow_note": ">100% 固定在上限处",
   "charts.scatter.plotted": "已绘制",
   "charts.scatter.preset_ctx_tools_cost": "上下文 × 工具 × 费用",

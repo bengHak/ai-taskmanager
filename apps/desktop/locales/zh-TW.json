@@ -62,7 +62,7 @@
   "charts.scatter.color_status": "依狀態",
   "charts.scatter.empty": "沒有工作階段在所選三個軸上皆有觀測值。請嘗試其他預設或座標軸。",
   "charts.scatter.excluded_missing": "已排除缺失軸",
-  "charts.scatter.hint": "拖曳旋轉 · 滾輪縮放 · 點擊資料點開啟右側工作階段詳細",
+  "charts.scatter.hint": "拖曳旋轉 · 滾輪縮放 · 點擊資料點開啟工作階段詳細",
   "charts.scatter.overflow_note": ">100% 固定於上限處",
   "charts.scatter.plotted": "已繪製",
   "charts.scatter.preset_ctx_tools_cost": "上下文 × 工具 × 費用",
