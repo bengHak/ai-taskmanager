@@ -117,6 +117,13 @@ pub enum Request {
         source: String,
         session: String,
     },
+    RecordQuotaSnapshots {
+        snapshots: Vec<crate::usage::quota_history::QuotaSnapshot>,
+    },
+    QuotaHistory {
+        query: crate::usage::quota_history::QuotaHistoryQuery,
+    },
+    SessionToolRollups,
 }
 #[derive(Serialize, Deserialize)]
 pub struct Envelope {
@@ -285,6 +292,10 @@ pub struct Reply {
     pub collector_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collector_build: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_history: Option<Vec<crate::usage::quota_history::QuotaSnapshot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_tool_rollups: Option<crate::session_clusters::SessionToolRollupsReply>,
 }
 pub fn dir() -> Result<PathBuf> {
     let path = if let Some(s) = std::env::var_os("AITM_HOME") {

@@ -1,7 +1,13 @@
 use super::*;
 use serde_json::json;
 
-fn account_info(v: &Value) -> Result<(Option<String>, Option<String>), Failure> {
+struct CodexAccountInfo {
+    ephemeral_key: Option<String>,
+    persistent_key: Option<String>,
+    plan: Option<String>,
+}
+
+fn account_info(v: &Value) -> Result<CodexAccountInfo, Failure> {
     let account = v.get("account").ok_or(Failure::Unsupported)?;
     if account.is_null() {
         return Err(Failure::NoAccount);
@@ -10,15 +16,22 @@ fn account_info(v: &Value) -> Result<(Option<String>, Option<String>), Failure> 
         return Err(Failure::NoSubscription);
     }
     let user = v["userId"].as_str().or_else(|| account["email"].as_str());
-    let key = user.and_then(|user| {
-        identity(&[
+    let parts_opt = user.map(|user| {
+        [
             Some(user),
             account["workspaceName"].as_str(),
             v.pointer("/workspaceRouting/chatgptAccountId")
                 .and_then(Value::as_str),
-        ])
+        ]
     });
-    Ok((key, label(account.get("planType"))))
+    let ephemeral_key = parts_opt.and_then(|parts| identity(&parts));
+    let persistent_key = parts_opt
+        .and_then(|parts| super::super::quota_history::persistent_account_key("codex", &parts));
+    Ok(CodexAccountInfo {
+        ephemeral_key,
+        persistent_key,
+        plan: label(account.get("planType")),
+    })
 }
 
 pub(super) fn fetch(budget: &Budget, account: &mut Option<String>) -> Result<Sample, Failure> {
@@ -48,21 +61,27 @@ pub(super) fn fetch_rpc(
     let account_request =
         |id| json!({"id":id,"method":"account/read","params":{"refreshToken":false}});
     rpc.send(account_request(2))?;
-    let (id, plan) = account_info(&rpc.response(2, budget)?)?;
-    account.clone_from(&id);
+    let info = account_info(&rpc.response(2, budget)?)?;
+    account.clone_from(&info.ephemeral_key);
     rpc.send(json!({"id":3,"method":"account/rateLimits/read"}))?;
     let response = rpc.response(3, budget)?;
     rpc.send(account_request(4))?;
     let after = account_info(&rpc.response(4, budget)?)?;
-    if after.0 != id {
+    if after.ephemeral_key != info.ephemeral_key {
         return Err(Failure::AccountChanged);
     }
-    parse(&response, id, plan)
+    parse(
+        &response,
+        info.ephemeral_key,
+        info.persistent_key,
+        info.plan,
+    )
 }
 
 pub(super) fn parse(
     v: &Value,
     account: Option<String>,
+    account_key: Option<String>,
     plan: Option<String>,
 ) -> Result<Sample, Failure> {
     let mut buckets = std::collections::BTreeMap::new();
@@ -106,6 +125,7 @@ pub(super) fn parse(
     }
     Ok(Sample {
         account,
+        account_key,
         plan,
         windows,
         checked_at: chrono::Utc::now().timestamp(),

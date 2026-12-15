@@ -12,6 +12,7 @@ pub mod inventory;
 pub mod navigation;
 pub mod process;
 pub mod prompt;
+pub mod session_clusters;
 pub mod setup;
 pub mod streams;
 pub mod telemetry;

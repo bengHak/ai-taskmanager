@@ -1827,6 +1827,7 @@ mod tests {
 
         let sample = Sample {
             account: Some("abcdef123456".into()),
+            account_key: None,
             plan: Some("plus".into()),
             checked_at: now_sec,
             stale: false,
@@ -1888,6 +1889,7 @@ mod tests {
         let now_sec = 1_765_800_000i64;
         let sample_live = Sample {
             account: None,
+            account_key: None,
             plan: None,
             checked_at: now_sec,
             stale: false,

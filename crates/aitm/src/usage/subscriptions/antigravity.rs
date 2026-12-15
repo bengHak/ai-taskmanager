@@ -130,6 +130,7 @@ pub(super) fn parse(rows: &[&Value]) -> Result<Sample, Failure> {
     let mut windows = Vec::new();
     let mut plan = None;
     let mut account = None;
+    let mut account_key = None;
     let mut checked_at: Option<i64> = None;
     let mut stale = false;
 
@@ -141,6 +142,12 @@ pub(super) fn parse(rows: &[&Value]) -> Result<Sample, Failure> {
         // model group name in Tokscale 4.23.1 and must never be fabricated into an account ID.
         if account.is_none() {
             account = identity(&[row["email"].as_str()]);
+        }
+        if account_key.is_none() {
+            account_key = super::super::quota_history::persistent_account_key(
+                "antigravity",
+                &[row["email"].as_str()],
+            );
         }
         if let Some(ts) = instant(&row["freshness"]["fetched_at"]) {
             checked_at = Some(checked_at.map_or(ts, |prev| prev.max(ts)));
@@ -179,6 +186,7 @@ pub(super) fn parse(rows: &[&Value]) -> Result<Sample, Failure> {
 
     Ok(Sample {
         account,
+        account_key,
         plan,
         checked_at: checked_at.unwrap_or_else(|| chrono::Utc::now().timestamp()),
         stale,

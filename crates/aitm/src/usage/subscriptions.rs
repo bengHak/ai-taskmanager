@@ -51,6 +51,8 @@ pub struct Credit {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sample {
     pub account: Option<String>,
+    /// Per-installation salted opaque key for local `quota_snapshots` persistence (never exported).
+    pub account_key: Option<String>,
     pub plan: Option<String>,
     pub checked_at: i64,
     pub stale: bool,
@@ -214,7 +216,7 @@ mod tests {
             "model-scope":{"normalModelSlug":"gpt-fixture","primary":{"usedPercent":37}}},"rateLimitResetCredits":{"availableCount":4,"credits":[
             {"id":"private-id","resetType":"codexRateLimits","status":"available","expiresAt":100},
             {"status":"available","expiresAt":null},{"status":"redeemed","expiresAt":55}]}});
-        let s = codex::parse(&v, None, None).unwrap();
+        let s = codex::parse(&v, None, None, None).unwrap();
         assert_eq!(s.windows.len(), 3);
         assert_eq!(s.windows[0].used_percent, Some(0.));
         assert_eq!(s.windows[1].duration_minutes, Some(10080));
@@ -233,6 +235,7 @@ mod tests {
                 &json!({"rateLimits":{"credits":{"balance":"900"}},"rateLimitResetCredits":bank}),
                 None,
                 None,
+                None,
             )
             .unwrap();
             assert_eq!(s.banked, count);
@@ -241,7 +244,7 @@ mod tests {
     }
     #[test]
     fn claude_uses_provider_windows_and_omits_banked_resets() {
-        let s=claude::parse(&json!({"plan":"Max","email":"private@example.test","metrics":[{"label":"Session","used_percent":0},{"label":"Weekly","used_percent":54},{"label":"Opus","used_percent":91,"resets_at":"2026-12-10T05:30:00Z"}],"freshness":{"fetched_at":123,"stale":true}}),None).unwrap();
+        let s=claude::parse(&json!({"plan":"Max","email":"private@example.test","metrics":[{"label":"Session","used_percent":0},{"label":"Weekly","used_percent":54},{"label":"Opus","used_percent":91,"resets_at":"2026-12-10T05:30:00Z"}],"freshness":{"fetched_at":123,"stale":true}}),None,None).unwrap();
         assert_eq!(s.windows.len(), 3);
         assert_eq!(s.windows[0].duration_minutes, Some(300));
         assert_eq!(s.windows[2].duration_minutes, Some(10080));
@@ -319,6 +322,7 @@ mod tests {
         let s = codex::parse(
             &json!({"rateLimits":{"primary":{"usedPercent":1}}}),
             Some("A".into()),
+            None,
             None,
         )
         .unwrap();

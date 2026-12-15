@@ -183,6 +183,8 @@ fn main() -> Result<()> {
             let mut tool_calls_page = None;
             let mut tool_call_stats = None;
             let mut tool_calls_revision = None;
+            let mut quota_history = None;
+            let mut session_tool_rollups = None;
             let reply = (|| -> Result<Option<Snapshot>> {
                 #[cfg(unix)]
                 stream.set_recv_timeout(Some(Duration::from_secs(3)))?;
@@ -236,6 +238,24 @@ fn main() -> Result<()> {
                         let mut store = db.lock().unwrap();
                         store.upsert_tool_calls(&records)?;
                         tool_calls_revision = Some(store.tool_calls_revision());
+                        return Ok(None);
+                    }
+                    Request::RecordQuotaSnapshots { snapshots } => {
+                        let now_sec = chrono::Utc::now().timestamp();
+                        let mut store = db.lock().unwrap();
+                        store.record_quota_snapshots(&snapshots, now_sec)?;
+                        return Ok(None);
+                    }
+                    Request::QuotaHistory { query } => {
+                        let store = db.lock().unwrap();
+                        quota_history = Some(store.quota_history(&query)?);
+                        return Ok(None);
+                    }
+                    Request::SessionToolRollups => {
+                        let store = db.lock().unwrap();
+                        let rollups = store.session_tool_rollups()?;
+                        tool_calls_revision = Some(rollups.revision);
+                        session_tool_rollups = Some(rollups);
                         return Ok(None);
                     }
                     Request::BrowserCoverage { source, session } => {
@@ -435,7 +455,10 @@ fn main() -> Result<()> {
                         | Request::ToolCalls { .. }
                         | Request::CommandToolCalls { .. }
                         | Request::ToolCallStats { .. }
-                        | Request::RecordToolCalls { .. } => unreachable!(),
+                        | Request::RecordToolCalls { .. }
+                        | Request::RecordQuotaSnapshots { .. }
+                        | Request::QuotaHistory { .. }
+                        | Request::SessionToolRollups => unreachable!(),
                         request @ (Request::Snapshot | Request::Changes { .. }) => {
                             let mut s = metrics.lock().unwrap().clone();
                             if let Request::Changes { after } = request {
@@ -647,6 +670,8 @@ fn main() -> Result<()> {
                     prompt,
                     prompts: session_prompts,
                     prompt_revision,
+                    quota_history,
+                    session_tool_rollups,
                 },
                 Err(e) => {
                     let (error_code, error_detail) =
@@ -672,6 +697,8 @@ fn main() -> Result<()> {
                         prompt: None,
                         prompts: None,
                         prompt_revision: None,
+                        quota_history: None,
+                        session_tool_rollups: None,
                     }
                 }
             };

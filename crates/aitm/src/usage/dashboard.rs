@@ -62,6 +62,7 @@ pub enum Key {
     Month(NaiveDate),
     Hour(NaiveDate, u8, i32),
     Profile(u8),
+    WeekdayHour(u8, u8),
     Model(String, String),
     Provider(String),
     ClientModel(String, String, String),
@@ -125,6 +126,7 @@ impl Key {
                 sign = if *offset < 0 { "−" } else { "+" }
             ),
             Self::Profile(h) => format!("{h:02}:00"),
+            Self::WeekdayHour(wd, h) => format!("{} {h:02}:00", matrix::weekday_short_label(*wd)),
             Self::Model(p, m) => format!("{m} · {p}"),
             Self::ClientModel(c, p, m) => format!("{m} · {p} · {c}"),
             Self::Provider(p) | Self::Agent(p) => p.clone(),
@@ -661,6 +663,9 @@ fn matches_scope(k: &Key, v: &Record, b: Option<Bucket>, lookup: &WorkspaceLooku
         Key::Month(d) => b.is_some_and(|x| x.day.year() == d.year() && x.day.month() == d.month()),
         Key::Hour(d, h, o) => b.is_some_and(|x| x.day == *d && x.hour == *h && x.offset == *o),
         Key::Profile(h) => b.is_some_and(|x| x.hour == *h),
+        Key::WeekdayHour(wd, h) => {
+            b.is_some_and(|x| x.day.weekday().num_days_from_monday() as u8 == *wd && x.hour == *h)
+        }
         Key::Model(p, m) => v.provider == *p && v.model == *m,
         Key::ClientModel(c, p, m) => v.client == *c && v.provider == *p && v.model == *m,
         Key::Provider(p) => v.provider == *p,
@@ -768,7 +773,12 @@ fn compare_rows(a: &Row, b: &Row, sort: Sort, asc: bool) -> Ordering {
 
 mod cache;
 mod export;
+mod matrix;
 pub use export::Export;
+pub use matrix::{
+    ProviderSlice, SkylineCell, SkylineGrid, SkylineHorizon, WeekdayHourCell, WeekdayHourCellState,
+    WeekdayHourGrid, weekday_short_label,
+};
 
 /// Scriptable consumer of the same immutable observations as the desktop.
 pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {

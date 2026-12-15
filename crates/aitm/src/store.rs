@@ -350,6 +350,7 @@ impl Store {
             [],
         )?;
         tx.commit()?;
+        crate::usage::quota_history::init_schema(&db)?;
         let has_tools: bool = db
             .query_row("SELECT EXISTS(SELECT 1 FROM tool_calls LIMIT 1)", [], |r| {
                 r.get(0)
@@ -3143,6 +3144,25 @@ impl Store {
             entries,
             sessions,
         })
+    }
+
+    pub fn record_quota_snapshots(
+        &mut self,
+        snapshots: &[crate::usage::quota_history::QuotaSnapshot],
+        now_sec: i64,
+    ) -> Result<usize> {
+        crate::usage::quota_history::record_snapshots(&self.0, snapshots, now_sec)
+    }
+
+    pub fn quota_history(
+        &self,
+        query: &crate::usage::quota_history::QuotaHistoryQuery,
+    ) -> Result<Vec<crate::usage::quota_history::QuotaSnapshot>> {
+        crate::usage::quota_history::query_snapshots(&self.0, query)
+    }
+
+    pub fn session_tool_rollups(&self) -> Result<crate::session_clusters::SessionToolRollupsReply> {
+        crate::session_clusters::load_session_tool_rollups(&self.0, self.1)
     }
 }
 

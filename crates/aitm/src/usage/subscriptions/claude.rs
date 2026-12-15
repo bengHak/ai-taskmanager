@@ -19,7 +19,10 @@ const OTHERS: [&str; 14] = [
     "sakana",
     "opencode-go",
 ];
-fn auth(path: &std::path::Path, budget: &Budget) -> Result<Option<String>, Failure> {
+fn auth(
+    path: &std::path::Path,
+    budget: &Budget,
+) -> Result<(Option<String>, Option<String>), Failure> {
     let mut cmd = Command::new(path);
     cmd.args(["auth", "status"]);
     let (_, bytes) = process::output(cmd, budget)?;
@@ -37,15 +40,22 @@ fn auth(path: &std::path::Path, budget: &Budget) -> Result<Option<String>, Failu
     {
         return Err(Failure::Unsupported);
     }
-    Ok(identity(&[v["email"].as_str(), v["orgId"].as_str()]))
+    let parts = [v["email"].as_str(), v["orgId"].as_str()];
+    Ok((
+        identity(&parts),
+        super::super::quota_history::persistent_account_key("claude", &parts),
+    ))
 }
 pub(super) fn fetch(budget: &Budget, account: &mut Option<String>) -> Result<Sample, Failure> {
     if std::env::var_os("CLAUDE_CONFIG_DIR").is_some() {
         return Err(Failure::Unsupported);
     }
     let cli = executable("claude");
+    let mut persistent_key = None;
     if let Some(cli) = &cli {
-        *account = auth(cli, budget)?;
+        let (session_id, persist_id) = auth(cli, budget)?;
+        *account = session_id;
+        persistent_key = persist_id;
     }
     let path = super::super::locate().ok_or(Failure::MissingCli)?;
     let mut version = Command::new(&path);
@@ -71,13 +81,17 @@ pub(super) fn fetch(budget: &Budget, account: &mut Option<String>) -> Result<Sam
         .and_then(|rows| rows.iter().find(|v| v["provider"] == "Claude"))
         .ok_or(Failure::Unavailable)?;
     if let Some(cli) = &cli
-        && auth(cli, budget)? != *account
+        && auth(cli, budget)?.0 != *account
     {
         return Err(Failure::AccountChanged);
     }
-    parse(row, account.clone())
+    parse(row, account.clone(), persistent_key)
 }
-pub(super) fn parse(v: &Value, account: Option<String>) -> Result<Sample, Failure> {
+pub(super) fn parse(
+    v: &Value,
+    account: Option<String>,
+    account_key: Option<String>,
+) -> Result<Sample, Failure> {
     let mut windows = vec![];
     for metric in v["metrics"].as_array().ok_or(Failure::Unsupported)? {
         let scope = label(metric.get("label"));
@@ -98,6 +112,7 @@ pub(super) fn parse(v: &Value, account: Option<String>) -> Result<Sample, Failur
     }
     Ok(Sample {
         account,
+        account_key,
         plan: label(v.get("plan")),
         checked_at: instant(&v["freshness"]["fetched_at"])
             .unwrap_or_else(|| chrono::Utc::now().timestamp()),
