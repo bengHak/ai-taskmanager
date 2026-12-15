@@ -2306,93 +2306,97 @@ mod tests {
     fn attention_entry_copy_always_shows_label_and_wide_shortcut_when_registered() {
         use super::{AttentionEntryCopy, attention_entry_copy};
 
-        assert_eq!(
-            attention_entry_copy(false, true),
-            AttentionEntryCopy {
-                label: "확인 목록",
-                shortcut: Some("⌃⌥⌘A"),
-            }
-        );
-        assert_eq!(
-            attention_entry_copy(false, false),
-            AttentionEntryCopy {
-                label: "확인 목록",
-                shortcut: None,
-            }
-        );
-        assert_eq!(
-            attention_entry_copy(true, true),
-            AttentionEntryCopy {
-                label: "확인 목록",
-                shortcut: None,
-            }
-        );
-        assert_eq!(
-            attention_entry_copy(true, false),
-            AttentionEntryCopy {
-                label: "확인 목록",
-                shortcut: None,
-            }
-        );
+        aitm::locale::with_thread_locale(aitm::locale::Locale::Ko, || {
+            assert_eq!(
+                attention_entry_copy(false, true),
+                AttentionEntryCopy {
+                    label: "확인 목록",
+                    shortcut: Some("⌃⌥⌘A"),
+                }
+            );
+            assert_eq!(
+                attention_entry_copy(false, false),
+                AttentionEntryCopy {
+                    label: "확인 목록",
+                    shortcut: None,
+                }
+            );
+            assert_eq!(
+                attention_entry_copy(true, true),
+                AttentionEntryCopy {
+                    label: "확인 목록",
+                    shortcut: None,
+                }
+            );
+            assert_eq!(
+                attention_entry_copy(true, false),
+                AttentionEntryCopy {
+                    label: "확인 목록",
+                    shortcut: None,
+                }
+            );
+        });
     }
 
     #[test]
     fn ack_notices_capture_acted_session_name_and_remaining_unread_count() {
         use super::{issue_ack_notice, result_ack_notice};
 
-        assert_eq!(
-            result_ack_notice(Some("코드 리뷰"), true, 0),
-            "코드 리뷰의 결과를 확인했습니다."
-        );
-        assert_eq!(
-            result_ack_notice(Some("코드 리뷰"), true, 2),
-            "코드 리뷰의 결과를 확인했습니다. · 2건 남음"
-        );
-        assert_eq!(
-            result_ack_notice(Some("코드 리뷰"), false, 0),
-            "코드 리뷰의 결과를 미확인으로 되돌렸습니다."
-        );
-        assert_eq!(
-            result_ack_notice(Some("코드 리뷰"), false, 1),
-            "코드 리뷰의 결과를 미확인으로 되돌렸습니다."
-        );
-        assert_eq!(
-            result_ack_notice(Some("   "), true, 0),
-            "결과를 확인했습니다."
-        );
-        assert_eq!(
-            result_ack_notice(None, false, 0),
-            "미확인으로 되돌렸습니다."
-        );
+        aitm::locale::with_thread_locale(aitm::locale::Locale::Ko, || {
+            assert_eq!(
+                result_ack_notice(Some("코드 리뷰"), true, 0),
+                "코드 리뷰의 결과를 확인했습니다."
+            );
+            assert_eq!(
+                result_ack_notice(Some("코드 리뷰"), true, 2),
+                "코드 리뷰의 결과를 확인했습니다. · 2건 남음"
+            );
+            assert_eq!(
+                result_ack_notice(Some("코드 리뷰"), false, 0),
+                "코드 리뷰의 결과를 미확인으로 되돌렸습니다."
+            );
+            assert_eq!(
+                result_ack_notice(Some("코드 리뷰"), false, 1),
+                "코드 리뷰의 결과를 미확인으로 되돌렸습니다."
+            );
+            assert_eq!(
+                result_ack_notice(Some("   "), true, 0),
+                "결과를 확인했습니다."
+            );
+            assert_eq!(
+                result_ack_notice(None, false, 0),
+                "미확인으로 되돌렸습니다."
+            );
 
-        assert_eq!(
-            issue_ack_notice(Some("경쟁 제품 조사"), true),
-            "경쟁 제품 조사의 관측 문제를 확인 처리했습니다."
-        );
-        assert_eq!(
-            issue_ack_notice(Some("경쟁 제품 조사"), false),
-            "경쟁 제품 조사의 관측 문제 확인을 되돌렸습니다."
-        );
-        assert_eq!(
-            issue_ack_notice(None, true),
-            "관측 문제를 확인 처리했습니다."
-        );
-        assert_eq!(
-            issue_ack_notice(None, false),
-            "관측 문제 확인을 되돌렸습니다."
-        );
-        assert_eq!(
-            super::bulk_issue_ack_notice(0),
-            "확인할 관측 문제가 없습니다."
-        );
-        assert_eq!(
-            super::bulk_issue_ack_notice(1),
-            "관측 문제 1건을 확인 처리했습니다."
-        );
-        assert_eq!(
-            super::bulk_issue_ack_notice(5),
-            "관측 문제 5건을 모두 확인 처리했습니다."
-        );
+            assert_eq!(
+                issue_ack_notice(Some("경쟁 제품 조사"), true),
+                "경쟁 제품 조사의 관측 문제를 확인 처리했습니다."
+            );
+            assert_eq!(
+                issue_ack_notice(Some("경쟁 제품 조사"), false),
+                "경쟁 제품 조사의 관측 문제 확인을 되돌렸습니다."
+            );
+            assert_eq!(
+                issue_ack_notice(None, true),
+                "관측 문제를 확인 처리했습니다."
+            );
+            assert_eq!(
+                issue_ack_notice(None, false),
+                "관측 문제 확인을 되돌렸습니다."
+            );
+            assert_eq!(
+                super::bulk_issue_ack_notice(0),
+                "확인할 관측 문제가 없습니다."
+            );
+            assert_eq!(
+                super::bulk_issue_ack_notice(1),
+                "관측 문제 1건을 확인 처리했습니다."
+            );
+            assert_eq!(
+                super::bulk_issue_ack_notice(5),
+                "관측 문제 5건을 모두 확인 처리했습니다."
+            );
+        });
     }
 
     #[test]

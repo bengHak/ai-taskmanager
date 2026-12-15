@@ -10,7 +10,7 @@ A desktop task manager that monitors Chrome chats, terminal agents, local models
 
 By default, Explorer displays a status-grouped session list. Enable **Settings → General → Show Timeline** to view activity bars for all sessions on a shared time axis. You can also switch between **Tree List** and **Timeline** directly from the Explorer toolbar, and your choice persists across restarts. Selecting any session opens the right-side Session Detail sidebar alongside the Explorer list. [Session Detail](docs/screens/gpui/inspector.png) · [Performance](docs/screens/gpui/performance.png)
 
-> **Language:** AITM supports Korean (default) and English. Switch anytime in **Settings → General → Language**, or launch with `AITM_LOCALE=en` (which also localizes the built-in `aitm demo` fixture).
+> **Language:** AITM supports 8 languages (`English`, `Korean`, `Japanese`, `Simplified Chinese`, `Traditional Chinese`, `Spanish`, `German`, and `French`) and automatically detects your OS language on startup (falling back to English). Switch anytime in **Settings → General → Language**, or launch with `AITM_LOCALE=<code|auto>` (e.g., `AITM_LOCALE=en`, `ja`, `de`, `fr`, `zh-TW`), which also localizes the built-in `aitm demo` fixture.
 
 ## Running
 

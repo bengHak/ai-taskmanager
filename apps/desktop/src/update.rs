@@ -884,22 +884,25 @@ mod tests {
                 app_path: PathBuf::from("/Applications/AITM.app"),
             },
         );
-        let model = home_banner_model(&Status::Available(installable.clone()), None).unwrap();
-        assert_eq!(model.headline, "새 버전 v0.2.0 사용 가능");
-        assert_eq!(model.tone, BannerTone::Accent);
-        assert_eq!(model.primary_action, Some(BannerPrimaryAction::Install));
-        assert!(model.can_dismiss);
+        aitm::locale::with_thread_locale(Locale::Ko, || {
+            let model = home_banner_model(&Status::Available(installable.clone()), None).unwrap();
+            assert_eq!(model.headline, "새 버전 v0.2.0 사용 가능");
+            assert_eq!(model.tone, BannerTone::Accent);
+            assert_eq!(model.primary_action, Some(BannerPrimaryAction::Install));
+            assert!(model.can_dismiss);
 
-        let dev_update = sample_update(
-            "0.2.0",
-            InstallTarget::Unsupported(UnsupportedReason::DevelopmentBuild),
-        );
-        let dev_model = home_banner_model(&Status::Available(dev_update.clone()), None).unwrap();
-        assert_eq!(dev_model.headline, "새 버전 v0.2.0 사용 가능");
-        assert_eq!(
-            dev_model.primary_action,
-            Some(BannerPrimaryAction::OpenRelease(dev_update.html_url))
-        );
+            let dev_update = sample_update(
+                "0.2.0",
+                InstallTarget::Unsupported(UnsupportedReason::DevelopmentBuild),
+            );
+            let dev_model =
+                home_banner_model(&Status::Available(dev_update.clone()), None).unwrap();
+            assert_eq!(dev_model.headline, "새 버전 v0.2.0 사용 가능");
+            assert_eq!(
+                dev_model.primary_action,
+                Some(BannerPrimaryAction::OpenRelease(dev_update.html_url))
+            );
+        });
 
         let dl_model = home_banner_model(
             &Status::Downloading {
@@ -926,19 +929,21 @@ mod tests {
         assert_eq!(installing.tone, BannerTone::Success);
         assert!(!installing.can_dismiss);
 
-        let err_model = home_banner_model(
-            &Status::Error {
-                error: UpdateError::Other("네트워크 오류".into()),
-                release_url: installable.html_url.clone(),
-                available: Some(installable),
-            },
-            None,
-        )
-        .unwrap();
-        assert_eq!(err_model.tone, BannerTone::Warning);
-        assert_eq!(err_model.headline, "v0.2.0 업데이트 실패");
-        assert_eq!(err_model.detail.as_deref(), Some("네트워크 오류"));
-        assert_eq!(err_model.primary_action, Some(BannerPrimaryAction::Install));
+        aitm::locale::with_thread_locale(Locale::Ko, || {
+            let err_model = home_banner_model(
+                &Status::Error {
+                    error: UpdateError::Other("네트워크 오류".into()),
+                    release_url: installable.html_url.clone(),
+                    available: Some(installable),
+                },
+                None,
+            )
+            .unwrap();
+            assert_eq!(err_model.tone, BannerTone::Warning);
+            assert_eq!(err_model.headline, "v0.2.0 업데이트 실패");
+            assert_eq!(err_model.detail.as_deref(), Some("네트워크 오류"));
+            assert_eq!(err_model.primary_action, Some(BannerPrimaryAction::Install));
+        });
     }
 
     #[test]
@@ -1235,9 +1240,11 @@ mod tests {
         );
 
         // Newer release v0.2.1 automatically resurfaces the banner.
-        let resurfaced = home_banner_model(&Status::Available(v021), Some("v0.2.0")).unwrap();
-        assert_eq!(resurfaced.tag_name, "v0.2.1");
-        assert_eq!(resurfaced.headline, "새 버전 v0.2.1 사용 가능");
+        aitm::locale::with_thread_locale(Locale::Ko, || {
+            let resurfaced = home_banner_model(&Status::Available(v021), Some("v0.2.0")).unwrap();
+            assert_eq!(resurfaced.tag_name, "v0.2.1");
+            assert_eq!(resurfaced.headline, "새 버전 v0.2.1 사용 가능");
+        });
     }
 
     #[test]

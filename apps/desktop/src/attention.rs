@@ -1336,17 +1336,19 @@ mod tests {
             status: None,
             received: None,
         };
-        assert_eq!(
-            entries(&feed)
-                .iter()
-                .map(|(group, s)| (group.label(), s.source.as_str()))
-                .collect::<Vec<_>>(),
-            [
-                ("응답 필요", "approval"),
-                ("관측 문제", "disconnected"),
-                ("미확인 결과", "browser")
-            ]
-        );
+        aitm::locale::with_thread_locale(aitm::locale::Locale::Ko, || {
+            assert_eq!(
+                entries(&feed)
+                    .iter()
+                    .map(|(group, s)| (group.label(), s.source.as_str()))
+                    .collect::<Vec<_>>(),
+                [
+                    ("응답 필요", "approval"),
+                    ("관측 문제", "disconnected"),
+                    ("미확인 결과", "browser")
+                ]
+            );
+        });
         assert_eq!(latest_unread(&feed.data.sessions[4]), Some(("result", 0)));
         feed.status = Some("수집기 연결 중".into());
         assert!(entries(&feed).is_empty());
@@ -1427,15 +1429,17 @@ mod tests {
             status: None,
             received: Some(1),
         };
-        assert_eq!(
-            entries(&feed)
-                .iter()
-                .map(|(group, s)| (group.label(), s.id.as_str()))
-                .collect::<Vec<_>>(),
-            [
-                ("관측 문제", "resurfaced-fail"),
-                ("미확인 결과", "acked-unread"),
-            ]
-        );
+        aitm::locale::with_thread_locale(aitm::locale::Locale::Ko, || {
+            assert_eq!(
+                entries(&feed)
+                    .iter()
+                    .map(|(group, s)| (group.label(), s.id.as_str()))
+                    .collect::<Vec<_>>(),
+                [
+                    ("관측 문제", "resurfaced-fail"),
+                    ("미확인 결과", "acked-unread"),
+                ]
+            );
+        });
     }
 }

@@ -1464,16 +1464,18 @@ mod tests {
 
     #[test]
     fn durations_end_at_the_gap_and_restart_after_reconnection() {
-        let waiting = mark(Phase::Waiting, 1_000, "run");
-        let gap = mark(Phase::Gap, 26_000, "");
-        let recovered = mark(Phase::Generating, 86_000, "run");
-        let finished = mark(Phase::Completed, 96_000, "run");
-        assert_eq!(event_timing(&waiting, Some(&gap), false), "공백 전 25초");
-        assert_eq!(event_timing(&gap, Some(&recovered), false), clock(gap.at));
-        assert_eq!(
-            event_timing(&recovered, Some(&finished), true),
-            "재연결 후 10초"
-        );
+        aitm::locale::with_thread_locale(aitm::locale::Locale::Ko, || {
+            let waiting = mark(Phase::Waiting, 1_000, "run");
+            let gap = mark(Phase::Gap, 26_000, "");
+            let recovered = mark(Phase::Generating, 86_000, "run");
+            let finished = mark(Phase::Completed, 96_000, "run");
+            assert_eq!(event_timing(&waiting, Some(&gap), false), "공백 전 25초");
+            assert_eq!(event_timing(&gap, Some(&recovered), false), clock(gap.at));
+            assert_eq!(
+                event_timing(&recovered, Some(&finished), true),
+                "재연결 후 10초"
+            );
+        });
     }
 
     #[test]

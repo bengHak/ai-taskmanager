@@ -39,7 +39,7 @@ function installTestExtension(root, dir) {
     path.join(extension, "manifest.json"),
     JSON.stringify(manifest),
   );
-  for (const folder of ["dist", "icons"]) {
+  for (const folder of ["dist", "icons", "_locales"]) {
     fs.cpSync(path.join(root, "extension", folder), path.join(extension, folder), {
       recursive: true,
     });
