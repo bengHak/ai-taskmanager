@@ -33,6 +33,7 @@ def main():
     parser.add_argument("--chrome-transport", action="store_true", help="Exercise Chrome host transport repair")
     parser.add_argument("--command-drilldown", action="store_true", help="Exercise By Command with synthetic calls")
     parser.add_argument("--command-triage", action="store_true", help="Exercise By Command failure triage")
+    parser.add_argument("--slowest-tool-calls", action="store_true", help="Exercise the global Log's Slowest-first order")
     parser.add_argument("--session-tool-calls", action="store_true", help="Exercise Session Detail tool call disclosure")
     parser.add_argument("--captures", type=Path, help="Save screenshots of the native window")
     args = parser.parse_args()
@@ -99,8 +100,8 @@ def main():
                     raise RuntimeError(error)
                 time.sleep(.2)
 
-        def tree():
-            return ui("get-app-state", "--no-screenshot")["snapshot"]["treeText"]
+        def tree(*options):
+            return ui("get-app-state", "--no-screenshot", *options)["snapshot"]["treeText"]
 
         def wait(label):
             ui("wait", "--text", label)
@@ -136,6 +137,22 @@ def main():
 
         def button(label):
             click("button " + re.escape(label))
+
+        def press(identifier):
+            nonlocal background_actions
+            ax = foreground.accessibility
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                with closing(ax.elements(desktop.pid)) as elements:
+                    for element_id, element in elements:
+                        if element_id == identifier:
+                            foreground.check()
+                            ax.press(element)
+                            background_actions += 1
+                            foreground.check()
+                            return
+                time.sleep(.15)
+            raise AssertionError(f"Missing AXIdentifier {identifier!r}\n{tree()}")
 
         def key(value):
             ui("press-key", "--key", value, "--no-screenshot")
@@ -195,7 +212,8 @@ def main():
                         time.sleep(.1)
                     assert shot.exists(), "Build aitm-desktop with --features visual-tests for Metal captures"
                 else:
-                    options = [] if args.command_drilldown or args.command_triage else ["--screenshot-scale", "1"]
+                    retina = args.command_drilldown or args.command_triage or args.slowest_tool_calls
+                    options = [] if retina else ["--screenshot-scale", "1"]
                     shot = ui("get-app-state", *options)["screenshot"]["path"]
                 shutil.copy2(shot, args.captures / (name + ".png"))
 
@@ -343,7 +361,6 @@ def main():
                 "84%",
                 "계정 한도",
                 "마지막 활동",
-                "관측된 툴콜이 없습니다",
                 f"text {codex_label}",
             ]:
                 if label not in inspector:
@@ -354,7 +371,9 @@ def main():
             assert "button 상세 열기" not in inspector
             assert "button 실행 흐름 열기" not in inspector
             assert inspector.index("세션 성능") < inspector.index("로컬 세션 추적")
-            assert "툴콜 0" in inspector and "관측된 툴콜이 없습니다" in inspector
+            assert "툴콜 0" in inspector and "관측된 툴콜이 없습니다" not in inspector
+            press("session-tool-calls-toggle")
+            wait("관측된 툴콜이 없습니다")
             capture("local-inspector")
             button("이름 편집")
             wait("세션 이름")
@@ -583,27 +602,11 @@ def main():
             print("Passed exact command drill-down, combined filters, failure duration, source session, clearing and prior period.")
 
         def command_triage():
-            nonlocal background_actions
             english = env.get("AITM_LOCALE") == "en"
             ax = foreground.accessibility
 
             def tr(ko, en):
                 return en if english else ko
-
-            def press(identifier):
-                nonlocal background_actions
-                deadline = time.monotonic() + 15
-                while time.monotonic() < deadline:
-                    with closing(ax.elements(desktop.pid)) as elements:
-                        for element_id, element in elements:
-                            if element_id == identifier:
-                                foreground.check()
-                                ax.press(element)
-                                background_actions += 1
-                                foreground.check()
-                                return
-                    time.sleep(.15)
-                raise AssertionError(f"Missing AXIdentifier {identifier!r}\n{tree()}")
 
             ranked = ["git status", "npm run", "cargo build", "cargo check", "git diff"]
             unfiltered = ranked + ["cargo test", "echo"]
@@ -673,6 +676,115 @@ def main():
                   "combined source/model/search, empty state, restoring rows, global reset and prior-only drill-down "
                   "under the existing Log status rules.")
 
+        def slowest_tool_calls():
+            english = env.get("AITM_LOCALE") == "en"
+
+            def tr(ko, en):
+                return en if english else ko
+
+            def log(count, command=True):
+                title = "툴콜 로그" if command else "전체 툴콜 로그"
+                wait(tr(f"text {title} ({count}건)", f"Tool Call Log ({count})"))
+
+            def top(*markers):
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    current = tree("--max-elements", "100")
+                    rows = re.findall(r"^\s*\d+ button (?:exec_command|Bash) · ([^\n]+)", current, re.M)
+                    if len(rows) >= len(markers) and all(marker in row for marker, row in zip(markers, rows)):
+                        return
+                    time.sleep(.1)
+                raise AssertionError((markers, rows[:len(markers)]))
+
+            def remaining(count):
+                wait(tr(f"이전 툴콜 더 보기 ({count}개 남음)", f"Load more ({count} remaining)"))
+
+            press(tr("툴콜", "Tool Calls"))
+            press("tc-win-1h")
+            press("tc-layout-log")
+            log(214, command=False)
+            top("qa-control")
+            press("tc-log-sort-slowest")
+            top("qa-other-client", "qa-other-model", "qa-control", "qa-rank-slowest")
+            search = tr("툴콜 검색", "Search tool calls")
+            set_field(search, "qa-rank-tie")
+            log(2, command=False)
+            top("qa-rank-tie-new", "qa-rank-tie-old")
+            set_field(search, "")
+            log(214, command=False)
+            press("tc-log-sort-newest")
+            top("qa-control")
+            press("tc-layout-stats")
+            press("tc-source-toggle")
+            press("tc-source-opt-Codex")
+            press("tc-stats-tab-model")
+            button("command-model ·")
+            press("tc-layout-stats")
+            press("tc-stats-tab-command")
+            press("tc-command-git status")
+            log(211)
+            top("qa-rank-untimed")
+            assert "qa-rank-slowest" not in tree("--max-elements", "600")
+            press("tc-log-sort-oldest")
+            top("qa-rank-210")
+            assert "qa-rank-slowest" not in tree("--max-elements", "600")
+            press("tc-log-sort-slowest")
+            top("qa-rank-slowest", "qa-rank-tie-new", "qa-rank-tie-old")
+            press("tc-log-row-0")
+            wait("1m 2s (62000ms)")
+            capture("01-slowest-first")
+            press("tc-log-row-0")
+            set_field(search, "qa-rank-tie")
+            log(0)
+            wait(tr("현재 필터와 일치하는 툴콜이 없습니다.", "No tool calls match the active filters."))
+            set_field(search, "exec")
+            log(211)
+            press("tc-log-status-failed")
+            log(6)
+            top("qa-rank-slowest", "qa-rank-tie-new", "qa-rank-tie-old",
+                "qa-rank-zero", "qa-rank-untimed", "qa-rank-invalid")
+            capture("02-failed-calls")
+            press("tc-log-row-3")
+            wait("text 0ms")
+            press("tc-log-status-all")
+            log(211)
+            remaining(111)
+            press("tc-log-load-more")
+            remaining(11)
+            update = Path(env["AITM_HOME"]) / "slowest-update.jsonl"
+            cli("tool-calls", "--ingest", input=update.read_text(encoding="utf-8"))
+            log(212)
+            top("qa-rank-slowest", "qa-rank-promoted", "qa-rank-added")
+            remaining(11)
+            press("tc-log-load-more")
+            wait("qa-rank-invalid")
+            absent(tr("이전 툴콜 더 보기", "Load more"))
+            press("tc-log-session-0")
+            wait(tr("세션 상세", "Session Detail"))
+            wait(tr("이름 편집", "Edit name"))
+            press("session-tool-calls-toggle")
+            press("session-tool-calls-open-global")
+            log(216, command=False)
+            top("qa-control", "qa-prior-status", "qa-prior-slow", "qa-rank-slowest", "qa-rank-promoted")
+            press("tc-log-reset")
+            log(218, command=False)
+            top("qa-control")
+            press("tc-win-1h")
+            press("tc-layout-stats")
+            press("tc-stats-tab-command")
+            press("tc-command-git diff")
+            wait(tr("명령어: git diff · 직전 기간 ✕", "Command: git diff · Prior period ✕"))
+            log(2)
+            top("qa-prior-new", "qa-prior-slow")
+            press("tc-log-sort-slowest")
+            top("qa-prior-slow", "qa-prior-new")
+            press("tc-win-24h")
+            wait(tr("명령어: git diff ✕", "Command: git diff ✕"))
+            log(2)
+            top("qa-prior-slow", "qa-prior-new")
+            print("Passed direct and exact command duration order, 62-second call, ties, zero and unknowns, "
+                  "pagination and live reranking, search/status/source/model/session filters, reset and both periods.")
+
         def session_tool_calls():
             english = env.get("AITM_LOCALE") == "en"
 
@@ -734,7 +846,8 @@ def main():
 
         try:
             if (args.local_only or args.doctor_only or args.codex_doctor or args.chrome_transport
-                    or args.command_drilldown or args.command_triage or args.session_tool_calls):
+                    or args.command_drilldown or args.command_triage or args.session_tool_calls
+                    or args.slowest_tool_calls):
                 env["AITM_SKIP_ONBOARDING"] = "1"
             if args.doctor_only:
                 env.update(AITM_LOCALE="en", GEMINI_CLI_HOME=directory, ORCA_DATA_DIR=directory)
@@ -747,8 +860,9 @@ def main():
                 time.sleep(.05)
             if not key_path.exists():
                 raise RuntimeError("The isolated collector did not start")
-            if args.command_drilldown or args.command_triage or args.session_tool_calls:
-                seed_command_drilldown(Path(env["AITM_HOME"]), cli, triage=args.command_triage)
+            if args.command_drilldown or args.command_triage or args.session_tool_calls or args.slowest_tool_calls:
+                seed_command_drilldown(Path(env["AITM_HOME"]), cli, triage=args.command_triage,
+                                       slowest=args.slowest_tool_calls)
             desktop = start("aitm-desktop")
             tree()
             if args.command_triage:
@@ -756,6 +870,9 @@ def main():
                 return
             if args.command_drilldown:
                 command_drilldown()
+                return
+            if args.slowest_tool_calls:
+                slowest_tool_calls()
                 return
             if args.session_tool_calls:
                 session_tool_calls()

@@ -2231,21 +2231,28 @@ impl Store {
                 Ok(r.get::<_, i64>(0)?.max(0) as usize)
             })?;
 
-        let order_sql = match query.order {
-            tool_calls::SortOrder::NewestFirst => "ORDER BY t.started_at DESC, t.seq DESC, t.rowid",
-            tool_calls::SortOrder::OldestFirst => {
-                "ORDER BY t.started_at ASC, t.seq ASC, t.rowid DESC"
+        let (duration_sql, order_sql) = match query.order {
+            tool_calls::SortOrder::NewestFirst => {
+                ("t.duration_ms", "t.started_at DESC, t.seq DESC, t.rowid")
             }
+            tool_calls::SortOrder::OldestFirst => {
+                ("t.duration_ms", "t.started_at ASC, t.seq ASC, t.rowid DESC")
+            }
+            tool_calls::SortOrder::SlowestFirst => (
+                "CASE WHEN typeof(t.duration_ms)='integer' AND t.duration_ms>=0 THEN t.duration_ms END",
+                // Use the same complete key as the desktop's loaded prefix boundary.
+                "elapsed DESC, t.started_at DESC, t.seq DESC, t.source, t.session_id, t.call_uid",
+            ),
         };
         let list_sql = format!(
             "SELECT t.source,t.session_id,t.call_uid,t.provider_call_id,t.seq,t.run_id,
                     t.tool_name,t.canonical_name,t.category,t.target_summary,t.status,
-                    t.started_at,t.ended_at,t.duration_ms,t.model,t.subagent,t.origin,t.error_summary,
+                    t.started_at,t.ended_at,{duration_sql} AS elapsed,t.model,t.subagent,t.origin,t.error_summary,
                     coalesce(json_extract(s.body,'$.title'),json_extract(s.body,'$.discovered_name'))
              FROM tool_calls t
              LEFT JOIN sessions s ON s.source=t.source AND s.id=t.session_id
              {where_sql}
-             {order_sql}
+             ORDER BY {order_sql}
              LIMIT ? OFFSET ?"
         );
         let mut list_binds = binds;
@@ -3324,6 +3331,70 @@ mod tests {
                 || running_ids.contains("sqlite_autoindex_tool_calls_1"),
             "running_tool_call_ids did not use an index: {running_ids}"
         );
+    }
+
+    #[test]
+    fn slowest_tool_calls_break_ties_and_put_unknown_durations_last() {
+        use crate::tool_calls::{ListQuery, SortOrder, ToolCallOrigin, ToolCallRecord};
+
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let row = |source, session, uid, started_at, seq, duration_ms| {
+            let mut call =
+                ToolCallRecord::new(source, session, uid, "Bash", ToolCallOrigin::Transcript)
+                    .unwrap();
+            call.started_at = started_at;
+            call.seq = seq;
+            call.duration_ms = duration_ms;
+            call
+        };
+        let rows = [
+            row("Codex", "s2", "same", Some(100), 1, Some(10)),
+            row("Codex", "s1", "same", Some(100), 1, Some(10)),
+            row("Codex", "s1", "a", Some(100), 1, Some(10)),
+            row("Claude Code", "s1", "same", Some(100), 1, Some(10)),
+            row("Codex", "s1", "seq", Some(100), 2, Some(10)),
+            row("Codex", "s1", "recent", Some(200), 1, Some(10)),
+            row("Codex", "s1", "null-time", None, 2, Some(10)),
+            row("Codex", "s1", "slowest", Some(10), 1, Some(62_000)),
+            row("Codex", "s1", "zero", Some(10), 1, Some(0)),
+            row("Codex", "s1", "negative", Some(400), 1, Some(-1)),
+            row("Codex", "s1", "missing", Some(500), 1, None),
+            row("Codex", "s1", "malformed", Some(300), 1, None),
+        ];
+        store.upsert_tool_calls(&rows).unwrap();
+        store
+            .0
+            .execute(
+                "UPDATE tool_calls SET duration_ms='bad' WHERE call_uid='malformed'",
+                [],
+            )
+            .unwrap();
+        let mut query = ListQuery {
+            order: SortOrder::SlowestFirst,
+            limit: 5,
+            ..Default::default()
+        };
+        let mut items = Vec::new();
+        loop {
+            let page = store.list_tool_calls(&query, 1_000).unwrap();
+            assert_eq!(page.total, rows.len());
+            assert_eq!(page.offset, items.len());
+            items.extend(page.items);
+            if !page.has_more {
+                break;
+            }
+            query.offset = items.len();
+        }
+        let keys = |calls: &[ToolCallRecord]| {
+            calls
+                .iter()
+                .map(|r| (r.source.clone(), r.session_id.clone(), r.call_uid.clone()))
+                .collect::<Vec<_>>()
+        };
+        let expected = [7, 5, 4, 3, 2, 1, 0, 6, 8, 10, 9, 11].map(|i| rows[i].clone());
+        assert_eq!(keys(&items), keys(&expected));
+        assert_eq!(items[8].duration_ms, Some(0));
+        assert!(items[9..].iter().all(|item| item.duration_ms.is_none()));
     }
 
     #[test]

@@ -76,6 +76,9 @@ jobs:
         name: Verify By Command drill-down and failure triage from the Windows ZIP
         run: python tests/command_drilldown.py target/AITM-windows-x64.zip
       - if: runner.os == 'Windows'
+        name: Verify the Slowest-first Tool Call Log from the Windows ZIP
+        run: python tests/command_drilldown.py --slowest target/AITM-windows-x64.zip
+      - if: runner.os == 'Windows'
         name: Verify Usage Models comparison from the Windows ZIP
         run: python tests/usage_comparison.py target/AITM-windows-x64.zip
       - if: runner.os == 'Windows'

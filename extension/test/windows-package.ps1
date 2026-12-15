@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('Doctor', 'Register', 'Preview', 'Session', 'Unregister', 'Cleanup', 'CommandDrilldown', 'CommandTriage', 'UsageComparison')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Doctor', 'Register', 'Preview', 'Session', 'Unregister', 'Cleanup', 'CommandDrilldown', 'CommandTriage', 'UsageComparison', 'SlowestToolCalls')][string]$Action,
     [Parameter(Mandatory)][string]$Package,
     [string]$ExtensionId,
     [string]$SessionTitle
@@ -306,6 +306,113 @@ if ($Action -eq 'CommandDrilldown') {
     Click-Button 'Reset' -AutomationId 'tc-log-reset'
     $null = Wait-UI 'Tool Call Log (5)'
     Write-Output 'The packaged desktop opened exact command calls with combined source, model and time filters, displayed a failed call duration, opened its originating Session Detail, and cleared the command independently.'
+    return
+}
+
+if ($Action -eq 'SlowestToolCalls') {
+    $dot = [char]0x00B7
+    $arrow = [char]0x25BE
+    $clear = [char]0x2715
+
+    function Wait-LogRow([int]$Index, [string]$Target, [string]$Tool = 'exec_command') {
+        $null = Wait-UI "$Tool $dot $Target" -AutomationId "tc-log-row-$Index" -Prefix
+    }
+
+    Click-Button -AutomationId 'Tool Calls'
+    Click-Button -AutomationId 'tc-win-1h'
+    Click-Button -AutomationId 'tc-layout-log'
+    $null = Wait-UI 'Tool Call Log (214)'
+    Wait-LogRow 0 'echo git status qa-control'
+    Click-Button 'Slowest first' -AutomationId 'tc-log-sort-slowest'
+    Wait-LogRow 0 'git status qa-other-client' 'Bash'
+    Wait-LogRow 3 'git status qa-rank-slowest'
+    $field = Wait-UI -AutomationId 'tc-search' -Editable
+    $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('qa-rank-tie')
+    $null = Wait-UI 'Tool Call Log (2)'
+    Wait-LogRow 0 'git status qa-rank-tie-new'
+    Wait-LogRow 1 'git status qa-rank-tie-old'
+    $field = Wait-UI -AutomationId 'tc-search' -Editable
+    $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('')
+    $null = Wait-UI 'Tool Call Log (214)'
+    Click-Button -AutomationId 'tc-log-sort-newest'
+    Wait-LogRow 0 'echo git status qa-control'
+
+    Click-Button -AutomationId 'tc-layout-stats'
+    Click-Button -AutomationId 'tc-source-toggle'
+    Click-Button 'Codex' -AutomationId 'tc-source-opt-Codex'
+    $null = Wait-UI "Source: Codex $arrow" -AutomationId 'tc-source-toggle'
+    Click-Button -AutomationId 'tc-stats-tab-model'
+    Click-Button "command-model $dot 212" -AutomationIdPrefix 'tc-stat-model-'
+    $null = Wait-UI "Model: command-model $clear" -AutomationId 'tc-log-pill-model'
+    Click-Button -AutomationId 'tc-layout-stats'
+    Click-Button -AutomationId 'tc-stats-tab-command'
+    Click-Button 'git status' -AutomationId 'tc-command-git status'
+    $null = Wait-UI "Command: git status $clear" -AutomationId 'tc-log-pill-command'
+    $null = Wait-UI 'Tool Call Log (211)'
+    Wait-LogRow 0 'git status qa-rank-untimed'
+    Wait-LogRow 99 'git status qa-rank-099'
+    Click-Button -AutomationId 'tc-log-sort-oldest'
+    Wait-LogRow 0 'git status qa-rank-210'
+    Wait-LogRow 99 'git status qa-rank-111'
+    Click-Button -AutomationId 'tc-log-sort-slowest'
+    Wait-LogRow 0 'git status qa-rank-slowest'
+    Click-Button -AutomationId 'tc-log-row-0'
+    $null = Wait-UI '1m 2s (62000ms)'
+    Click-Button -AutomationId 'tc-log-row-0'
+
+    $field = Wait-UI -AutomationId 'tc-search' -Editable
+    $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('qa-rank-tie')
+    $null = Wait-UI 'Tool Call Log (0)'
+    $null = Wait-UI 'No tool calls match the active filters.'
+    $field = Wait-UI -AutomationId 'tc-search' -Editable
+    $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('exec')
+    $null = Wait-UI 'Tool Call Log (211)'
+    Click-Button -AutomationId 'tc-log-status-failed'
+    $null = Wait-UI 'Tool Call Log (6)'
+    Wait-LogRow 3 'git status qa-rank-zero'
+    Wait-LogRow 4 'git status qa-rank-untimed'
+    Wait-LogRow 5 'git status qa-rank-invalid'
+    Click-Button -AutomationId 'tc-log-row-3'
+    $null = Wait-UI '0ms'
+    Click-Button -AutomationId 'tc-log-status-all'
+    $null = Wait-UI 'Tool Call Log (211)'
+    Click-Button 'Load more (111 remaining)' -AutomationId 'tc-log-load-more'
+    $null = Wait-UI 'Load more (11 remaining)' -AutomationId 'tc-log-load-more'
+    Get-Content -LiteralPath (Join-Path $env:AITM_HOME 'slowest-update.jsonl') |
+        & (Join-Path $Package 'aitm.exe') tool-calls --ingest
+    if ($LASTEXITCODE -ne 0) { throw 'Could not ingest the updated duration and new call.' }
+    $null = Wait-UI 'Tool Call Log (212)'
+    Wait-LogRow 0 'git status qa-rank-slowest'
+    Wait-LogRow 1 'git status qa-rank-promoted'
+    Wait-LogRow 2 'git status qa-rank-added'
+    Click-Button 'Load more (11 remaining)' -AutomationId 'tc-log-load-more'
+    Wait-LogRow 211 'git status qa-rank-invalid'
+
+    Click-Button "Open session $dot QA Command Session" -AutomationId 'tc-log-session-0'
+    $null = Wait-UI 'Session Detail'
+    $null = Wait-UI 'Edit name'
+    Click-Button -AutomationId 'session-tool-calls-toggle'
+    Click-Button -AutomationId 'session-tool-calls-open-global'
+    $null = Wait-UI 'Tool Call Log (216)'
+    Wait-LogRow 0 'echo git status qa-control'
+    Wait-LogRow 1 'git status qa-prior-status'
+    Wait-LogRow 3 'git status qa-rank-slowest'
+    Click-Button -AutomationId 'tc-log-reset'
+    $null = Wait-UI 'Tool Call Log (218)'
+    Wait-LogRow 0 'echo git status qa-control'
+    Click-Button -AutomationId 'tc-win-1h'
+    Click-Button -AutomationId 'tc-layout-stats'
+    Click-Button -AutomationId 'tc-stats-tab-command'
+    Click-Button 'git diff' -AutomationId 'tc-command-git diff'
+    $null = Wait-UI "Command: git diff $dot Prior period $clear" -AutomationId 'tc-log-pill-command'
+    $null = Wait-UI 'Tool Call Log (2)'
+    Wait-LogRow 0 'git diff qa-prior-new'
+    Click-Button -AutomationId 'tc-log-sort-slowest'
+    Wait-LogRow 0 'git diff qa-prior-slow'
+    Click-Button -AutomationId 'tc-win-24h'
+    $null = Wait-UI "Command: git diff $clear" -AutomationId 'tc-log-pill-command'
+    Wait-LogRow 0 'git diff qa-prior-slow'
+    Write-Output 'The packaged Log ranked all filtered calls, surfaced the 62-second call, preserved ties, zero and untimed order, and passed live reranking, paging, session navigation, reset and prior/current scopes.'
     return
 }
 

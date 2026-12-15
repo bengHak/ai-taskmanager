@@ -339,6 +339,7 @@ pub enum SortOrder {
     #[default]
     NewestFirst,
     OldestFirst,
+    SlowestFirst,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

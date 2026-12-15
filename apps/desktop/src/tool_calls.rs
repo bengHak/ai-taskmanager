@@ -5,7 +5,7 @@ use aitm::tool_calls::{
     SourceToolRow, StatsQuery, StatsResponse, TimeWindow, ToolBreakdownRow, ToolCallRecord,
     ToolCallStatus, ToolCategory,
 };
-use std::collections::HashSet;
+use std::{cmp::Ordering, collections::HashSet};
 
 mod commands;
 
@@ -204,6 +204,18 @@ impl LoadedPrefix {
     }
 
     fn end_in(&self, items: &[ToolCallRecord], order: SortOrder) -> Option<usize> {
+        if order == SortOrder::SlowestFirst {
+            // Duration can change as a call finishes. Find the old position in the ordering
+            // even if the same call now appears earlier with a longer or newly known duration.
+            return items.iter().enumerate().find_map(|(index, item)| {
+                match compare_slowest(item, &self.last) {
+                    Ordering::Less => None,
+                    Ordering::Equal => Some(index + 1),
+                    Ordering::Greater => Some(index),
+                }
+            });
+        }
+
         items.iter().enumerate().find_map(|(index, item)| {
             if item.call_uid == self.last.call_uid
                 && item.source == self.last.source
@@ -213,13 +225,25 @@ impl LoadedPrefix {
             }
             let position = (item.started_at, item.seq);
             let last = (self.last.started_at, self.last.seq);
-            let beyond = match order {
-                SortOrder::NewestFirst => position < last,
-                SortOrder::OldestFirst => position > last,
+            let beyond = if order == SortOrder::OldestFirst {
+                position > last
+            } else {
+                position < last
             };
             beyond.then_some(index)
         })
     }
+}
+
+// Matches the Slowest-first ORDER BY in Store, including SQLite's NULL ordering.
+fn compare_slowest(a: &ToolCallRecord, b: &ToolCallRecord) -> Ordering {
+    let duration = |call: &ToolCallRecord| call.duration_ms.filter(|ms| *ms >= 0);
+    duration(b)
+        .cmp(&duration(a))
+        .then_with(|| (b.started_at, b.seq).cmp(&(a.started_at, a.seq)))
+        .then_with(|| {
+            (&a.source, &a.session_id, &a.call_uid).cmp(&(&b.source, &b.session_id, &b.call_uid))
+        })
 }
 
 impl PagedListCache {
@@ -293,8 +317,8 @@ fn fetch_global_list(
         }
     }
 
-    // Rebuild from offset zero. Keep the previous boundary within the loaded prefix even
-    // when newly matching rows have shifted it. Each IPC response still has a bounded size.
+    // Rebuild from offset zero through the previous boundary in the ordering, which can
+    // shift as calls arrive or change. Each IPC response still has a bounded size.
     let extra = if load_more { DEFAULT_LIST_LIMIT } else { 0 };
     let mut depth = prefix.as_ref().map_or(DEFAULT_LIST_LIMIT, |prefix| {
         prefix.count.saturating_add(extra).max(DEFAULT_LIST_LIMIT)
@@ -1637,9 +1661,10 @@ impl Board {
                     .text_size(px(11.)),
                 );
             }
-            let sort_label = match state.order {
-                SortOrder::NewestFirst => loc.pick("↓최신", "↓New"),
-                SortOrder::OldestFirst => loc.pick("↑오래된", "↑Old"),
+            let sort_label = if state.order == SortOrder::OldestFirst {
+                loc.pick("↑오래된", "↑Old")
+            } else {
+                loc.pick("↓최신", "↓New")
             };
             toolbar = toolbar.child(
                 button(
@@ -1648,10 +1673,12 @@ impl Board {
                     state.order == SortOrder::OldestFirst,
                     c,
                     |b, _, _| {
-                        b.tool_calls.session.order = match b.tool_calls.session.order {
-                            SortOrder::NewestFirst => SortOrder::OldestFirst,
-                            SortOrder::OldestFirst => SortOrder::NewestFirst,
-                        };
+                        b.tool_calls.session.order =
+                            if b.tool_calls.session.order == SortOrder::OldestFirst {
+                                SortOrder::NewestFirst
+                            } else {
+                                SortOrder::OldestFirst
+                            };
                     },
                 )
                 .h(px(24.))
@@ -3125,40 +3152,48 @@ impl Board {
             );
         }
 
-        let sort_label = match self.tool_calls.global.order {
-            SortOrder::NewestFirst => loc.pick("↓ 최신순", "↓ Newest"),
-            SortOrder::OldestFirst => loc.pick("↑ 오래된순", "↑ Oldest"),
-        };
-        toolbar = toolbar.child(
-            button(
-                "tc-log-sort",
-                sort_label,
-                self.tool_calls.global.order == SortOrder::OldestFirst,
-                c,
-                |b, _, _| {
-                    b.tool_calls.global.order = match b.tool_calls.global.order {
-                        SortOrder::NewestFirst => SortOrder::OldestFirst,
-                        SortOrder::OldestFirst => SortOrder::NewestFirst,
-                    };
-                },
-            )
-            .h(px(22.))
-            .px(px(7.))
-            .text_size(px(11.)),
-        );
+        let mut sort = row().flex_none().gap(px(2.));
+        for (order, id, label) in [
+            (
+                SortOrder::NewestFirst,
+                "tc-log-sort-newest",
+                loc.pick("최신순", "Newest"),
+            ),
+            (
+                SortOrder::OldestFirst,
+                "tc-log-sort-oldest",
+                loc.pick("오래된순", "Oldest"),
+            ),
+            (
+                SortOrder::SlowestFirst,
+                "tc-log-sort-slowest",
+                loc.pick("오래 걸린 순", "Slowest first"),
+            ),
+        ] {
+            let active = state.order == order;
+            sort = sort.child(
+                button(id, label, active, c, move |b, _, _| {
+                    if b.tool_calls.global.order != order {
+                        b.tool_calls.global.order = order;
+                        b.tool_calls.global.expanded_call = None;
+                    }
+                })
+                .aria_selected(active)
+                .h(px(22.))
+                .px(px(7.))
+                .text_size(px(11.)),
+            );
+        }
+        toolbar = toolbar.child(sort);
 
-        if has_filters || state.command_failures_only {
+        if has_filters || state.command_failures_only || state.order != SortOrder::NewestFirst {
             toolbar = toolbar.child(
                 button(
                     "tc-log-reset",
                     loc.pick("초기화", "Reset"),
                     false,
                     c,
-                    |b, w, c| {
-                        b.tool_calls.global.reset_filters();
-                        b.tool_calls_search
-                            .update(c, |input, c| input.set_value("", w, c));
-                    },
+                    |b, w, c| b.reset_global_tool_calls(w, c),
                 )
                 .h(px(22.))
                 .px(px(7.))
@@ -3255,11 +3290,7 @@ impl Board {
                                 loc.pick("필터 초기화", "Reset filters"),
                                 false,
                                 c,
-                                |b, w, c| {
-                                    b.tool_calls.global.reset_filters();
-                                    b.tool_calls_search
-                                        .update(c, |input, c| input.set_value("", w, c));
-                                },
+                                |b, w, c| b.reset_global_tool_calls(w, c),
                             ))
                         }),
                 ));
@@ -3467,6 +3498,13 @@ impl Board {
             .child(toolbar)
             .child(header)
             .child(tool_calls_scroll("tool-calls-log-scroll", rows_col))
+    }
+
+    fn reset_global_tool_calls(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        self.tool_calls.global.reset_filters();
+        self.tool_calls.global.order = SortOrder::NewestFirst;
+        self.tool_calls_search
+            .update(c, |input, c| input.set_value("", w, c));
     }
 }
 
@@ -4076,6 +4114,75 @@ mod tests {
                     })
                     .is_none()
             );
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn slowest_pagination_keeps_its_boundary_when_the_last_call_gets_a_duration_update() {
+        for timed in [150, 330] {
+            let now = 1_750_000_000_000;
+            let mut store = aitm::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+            let mut rows: Vec<_> = (0..330)
+                .map(|index| {
+                    let mut call =
+                        make_record(&format!("call-{index:03}"), "Bash", Some("git status"));
+                    call.started_at = Some(now);
+                    call.ended_at = (index < timed).then_some(now + 10);
+                    call.duration_ms = (index < timed).then_some(10);
+                    call.seq = 1;
+                    call
+                })
+                .collect();
+            rows.reverse();
+            store.upsert_tool_calls(&rows).unwrap();
+            let scope = ListScope {
+                order: SortOrder::SlowestFirst,
+                ..Default::default()
+            };
+            let mut cache = PagedListCache::default();
+            for load_more in [false, true] {
+                let page =
+                    fetch_global_list(&scope, cache.loaded_prefix(&scope), load_more, false, |q| {
+                        Ok(store.list_tool_calls(&q, now).unwrap())
+                    })
+                    .unwrap()
+                    .unwrap();
+                let append = page.offset > 0;
+                cache.apply_page(scope.clone(), page, append);
+            }
+            assert_eq!(cache.items.len(), 200);
+            assert_eq!(cache.items[199].call_uid, "call-199");
+            let mut promoted = cache.items[199].clone();
+            promoted.ended_at = Some(now + 200);
+            let mut new_call = promoted.clone();
+            new_call.call_uid = "new-call".into();
+            new_call.ended_at = Some(now + 150);
+            new_call.duration_ms = Some(150);
+            store.upsert_tool_calls(&[promoted, new_call]).unwrap();
+
+            for (load_more, depth) in [(false, 201), (true, 301), (true, 331)] {
+                let page =
+                    fetch_global_list(&scope, cache.loaded_prefix(&scope), load_more, false, |q| {
+                        Ok(store.list_tool_calls(&q, now).unwrap())
+                    })
+                    .unwrap()
+                    .unwrap();
+                let append = page.offset > 0;
+                cache.apply_page(scope.clone(), page, append);
+                assert_eq!(cache.remaining(), 331 - depth);
+                assert_eq!(cache.has_more, depth < 331);
+                assert_eq!(cache.items[0].call_uid, "call-199");
+                assert_eq!(cache.items[0].duration_ms, Some(200));
+                assert_eq!(cache.items[1].call_uid, "new-call");
+                let expected: Vec<_> = (0..depth)
+                    .step_by(MAX_LIST_LIMIT)
+                    .flat_map(|offset| {
+                        let query = scope.to_query(offset, depth - offset);
+                        store.list_tool_calls(&query, now).unwrap().items
+                    })
+                    .collect();
+                assert_eq!(cache.items, expected);
+            }
         }
     }
 

@@ -1,4 +1,4 @@
-"""Verify By Command drill-down and failure triage with synthetic data from release ZIPs."""
+"""Verify Tool Call Log ordering and By Command workflows from release ZIPs."""
 
 import argparse
 from contextlib import closing
@@ -38,7 +38,46 @@ def triage_rows():
     return rows
 
 
-def seed(profile, cli, *, triage=False):
+def slowest_rows(profile, now_ms):
+    special = {
+        0: ("untimed", None),
+        1: ("invalid", -1),
+        2: ("zero", 0),
+        3: ("tie-new", 2400),
+        4: ("tie-old", 2400),
+        100: ("promoted", 2),
+        105: ("slowest", 62000),
+    }
+    rows = []
+    for index in range(211):
+        fallback = (f"{index:03}", 1 if 190 <= index < 198 else 40 + index % 13 * 137)
+        marker, elapsed = special.get(index, fallback)
+        failed = index in special and index != 100
+        rows.append((0, f"qa-rank-{marker}", elapsed, 300 + index * 3,
+                     "failed" if failed else "completed", "git status",
+                     f"git status qa-rank-{marker}", "command-model", failed))
+    rows.extend([
+        (0, "argument", 65000, 100, "failed", "echo", "echo git status qa-control", "command-model", True),
+        (1, "model", 66000, 120, "completed", "git status", "git status qa-other-model", "other-model", False),
+        (2, "client", 67000, 140, "completed", "git status", "git status qa-other-client", "command-model", False),
+        (0, "prior-status", 64000, 5400, "failed", "git status", "git status qa-prior-status", "command-model", True),
+        (0, "prior-new", 120, 5400, "completed", "git diff", "git diff qa-prior-new", "command-model", False),
+        (0, "prior-slow", 63000, 5460, "failed", "git diff", "git diff qa-prior-slow", "command-model", True),
+    ])
+
+    update = []
+    for uid, elapsed, age in [("qa-rank-promoted", 60000, 600), ("qa-rank-added", 3500, 200)]:
+        start = now_ms - age * 1000
+        update.append(dict(source="Codex", session_id="qa-command-main", call_uid=uid,
+                           tool_name="exec_command", status="completed", origin="transcript",
+                           started_at=start, ended_at=start + elapsed, duration_ms=elapsed,
+                           model="command-model", target_summary=f"git status {uid}"))
+    (profile / "slowest-update.jsonl").write_text(
+        "".join(json.dumps(record) + "\n" for record in update), encoding="utf-8")
+    return rows
+
+
+def seed(profile, cli, *, triage=False, slowest=False):
     now = datetime.now(timezone.utc)
     sessions = [
         ("Codex", "qa-command-main", "QA Command Session"),
@@ -63,9 +102,12 @@ def seed(profile, cli, *, triage=False):
         (0, "prior", 700, 5400, "completed", "git diff", "git diff qa-prior", "command-model"),
         (0, "older", 900, 5430, "failed", "git status", "git status qa-older", "command-model"),
     ]
-    rows = triage_rows() if triage else [
-        (*row, row[4] == "failed" if row[5] else None) for row in drilldown_rows
-    ]
+    if slowest:
+        rows = slowest_rows(profile, now_ms)
+    elif triage:
+        rows = triage_rows()
+    else:
+        rows = [(*row, row[4] == "failed" if row[5] else None) for row in drilldown_rows]
     with closing(sqlite3.connect(profile / "events.sqlite3")) as db, db:
         for source, sid, title in sessions:
             updated = db.execute(
@@ -82,11 +124,12 @@ def seed(profile, cli, *, triage=False):
                     status,started_at,ended_at,duration_ms,model,origin,updated_at,command_label,command_failed)
                    VALUES (?,?,?,?,?,'shell','shell',?,?,?,?,?,?,'transcript',?,?,?)""",
                 (source, sid, uid, seq, "exec_command" if session < 2 else "Bash", preview,
-                 status, started, started + elapsed, elapsed, model, now_ms, label, failed),
+                 status, started, started + elapsed if elapsed is not None and elapsed >= 0 else None,
+                 elapsed, model, now_ms, label, failed),
             )
 
 
-def windows_package(archive, *, triage=False):
+def windows_package(archive, *, triage=False, slowest=False):
     root = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="AITM Command Package ") as temp:
         temp = Path(temp).resolve()
@@ -118,13 +161,14 @@ def windows_package(archive, *, triage=False):
                         if collector.poll() is not None or time.monotonic() >= deadline:
                             raise
                         time.sleep(.1)
-                seed(profile, cli, triage=triage)
+                seed(profile, cli, triage=triage, slowest=slowest)
+                action = "SlowestToolCalls" if slowest else "CommandTriage" if triage else "CommandDrilldown"
                 with subprocess.Popen([package / "aitm-desktop.exe"], env=env) as desktop:
                     try:
                         subprocess.run(
                             ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                              "-File", root / "extension/test/windows-package.ps1",
-                             "-Action", "CommandTriage" if triage else "CommandDrilldown", "-Package", package],
+                             "-Action", action, "-Package", package],
                             env=env, timeout=120, check=True,
                         )
                     finally:
@@ -135,11 +179,11 @@ def windows_package(archive, *, triage=False):
                 collector.wait(timeout=10)
         with archive.open("rb") as contents:
             digest = hashlib.file_digest(contents, "sha256").hexdigest()
-        scenario = "failure triage" if triage else "drill-down"
+        scenario = "Slowest-first Log" if slowest else "failure triage" if triage else "drill-down"
         print(f"Hosted Windows command {scenario} passed on {cli('--version').strip()}, ZIP SHA-256 {digest}.")
 
 
-def macos_package(archive, captures):
+def macos_package(archive, captures, scenarios):
     root = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="aitm-mac-command-", dir="/tmp") as temp:
         subprocess.run(["ditto", "-x", "-k", archive, temp], check=True)
@@ -150,7 +194,7 @@ def macos_package(archive, captures):
         for qa_only in ("AITM_QA_CAPTURE", "AITM_QA_WINDOW"):
             env.pop(qa_only, None)
         binaries = app / "Contents/MacOS"
-        for scenario in ("command-drilldown", "command-triage"):
+        for scenario in scenarios:
             command = [sys.executable, "-u", root / "tests/desktop_e2e.py", "--bin-dir", binaries, f"--{scenario}"]
             if captures:
                 command.extend(["--captures", captures / scenario])
@@ -158,7 +202,7 @@ def macos_package(archive, captures):
         manifest = json.loads((package / "extension/manifest.json").read_text())
         with archive.open("rb") as contents:
             digest = hashlib.file_digest(contents, "sha256").hexdigest()
-        print(f"Strict signature, drill-down and failure triage passed on macOS AITM {manifest['version']}, "
+        print(f"Strict signature and {', '.join(scenarios)} passed on macOS AITM {manifest['version']}, "
               f"ZIP SHA-256 {digest}.")
 
 
@@ -166,10 +210,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--captures", type=Path, help="Save macOS Retina screenshots")
+    parser.add_argument("--slowest", action="store_true", help="Run only the Slowest-first Log scenario")
     args = parser.parse_args()
     archive = args.archive.resolve()
     if sys.platform == "darwin":
-        macos_package(archive, args.captures)
+        scenarios = ("slowest-tool-calls",) if args.slowest else ("command-drilldown", "command-triage")
+        macos_package(archive, args.captures, scenarios)
+    elif args.slowest:
+        windows_package(archive, slowest=True)
     else:
         windows_package(archive)
         for _ in range(3):
