@@ -38,6 +38,33 @@ def triage_rows():
     return rows
 
 
+def mean_rows():
+    rows = []
+
+    def call(name, elapsed, age=30, failed=False, session=0, marker="current"):
+        uid = f"mean-{len(rows)}"
+        model = "other-model" if session == 1 else "command-model"
+        rows.append((session, uid, elapsed, age, "failed" if failed else "completed",
+                     name, f"{name} qa-{marker}", model, failed))
+
+    for index in range(8):
+        call("cargo check", 2000, age=40 + index)
+    call("git status", 9000, failed=True, marker="timed")
+    call("git status", None, age=31, marker="untimed")
+    call("npm run", 0)
+    call("echo", None, marker="argument-only git status")
+    call("cargo build", 2000, failed=True)
+    call("cargo clippy", 2000)
+    # Equal current means, then equal prior means to exercise both tie breaks.
+    call("cargo check", 6000, age=5400, marker="prior")
+    call("cargo build", 3000, age=5400, marker="prior")
+    call("cargo clippy", 3000, age=5400, marker="prior")
+    call("git diff", 31000, age=5400, failed=True, marker="prior-only")
+    call("git status", 60000, session=1, marker="other-model")
+    call("git status", 65000, session=2, marker="other-client")
+    return rows
+
+
 def slowest_rows(profile, now_ms):
     special = {
         0: ("untimed", None),
@@ -77,7 +104,7 @@ def slowest_rows(profile, now_ms):
     return rows
 
 
-def seed(profile, cli, *, triage=False, slowest=False):
+def seed(profile, cli, *, triage=False, slowest=False, mean=False):
     now = datetime.now(timezone.utc)
     sessions = [
         ("Codex", "qa-command-main", "QA Command Session"),
@@ -104,6 +131,8 @@ def seed(profile, cli, *, triage=False, slowest=False):
     ]
     if slowest:
         rows = slowest_rows(profile, now_ms)
+    elif mean:
+        rows = mean_rows()
     elif triage:
         rows = triage_rows()
     else:
@@ -129,7 +158,7 @@ def seed(profile, cli, *, triage=False, slowest=False):
             )
 
 
-def windows_package(archive, *, triage=False, slowest=False):
+def windows_package(archive, *, triage=False, slowest=False, mean=False):
     root = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="AITM Command Package ") as temp:
         temp = Path(temp).resolve()
@@ -161,8 +190,15 @@ def windows_package(archive, *, triage=False, slowest=False):
                         if collector.poll() is not None or time.monotonic() >= deadline:
                             raise
                         time.sleep(.1)
-                seed(profile, cli, triage=triage, slowest=slowest)
-                action = "SlowestToolCalls" if slowest else "CommandTriage" if triage else "CommandDrilldown"
+                seed(profile, cli, triage=triage, slowest=slowest, mean=mean)
+                if slowest:
+                    action, scenario = "SlowestToolCalls", "Slowest-first Log"
+                elif mean:
+                    action, scenario = "CommandMean", "mean elapsed ranking"
+                elif triage:
+                    action, scenario = "CommandTriage", "failure triage"
+                else:
+                    action, scenario = "CommandDrilldown", "drill-down"
                 with subprocess.Popen([package / "aitm-desktop.exe"], env=env) as desktop:
                     try:
                         subprocess.run(
@@ -179,7 +215,6 @@ def windows_package(archive, *, triage=False, slowest=False):
                 collector.wait(timeout=10)
         with archive.open("rb") as contents:
             digest = hashlib.file_digest(contents, "sha256").hexdigest()
-        scenario = "Slowest-first Log" if slowest else "failure triage" if triage else "drill-down"
         print(f"Hosted Windows command {scenario} passed on {cli('--version').strip()}, ZIP SHA-256 {digest}.")
 
 
@@ -210,14 +245,23 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--captures", type=Path, help="Save macOS Retina screenshots")
-    parser.add_argument("--slowest", action="store_true", help="Run only the Slowest-first Log scenario")
+    scenarios = parser.add_mutually_exclusive_group()
+    scenarios.add_argument("--slowest", action="store_true", help="Run only the Slowest-first Log scenario")
+    scenarios.add_argument("--mean", action="store_true", help="Run only the By Command mean elapsed scenario")
     args = parser.parse_args()
     archive = args.archive.resolve()
     if sys.platform == "darwin":
-        scenarios = ("slowest-tool-calls",) if args.slowest else ("command-drilldown", "command-triage")
+        if args.slowest:
+            scenarios = ("slowest-tool-calls",)
+        elif args.mean:
+            scenarios = ("command-mean",)
+        else:
+            scenarios = ("command-drilldown", "command-triage")
         macos_package(archive, args.captures, scenarios)
     elif args.slowest:
         windows_package(archive, slowest=True)
+    elif args.mean:
+        windows_package(archive, mean=True)
     else:
         windows_package(archive)
         for _ in range(3):

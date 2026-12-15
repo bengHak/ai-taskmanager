@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('Doctor', 'Register', 'Preview', 'Session', 'Unregister', 'Cleanup', 'CommandDrilldown', 'CommandTriage', 'UsageComparison', 'SlowestToolCalls')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Doctor', 'Register', 'Preview', 'Session', 'Unregister', 'Cleanup', 'CommandDrilldown', 'CommandTriage', 'CommandMean', 'UsageComparison', 'SlowestToolCalls')][string]$Action,
     [Parameter(Mandatory)][string]$Package,
     [string]$ExtensionId,
     [string]$SessionTitle
@@ -417,11 +417,15 @@ if ($Action -eq 'SlowestToolCalls') {
     return
 }
 
-if ($Action -eq 'CommandTriage') {
+if ($Action -in 'CommandTriage', 'CommandMean') {
     . (Join-Path $PSScriptRoot 'windows-command-qa.ps1')
-    $commandPrefix = 'tc-command-'
-    $commandIds = @('cargo build', 'cargo check', 'cargo test', 'echo', 'git diff', 'git log', 'git show',
-        'git status', 'npm run', 'pytest') | ForEach-Object { "$commandPrefix$_" }
+    $commandNames = if ($Action -eq 'CommandMean') {
+        'cargo build', 'cargo check', 'cargo clippy', 'echo', 'git diff', 'git status', 'npm run'
+    } else {
+        'cargo build', 'cargo check', 'cargo test', 'echo', 'git diff', 'git log', 'git show',
+            'git status', 'npm run', 'pytest'
+    }
+    $commandIds = $commandNames | ForEach-Object { "tc-command-$_" }
     $idConditions = $commandIds | ForEach-Object {
         [System.Windows.Automation.PropertyCondition]::new(
             [System.Windows.Automation.AutomationElement]::AutomationIdProperty, $_)
@@ -466,6 +470,94 @@ if ($Action -eq 'CommandTriage') {
     $dot = [char]0x00B7
     $arrow = [char]0x25BE
     $clear = [char]0x2715
+}
+
+if ($Action -eq 'CommandMean') {
+    $calls = @('cargo check', 'git status', 'cargo build', 'cargo clippy', 'echo', 'npm run', 'git diff')
+    $total = @('cargo check', 'git status', 'cargo build', 'cargo clippy', 'npm run', 'git diff', 'echo')
+    $mean = @('git status', 'cargo check', 'cargo build', 'cargo clippy', 'npm run', 'git diff', 'echo')
+    $lifetime = @('git diff', 'git status', 'cargo build', 'cargo clippy', 'cargo check', 'npm run', 'echo')
+    $failures = @('git status', 'cargo build', 'git diff')
+
+    Click-Button -AutomationId 'Tool Calls'
+    Click-Button -AutomationId 'tc-layout-stats'
+    Click-Button -AutomationId 'tc-win-all'
+    Click-Button -AutomationId 'tc-source-toggle'
+    Click-Button 'Codex' -AutomationId 'tc-source-opt-Codex'
+    $null = Wait-UI "Source: Codex $arrow" -AutomationId 'tc-source-toggle'
+    Click-Button -AutomationId 'tc-stats-tab-model'
+    $null = Wait-UI "command-model $dot 18" -AutomationId 'tc-stat-model-0'
+    Click-Button -AutomationId 'tc-win-1h'
+    Click-Button "command-model $dot 14" -AutomationId 'tc-stat-model-0'
+    $null = Wait-UI "Model: command-model $clear" -AutomationId 'tc-log-pill-model'
+    Click-Button -AutomationId 'tc-layout-stats'
+    Click-Button -AutomationId 'tc-stats-tab-command'
+    $null = Wait-UI "Calls $down" -AutomationId 'tc-command-sort-calls'
+    Assert-CommandOrder $calls
+    Click-Button 'Total elapsed' -AutomationId 'tc-command-sort-total'
+    $null = Wait-UI "Total elapsed $down" -AutomationId 'tc-command-sort-total'
+    Assert-CommandOrder $total
+    Click-Button 'Mean elapsed' -AutomationId 'tc-command-sort-mean'
+    $null = Wait-UI "Mean elapsed $down" -AutomationId 'tc-command-sort-mean'
+    Assert-CommandOrder $mean
+    foreach ($label in '9.0s', '16.0s', '2.0s', '6.0s', '3.0s', '31.0s', '0ms', '1/2', '8/8', '0/1') {
+        $null = Wait-UI $label
+    }
+    Write-Output "1h calls [$($calls -join ', ')], total [$($total -join ', ')], mean [$($mean -join ', ')]."
+    Write-Output 'The 1h table retained current and prior elapsed values, incomplete 1/2 timing, 8/8 timing, measured 0ms and untimed 0/1.'
+
+    Click-Button -AutomationId 'tc-win-all'
+    Assert-CommandOrder $lifetime
+    $null = Wait-UI "Mean elapsed $down" -AutomationId 'tc-command-sort-mean'
+    foreach ($label in '22.0s', '2.4s', '9/9') { $null = Wait-UI $label }
+    Write-Output "Lifetime mean [$($lifetime -join ', ')], with cargo check at 22.0s total, 2.4s mean and 9/9 timed."
+    Click-Button -AutomationId 'tc-win-1h'
+    Assert-CommandOrder $mean
+    Click-Button -AutomationId 'tc-command-sort-total'
+    Assert-CommandOrder $total
+    Click-Button -AutomationId 'tc-command-sort-calls'
+    Assert-CommandOrder $calls
+    Click-Button -AutomationId 'tc-command-sort-mean'
+    Search-Commands 'cargo'
+    Assert-CommandOrder @('cargo check', 'cargo build', 'cargo clippy')
+    Click-Button -AutomationId 'tc-command-failures-only'
+    Assert-CommandOrder @('cargo build')
+    Click-Button -AutomationId 'tc-command-sort-total'
+    Assert-CommandOrder @('cargo build')
+    Click-Button -AutomationId 'tc-command-sort-mean'
+    Search-Commands 'exec'
+    Assert-CommandOrder $failures
+
+    Click-Button -AutomationId 'tc-command-git status'
+    $null = Wait-UI "Source: Codex $arrow" -AutomationId 'tc-source-toggle'
+    $null = Wait-UI "Model: command-model $clear" -AutomationId 'tc-log-pill-model'
+    $null = Wait-UI "Command: git status $clear" -AutomationId 'tc-log-pill-command'
+    $null = Wait-UI 'Tool Call Log (2)'
+    $field = Wait-UI -AutomationId 'tc-search' -Editable
+    if ($field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value -ne 'exec') {
+        throw 'The command Log lost its search filter.'
+    }
+    $null = Wait-UI "exec_command $dot git status qa-timed" -AutomationId 'tc-log-row-0' -Prefix
+    $null = Wait-UI "exec_command $dot git status qa-untimed" -AutomationId 'tc-log-row-1' -Prefix
+    Click-Button -AutomationId 'tc-log-row-0'
+    $null = Wait-UI '9.00s (9000ms)'
+    Click-Button "Open session $dot QA Command Session" -AutomationId 'tc-log-session-0'
+    $null = Wait-UI 'Session Detail'
+    $null = Wait-UI 'Edit name'
+    Click-Button 'Close'
+    Click-Button -AutomationId 'tc-log-pill-command'
+    Click-Button -AutomationId 'tc-layout-stats'
+    $null = Wait-UI "Mean elapsed $down" -AutomationId 'tc-command-sort-mean'
+    Assert-CommandOrder $failures
+    Click-Button -AutomationId 'tc-command-git diff'
+    $null = Wait-UI "Command: git diff $dot Prior period $clear" -AutomationId 'tc-log-pill-command'
+    $null = Wait-UI 'Tool Call Log (1)'
+    $null = Wait-UI "exec_command $dot git diff qa-prior-only" -AutomationId 'tc-log-row-0' -Prefix
+    Write-Output 'One-click mean ranking passed both tie breaks, zero before prior-only before fully untimed, sort changes, source/model/search/failures-only retention, exact current/prior Log and originating Session Detail.'
+    return
+}
+
+if ($Action -eq 'CommandTriage') {
     $ranked = @('git status', 'npm run', 'cargo build', 'cargo check', 'git diff')
     Click-Button -AutomationId 'Tool Calls'
     Click-Button 'Stats' -AutomationId 'tc-layout-stats'

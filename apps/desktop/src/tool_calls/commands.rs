@@ -4,7 +4,7 @@ use aitm::tool_calls::commands::{CommandCoverage, CommandMetrics, CommandRow};
 const CALLS_W: f32 = 74.;
 const CHANGE_W: f32 = 87.;
 const TOTAL_W: f32 = 104.;
-const MEAN_W: f32 = 82.;
+const MEAN_W: f32 = 104.;
 const TIMED_W: f32 = 76.;
 const FAILED_W: f32 = 74.;
 
@@ -14,6 +14,7 @@ pub(super) enum Sort {
     Calls,
     Change,
     Elapsed,
+    MeanElapsed,
     Failed,
 }
 
@@ -31,6 +32,8 @@ impl Sort {
                 .then_with(|| b.current.calls.cmp(&a.current.calls)),
             Self::Elapsed => (b.current.total_elapsed_ms, b.previous.total_elapsed_ms)
                 .cmp(&(a.current.total_elapsed_ms, a.previous.total_elapsed_ms)),
+            Self::MeanElapsed => (b.current.mean_elapsed_ms, b.previous.mean_elapsed_ms)
+                .cmp(&(a.current.mean_elapsed_ms, a.previous.mean_elapsed_ms)),
             Self::Failed => {
                 (b.current.failed, b.previous.failed).cmp(&(a.current.failed, a.previous.failed))
             }
@@ -327,7 +330,12 @@ impl Board {
                 TOTAL_W,
                 Sort::Elapsed,
             ))
-            .child(heading_cell(loc.pick("평균 경과", "Mean elapsed"), MEAN_W))
+            .child(sort_heading(
+                "tc-command-sort-mean",
+                loc.pick("평균 경과", "Mean elapsed"),
+                MEAN_W,
+                Sort::MeanElapsed,
+            ))
             .child(heading_cell(loc.pick("측정", "Timed"), TIMED_W))
             .child(sort_heading(
                 "tc-command-sort-failed",

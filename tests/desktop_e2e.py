@@ -33,6 +33,7 @@ def main():
     parser.add_argument("--chrome-transport", action="store_true", help="Exercise Chrome host transport repair")
     parser.add_argument("--command-drilldown", action="store_true", help="Exercise By Command with synthetic calls")
     parser.add_argument("--command-triage", action="store_true", help="Exercise By Command failure triage")
+    parser.add_argument("--command-mean", action="store_true", help="Exercise By Command mean elapsed ranking")
     parser.add_argument("--slowest-tool-calls", action="store_true", help="Exercise the global Log's Slowest-first order")
     parser.add_argument("--session-tool-calls", action="store_true", help="Exercise Session Detail tool call disclosure")
     parser.add_argument("--captures", type=Path, help="Save screenshots of the native window")
@@ -212,7 +213,7 @@ def main():
                         time.sleep(.1)
                     assert shot.exists(), "Build aitm-desktop with --features visual-tests for Metal captures"
                 else:
-                    retina = args.command_drilldown or args.command_triage or args.slowest_tool_calls
+                    retina = args.command_drilldown or args.command_triage or args.command_mean or args.slowest_tool_calls
                     options = [] if retina else ["--screenshot-scale", "1"]
                     shot = ui("get-app-state", *options)["screenshot"]["path"]
                 shutil.copy2(shot, args.captures / (name + ".png"))
@@ -601,26 +602,134 @@ def main():
             wait("qa-prior")
             print("Passed exact command drill-down, combined filters, failure duration, source session, clearing and prior period.")
 
+        def command_order(expected, names):
+            command_ids = {f"tc-command-{name}": name for name in names}
+            deadline = time.monotonic() + 15
+            actual = []
+            while time.monotonic() < deadline:
+                with closing(foreground.accessibility.elements(desktop.pid)) as elements:
+                    actual = [command_ids[key] for key, _ in elements if key in command_ids]
+                if actual == expected:
+                    return
+                time.sleep(.15)
+            raise AssertionError(f"Expected command order {expected}, got {actual}\n{tree()}")
+
+        def command_mean():
+            def tr(ko, en):
+                return en if env.get("AITM_LOCALE") == "en" else ko
+
+            calls = ["cargo check", "git status", "cargo build", "cargo clippy", "echo", "npm run", "git diff"]
+            total = ["cargo check", "git status", "cargo build", "cargo clippy", "npm run", "git diff", "echo"]
+            mean = ["git status", "cargo check", "cargo build", "cargo clippy", "npm run", "git diff", "echo"]
+            lifetime = ["git diff", "git status", "cargo build", "cargo clippy", "cargo check", "npm run", "echo"]
+            failures = ["git status", "cargo build", "git diff"]
+
+            def order(expected):
+                command_order(expected, calls)
+
+            def metrics(current, name):
+                row = re.split(r"^\s*\d+ button ", current, flags=re.M)
+                values = next(part for part in row if part.startswith(name + "\n"))
+                return re.findall(r"^\s*\d+ text (.+)$", values, flags=re.M)
+
+            search = tr("툴콜 검색", "Search tool calls")
+            mean_selected = tr("평균 경과 ↓", "Mean elapsed ↓")
+            press(tr("툴콜", "Tool Calls"))
+            press("tc-win-1h")
+            press("tc-layout-stats")
+            press("tc-source-toggle")
+            press("tc-source-opt-Codex")
+            press("tc-stats-tab-model")
+            button("command-model · 14")
+            press("tc-layout-stats")
+            press("tc-stats-tab-command")
+            wait(tr("호출 ↓", "Calls ↓"))
+            order(calls)
+            press("tc-command-sort-total")
+            wait(tr("총 경과 ↓", "Total elapsed ↓"))
+            order(total)
+            press("tc-command-sort-mean")
+            wait(mean_selected)
+            order(mean)
+            compared = tree()
+            expected = {
+                "git status": ["9.0s", "—", "9.0s", "—", "1/2", "—"],
+                "cargo check": ["16.0s", "6.0s", "2.0s", "6.0s", "8/8", "1/1"],
+                "npm run": ["0ms", "—", "0ms", "—", "1/1", "—"],
+                "git diff": ["—", "31.0s", "—", "31.0s", "—", "1/1"],
+                "echo": ["—", "—", "—", "—", "0/1", "—"],
+            }
+            for name, values in expected.items():
+                assert metrics(compared, name)[3:9] == values, compared
+            print(f"1h Calls {calls}; Total {total}; Mean {mean}.")
+            print(f"Current/prior total, mean and timed cells verified for {', '.join(expected)}.")
+            capture("01-mean-comparison")
+
+            press("tc-win-all")
+            order(lifetime)
+            wait(mean_selected)
+            all_time = tree()
+            assert metrics(all_time, "cargo check")[:5] == ["9", "22.0s", "2.4s", "9/9", "0/9"], all_time
+            print(f"Lifetime Mean {lifetime}. cargo check displayed 22.0s total, 2.4s mean and 9/9 timed.")
+            absent(tr("호출 증감", "Call change"))
+            capture("02-lifetime-mean")
+            press("tc-win-1h")
+            order(mean)
+            press("tc-command-sort-total")
+            order(total)
+            press("tc-command-sort-calls")
+            order(calls)
+            press("tc-command-sort-mean")
+            set_field(search, "cargo")
+            order(["cargo check", "cargo build", "cargo clippy"])
+            press("tc-command-failures-only")
+            order(["cargo build"])
+            press("tc-command-sort-total")
+            order(["cargo build"])
+            wait("Value: cargo")
+            press("tc-command-sort-mean")
+            set_field(search, "exec")
+            order(failures)
+
+            press("tc-command-git status")
+            wait(tr("명령어: git status ✕", "Command: git status ✕"))
+            wait(tr("소스: Codex ▾", "Source: Codex ▾"))
+            wait("command-model ✕")
+            wait(tr("툴콜 로그 (2건)", "Tool Call Log (2)"))
+            wait("git status qa-untimed")
+            wait("git status qa-timed")
+            wait("Value: exec")
+            for target in ("qa-other-model", "qa-other-client", "qa-argument-only"):
+                absent(target)
+            button("exec_command · git status qa-timed")
+            wait("9.00s (9000ms)")
+            button(tr("세션 열기", "Open session") + " · QA Command Session")
+            wait(tr("세션 상세", "Session Detail"))
+            wait(tr("이름 편집", "Edit name"))
+            button(tr("닫기", "Close"))
+            press("tc-log-pill-command")
+            press("tc-layout-stats")
+            wait(mean_selected)
+            order(failures)
+            press("tc-command-git diff")
+            wait(tr("명령어: git diff · 직전 기간 ✕", "Command: git diff · Prior period ✕"))
+            wait(tr("툴콜 로그 (1건)", "Tool Call Log (1)"))
+            wait("git diff qa-prior-only")
+            print("Passed mean elapsed ranking against Calls and Total, timed coverage, both tie breaks, lifetime mean, "
+                  "source/model/search/failure retention, and exact current/prior Log and originating session.")
+
         def command_triage():
             english = env.get("AITM_LOCALE") == "en"
-            ax = foreground.accessibility
 
             def tr(ko, en):
                 return en if english else ko
 
             ranked = ["git status", "npm run", "cargo build", "cargo check", "git diff"]
             unfiltered = ranked + ["cargo test", "echo"]
-            command_ids = {f"tc-command-{name}": name for name in unfiltered + ["pytest", "git show", "git log"]}
+            names = unfiltered + ["pytest", "git show", "git log"]
 
             def order(expected):
-                deadline = time.monotonic() + 15
-                actual = []
-                while time.monotonic() < deadline:
-                    actual = [command_ids[key] for key, _ in ax.elements(desktop.pid) if key in command_ids]
-                    if actual == expected:
-                        return
-                    time.sleep(.15)
-                raise AssertionError(f"Expected command order {expected}, got {actual}\n{tree()}")
+                command_order(expected, names)
 
             search = tr("툴콜 검색", "Search tool calls")
             press(tr("툴콜", "Tool Calls"))
@@ -846,7 +955,7 @@ def main():
 
         try:
             if (args.local_only or args.doctor_only or args.codex_doctor or args.chrome_transport
-                    or args.command_drilldown or args.command_triage or args.session_tool_calls
+                    or args.command_drilldown or args.command_triage or args.command_mean or args.session_tool_calls
                     or args.slowest_tool_calls):
                 env["AITM_SKIP_ONBOARDING"] = "1"
             if args.doctor_only:
@@ -860,13 +969,17 @@ def main():
                 time.sleep(.05)
             if not key_path.exists():
                 raise RuntimeError("The isolated collector did not start")
-            if args.command_drilldown or args.command_triage or args.session_tool_calls or args.slowest_tool_calls:
+            if (args.command_drilldown or args.command_triage or args.command_mean
+                    or args.session_tool_calls or args.slowest_tool_calls):
                 seed_command_drilldown(Path(env["AITM_HOME"]), cli, triage=args.command_triage,
-                                       slowest=args.slowest_tool_calls)
+                                       slowest=args.slowest_tool_calls, mean=args.command_mean)
             desktop = start("aitm-desktop")
             tree()
             if args.command_triage:
                 command_triage()
+                return
+            if args.command_mean:
+                command_mean()
                 return
             if args.command_drilldown:
                 command_drilldown()
