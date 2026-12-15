@@ -378,9 +378,10 @@ if ($Action -eq 'SlowestToolCalls') {
     $null = Wait-UI 'Tool Call Log (211)'
     Click-Button 'Load more (111 remaining)' -AutomationId 'tc-log-load-more'
     $null = Wait-UI 'Load more (11 remaining)' -AutomationId 'tc-log-load-more'
-    Get-Content -LiteralPath (Join-Path $env:AITM_HOME 'slowest-update.jsonl') |
-        & (Join-Path $Package 'aitm.exe') tool-calls --ingest
-    if ($LASTEXITCODE -ne 0) { throw 'Could not ingest the updated duration and new call.' }
+    $updateFile = Join-Path $env:AITM_HOME 'slowest-update.jsonl'
+    $ingest = Start-Process -FilePath (Join-Path $Package 'aitm.exe') -ArgumentList 'tool-calls', '--ingest' `
+        -RedirectStandardInput $updateFile -NoNewWindow -Wait -PassThru
+    if ($ingest.ExitCode -ne 0) { throw "Could not ingest the updated duration and new call (exit $($ingest.ExitCode))." }
     $null = Wait-UI 'Tool Call Log (212)'
     Wait-LogRow 0 'git status qa-rank-slowest'
     Wait-LogRow 1 'git status qa-rank-promoted'
