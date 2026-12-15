@@ -104,6 +104,46 @@ impl Board {
         self.run_doctor(None, c);
     }
 
+    pub(super) fn doctor_status_button(&self, compact: bool, c: &Context<Self>) -> Control {
+        let status_label = if self.status.is_none() {
+            if compact {
+                t("로컬 연결 정상", "Connected")
+            } else {
+                t("로컬 연결 정상", "Local connected")
+            }
+        } else if compact {
+            t("수집기 연결 대기", "Connecting")
+        } else {
+            t("수집기 연결 대기", "Waiting for collector")
+        };
+        raw_control(
+            "top-open-doctor",
+            format!("{status_label} · Doctor"),
+            false,
+            c,
+            |b, _, c| b.open_global_doctor(c),
+        )
+        .mr(px(if compact { 4. } else { 6. }))
+        .h(px(26.))
+        .px(px(7.))
+        .gap(px(6.))
+        .bg(gpui::transparent_black())
+        .border_color(gpui::transparent_black())
+        .hover(|s| s.bg(rgb(RAISED)).border_color(rgb(LINE)))
+        .tooltip(tip(t("관측 진단 · Doctor 열기", "Open Observation Doctor")))
+        .child(
+            div()
+                .flex_none()
+                .size(px(7.))
+                .rounded_full()
+                .bg(rgb(if self.status.is_none() { GREEN } else { AMBER })),
+        )
+        .child(
+            txt(status_label, if compact { 11. } else { 12. }, SUB).font_weight(FontWeight::MEDIUM),
+        )
+        .child(txt("Doctor", if compact { 11. } else { 12. }, ACCENT))
+    }
+
     pub(super) fn issue_doctor_button(&self, id: &'static str, c: &Context<Self>) -> Control {
         let source = self.source.clone();
         button(
