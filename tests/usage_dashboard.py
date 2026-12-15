@@ -1,11 +1,15 @@
 """Check the pinned CLI and the richer offline event contract on synthetic logs."""
 import argparse
+from contextlib import closing
+from datetime import datetime
 import json
 import os
 from pathlib import Path
 import shutil
 import socket
+import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -61,6 +65,82 @@ def safe(raw):
     return raw
 
 
+def antigravity_db(path, rows):
+    """Only the generation usage and planner timestamp fields read by Tokscale."""
+    def varint(n):
+        return bytes([n]) if n < 128 else bytes([128 | (n & 127)]) + varint(n >> 7)
+
+    def field(key, value):
+        if isinstance(value, int):
+            return varint(key << 3) + varint(value)
+        if isinstance(value, str):
+            value = value.encode()
+        return varint(key << 3 | 2) + varint(len(value)) + value
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE gen_metadata(idx INTEGER, data BLOB)")
+        db.execute("CREATE TABLE steps(step_type INTEGER, metadata BLOB)")
+        for idx, (stamp, model, label, response, tokens) in enumerate(rows):
+            # 5 output includes 2 reasoning tokens. Total = input + 5 + 7 cached.
+            usage = field(2, tokens) + field(3, 5) + field(5, 7) + field(9, 2) + field(10, 3)
+            if response:
+                usage += field(11, response)
+            chat = field(4, usage) + field(19, model) + field(21, label)
+            db.execute("INSERT INTO gen_metadata VALUES (?, ?)", (idx, field(1, chat)))
+            metadata = field(1, field(1, stamp)) + field(9, usage) + field(20, field(3, idx))
+            db.execute("INSERT INTO steps VALUES (15, ?)", (metadata,))
+
+
+def orca_session_root(profile):
+    app_data = ("AppData/Roaming" if os.name == "nt" else
+                "Library/Application Support" if sys.platform == "darwin" else ".config")
+    return profile/app_data/"orca/agy-sessions"
+
+
+def check_orca_usage(profile, config, cli, env):
+    # These existing conversations predate the refresh. The first scan already
+    # cached Codex and Claude. A second scan must not add another copy.
+    homes = orca_session_root(profile)
+    midnight = int(datetime.fromisoformat("2026-12-16T00:00:00+09:00").timestamp())
+    neon = "gemini-4-neon"
+    before = (midnight-1, neon, "Gemini 4 Neon (XHigh)", "reply-0", 100)
+    after = (midnight, neon, "Gemini 4 Neon (High)", "reply-1", 200)
+    other = (midnight-2, "unknown-test-model", "Other", "", 300)
+    antigravity_db(homes/"first/conversations/a.db", [before, after, (*before[:3], "reply-2", 50)])
+    antigravity_db(homes/"second/conversations/b.db", [after, other])
+    antigravity_db(profile/".gemini/antigravity-cli/conversations/c.db", [after, (*after[:3], "reply-4", 100)])
+    antigravity_db(homes/"first/cache/ignored.db", [(*before[:3], "ignored", 900)])
+    configured = profile/"extra"
+    antigravity_db(configured/"d.db", [(*other[:3], "reply-3", 20)])
+    settings = config/"settings.json"
+    data = json.loads(settings.read_bytes())
+    # Only the first Orca home needs discovery. Preserve explicit paths, and
+    # count a record with no response ID just once across overlapping paths.
+    data["scanner"]["extraScanPaths"] = {"antigravity-cli": [str(homes/"second/conversations"), str(configured)]}
+    put(settings, json.dumps(data))
+    original = settings.read_bytes()
+
+    def report(day):
+        query = {"period": {"Custom": [day, day]}, "group": "Model", "clients": ["antigravity-cli"]}
+        raw = subprocess.check_output([*cli, "--refresh", "--wait", "30", "--query", json.dumps(query)],
+                                      env=dict(env, TZ="Asia/Seoul"), timeout=40)
+        result = json.loads(safe(raw))
+        assert result["status"] == "ready" and result["timezone"] == "Asia/Seoul"
+        return result["report"]
+
+    first = report("2026-12-15")
+    models = {tuple(row["key"]["Model"]): row for row in first["rows"]}
+    assert models[("google", neon)]["tokens"] == 112 + 62, models
+    unknown = models[("antigravity", "unknown-test-model")]
+    assert unknown["tokens"] == 312 + 32 and unknown["cost_usd"] is None
+    assert first["summary"]["messages"] == 4 and first["summary"]["tokens"] == 518
+    second = report("2026-12-16")
+    assert second["summary"]["messages"] == 2 and second["summary"]["tokens"] == 212 + 112
+    assert report("2026-12-15") == first
+    assert settings.read_bytes() == original
+
+
 def exercise(bins, root):
     profile = root/"profile"
     config = logs(profile)
@@ -68,7 +148,7 @@ def exercise(bins, root):
     helpers.mkdir()
     for name in ["tokscale", "aitm-usage-events"]:
         shutil.copy2(bins/(name+EXE), helpers/(name+EXE))
-    env = dict(os.environ, TZ="America/New_York", AITM_HOME=str(root/"data"),
+    env = dict(os.environ, TZ="America/New_York", AITM_HOME=str(root/"data"), ORCA_DATA_DIR=str(root/"unrelated"),
                AITM_AUTO_DISCOVERY="0", AITM_TOKSCALE="1", AITM_TOKSCALE_HOME=str(profile),
                AITM_TOKSCALE_BIN=str(helpers/("tokscale"+EXE)), TOKSCALE_CONFIG_DIR=str(config))
     # A failing local proxy also makes an accidental catalog refresh visible on Windows.
@@ -181,6 +261,8 @@ def exercise(bins, root):
             assert b"Custom date range end (2026-10-31) must be on or after start (2026-11-01)" in invalid.stderr
         assert wait("ready", *reversed_dates, "--all")["report"] == ordered
 
+        check_orca_usage(profile, config, cli, env)
+        good = wait("ready", *q)
         (helpers/("aitm-usage-events"+EXE)).rename(helpers/"held-helper")
         run([*cli, "--refresh", *q])
         failed = wait("failed", *q)
@@ -243,7 +325,7 @@ def exercise(bins, root):
                     finally:
                         if child.poll() is None:
                             child.kill()
-        print("Passed pinned graph/models/monthly/hourly, native Codex + Claude reconciliation, UTC offsets, Warp, privacy, dashboard query validation, and retained last-good IPC.")
+        print("Passed pinned graph/models/monthly/hourly, native Codex + Claude reconciliation, Orca Antigravity refresh, UTC offsets, Warp, privacy, dashboard query validation, and retained last-good IPC.")
     finally:
         daemon.terminate()
         daemon.wait(timeout=10)

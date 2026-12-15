@@ -78,8 +78,16 @@ def install_events(bin_dir, target, triple=None):
     triple = triple or triples[target]
     manifest = Path(__file__).resolve().parents[1] / "adapters/tokscale/events/Cargo.toml"
     build = CACHE.parent / "usage-events"
-    subprocess.run(["cargo", "build", "--release", "--locked", "--manifest-path", manifest,
-                    "--target", triple, "--target-dir", build], check=True)
+    # An archived checkout can have older mtimes than the previous helper in
+    # this target directory. Make the helper's own inputs part of Cargo's
+    # fingerprint without invalidating the pinned Tokscale dependencies.
+    fingerprint = hashlib.sha256()
+    for source in [manifest, manifest.with_name("Cargo.lock"), *sorted((manifest.parent/"src").rglob("*.rs"))]:
+        fingerprint.update(source.relative_to(manifest.parent).as_posix().encode() + b"\0")
+        fingerprint.update(hashlib.sha256(source.read_bytes()).digest())
+    subprocess.run(["cargo", "rustc", "--release", "--locked", "--manifest-path", manifest,
+                    "--target", triple, "--target-dir", build, "--bin", "aitm-usage-events",
+                    "--", f"-Cmetadata={fingerprint.hexdigest()}"], check=True)
     name = "aitm-usage-events" + (".exe" if target.startswith("win32") else "")
     bin_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(build / triple / "release" / name, bin_dir / name)

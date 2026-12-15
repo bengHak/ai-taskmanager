@@ -3,7 +3,10 @@ mod warp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{self, Write};
-use tokscale_core::{LocalParseOptions, ScannerSettings, UnifiedMessage, sessions::EstimateStatus};
+use std::path::PathBuf;
+use tokscale_core::{
+    LocalParseOptions, PathRoot, ScannerSettings, UnifiedMessage, sessions::EstimateStatus,
+};
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -143,19 +146,61 @@ fn record<'a>(m: &'a UnifiedMessage, file_times: &std::collections::HashSet<i64>
     }
 }
 
+fn orca_data_dirs(home: &str, use_env_roots: bool) -> Vec<PathBuf> {
+    if use_env_roots
+        && let Some(dir) = std::env::var_os("ORCA_DATA_DIR").filter(|dir| !dir.is_empty())
+    {
+        return vec![PathBuf::from(dir)];
+    }
+    // Follow Tokscale's profile isolation, including an explicit AITM_TOKSCALE_HOME.
+    vec![
+        PathBuf::from(PathRoot::AppData.resolve_with_env_strategy(home, use_env_roots))
+            .join("orca"),
+        #[cfg(windows)]
+        PathBuf::from(home).join("AppData/Local/orca"),
+        #[cfg(not(any(windows, target_os = "macos")))]
+        PathBuf::from(PathRoot::XdgData.resolve_with_env_strategy(home, use_env_roots))
+            .join("orca"),
+    ]
+}
+
+// Orca gives each Antigravity CLI session its own app-data directory. Include
+// historical sessions in the same scan as the standard CLI and IDE stores so
+// Tokscale applies its usual file and response ID deduplication and pricing.
+fn add_orca_conversations(home: &str, options: &mut LocalParseOptions) {
+    for dir in orca_data_dirs(home, options.use_env_roots) {
+        let Ok(sessions) = dir.join("agy-sessions").read_dir() else {
+            continue;
+        };
+        for session in sessions.flatten() {
+            if !session.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let path = session.path().join("conversations");
+            if path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+                options
+                    .scanner_settings
+                    .extra_scan_paths
+                    .entry("antigravity-cli".into())
+                    .or_default()
+                    .push(path);
+            }
+        }
+    }
+}
+
 fn filesystem_timestamps(
+    home: &str,
     options: &LocalParseOptions,
-) -> Result<std::collections::HashSet<i64>, String> {
-    let home = tokscale_core::get_home_dir_string(&options.home_dir)?;
+) -> std::collections::HashSet<i64> {
     let clients = vec!["codex".into(), "claude".into()];
     let scan = tokscale_core::scan_all_clients_with_scanner_settings(
-        &home,
+        home,
         &clients,
         options.use_env_roots,
         &options.scanner_settings,
     );
-    Ok(scan
-        .files
+    scan.files
         .iter()
         .flatten()
         .filter_map(|file| {
@@ -168,7 +213,7 @@ fn filesystem_timestamps(
                 .ok()?;
             i64::try_from(modified.as_millis()).ok()
         })
-        .collect())
+        .collect()
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -179,7 +224,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .ok()
             .and_then(|file| serde_json::from_reader::<_, Settings>(file).ok())
             .unwrap_or_default();
-    let options = LocalParseOptions {
+    let mut options = LocalParseOptions {
         use_env_roots: home_dir.is_none(),
         home_dir,
         scanner_settings: settings.scanner,
@@ -188,7 +233,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Codex and Claude can substitute a file's modification time when an
     // observation has no timestamp. Never assign those ambiguous instants to
     // a local day or hour, even if a genuine event coincides with the mtime.
-    let timestamps = filesystem_timestamps(&options)?;
+    let home = tokscale_core::get_home_dir_string(&options.home_dir)?;
+    let timestamps = filesystem_timestamps(&home, &options);
+    add_orca_conversations(&home, &mut options);
     let rows = tokio::runtime::Runtime::new()?
         .block_on(tokscale_core::parse_local_unified_messages(options))?;
     let mut output = io::BufWriter::new(io::stdout().lock());

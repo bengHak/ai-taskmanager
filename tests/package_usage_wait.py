@@ -10,13 +10,13 @@ import tempfile
 import time
 import zipfile
 
-from usage_dashboard import EXE, ROOT, THREAD, logs, put
+from usage_dashboard import EXE, ROOT, THREAD, antigravity_db, logs, orca_session_root, put
 
 
 def exercise(package, bins, root):
     home = root / "profile"
     stamp = "2026-11-01T16:30:00Z"  # November 2 in the CLI's display zone.
-    logs(home, times=[stamp])  # Includes a second client to exercise query filtering.
+    config = logs(home, times=[stamp])  # Includes a second client to exercise query filtering.
     codex = home / f".codex/sessions/rollout-2026-11-01T03-59-00-{THREAD}.jsonl"
 
     def seed(tokens):
@@ -175,6 +175,38 @@ def exercise(package, bins, root):
                 daemon.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 daemon.kill()
+
+    # Restart from the extracted ZIP with the warm profile. Use the real
+    # sibling helper, without the gate or an explicit binary override.
+    for name in ("AITM_TOKSCALE_BIN", "AITM_TEST_SCAN_GATE", "AITM_TEST_REAL_EVENTS"):
+        env.pop(name)
+    settings = config / "settings.json"
+    original = settings.read_bytes()
+    other = root / "other profile"
+    env.update(HOME=str(other), USERPROFILE=str(other), APPDATA=str(other / "AppData/Roaming"),
+               LOCALAPPDATA=str(other / "AppData/Local"), ORCA_DATA_DIR=str(orca_session_root(other).parent))
+    for profile, tokens in [(home, 100), (other, 900)]:
+        antigravity_db(orca_session_root(profile) / "old/conversations/neon.db", [
+            (1797346799, "gemini-4-neon", "Gemini 4 Neon (XHigh)", f"response-{tokens}", tokens),
+        ])  # Dec 15 at 23:59:59 in Seoul.
+    dashboard = [cli, "usage", "dashboard", "--query", json.dumps({
+        "period": {"Custom": ["2026-12-15", "2026-12-15"]}, "group": "Model",
+    })]
+    with subprocess.Popen([bins / ("aitm-daemon" + EXE)], env=env, stdin=subprocess.DEVNULL) as daemon:
+        try:
+            until(lambda: subprocess.run([cli, "snapshot"], env=env, capture_output=True,
+                                         timeout=5).returncode == 0)
+            for _ in range(2):
+                assert report(run("--refresh"))["status"] == "scanning"
+                value = until(ordinary_ready)
+                assert not value["local_fallback"] and value["timezone"] == "Asia/Seoul"
+                row, = value["report"]["rows"]
+                assert row["key"] == {"Model": ["google", "gemini-4-neon"]}, row
+                assert (row["tokens"], row["sessions"], row["messages"]) == (112, 1, 1), row
+            assert settings.read_bytes() == original
+            print("Bundled helper found historical Orca Neon usage twice in the selected profile only.")
+        finally:
+            daemon.terminate()
 
 
 def main(archive):
