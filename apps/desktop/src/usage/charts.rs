@@ -973,6 +973,42 @@ mod tests {
                 "native Session Detail must close when usage detail opens"
             );
         });
+
+        // 4. Opening the session in Monitor ("Open in Session Explorer") must show
+        // Session Detail on Monitor while preserving `usage.detail` when returning to Usage.
+        cx.update(|_, c| {
+            board.update(c, |b, c| {
+                b.go(Page::Monitor);
+                b.select(("Codex".into(), "sess-codex-0".into()));
+                c.notify();
+            });
+        });
+        draw_virtual(&mut cx);
+        app.read(|c| {
+            let b = board.read(c);
+            assert!(b.page == Page::Monitor);
+            assert!(b.detail, "Session Detail must open on Monitor");
+            assert!(
+                b.usage.detail.is_some(),
+                "Usage detail state must be preserved while visiting Monitor"
+            );
+        });
+        cx.update(|_, c| {
+            board.update(c, |b, c| {
+                b.go(Page::Usage);
+                c.notify();
+            });
+        });
+        draw_virtual(&mut cx);
+        app.read(|c| {
+            let b = board.read(c);
+            assert!(b.page == Page::Usage);
+            assert!(!b.detail);
+            assert!(
+                b.usage.detail.is_some(),
+                "Returning to Usage must restore preserved usage detail"
+            );
+        });
     }
 
     #[cfg(debug_assertions)]

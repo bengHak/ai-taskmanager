@@ -1050,9 +1050,16 @@ mod tests {
     #[test]
     fn codex_rollout_backfill_extracts_matching_cycle_rate_limits() {
         let dir = tempfile::tempdir().unwrap();
-        let sess_dir = dir.path().join("sessions/2026/12/15");
+        let sess_dir = dir
+            .path()
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("15");
         fs::create_dir_all(&sess_dir).unwrap();
-        let reset = 1_797_360_000i64;
+        // Relative to wall-clock time so file mtime always falls inside the cycle window
+        // regardless of the test runner's system clock date.
+        let reset = chrono::Utc::now().timestamp() + 7200;
         let t1 = chrono::DateTime::from_timestamp(reset - 7200, 0)
             .unwrap()
             .to_rfc3339();

@@ -99,7 +99,7 @@ impl State {
             .is_some_and(|outcome| outcome.sample.is_some())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, debug_assertions))]
     pub(super) fn seed_codex_for_test(&mut self, now_sec: i64) {
         let resets_5h = now_sec + 5400;
         let resets_7d = now_sec + 2 * 86400;
@@ -246,8 +246,10 @@ impl Board {
                             });
                         }
                         for win in &sample.windows {
-                            let wkey = history_window_key(win.scope.as_deref(), win.duration_minutes);
-                            let Some((dur, resets)) = win.duration_minutes.zip(win.resets_at) else {
+                            let wkey =
+                                history_window_key(win.scope.as_deref(), win.duration_minutes);
+                            let Some((dur, resets)) = win.duration_minutes.zip(win.resets_at)
+                            else {
                                 continue;
                             };
                             let scope = normalize_scope(win.scope.as_deref());
@@ -368,12 +370,11 @@ impl Board {
         counts
             .iter()
             .enumerate()
-            .filter_map(|(i, &v)| {
-                (v > 0).then(|| {
-                    let x = (i as f32 + 0.5) / BINS as f32;
-                    let h = ((v as f64 / max_v as f64).sqrt()).clamp(0.08, 1.0) as f32;
-                    (x, h)
-                })
+            .filter(|&(_, &v)| v > 0)
+            .map(|(i, &v)| {
+                let x = (i as f32 + 0.5) / BINS as f32;
+                let h = ((v as f64 / max_v as f64).sqrt()).clamp(0.08, 1.0) as f32;
+                (x, h)
             })
             .collect()
     }
@@ -381,6 +382,7 @@ impl Board {
     /// Chart 1-3: Subscription Quota 2D Trajectory rendered directly below Section A's
     /// selected window pills and above Section B's local repo/worktree/folder breakdown,
     /// synced 1-to-1 with the active window pill (no duplicate window switcher).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn quota_trajectory_section(
         &mut self,
         provider: Provider,
@@ -391,7 +393,8 @@ impl Board {
         w: &Window,
         c: &Context<Self>,
     ) -> Div {
-        let active_key = history_window_key(active_win.scope.as_deref(), active_win.duration_minutes);
+        let active_key =
+            history_window_key(active_win.scope.as_deref(), active_win.duration_minutes);
         let snaps = self
             .usage
             .quota
@@ -407,7 +410,11 @@ impl Board {
         let local_bins = if self.usage.quota_chart_mut(provider).show_local_overlay {
             traj.as_ref()
                 .map(|tr| {
-                    self.local_activity_timing_bins(provider, tr.window_start_sec, tr.window_end_sec)
+                    self.local_activity_timing_bins(
+                        provider,
+                        tr.window_start_sec,
+                        tr.window_end_sec,
+                    )
                 })
                 .unwrap_or_default()
         } else {
@@ -429,12 +436,7 @@ impl Board {
         )
     }
 
-    pub(super) fn subscriptions(
-        &mut self,
-        width: f32,
-        w: &Window,
-        c: &mut Context<Self>,
-    ) -> Div {
+    pub(super) fn subscriptions(&mut self, width: f32, w: &Window, c: &mut Context<Self>) -> Div {
         let now = chrono::Utc::now().timestamp();
         self.maybe_auto_refresh_subscriptions(now, c);
 
@@ -617,9 +619,7 @@ impl Board {
         }
 
         let mut out = col().w_full().min_w_0().child(meta);
-        if expanded
-            && let Some(credits) = &s.credits
-        {
+        if expanded && let Some(credits) = &s.credits {
             for credit in credits {
                 let expiry = credit
                     .expires_at

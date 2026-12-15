@@ -158,7 +158,7 @@ impl ParticleMorphEngine {
         self.clock = clock;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, debug_assertions))]
     pub fn set_fast_durations_for_test(&mut self) {
         self.duration = Duration::from_millis(220);
         self.ripple_duration = Duration::from_millis(100);

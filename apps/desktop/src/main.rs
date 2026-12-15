@@ -835,7 +835,9 @@ impl Board {
         self.prompts.get(&s.source)?.get(&s.id)
     }
     fn select(&mut self, key: Key) {
-        self.usage.detail = None;
+        if self.page == Page::Usage {
+            self.usage.detail = None;
+        }
         let session_changed = self.selected.as_ref() != Some(&key);
         if session_changed {
             self.chrome_prompt = None;
@@ -1304,7 +1306,7 @@ impl Render for Board {
             center = center.child(content);
         }
         if self.detail
-            && self.usage.detail.is_none()
+            && !(self.page == Page::Usage && self.usage.detail.is_some())
             && self.page != Page::Onboarding
             && let Some(s) = self.chosen_rc()
         {
