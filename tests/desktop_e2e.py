@@ -1124,7 +1124,8 @@ def main():
                     or args.command_mean or args.session_tool_calls or args.slowest_tool_calls):
                 env["AITM_SKIP_ONBOARDING"] = "1"
             if args.doctor_only:
-                env.update(AITM_LOCALE="en", GEMINI_CLI_HOME=directory, ORCA_DATA_DIR=directory)
+                env.setdefault("AITM_LOCALE", "en")
+                env.update(GEMINI_CLI_HOME=directory, ORCA_DATA_DIR=directory)
                 provider = Path(directory) / "antigravity-cli"
                 provider.mkdir()
             collector = start("aitm-daemon")
@@ -1165,7 +1166,13 @@ def main():
                 doctor_fix_gui()
                 return
             if args.doctor_only:
-                wait("Local connected")
+                def tr(ko, en):
+                    return en if env["AITM_LOCALE"] == "en" else ko
+
+                compact = env.get("AITM_QA_WINDOW") == "compact"
+                wait(tr("로컬 연결 정상", "Connected" if compact else "Local connected"))
+                issues = tr("관측 문제", "Observation Issues")
+                repair = tr("이 세션 복구 (Doctor Fix)", "Repair this session (Doctor Fix)")
                 sid = "1567b53e-591b-43bd-9949-46e42b549867"
                 when = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=1)
                 for seq, kind in enumerate(["agent.state", "observer.lost"], 1):
@@ -1175,23 +1182,28 @@ def main():
                     if seq == 1:
                         event["payload"] = {"state":"working"}
                     cli("replay", input=json.dumps(event)+"\n", stdout=None)
-                wait("Observation Issues   1")
-                click(r"button .*Observation Issues   1")
+                wait(issues + "   1")
+                click(r"button .*" + re.escape(issues + "   1"))
                 click(r"button .*" + sid[:8])
-                wait("Check connection")
-                button("Check connection")
-                wait("Observation Doctor")
-                wait("Repair this session")
+                wait(tr("연결 확인", "Check connection"))
+                button(tr("연결 확인", "Check connection"))
+                wait(tr("관측 진단 · Doctor", "Observation Doctor"))
+                wait(repair)
+                capture("idle-doctor-ready")
                 with sqlite3.connect(provider/"conversation_summaries.db") as db:
                     db.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, status TEXT, killed INTEGER, last_modified_time TEXT)")
                     db.execute("INSERT INTO conversation_summaries VALUES (?, 'CASCADE_RUN_STATUS_IDLE', 0, ?)", (sid,dt.datetime.now(dt.timezone.utc).isoformat()))
-                button("Repair this session")
-                wait("Verified idle state and cleared observation issue")
+                button(repair)
+                wait(tr("유휴 상태 복원 확인", "Verified idle state and cleared observation issue"))
+                capture("idle-doctor-repaired")
                 saved = json.loads(cli("snapshot"))["sessions"][0]
                 assert saved["agent_state"]=="done" and saved["marks"][-1]["phase"]=="Inactive"
                 assert any(m["phase"]=="Gap" for m in saved["marks"]) and not saved.get("acknowledged_issue")
-                button("‹  Explorer")
-                wait("Observation Issues   0")
+                button(tr("‹  모니터", "‹  Explorer"))
+                if compact:
+                    wait("text " + sid)
+                    button(tr("닫기", "Close"))
+                wait(issues + "   0")
                 print("Passed desktop Doctor entry, scoped idle repair, and issue-list refresh.")
                 return
             wait("로컬 연결 정상")
