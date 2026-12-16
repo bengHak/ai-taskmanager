@@ -131,15 +131,36 @@ impl Budget {
     }
 }
 fn label(value: Option<&Value>) -> Option<String> {
+    display_label(value, " ._()-")
+}
+fn display_label(value: Option<&Value>, punctuation: &str) -> Option<String> {
     let v = value?.as_str()?.trim();
+    let lower = v.to_ascii_lowercase();
     if v.is_empty()
         || v.len() > 72
+        || uuid::Uuid::try_parse(v).is_ok()
         || !v
             .chars()
-            .all(|c| c.is_alphanumeric() || " ._()-".contains(c))
-        || ["sk-", "sk_", "ghp_", "gho_", "xox", "github_pat_"]
-            .iter()
-            .any(|p| v.to_ascii_lowercase().contains(p))
+            .all(|c| c.is_alphanumeric() || punctuation.contains(c))
+        || [
+            "sk-",
+            "sk_",
+            "ghp_",
+            "gho_",
+            "ghu_",
+            "ghs_",
+            "ghr_",
+            "xox",
+            "github_pat_",
+            "bearer ",
+            "akia",
+            "aiza",
+            "glpat-",
+            "xai-",
+            "eyj",
+        ]
+        .iter()
+        .any(|p| lower.contains(p))
     {
         None
     } else {
@@ -679,6 +700,33 @@ mod tests {
         assert_eq!(s.banked, None);
         assert!(s.account.is_some());
         assert!(!format!("{s:?}").contains("private@example.test"));
+    }
+    #[test]
+    fn antigravity_does_not_display_account_ids_paths_or_credentials_as_scopes() {
+        let row = json!({
+            "account": {"id": "opaque-account-id"},
+            "plan": "Bearer fixture",
+            "metrics": [{"label": "Weekly", "used_percent": 21.0}]
+        });
+        let sample = antigravity::parse(&[&row]).unwrap();
+        assert_eq!(sample.plan, None);
+        assert_eq!(sample.windows[0].scope.as_deref(), Some("Unknown group"));
+
+        for name in [
+            "/private/profile",
+            r"C:\private\profile",
+            "owner@example.test",
+            "ghs_fixture",
+            "00000000-0000-4000-8000-000000000001",
+        ] {
+            let payload = json!({"groups": [{
+                "id": "opaque-account-id",
+                "name": name,
+                "buckets": [{"window": "5h", "used_percent": 30.0}]
+            }]});
+            let sample = antigravity::parse_agy_cli_json(&payload).unwrap();
+            assert_eq!(sample.windows[0].scope.as_deref(), Some("Unknown group"));
+        }
     }
     #[test]
     fn antigravity_parses_multi_model_groups_without_fabricating_account_or_plan() {

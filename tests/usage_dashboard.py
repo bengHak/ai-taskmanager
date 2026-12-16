@@ -480,10 +480,14 @@ def exercise_subscriptions_quota_breakdown(bins, root):
         p.chmod(0o755)
         if os.name == "nt":
             bat = fake_bin / f"{name}.cmd"
-            put(bat, f'@"{sys.executable}" -u "{p}" %*\r\n')
+            put(bat, f'@"{sys.executable}" -u "{p}" %*\n')
             return bat
         return p
 
+    make_exec("claude", """import sys, json
+assert sys.argv[1:] == ['auth', 'status']
+print(json.dumps({'loggedIn': False, 'authMethod': 'none'}))
+""")
     make_exec("codex", f"""import sys, json
 assert sys.argv[1:] in (['-s', 'read-only', '-a', 'never', 'app-server'], ['app-server']), sys.argv[1:]
 now = {now_sec}
@@ -762,6 +766,9 @@ else:
         ))
         assert [p["provider"] for p in all_doc["providers"]] == [
             "codex", "claude", "antigravity", "grok", "copilot"
+        ]
+        assert [p["failure"] for p in all_doc["providers"]] == [
+            None, "no_account", None, None, None
         ]
         print("Passed subscriptions quota separation, Codex extra credits, Antigravity CLI fallback, Grok/Copilot parity, deleted-worktree survival, and privacy checks.")
     finally:

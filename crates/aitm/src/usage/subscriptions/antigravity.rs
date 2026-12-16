@@ -1,19 +1,32 @@
 use super::*;
 
 fn group_label(value: Option<&Value>) -> Option<String> {
-    let v = value?.as_str()?.trim();
-    if v.is_empty()
-        || v.len() > 72
-        || !v
-            .chars()
-            .all(|c| c.is_alphanumeric() || " ._()-/&+,".contains(c))
-        || ["sk-", "sk_", "ghp_", "gho_", "xox", "github_pat_"]
-            .iter()
-            .any(|p| v.to_ascii_lowercase().contains(p))
+    let name = display_label(value, " ._()-/&+,")?;
+    // A slash can separate model families, but must not expose a filesystem path.
+    if name.contains('/')
+        && !name.split('/').all(|part| {
+            matches!(
+                part.trim().to_ascii_lowercase().trim_end_matches(" models"),
+                "claude" | "gpt" | "gemini" | "openai" | "codex"
+            )
+        })
     {
-        None
-    } else {
-        Some(v.into())
+        return None;
+    }
+    Some(name)
+}
+
+fn group_id_label(id: Option<&Value>) -> Option<String> {
+    // Only translate known model groups. An opaque account ID is never a display label.
+    match id?.as_str()? {
+        "gemini" | "gemini-models" => Some("Gemini Models".into()),
+        "claude-gpt" | "claude-gpt-models" => Some("Claude / GPT Models".into()),
+        "carbon" | "gemini-4-carbon" => Some("Gemini 4 Carbon".into()),
+        "hydrogen" | "gemini-4-hydrogen" => Some("Gemini 4 Hydrogen".into()),
+        "argon" | "gemini-4-argon" => Some("Gemini 4 Argon".into()),
+        "orchestrator" => Some("Orchestrator".into()),
+        // Missing scope means account-wide, which would misattribute a hidden group.
+        _ => Some("Unknown group".into()),
     }
 }
 
@@ -161,12 +174,8 @@ pub(super) fn parse_agy_cli_json(v: &Value) -> Result<Sample, Failure> {
 
     if let Some(groups) = groups {
         for group in groups {
-            let group_scope = group_label(
-                group
-                    .get("name")
-                    .or_else(|| group.get("label"))
-                    .or_else(|| group.get("id")),
-            );
+            let group_scope = group_label(group.get("name").or_else(|| group.get("label")))
+                .or_else(|| group_id_label(group.get("id")));
             let buckets = group
                 .get("buckets")
                 .or_else(|| group.get("metrics"))
@@ -267,11 +276,8 @@ pub(super) fn parse(rows: &[&Value]) -> Result<Sample, Failure> {
         }
         stale |= row["freshness"]["stale"].as_bool().unwrap_or(false);
 
-        let group_scope = group_label(
-            row["account"]
-                .get("label")
-                .or_else(|| row["account"].get("id")),
-        );
+        let group_scope = group_label(row["account"].get("label"))
+            .or_else(|| group_id_label(row["account"].get("id")));
         let Some(metrics) = row["metrics"].as_array() else {
             continue;
         };

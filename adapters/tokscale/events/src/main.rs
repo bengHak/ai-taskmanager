@@ -21,25 +21,39 @@ struct Settings {
 
 // IDs are provider data. Exclude credentials, paths, control characters and free text.
 fn permitted(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
     ![
         "sk-",
         "sk_",
         "ghp_",
         "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
         "github_pat_",
-        "xoxb-",
+        "xox",
         "bearer",
         "akia",
+        "aiza",
+        "glpat-",
+        "xai-",
+        "eyj",
     ]
     .iter()
-    .any(|prefix| value.to_ascii_lowercase().starts_with(prefix))
+    .any(|prefix| lower.starts_with(prefix))
 }
 fn identifier(value: &str, allow_namespace: bool) -> Option<&str> {
     let value = value.trim();
+    // Keep versioned model names such as Claude's @YYYYMMDD, never email addresses.
+    if let Some((_, version)) = value.split_once('@')
+        && !(allow_namespace && version.len() == 8 && version.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
     (!value.is_empty()
         && value.len() <= 200
         && !value.starts_with(['/', '~', '.'])
-        && permitted(value)
+        && value.split('/').all(permitted)
         && value
             .chars()
             .all(|c| c.is_alphanumeric() || "-_.:@".contains(c) || (allow_namespace && c == '/'))
@@ -639,6 +653,22 @@ fn main() {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn identifiers_exclude_emails_paths_and_namespaced_secrets() {
+        for value in [
+            "owner@example.test",
+            "file:///private/profile",
+            r"C:\private\profile",
+            "provider/ghs_fixture",
+            "xai-fixture",
+        ] {
+            assert_eq!(identifier(value, false), None);
+            assert_eq!(identifier(value, true), None);
+        }
+        let model = "anthropic/claude-sonnet@20241022";
+        assert_eq!(identifier(model, true), Some(model));
+    }
 
     fn varint(mut v: u64, out: &mut Vec<u8>) {
         loop {
