@@ -195,6 +195,17 @@ Sessions from Codex, OpenCode, or Hermes whose local metadata includes a parent 
 
 The collector re-scans roughly every 8 seconds. Local counter-based tok/s measures the actual output token increase between two observations. For finer-grained tool and approval events, combine auto-discovery with the hooks or streams below. Demo mode shows only sample sessions from a separate DB.
 
+### Running models from the CLI
+
+With the collector running, check how many sessions are running now and which models they use.
+
+```sh
+aitm snapshot --running-models
+aitm snapshot --running-models --json
+```
+
+Each invocation counts each observed Running session once, grouped by provider and current model. For example, `2  Codex  model="alpha"` means two Codex sessions are using alpha. A missing model appears as `unreported` in text and `null` in JSON. An empty snapshot reports zero. If the snapshot is unavailable, the command exits nonzero and prints a diagnostic to stderr. Plain `aitm snapshot` still returns the full JSON snapshot.
+
 ### Connecting External Client Session State
 
 Use the CLI bundled with your ZIP to list the 64 Monitor client IDs and their display names, then send session events from an existing `events.jsonl` file. Start AITM normally to run the collector before replaying events. Run the commands from the folder containing `events.jsonl`.

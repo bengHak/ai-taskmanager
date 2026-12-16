@@ -1001,7 +1001,8 @@ impl Store {
                 continue;
             }
             for (id, live) in &s.observers {
-                if *live && now - s.observed.get(id).copied().unwrap_or(s.last) > 45000 {
+                if *live && now - s.observed.get(id).copied().unwrap_or(s.last) > OBSERVER_LEASE_MS
+                {
                     self.disconnect(&s, id, "브라우저 관측 신호 만료")?;
                 }
             }
@@ -1700,7 +1701,7 @@ impl Store {
     pub fn expire_inventories(&mut self, now: i64) -> Result<()> {
         let mut q = self.0.prepare_cached("SELECT w.service,w.source,w.observer,w.epoch FROM inventory_watches w JOIN services s ON s.name=w.service WHERE json_extract(s.body,'$.connected')=1 AND json_extract(s.body,'$.at')<?")?;
         let expired = q
-            .query_map([now - 45000], |r| {
+            .query_map([now - OBSERVER_LEASE_MS], |r| {
                 Ok(crate::inventory::Inventory {
                     service: r.get(0)?,
                     source: r.get(1)?,
@@ -1718,7 +1719,7 @@ impl Store {
         }
         let mut q = self.0.prepare_cached("SELECT body FROM sessions WHERE json_extract(body,'$.observers.local-discovery')=1 AND json_extract(body,'$.observed.local-discovery')<?")?;
         let stale = q
-            .query_map([now - 45000], |r| r.get::<_, String>(0))?
+            .query_map([now - OBSERVER_LEASE_MS], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(q);
         for body in stale {

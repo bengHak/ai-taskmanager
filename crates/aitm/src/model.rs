@@ -373,6 +373,18 @@ pub fn contains_lowercase(haystack: &str, lowercase_needle: &str) -> bool {
     haystack.to_lowercase().contains(lowercase_needle)
 }
 
+/// Monitor assigns one group per session, even when several runs overlap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorGroup {
+    NeedsResponse,
+    Running,
+    Unread,
+    Issue,
+    Idle,
+}
+
+pub(crate) const OBSERVER_LEASE_MS: i64 = 45_000;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -408,6 +420,45 @@ pub struct Session {
     pub since: i64,
 }
 impl Session {
+    pub fn current_model(&self) -> Option<&str> {
+        self.local
+            .as_ref()?
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+    }
+    pub fn monitor_group(&self) -> MonitorGroup {
+        if self.has_unacknowledged_issue() {
+            MonitorGroup::Issue
+        } else if self.connected() && matches!(self.phase(), Phase::Waiting | Phase::Blocked) {
+            MonitorGroup::NeedsResponse
+        } else if self.unread() {
+            MonitorGroup::Unread
+        } else if self.connected()
+            && matches!(
+                self.phase(),
+                Phase::Active | Phase::Submitted | Phase::Generating | Phase::Tool
+            )
+        {
+            MonitorGroup::Running
+        } else {
+            MonitorGroup::Idle
+        }
+    }
+    /// A snapshot can arrive between lease expiry and the collector's next sweep.
+    /// Event-driven hooks and streams can be quiet for an entire turn.
+    pub fn has_live_observer_at(&self, now: i64) -> bool {
+        self.observers.iter().any(|(id, live)| {
+            let leased = self.browser_site().is_some()
+                || matches!(id.as_str(), "local-discovery" | "gateway" | "agent-list")
+                || id.starts_with("agent-list/");
+            *live
+                && self.observed.get(id).is_some_and(|&at| {
+                    at > 0 && at <= now && (!leased || now - at <= OBSERVER_LEASE_MS)
+                })
+        })
+    }
     pub fn name(&self) -> &str {
         self.title
             .as_deref()

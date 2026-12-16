@@ -407,12 +407,7 @@ pub fn resolve_with_provider(
 }
 
 pub fn session_model(s: &Session) -> Option<&str> {
-    s.local
-        .as_ref()?
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
+    s.current_model()
 }
 
 pub fn for_session(s: &Session) -> ProviderIcon {

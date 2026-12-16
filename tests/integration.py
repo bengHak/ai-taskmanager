@@ -15,6 +15,7 @@ import time
 
 from codex_doctor import exercise_repair, exercise_scoped_and_global_fix
 from command_stats import exercise_command_stats
+from running_models import exercise_running_models
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "target/debug"
@@ -73,6 +74,7 @@ def exercise(home):
     offline = json.loads(cli("doctor", "--source", "Orca", "--json").stdout)
     assert {"offline", "missing"} <= {row["finding"] for row in offline["checks"]}
     assert not (Path(home) / "events.sqlite3").exists() and not (Path(home) / "ipc.key").exists()
+    exercise_running_models(CLI, DAEMON, env)
 
     # These must fail with a usage error even before a collector is available.
     list_options = [("--tool", "Bash"), ("--status", "failed"), ("--limit", "100"),

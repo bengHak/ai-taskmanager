@@ -157,21 +157,12 @@ pub(super) fn acknowledged_issue_label(s: &Session) -> &'static str {
 }
 
 pub(super) fn category(s: &Session) -> usize {
-    if s.has_unacknowledged_issue() {
-        3
-    } else if s.connected() && matches!(s.phase(), Phase::Waiting | Phase::Blocked) {
-        0
-    } else if s.unread() {
-        2
-    } else if s.connected()
-        && matches!(
-            s.phase(),
-            Phase::Active | Phase::Submitted | Phase::Generating | Phase::Tool
-        )
-    {
-        1
-    } else {
-        4
+    match s.monitor_group() {
+        aitm::MonitorGroup::NeedsResponse => 0,
+        aitm::MonitorGroup::Running => RUNNING_GROUP,
+        aitm::MonitorGroup::Unread => 2,
+        aitm::MonitorGroup::Issue => 3,
+        aitm::MonitorGroup::Idle => 4,
     }
 }
 

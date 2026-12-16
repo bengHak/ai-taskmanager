@@ -14,6 +14,7 @@ import time
 import zipfile
 
 from command_stats import exercise_command_stats
+from running_models import exercise_running_models
 
 
 def check(package, root, version, command, system_install=False):
@@ -61,6 +62,8 @@ def check(package, root, version, command, system_install=False):
 
     reported_version = run(f"{command} --version").decode().strip()
     assert reported_version == f"aitm {version}", reported_version
+    if not system_install:
+        exercise_running_models(cli, daemon, env)
     clients = json.loads(run(f"{command} monitor-clients"))
     assert len(clients) == len(set(clients.values())) == 64 and clients["cline"] == "Cline", clients
     if windows:

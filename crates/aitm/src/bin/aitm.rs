@@ -2,6 +2,11 @@ use aitm::{ipc::*, *};
 use anyhow::{Context, Result, ensure};
 use std::io::{self, BufRead, Read, Write};
 
+#[path = "aitm/snapshot.rs"]
+mod snapshot;
+
+const HELP: &str = "Usage: aitm doctor [--source SOURCE] [--session ID] [--json] [--fix | --repair ACTION] | chrome unregister | snapshot [--running-models] [--json] | rescan | monitor-clients | usage [dashboard | subscriptions | --client ID] [--search TEXT] [--page N] [--refresh] | tool-calls [--help] | replay [--client ID] < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT | ack-issue/undo-issue SOURCE SESSION | ack-all-issues | focus/refresh-browser/reopen-browser SOURCE SESSION | update [--check] [--json] [--yes]";
+
 #[cfg(windows)]
 #[path = "aitm/windows_preview.rs"]
 mod windows_preview;
@@ -240,10 +245,7 @@ fn main() -> Result<()> {
                 _ => anyhow::bail!("{usage}"),
             }
         }
-        Some("snapshot") => println!(
-            "{}",
-            serde_json::to_string_pretty(&send(Request::Snapshot)?.snapshot)?
-        ),
+        Some("snapshot") => snapshot::run(args)?,
         Some("usage") => {
             let mut args = args.peekable();
             if args.peek().is_some_and(|a| a == "dashboard") {
@@ -372,11 +374,10 @@ fn main() -> Result<()> {
         }
         Some("update") => run_update(args)?,
         Some("--version" | "-V") => println!("aitm {}", env!("CARGO_PKG_VERSION")),
+        Some("--help" | "-h") => println!("{HELP}"),
         None => native()?,
         Some(origin) if origin.starts_with("chrome-extension://") => native()?,
-        _ => anyhow::bail!(
-            "usage: aitm doctor [--source SOURCE] [--session ID] [--json] [--fix | --repair ACTION] | chrome unregister | snapshot | rescan | monitor-clients | usage [dashboard | subscriptions | --client ID] [--search TEXT] [--page N] [--refresh] | tool-calls [--help] | replay [--client ID] < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT | ack-issue/undo-issue SOURCE SESSION | ack-all-issues | focus/refresh-browser/reopen-browser SOURCE SESSION | update [--check] [--json] [--yes]"
-        ),
+        _ => anyhow::bail!("{HELP}"),
     }
     Ok(())
 }
