@@ -394,7 +394,7 @@ pub(crate) fn from_legacy_summary(
     from_text(summary, true)
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandMetrics {
     pub calls: u64,
     pub timed: u64,
@@ -432,6 +432,13 @@ pub struct CommandStats {
     pub future_calls: u64,
 }
 
+/// Single-period CLI response containing only allowlisted labels and aggregate metrics.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CommandReport {
+    pub summary: CommandMetrics,
+    pub by_command: Vec<(String, CommandMetrics)>,
+}
+
 /// Source/status pairs for already indexed records where the result is explicit.
 pub(crate) fn legacy_outcome(source: &str, origin: &str, status: &str) -> Option<bool> {
     let trusted = matches!(
@@ -449,7 +456,7 @@ pub(crate) fn legacy_outcome(source: &str, origin: &str, status: &str) -> Option
 }
 
 #[derive(Default)]
-struct Observation {
+pub(crate) struct Observation {
     calls: u64,
     timed: u64,
     elapsed_ms: i128,
@@ -458,7 +465,19 @@ struct Observation {
 }
 
 impl Observation {
-    fn metrics(self) -> CommandMetrics {
+    pub(crate) fn observe(&mut self, elapsed: Option<i64>, failed: Option<bool>) {
+        self.calls += 1;
+        if let Some(elapsed) = elapsed {
+            self.timed += 1;
+            self.elapsed_ms += i128::from(elapsed);
+        }
+        if let Some(failed) = failed {
+            self.known_outcomes += 1;
+            self.failed += u64::from(failed);
+        }
+    }
+
+    pub(crate) fn metrics(self) -> CommandMetrics {
         CommandMetrics {
             calls: self.calls,
             timed: self.timed,
@@ -528,16 +547,7 @@ impl CommandAggregation {
 
         let Some(command) = command else { return };
         coverage.identified_calls += 1;
-        let observed = &mut self.observations.entry(command).or_default()[period];
-        observed.calls += 1;
-        if let Some(elapsed) = elapsed {
-            observed.timed += 1;
-            observed.elapsed_ms += i128::from(elapsed);
-        }
-        if let Some(failed) = failed {
-            observed.known_outcomes += 1;
-            observed.failed += u64::from(failed);
-        }
+        self.observations.entry(command).or_default()[period].observe(elapsed, failed);
     }
 
     pub(crate) fn finish(mut self) -> CommandStats {

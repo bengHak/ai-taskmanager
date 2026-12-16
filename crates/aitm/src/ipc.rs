@@ -36,6 +36,10 @@ pub enum Request {
     ToolCallStats {
         query: crate::tool_calls::StatsQuery,
     },
+    // Older collectors must reject this mode instead of returning ordinary tool stats.
+    CommandStats {
+        query: crate::tool_calls::StatsQuery,
+    },
     RecordToolCalls {
         records: Vec<crate::tool_calls::ToolCallRecord>,
     },
@@ -280,6 +284,8 @@ pub struct Reply {
     pub tool_calls: Option<crate::tool_calls::ListPage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_stats: Option<crate::tool_calls::StatsResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_stats: Option<crate::tool_calls::commands::CommandReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

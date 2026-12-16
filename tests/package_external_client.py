@@ -13,6 +13,8 @@ import tempfile
 import time
 import zipfile
 
+from command_stats import exercise_command_stats
+
 
 def check(package, root, version, command, system_install=False):
     windows = sys.platform == "win32"
@@ -87,6 +89,8 @@ def check(package, root, version, command, system_install=False):
             assert phase == "Generating", session
             print(f"Isolated collector snapshot contained one session: {ascii(session['id'])}, Cline, {phase}.",
                   flush=True)
+            if not system_install:
+                exercise_command_stats(cli, env)
         finally:
             collector.terminate()
             try:

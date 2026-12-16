@@ -143,6 +143,21 @@ Browser chat observations and other sources that only report session activity or
 
 **Timed** shows how many calls have a usable observed start/result span. Total elapsed sums those samples and mean elapsed uses the same sample set. Observed elapsed can include queueing, approval, or response delivery and parallel spans can overlap. **Failed** displays failures among known outcomes, with **—** when there are no outcome samples. The **Coverage** control explains gaps for the selected scope.
 
+#### Command statistics from the CLI
+
+With the matching collector running, use `aitm tool-calls --stats --by-command` to compare shell commands across the full filtered set. For example, these commands show the last 24 hours for Codex in text and JSON.
+
+```sh
+aitm tool-calls --stats --by-command --source Codex --since 24h
+aitm tool-calls --stats --by-command --source Codex --since 24h --json
+```
+
+Use `--source S`, `--session ID`, `--since 1h|24h|7d|30d|all` and `--search TEXT` together or separately. Include the source when session IDs overlap across clients. The default `all` includes undated calls. Rolling periods use the start time. Future starts are excluded. Search matches the same fields as tool statistics, including saved previews, models and command labels. The report shows the period and active filters without printing session IDs, search terms or uncatalogued source names.
+
+The summary and each `by_command` row show `calls`, `known_outcomes`, `failed`, `timed`, `total_elapsed_ms` and `mean_elapsed_ms`. Only observed command outcomes contribute to failures. Only terminal calls with a valid observed start and end contribute to elapsed time, including zero-length spans. The mean divides total milliseconds by the timed count and drops fractional milliseconds. With no relevant samples, failures or elapsed values read `unavailable` in text and `null` in JSON. A measured zero stays `0`.
+
+Rows are sorted by call count descending, then by command name. Unrecognized shell calls share the `Unclassified` row. Command labels omit arguments, paths and output. Omit `--by-command` for the usual tool breakdown, or use `--canonical` instead for canonical tool names. `--by-command` requires `--stats` and conflicts with `--canonical` and `--ingest`. The list options `--tool`, `--status`, `--limit`, `--offset` and `--oldest` cannot be used with `--stats`.
+
 ### Token Usage
 
 **Usage** opens on the last seven local calendar days. Select a day in Overview to inspect its hours, then choose a model or agent to find the contributing sessions. The 24-hour profile combines the same wall-clock hour across dates. The timeline distinguishes repeated hours by UTC offset. The Activity calendar covers the latest twelve months.

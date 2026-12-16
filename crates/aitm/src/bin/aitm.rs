@@ -21,9 +21,13 @@ Exit 0 for diagnosis or at least one verified repair. Exit 2 if no repair was ve
 const TOOL_CALLS_HELP: &str = "Usage:
   aitm tool-calls [--source S] [--session ID] [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
                   [--tool NAME] [--canonical] [--status ST] [--limit N] [--offset N] [--oldest]
-  aitm tool-calls --stats [--source S] [--session ID] [--since 1h|24h|7d|30d|all] [--search TEXT] [--json] [--canonical]
+  aitm tool-calls --stats [--canonical | --by-command] [--source S] [--session ID]
+                  [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
 List mode: --canonical matches --tool against canonical names.
-Stats mode: --canonical groups the breakdown by canonical name.";
+Stats mode: --canonical groups by canonical tool name. --by-command groups shell calls
+by recognized command or Unclassified. Both use the full filtered set (default period: all).
+Command failures count only known outcomes. Total and mean elapsed time in milliseconds
+use timed calls only. Missing measurements are unavailable (null in JSON).";
 
 fn doctor_command(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut target = doctor::Target::default();
@@ -1132,6 +1136,99 @@ fn run_update(args: impl Iterator<Item = String>) -> Result<()> {
     }
 }
 
+#[derive(serde::Serialize)]
+struct CommandStatsLine {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
+    calls: u64,
+    known_outcomes: u64,
+    failed: Option<u64>,
+    timed: u64,
+    total_elapsed_ms: Option<i64>,
+    mean_elapsed_ms: Option<i64>,
+}
+
+impl CommandStatsLine {
+    fn new(command: Option<String>, metrics: tool_calls::commands::CommandMetrics) -> Self {
+        Self {
+            command,
+            calls: metrics.calls,
+            known_outcomes: metrics.known_outcomes,
+            failed: (metrics.known_outcomes > 0).then_some(metrics.failed),
+            timed: metrics.timed,
+            total_elapsed_ms: metrics.total_elapsed_ms,
+            mean_elapsed_ms: metrics.mean_elapsed_ms,
+        }
+    }
+
+    fn print(&self) {
+        let ms =
+            |value: Option<i64>| value.map_or_else(|| "unavailable".into(), |v| format!("{v}ms"));
+        println!(
+            "{:<24} calls={}  known={}  failed={}  timed={}  total={}  mean={}",
+            self.command.as_deref().unwrap_or("All commands"),
+            self.calls,
+            self.known_outcomes,
+            self.failed
+                .map_or_else(|| "unavailable".into(), |v| v.to_string()),
+            self.timed,
+            ms(self.total_elapsed_ms),
+            ms(self.mean_elapsed_ms)
+        );
+    }
+}
+
+fn print_command_stats(query: tool_calls::StatsQuery, json_out: bool) -> Result<()> {
+    use tool_calls::TimeWindow;
+
+    // Only echo source names from the bundled catalog. Other selectors can
+    // contain arbitrary private text, even when they match no records.
+    let source = match query.source.as_deref() {
+        None | Some("") => "all",
+        Some(name) => monitor_clients::client_id(name)
+            .and_then(monitor_clients::source)
+            .unwrap_or("filtered"),
+    };
+    let scope = |filtered| if filtered { "filtered" } else { "all" };
+    let session = scope(query.session_id.as_deref().is_some_and(|id| !id.is_empty()));
+    let search = scope(!query.search.trim().is_empty());
+    let period = match query.window {
+        TimeWindow::Hour1 => "1h",
+        TimeWindow::Hours24 => "24h",
+        TimeWindow::Days7 => "7d",
+        TimeWindow::Days30 => "30d",
+        TimeWindow::All => "all",
+    };
+    let report = send(Request::CommandStats { query })
+        .context("cannot load command stats, use the collector from the matching AITM package")?
+        .command_stats
+        .context("missing command stats report")?;
+    let summary = CommandStatsLine::new(None, report.summary);
+    let rows: Vec<_> = report
+        .by_command
+        .into_iter()
+        .map(|(name, metrics)| CommandStatsLine::new(Some(name), metrics))
+        .collect();
+    if json_out {
+        let output = serde_json::json!({
+            "scope": {"source": source, "session": session, "search": search},
+            "period": period,
+            "summary": summary,
+            "by_command": rows,
+        });
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        println!(
+            "By command | Source: {source} | Session: {session} | Search: {search} | Period: {period}"
+        );
+        summary.print();
+        for row in rows {
+            row.print();
+        }
+    }
+    Ok(())
+}
+
 fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut source = None;
     let mut session_id = None;
@@ -1144,6 +1241,7 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut offset = None;
     let mut oldest = false;
     let mut stats = false;
+    let mut by_command = false;
     let mut json_out = false;
     let mut ingest = false;
 
@@ -1185,6 +1283,7 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
             "--oldest" => oldest = true,
             "--stats" => stats = true,
+            "--by-command" => by_command = true,
             "--json" => json_out = true,
             "--ingest" => ingest = true,
             "--help" | "-h" => {
@@ -1193,6 +1292,15 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
             other => anyhow::bail!("unknown tool-calls option {other}"),
         }
+    }
+
+    if by_command {
+        ensure!(!ingest, "--by-command cannot be combined with --ingest");
+        ensure!(stats, "--by-command requires --stats");
+        ensure!(
+            !canonical,
+            "--by-command cannot be combined with --canonical"
+        );
     }
 
     if ingest {
@@ -1292,6 +1400,9 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
             include_commands: false,
             command_model: None,
         };
+        if by_command {
+            return print_command_stats(query, json_out);
+        }
         let report = send(Request::ToolCallStats { query })?
             .tool_call_stats
             .context("missing tool-call stats report")?;

@@ -182,6 +182,7 @@ fn main() -> Result<()> {
             let mut workspace_catalog = None;
             let mut tool_calls_page = None;
             let mut tool_call_stats = None;
+            let mut command_stats = None;
             let mut tool_calls_revision = None;
             let mut quota_history = None;
             let mut session_tool_rollups = None;
@@ -232,6 +233,11 @@ fn main() -> Result<()> {
                         let stats = store.tool_call_stats(&query, now_ms)?;
                         tool_calls_revision = Some(stats.revision);
                         tool_call_stats = Some(stats);
+                        return Ok(None);
+                    }
+                    Request::CommandStats { query } => {
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        command_stats = Some(db.lock().unwrap().command_stats(&query, now_ms)?);
                         return Ok(None);
                     }
                     Request::RecordToolCalls { records } => {
@@ -455,6 +461,7 @@ fn main() -> Result<()> {
                         | Request::ToolCalls { .. }
                         | Request::CommandToolCalls { .. }
                         | Request::ToolCallStats { .. }
+                        | Request::CommandStats { .. }
                         | Request::RecordToolCalls { .. }
                         | Request::RecordQuotaSnapshots { .. }
                         | Request::QuotaHistory { .. }
@@ -663,6 +670,7 @@ fn main() -> Result<()> {
                     workspace_catalog,
                     tool_calls: tool_calls_page,
                     tool_call_stats,
+                    command_stats,
                     tool_calls_revision,
                     error: None,
                     error_code: None,
@@ -690,6 +698,7 @@ fn main() -> Result<()> {
                         workspace_catalog: None,
                         tool_calls: None,
                         tool_call_stats: None,
+                        command_stats: None,
                         tool_calls_revision: None,
                         error: Some(e.to_string()),
                         error_code,

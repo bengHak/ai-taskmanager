@@ -2330,7 +2330,7 @@ impl Store {
         now_ms: i64,
     ) -> Result<tool_calls::commands::CommandStats> {
         use rusqlite::types::Value as SqlVal;
-        use tool_calls::commands::{self, CommandAggregation};
+        use tool_calls::commands::CommandAggregation;
 
         let mut filters = vec![COMMAND_CANDIDATES];
         let mut binds = Vec::new();
@@ -2351,6 +2351,76 @@ impl Store {
             filters.push("(t.started_at>=? OR t.started_at IS NULL OR t.started_at<=0)");
             binds.push(SqlVal::Integer(prior_start));
         }
+        let search = query.search.trim().to_lowercase();
+        let mut result = CommandAggregation::new(query.window, now_ms);
+        self.scan_commands(
+            &filters,
+            &binds,
+            &search,
+            now_ms,
+            |command, start, elapsed, failed| {
+                result.observe(command, start, elapsed, failed);
+            },
+        )?;
+        Ok(result.finish())
+    }
+
+    // Use the full CLI stats predicate, including model and preview search. The
+    // desktop comparison has its own narrower search and needs both periods.
+    pub fn command_stats(
+        &self,
+        query: &tool_calls::StatsQuery,
+        now_ms: i64,
+    ) -> Result<tool_calls::commands::CommandReport> {
+        use std::collections::BTreeMap;
+        use tool_calls::commands::{CommandReport, Observation};
+
+        let (mut filters, mut binds) = Self::stats_filters(query, now_ms);
+        filters.push(COMMAND_CANDIDATES);
+        filters.push("(t.started_at IS NULL OR t.started_at<=?)");
+        binds.push(now_ms.into());
+        let mut summary = Observation::default();
+        let mut groups = BTreeMap::<_, Observation>::new();
+        self.scan_commands(
+            &filters,
+            &binds,
+            "",
+            now_ms,
+            |command, _, elapsed, failed| {
+                summary.observe(elapsed, failed);
+                groups.entry(command).or_default().observe(elapsed, failed);
+            },
+        )?;
+        let mut by_command: Vec<_> = groups
+            .into_iter()
+            .map(|(command, observed)| {
+                let name = command.map_or_else(|| "Unclassified".into(), |command| command.label());
+                (name, observed.metrics())
+            })
+            .collect();
+        by_command
+            .sort_by(|(a, left), (b, right)| right.calls.cmp(&left.calls).then_with(|| a.cmp(b)));
+        Ok(CommandReport {
+            summary: summary.metrics(),
+            by_command,
+        })
+    }
+
+    fn scan_commands(
+        &self,
+        filters: &[&str],
+        binds: &[rusqlite::types::Value],
+        search: &str,
+        now_ms: i64,
+        mut observe: impl FnMut(
+            Option<tool_calls::commands::Command>,
+            Option<i64>,
+            Option<i64>,
+            Option<bool>,
+        ),
+    ) -> Result<()> {
+        use tool_calls::commands;
+
         let sql = format!(
             "SELECT t.source,t.tool_name,t.origin,t.status,t.started_at,t.ended_at,
                     t.command_label,t.command_failed,
@@ -2360,8 +2430,6 @@ impl Store {
         );
         let mut statement = self.0.prepare(&sql)?;
         let mut rows = statement.query(rusqlite::params_from_iter(binds.iter()))?;
-        let search = query.search.trim().to_lowercase();
-        let mut result = CommandAggregation::new(query.window, now_ms);
         while let Some(row) = rows.next()? {
             let source = row.get_ref(0)?.as_str()?;
             let tool = row.get_ref(1)?.as_str()?;
@@ -2376,7 +2444,7 @@ impl Store {
                 row.get_ref(6)?.as_str_or_null()?,
                 row.get_ref(8)?.as_str_or_null()?,
             );
-            if !commands::matches_search(command, source, tool, &search) {
+            if !commands::matches_search(command, source, tool, search) {
                 continue;
             }
             let elapsed = match (start, end) {
@@ -2392,37 +2460,31 @@ impl Store {
             let failed = row
                 .get::<_, Option<bool>>(7)?
                 .or_else(|| commands::legacy_outcome(source, origin, status));
-            result.observe(command, start, elapsed, failed);
+            observe(command, start, elapsed, failed);
         }
-        Ok(result.finish())
+        Ok(())
     }
 
-    pub fn tool_call_stats(
-        &self,
+    fn stats_filters(
         query: &tool_calls::StatsQuery,
         now_ms: i64,
-    ) -> Result<tool_calls::StatsResponse> {
+    ) -> (Vec<&'static str>, Vec<rusqlite::types::Value>) {
         use rusqlite::types::Value as SqlVal;
-        use std::collections::{HashMap, HashSet};
 
-        let commands = query
-            .include_commands
-            .then(|| self.tool_command_stats(query, now_ms))
-            .transpose()?;
         let search = query.search.trim().to_lowercase();
-        let mut where_parts: Vec<String> = Vec::new();
+        let mut where_parts = Vec::new();
         let mut binds: Vec<SqlVal> = Vec::new();
 
         if let Some(src) = query.source.as_deref().filter(|s| !s.is_empty()) {
-            where_parts.push("t.source=?".into());
+            where_parts.push("t.source=?");
             binds.push(SqlVal::Text(src.to_owned()));
         }
         if let Some(sid) = query.session_id.as_deref().filter(|s| !s.is_empty()) {
-            where_parts.push("t.session_id=?".into());
+            where_parts.push("t.session_id=?");
             binds.push(SqlVal::Text(sid.to_owned()));
         }
         if let Some(cutoff) = query.window.cutoff_ms(now_ms) {
-            where_parts.push("t.started_at>=?".into());
+            where_parts.push("t.started_at>=?");
             binds.push(SqlVal::Integer(cutoff));
         }
         if !search.is_empty() {
@@ -2434,13 +2496,27 @@ impl Store {
                   OR lower(coalesce(t.target_summary,'')) LIKE ? ESCAPE '\\' \
                   OR lower(coalesce(t.model,'')) LIKE ? ESCAPE '\\' \
                   OR lower(t.source) LIKE ? ESCAPE '\\' \
-                  OR lower(coalesce(t.command_label,'')) LIKE ? ESCAPE '\\')"
-                    .into(),
+                  OR lower(coalesce(t.command_label,'')) LIKE ? ESCAPE '\\')",
             );
             for _ in 0..6 {
                 binds.push(SqlVal::Text(like.clone()));
             }
         }
+        (where_parts, binds)
+    }
+
+    pub fn tool_call_stats(
+        &self,
+        query: &tool_calls::StatsQuery,
+        now_ms: i64,
+    ) -> Result<tool_calls::StatsResponse> {
+        use std::collections::{HashMap, HashSet};
+
+        let commands = query
+            .include_commands
+            .then(|| self.tool_command_stats(query, now_ms))
+            .transpose()?;
+        let (where_parts, binds) = Self::stats_filters(query, now_ms);
         let where_sql = if where_parts.is_empty() {
             String::new()
         } else {
@@ -3621,6 +3697,14 @@ mod tests {
         assert_eq!(find("git diff").current.calls, 0);
         assert_eq!(find("git diff").previous.total_elapsed_ms, Some(125));
         assert_eq!(find("git diff").previous.known_outcomes, 0);
+        let report = store.command_stats(&query, now).unwrap();
+        assert_eq!(report.summary.calls, commands.current.shell_calls);
+        assert_eq!(report.by_command.len(), 3);
+        assert_eq!(report.by_command[0].0, "git status");
+        assert_eq!(report.by_command[0].1, find("git status").current);
+        assert_eq!(report.by_command[1].0, "Unclassified");
+        assert_eq!(report.by_command[2].0, "echo");
+        assert_eq!(report.by_command[2].1.known_outcomes, 0);
         let encoded = serde_json::to_string(&commands.rows).unwrap();
         for private_value in ["fake-secret", "KEY=", "/private/"] {
             assert!(!encoded.contains(private_value));

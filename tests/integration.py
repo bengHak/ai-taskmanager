@@ -14,6 +14,7 @@ import threading
 import time
 
 from codex_doctor import exercise_repair, exercise_scoped_and_global_fix
+from command_stats import exercise_command_stats
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "target/debug"
@@ -601,6 +602,7 @@ def exercise(home):
         assert shell["call_count"] == 1 and shell["total_duration_ms"] == 1000
         cli("rescan")
         assert upgraded_calls() == repaired
+        exercise_command_stats(CLI, env)
     finally:
         daemon.terminate()
         daemon.wait(timeout=8)
