@@ -1,7 +1,7 @@
 //! Chart 1-2: Weekday × Local Hour (7×24) Heatmap with Particle-Morph transitions,
 //! DST-honest cell states, zero-jitter reading bar, and click-to-drill-down.
 use super::{
-    ChartAction, KeyHasher, chart_pill, copy, format_compact_usd,
+    ChartAction, KeyHasher, chart_pill, copy,
     kpi_tween::{NumberTween, SegmentedPillGlider},
     morph::{
         MorphEmitter, MorphSample, ParticleMorphEngine, paint_circle_quad,
@@ -78,7 +78,7 @@ impl HeatmapMetric {
     pub fn format_compact(self, val: f64) -> String {
         match self {
             Self::Tokens => tokens(val.max(0.0).round() as u64),
-            Self::Cost => format_compact_usd(val),
+            Self::Cost => usd(val),
             Self::Messages | Self::Sessions => exact_tokens(val.max(0.0).round() as u64),
         }
     }
@@ -241,7 +241,7 @@ fn format_cell_reading(cell: &WeekdayHourCell, tz: &str, metric: HeatmapMetric) 
             let cost_str = v.cost_usd.map_or_else(
                 || copy::cell_metric_unavailable().into(),
                 |c| {
-                    let base = format_compact_usd(c);
+                    let base = usd(c);
                     if v.unpriced + v.partial > 0 {
                         format!("{base} ({})", copy::scatter_cost_partial())
                     } else {
@@ -774,10 +774,16 @@ pub fn render_heatmap(
             .child(txt(copy::legend_sqrt_scale(), 10.5, MUTED))
             .child(swatches)
             .child(mono(
-                if max_val > 0.0 {
-                    format!("0 – {}", metric.format_compact(max_val))
+                if metric == HeatmapMetric::Cost && peak_cell.is_none() {
+                    "—".into()
+                } else if max_val > 0.0 {
+                    format!(
+                        "{} – {}",
+                        metric.format_compact(0.),
+                        metric.format_compact(max_val)
+                    )
                 } else {
-                    "0".into()
+                    metric.format_compact(0.)
                 },
                 10.5,
                 SUB,

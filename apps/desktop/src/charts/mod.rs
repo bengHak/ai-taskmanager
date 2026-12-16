@@ -1,4 +1,5 @@
 //! Isolated 2D/3D interactive statistics charts and reusable Particle-Morph motion engine.
+mod axes3d;
 pub mod copy;
 pub mod heatmap;
 pub mod kpi_tween;
@@ -31,26 +32,6 @@ pub(crate) fn chart_pill(
         .px(px(7.))
         .rounded(px(5.))
         .text_size(px(11.))
-}
-
-/// Format compact USD for chart axes and KPI badges without f64 accumulation noise.
-pub(crate) fn format_compact_usd(v: f64) -> String {
-    if !v.is_finite() || v < 0.0 {
-        return "—".into();
-    }
-    if v == 0.0 {
-        return "$0.00".into();
-    }
-    if v < 0.0001 {
-        return "<$0.0001".into();
-    }
-    if v < 0.01 {
-        return format!("${v:.4}");
-    }
-    if v < 1000.0 {
-        return format!("${v:.2}");
-    }
-    format!("${}", tokens(v.round() as u64))
 }
 
 /// Simple deterministic FNV-1a 64-bit hash helper for morph state keys.

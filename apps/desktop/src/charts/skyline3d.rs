@@ -3,7 +3,9 @@
 //! exact O(N) quadrant painter's order, front-to-back polygon picking,
 //! multi-provider tooltip disclosure, and shared 2D ↔ 3D Particle-Morph.
 use super::{
-    ChartAction, KeyHasher, chart_pill, copy, format_compact_usd,
+    ChartAction, KeyHasher,
+    axes3d::Axes3D,
+    chart_pill, copy,
     kpi_tween::NumberTween,
     morph::{MorphSample, ParticleMorphEngine, paint_static_endpoint_halo, rgba_with_alpha},
     projection3d::{Camera3D, CameraPreset, ProjectionMode, Vec3, point_in_convex_quad, shade_rgb},
@@ -57,7 +59,7 @@ impl SkylineMetric {
     pub fn format_value(self, v: f64) -> String {
         match self {
             Self::Tokens => tokens(v.max(0.0).round() as u64),
-            Self::Cost => format_compact_usd(v),
+            Self::Cost => usd(v),
             Self::Messages => exact_tokens(v.max(0.0).round() as u64),
         }
     }
@@ -124,11 +126,41 @@ fn world_coord(day_index: u16, horizon_days: u16, hour: u8) -> (f32, f32) {
     (wx, wz)
 }
 
+const MAX_BAR_HEIGHT: f32 = 0.94;
+
+fn skyline_axes(grid: &SkylineGrid, metric: SkylineMetric, has_values: bool) -> Axes3D {
+    let range = if has_values {
+        format!(
+            "{} – {}",
+            metric.format_value(0.),
+            metric.format_value(metric.max_in(grid))
+        )
+    } else {
+        "—".into()
+    };
+    Axes3D {
+        min: Vec3::new(-1.075, 0., -0.84),
+        max: Vec3::new(1.075, MAX_BAR_HEIGHT, 0.84),
+        labels: [
+            (
+                copy::skyline_date_axis(),
+                format!(
+                    "{} → {}",
+                    grid.start.format("%m-%d"),
+                    grid.end.format("%m-%d")
+                ),
+            ),
+            (metric.label(), range),
+            (copy::skyline_hour_axis(), grid.timezone_name.clone()),
+        ],
+    }
+}
+
 fn bar_height(val: f64, max_val: f64) -> f32 {
     if max_val <= 0.0 || val <= 0.0 {
         return 0.0;
     }
-    ((val / max_val).powf(0.76).clamp(0.02, 1.0) as f32) * 0.94
+    ((val / max_val).powf(0.76).clamp(0.02, 1.0) as f32) * MAX_BAR_HEIGHT
 }
 
 /// Emit glowing micro-particle samples from the projected 3D summits of skyline columns.
@@ -221,10 +253,10 @@ fn format_skyline_reading(cell: &SkylineCell, tz: &str) -> String {
         .values
         .tokens
         .map_or_else(|| "—".into(), |n| exact_tokens(n.max(0) as u64));
-    let cost = cell.values.cost_usd.map_or_else(
-        || copy::cell_metric_unavailable().into(),
-        format_compact_usd,
-    );
+    let cost = cell
+        .values
+        .cost_usd
+        .map_or_else(|| copy::cell_metric_unavailable().into(), usd);
     let msg = cell
         .values
         .messages
@@ -306,14 +338,14 @@ pub fn render_skyline3d(
     );
     let mframe = state.morph.frame(now, reduced);
 
-    let mut total_val = 0.0_f64;
+    let mut total_val = (metric != SkylineMetric::Cost && !grid.cells.is_empty()).then_some(0.);
     let mut peak_cell: Option<&SkylineCell> = None;
     let mut peak_val = 0.0_f64;
     let mut provider_totals: BTreeMap<String, i64> = BTreeMap::new();
 
     for cell in &grid.cells {
         if let Some(v) = metric.value(cell) {
-            total_val += v;
+            *total_val.get_or_insert(0.) += v;
             if v > peak_val {
                 peak_val = v;
                 peak_cell = Some(cell);
@@ -325,10 +357,7 @@ pub fn render_skyline3d(
         }
     }
 
-    let (total_anim, total_moving) =
-        state
-            .total_tween
-            .sample((!grid.cells.is_empty()).then_some(total_val), now, reduced);
+    let (total_anim, total_moving) = state.total_tween.sample(total_val, now, reduced);
     let (peak_anim, peak_moving) =
         state
             .peak_tween
@@ -532,11 +561,13 @@ pub fn render_skyline3d(
     let hits_move = state.hits.clone();
     let hits_click = state.hits.clone();
 
+    let guides = skyline_axes(grid, metric, total_val.is_some());
+    let axes_description = guides.description();
     let stage_canvas = canvas(
         move |bounds, _, _| {
             bounds_paint.set(bounds);
         },
-        move |bounds, _, w, _| {
+        move |bounds, _, w, c| {
             let bw = f32::from(bounds.size.width);
             let bh = f32::from(bounds.size.height);
             if bw <= 8.0 || bh <= 8.0 {
@@ -568,15 +599,7 @@ pub fn render_skyline3d(
                     w.paint_path(path, rgba_with_alpha(BORDER_SUBTLE, 0.85 * target_opacity));
                 }
 
-                // Back-corner vertical height reference guide (0 -> max)
-                let mut axis = PathBuilder::stroke(px(1.0));
-                let (base_pt, _) = cam.project_px(Vec3::new(-1.075, 0.0, -0.84), origin, bw, bh);
-                let (top_pt, _) = cam.project_px(Vec3::new(-1.075, 1.15, -0.84), origin, bw, bh);
-                axis.move_to(base_pt);
-                axis.line_to(top_pt);
-                if let Ok(path) = axis.build() {
-                    w.paint_path(path, rgba_with_alpha(LINE, target_opacity));
-                }
+                guides.paint_lines(&cam, bounds, target_opacity, w);
 
                 // 2. Exact O(N) Quadrant Painter's Order (no Z-fighting in any yaw quadrant!)
                 let (rev_x, rev_z) = cam.grid_painter_order();
@@ -703,13 +726,18 @@ pub fn render_skyline3d(
 
             // 3. Particle-Morph swarm & settle ripple overlay
             morph_payload.paint(bounds, w);
+            let marks = hit_buf.iter().map(|hit| {
+                let (x, y) = hit.faces[0][0];
+                let mut area = Bounds::new(point(x, y), size(0., 0.));
+                for &(x, y) in hit.faces.iter().flatten() {
+                    area = area.union(&Bounds::new(point(x, y), size(0., 0.)));
+                }
+                area
+            });
+            guides.paint_labels(&cam, bounds, marks, w, c);
         },
     )
     .size_full();
-
-    // Projected axis corner captions
-    let date_start_lbl = grid.start.format("%m-%d").to_string();
-    let date_end_lbl = grid.end.format("%m-%d").to_string();
 
     let cell_drill_targets: Rc<Vec<(chrono::NaiveDate, u8, i32)>> = Rc::new(
         grid.cells
@@ -721,6 +749,7 @@ pub fn render_skyline3d(
     let stage = div()
         .id("usage-skyline-3d")
         .accessibility_id("usage-skyline-3d")
+        .aria_description(axes_description)
         .debug_selector(|| "usage-skyline-3d".into())
         .relative()
         .w_full()
@@ -805,27 +834,6 @@ pub fn render_skyline3d(
             }
         }))
         .child(stage_canvas)
-        .child(
-            row()
-                .absolute()
-                .left(px(10.))
-                .bottom(px(6.))
-                .gap(px(6.))
-                .child(txt(copy::skyline_date_axis(), 10., DIM))
-                .child(mono(
-                    format!("{date_start_lbl} → {date_end_lbl}"),
-                    10.,
-                    MUTED,
-                )),
-        )
-        .child(
-            row()
-                .absolute()
-                .right(px(10.))
-                .bottom(px(6.))
-                .gap(px(5.))
-                .child(txt(copy::skyline_hour_axis(), 10., MUTED)),
-        )
         .when(grid.cells.is_empty(), |d| {
             d.child(
                 div()
@@ -892,6 +900,34 @@ pub fn render_skyline3d(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[core::prelude::v1::test]
+    fn skyline_axis_names_follow_the_grid_and_selected_height_metric() {
+        use aitm::usage::dashboard::{Index, Query};
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        let grid = Index::new(vec![], chrono_tz::Asia::Seoul).skyline(
+            &Query::default(),
+            day,
+            SkylineHorizon::Days14,
+        );
+        for loc in Locale::ALL {
+            aitm::locale::with_thread_locale(loc, || {
+                for (metric, name) in [
+                    (SkylineMetric::Tokens, copy::metric_tokens()),
+                    (SkylineMetric::Cost, copy::metric_cost()),
+                    (SkylineMetric::Messages, copy::metric_messages()),
+                ] {
+                    let axes = skyline_axes(&grid, metric, false);
+                    assert_eq!(axes.labels[1].1, "—");
+                    assert_eq!(
+                        axes.labels.each_ref().map(|l| l.0),
+                        [copy::skyline_date_axis(), name, copy::skyline_hour_axis()]
+                    );
+                    assert!(axes.description().contains("Asia/Seoul"));
+                }
+            });
+        }
+    }
 
     #[core::prelude::v1::test]
     fn pick_skyline_hit_selects_frontmost_bar_when_quads_overlap() {

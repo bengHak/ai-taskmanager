@@ -330,10 +330,8 @@ fn values(amounts: Amounts) -> [String; 6] {
     });
     let cost = if amounts.cost == 0. {
         "—".into()
-    } else if amounts.cost.abs() < 0.01 {
-        format!("${:.4}", amounts.cost)
     } else {
-        format!("${:.2}", amounts.cost)
+        usd(amounts.cost)
     };
     [total, input, output, cache, reasoning, cost]
 }

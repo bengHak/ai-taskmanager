@@ -9,27 +9,6 @@ pub(super) fn amount(n: Option<i64>) -> String {
 pub(super) fn exact_amount(n: Option<i64>) -> String {
     n.map_or_else(|| "—".into(), |n| exact_tokens(n.max(0) as u64))
 }
-pub(super) fn exact_cost(n: f64) -> String {
-    // Report decimal precision without the f64 accumulation tail.
-    if n == 0. {
-        return "$0.00".into();
-    }
-    if n.abs() < 1e-12 || n.abs() >= 1e15 {
-        let scientific = format!("{n:.14e}");
-        let (mantissa, power) = scientific.split_once('e').unwrap_or((&scientific, "0"));
-        return format!(
-            "${}e{power}",
-            mantissa.trim_end_matches('0').trim_end_matches('.')
-        );
-    }
-    let precision = (14. - n.abs().log10().floor()).max(2.) as usize;
-    let mut decimal = format!("{n:.precision$}");
-    let point = decimal.find('.').unwrap_or(decimal.len());
-    while decimal.ends_with('0') && decimal.len() > point + 3 {
-        decimal.pop();
-    }
-    format!("${decimal}")
-}
 pub(super) fn sessions(v: &Metrics) -> String {
     v.observed_sessions().map_or_else(
         || "—".into(),
@@ -43,24 +22,10 @@ pub(super) fn sessions(v: &Metrics) -> String {
     )
 }
 pub(super) fn cost(v: &Metrics) -> String {
-    format_cost(v, false)
-}
-pub(super) fn detailed_cost(v: &Metrics) -> String {
-    format_cost(v, true)
-}
-fn format_cost(v: &Metrics, exact: bool) -> String {
     let Some(n) = v.cost_usd else {
         return "—".into();
     };
-    let value = if exact {
-        exact_cost(n)
-    } else if n > 0. && n < 0.00001 {
-        "<$0.00001".into()
-    } else if n == 0. || n >= 0.01 {
-        format!("${n:.2}")
-    } else {
-        format!("${n:.5}")
-    };
+    let value = usd(n);
     if v.unpriced + v.partial > 0 {
         format!("{value} · {}", tr(Msg::UsageChartsPartial))
     } else if v.stale > 0 {
@@ -73,7 +38,7 @@ pub(super) fn measures(v: &Metrics) -> Div {
     let mut bar = strip().bg(rgb(SURFACE)).gap(px(24.)).py(px(9.));
     for (name, value) in [
         (tr(Msg::UsageChartsTotalTokens), exact_amount(v.tokens)),
-        (tr(Msg::UsageChartsEstimatedCost), detailed_cost(v)),
+        (tr(Msg::UsageChartsEstimatedCost), cost(v)),
         (tr(Msg::UsageChartsObservedSessionsPeriod), sessions(v)),
     ] {
         bar = bar.child(
@@ -644,21 +609,51 @@ mod tests {
     use super::*;
 
     #[core::prelude::v1::test]
-    fn currency_preserves_positive_micropayments_in_compact_and_exact_views() {
-        let price = |cost_usd| Metrics {
-            cost_usd,
-            ..Metrics::default()
+    fn desktop_costs_show_cents_without_changing_the_metrics() {
+        use crate::charts::{
+            heatmap::HeatmapMetric, session_scatter3d::format_axis_val, skyline3d::SkylineMetric,
         };
-        assert_eq!(cost(&price(None)), "—");
-        assert_eq!(cost(&price(Some(0.))), "$0.00");
-        assert_eq!(cost(&price(Some(0.000002))), "<$0.00001");
-        assert_eq!(detailed_cost(&price(Some(0.000002))), "$0.000002");
-        assert_eq!(
-            detailed_cost(&price(Some(0.020201999999999998))),
-            "$0.020202"
-        );
-        assert_eq!(detailed_cost(&price(Some(10_100. * 0.000002))), "$0.0202");
-        assert_eq!(detailed_cost(&price(Some(0.000000000000000001))), "$1e-18");
+        use aitm::session_clusters::ClusterAxis;
+        assert_eq!(cost(&Metrics::default()), "—");
+        for (value, expected) in [
+            (0., "$0.00"),
+            (0.000002, "$0.00"),
+            (0.0049, "$0.00"),
+            (0.005, "$0.01"),
+            (9., "$9.00"),
+            (535.024872299998, "$535.02"),
+            (123_456_789.999, "$123456790.00"),
+            (-0., "$0.00"),
+            (-0.004, "$0.00"),
+            (-12.346, "$-12.35"),
+        ] {
+            let metrics = Metrics {
+                cost_usd: Some(value),
+                ..Metrics::default()
+            };
+            assert_eq!(cost(&metrics), expected);
+            assert_eq!(HeatmapMetric::Cost.format_compact(value), expected);
+            assert_eq!(SkylineMetric::Cost.format_value(value), expected);
+            assert_eq!(
+                format_axis_val(ClusterAxis::EstimatedCostUsd, value),
+                expected
+            );
+            assert_eq!(metrics.cost_usd, Some(value));
+        }
+        assert_eq!(usd(f64::NAN), "—");
+        assert_eq!(usd(f64::INFINITY), "—");
+        for (partial, stale, suffix) in [
+            (1, 0, Msg::UsageChartsPartial),
+            (0, 1, Msg::UsageChartsCached),
+        ] {
+            let metrics = Metrics {
+                cost_usd: Some(9.),
+                partial,
+                stale,
+                ..Metrics::default()
+            };
+            assert_eq!(cost(&metrics), format!("$9.00 · {}", tr(suffix)));
+        }
     }
 
     #[cfg(debug_assertions)]
@@ -854,63 +849,169 @@ mod tests {
     }
 
     #[cfg(debug_assertions)]
+    fn cluster_board(w: &mut Window, c: &mut Context<Board>) -> Board {
+        let first = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        let last = first + Days::new(6);
+        let feed = c.new(|_| Feed::new());
+        let updater = c.new(|_| update::Updater::new());
+        let mut b = Board::new(w, c, &feed, &updater);
+        b.reduced = true;
+        b.page = Page::Usage;
+        b.usage.location.screen = Screen::Projects;
+        b.usage.location.projects_3d = true;
+        b.usage.location.query.period = Period::Custom(first, last);
+        b.usage.polled = Some(Instant::now());
+        b.usage.status = Some(Status::Ready);
+        b.usage.index = Some((
+            1,
+            Arc::new(Index::new(sample_events(first), chrono_tz::Asia::Seoul)),
+        ));
+        let s = aitm::Session {
+            source: "Codex".into(),
+            id: "sess-codex-0".into(),
+            local: Some(aitm::telemetry::LocalDetails {
+                total: Some(52_500),
+                context: Some(48_000),
+                limit: Some(128_000),
+                turns: Some(11),
+                model: Some("openai-model".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut snap = (*b.data).clone();
+        let mut idx_map = std::collections::HashMap::new();
+        let mut by_id = std::collections::HashMap::new();
+        by_id.insert(s.id.clone(), 0usize);
+        idx_map.insert(s.source.clone(), by_id);
+        snap.sessions = Rc::new(vec![Rc::new(s)]);
+        snap.session_index = Rc::new(idx_map);
+        snap.sessions_rev = 1;
+        b.data = Rc::new(snap);
+        b.usage.tool_rollups = Some(Arc::new(aitm::session_clusters::SessionToolRollupsReply {
+            rollups: vec![aitm::session_clusters::SessionToolRollup {
+                source: "Codex".into(),
+                session_id: "sess-codex-0".into(),
+                call_count: 14,
+                failed_count: 1,
+            }],
+            aliases: Vec::new(),
+            revision: 1,
+        }));
+        b.usage.tool_rollups_rev = Some(1);
+        b
+    }
+
+    #[cfg(debug_assertions)]
+    #[core::prelude::v1::test]
+    fn drag_moves_front_marks_with_pointer_in_both_3d_charts() {
+        for (screen, stage) in [
+            (Screen::Activity, "usage-skyline-3d"),
+            (Screen::Projects, "usage-scatter-3d"),
+        ] {
+            let mut app = TestAppContext::single();
+            app.update(gpui::init);
+            let window = app.open_window(size(px(1280.), px(900.)), |w, c| {
+                let mut b = cluster_board(w, c);
+                b.usage.location.screen = screen;
+                b.usage.location.activity_3d = true;
+                b
+            });
+            let board = window.root(&mut app).unwrap();
+            let mut cx = VisualTestContext::from_window(window.into(), &app);
+            draw_virtual(&mut cx);
+            draw_virtual(&mut cx);
+            // The first day at 18:00 Seoul and the high-token session are both
+            // on the near side in the initial view. Follow the same painted mark.
+            let mark = |c: &App| {
+                let usage = &board.read(c).usage;
+                if screen == Screen::Activity {
+                    let hits = usage.skyline.hits.borrow();
+                    let bar = hits.iter().find(|h| h.cell_index == 0).unwrap();
+                    bar.faces[2][0]
+                } else {
+                    let dot = usage.scatter.hits.borrow()[0];
+                    (dot.sx, dot.sy)
+                }
+            };
+            let start = cx.debug_bounds(stage).unwrap().center();
+            for (dx, dy) in [
+                (16., 0.),
+                (-16., 0.),
+                (0., 12.),
+                (0., -12.),
+                (16., 12.),
+                (-16., -12.),
+            ] {
+                let before = app.read(mark);
+                let end = start + point(px(dx), px(dy));
+                cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+                cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+                cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+                draw_virtual(&mut cx);
+                let after = app.read(mark);
+                let movement = (after.0 - before.0, after.1 - before.1);
+                eprintln!("{stage} drag ({dx}, {dy}) px -> projected motion {movement:?} px");
+                assert!(
+                    dx == 0. || dx * movement.0 > 0.,
+                    "{stage} x motion: {movement:?}"
+                );
+                assert!(
+                    dy == 0. || dy * movement.1 > 0.,
+                    "{stage} y motion: {movement:?}"
+                );
+            }
+            cx.simulate_event(ScrollEvent {
+                position: start,
+                delta: ScrollDelta::Lines(point(0., 1.)),
+                ..Default::default()
+            });
+            draw_virtual(&mut cx);
+            let target = app.read(|c| {
+                let b = board.read(c);
+                assert_eq!(b.usage.location.screen, screen);
+                assert!(!b.detail);
+                let (camera, bounds, pos) = if screen == Screen::Activity {
+                    let sky = &b.usage.skyline;
+                    let top = sky.hits.borrow().last().unwrap().faces[2];
+                    let pos = ((top[0].0 + top[2].0) / 2., (top[0].1 + top[2].1) / 2.);
+                    (&sky.camera, sky.canvas_bounds.get(), pos)
+                } else {
+                    let scatter = &b.usage.scatter;
+                    (&scatter.camera, scatter.canvas_bounds.get(), mark(c))
+                };
+                assert_eq!(camera.zoom, 1.08);
+                bounds.origin + point(px(pos.0), px(pos.1))
+            });
+            cx.simulate_mouse_move(target, None, Modifiers::default());
+            draw_virtual(&mut cx);
+            assert!(app.read(|c| {
+                let usage = &board.read(c).usage;
+                usage.skyline.hovered.is_some() || usage.scatter.hovered.is_some()
+            }));
+            cx.simulate_click(target, Modifiers::default());
+            draw_virtual(&mut cx);
+            app.read(|c| {
+                let b = board.read(c);
+                if screen == Screen::Activity {
+                    assert!(matches!(
+                        b.usage.location.query.scope.last(),
+                        Some(Bucket::Hour(..))
+                    ));
+                } else {
+                    assert!(b.detail);
+                    assert_eq!(b.selected.as_ref().unwrap().1, "sess-codex-0");
+                }
+            });
+        }
+    }
+
+    #[cfg(debug_assertions)]
     #[core::prelude::v1::test]
     fn dual_sidebar_mutual_exclusion_and_scatter_cluster_in_virtual_window() {
         let mut app = TestAppContext::single();
         app.update(gpui::init);
-        let first = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
-        let last = first + Days::new(6);
-        let window = app.open_window(size(px(1280.), px(800.)), |w, c| {
-            let feed = c.new(|_| Feed::new());
-            let updater = c.new(|_| update::Updater::new());
-            let mut b = Board::new(w, c, &feed, &updater);
-            b.reduced = true;
-            b.page = Page::Usage;
-            b.usage.location.screen = Screen::Projects;
-            b.usage.location.projects_3d = true;
-            b.usage.location.query.period = Period::Custom(first, last);
-            b.usage.polled = Some(Instant::now());
-            b.usage.status = Some(Status::Ready);
-            b.usage.index = Some((
-                1,
-                Arc::new(Index::new(sample_events(first), chrono_tz::Asia::Seoul)),
-            ));
-            let s = aitm::Session {
-                source: "Codex".into(),
-                id: "sess-codex-0".into(),
-                local: Some(aitm::telemetry::LocalDetails {
-                    total: Some(52_500),
-                    context: Some(48_000),
-                    limit: Some(128_000),
-                    turns: Some(11),
-                    model: Some("openai-model".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            let mut snap = (*b.data).clone();
-            let mut idx_map = std::collections::HashMap::new();
-            let mut by_id = std::collections::HashMap::new();
-            by_id.insert(s.id.clone(), 0usize);
-            idx_map.insert(s.source.clone(), by_id);
-            snap.sessions = Rc::new(vec![Rc::new(s)]);
-            snap.session_index = Rc::new(idx_map);
-            snap.sessions_rev = 1;
-            b.data = Rc::new(snap);
-            b.usage.tool_rollups =
-                Some(Arc::new(aitm::session_clusters::SessionToolRollupsReply {
-                    rollups: vec![aitm::session_clusters::SessionToolRollup {
-                        source: "Codex".into(),
-                        session_id: "sess-codex-0".into(),
-                        call_count: 14,
-                        failed_count: 1,
-                    }],
-                    aliases: Vec::new(),
-                    revision: 1,
-                }));
-            b.usage.tool_rollups_rev = Some(1);
-            b
-        });
+        let window = app.open_window(size(px(1280.), px(800.)), cluster_board);
         let board = window.root(&mut app).unwrap();
         let mut cx = VisualTestContext::from_window(window.into(), &app);
         draw_virtual(&mut cx);

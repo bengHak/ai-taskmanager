@@ -232,6 +232,19 @@ pub fn display_operation_for(text: &str, loc: Locale) -> std::borrow::Cow<'_, st
     }
     std::borrow::Cow::Borrowed(text)
 }
+/// Round only at the display boundary. Keep the sign on credits except at zero.
+pub fn usd(value: f64) -> String {
+    if !value.is_finite() {
+        return "—".into();
+    }
+    let amount = format!("${value:.2}");
+    if amount == "$-0.00" {
+        "$0.00".into()
+    } else {
+        amount
+    }
+}
+
 pub fn tokens(n: u64) -> String {
     if n < 1000 {
         return n.to_string();

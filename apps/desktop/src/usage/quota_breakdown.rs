@@ -11,7 +11,7 @@
 //!
 //! Localized across all 8 supported desktop languages via `crate::i18n::{Msg, tr, fmt, plural}`.
 use super::{
-    charts::{amount, exact_amount, exact_cost},
+    charts::{amount, exact_amount},
     toolbar::{compact_button, strip},
     *,
 };
@@ -291,12 +291,7 @@ fn fmt_share(share: f64) -> String {
 }
 
 fn fmt_cost_opt(cost: Option<f64>) -> String {
-    match cost {
-        None => "—".into(),
-        Some(n) if n > 0.0 && n < 0.00001 => "<$0.00001".into(),
-        Some(n) if n == 0.0 || n >= 0.01 => format!("${n:.2}"),
-        Some(n) => format!("${n:.5}"),
-    }
+    cost.map_or_else(|| "—".into(), usd)
 }
 
 fn fmt_local_timestamp(ts: i64) -> String {
@@ -1077,7 +1072,7 @@ impl Board {
             copy::col_local_share(),
             exact_amount(Some(repo.tokens)),
             copy::col_tokens(),
-            repo.cost_usd.map(exact_cost).unwrap_or_else(|| "—".into())
+            cost_str
         )];
         if let Some(root) = &repo.repo_root {
             tooltip_lines.push(root.clone());
@@ -1267,7 +1262,7 @@ impl Board {
             copy::col_local_share(),
             exact_amount(Some(wt.tokens)),
             copy::col_tokens(),
-            wt.cost_usd.map(exact_cost).unwrap_or_else(|| "—".into())
+            cost_str
         )];
         if let Some(branch) = &wt.last_branch {
             tip_parts.push(copy::tip_branch(branch));
@@ -1440,10 +1435,7 @@ impl Board {
             copy::col_local_share(),
             exact_amount(Some(folder.tokens)),
             copy::col_tokens(),
-            folder
-                .cost_usd
-                .map(exact_cost)
-                .unwrap_or_else(|| "—".into())
+            cost_str
         )];
         if let Some(repo_name) = &folder.repo_name {
             tip_parts.push(copy::tip_repo(repo_name));

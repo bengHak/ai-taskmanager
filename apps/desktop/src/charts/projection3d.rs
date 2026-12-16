@@ -129,7 +129,8 @@ impl Camera3D {
     }
 
     pub fn orbit_drag(&mut self, dx_px: f32, dy_px: f32, reduced: bool) {
-        self.target_yaw += dx_px * 0.0085;
+        // Orbit the eye opposite the drag so the near side follows the pointer.
+        self.target_yaw -= dx_px * 0.0085;
         self.target_pitch = (self.target_pitch + dy_px * 0.0075).clamp(MIN_PITCH, MAX_PITCH);
         if reduced {
             self.snap();
@@ -281,6 +282,37 @@ pub fn point_in_convex_quad(p: (f32, f32), quad: [(f32, f32); 4]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orbit_tracks_the_near_side_from_rotated_views_with_and_without_damping() {
+        for yaw in [-2.4_f32, -0.66, 0.9, 2.6] {
+            for mode in [ProjectionMode::Isometric, ProjectionMode::Perspective] {
+                for reduced in [false, true] {
+                    let mut cam = Camera3D {
+                        target_yaw: yaw,
+                        target_pitch: 0.8,
+                        mode,
+                        ..Camera3D::default()
+                    };
+                    cam.snap();
+                    let front = Vec3::new(yaw.sin(), cam.center.y, yaw.cos());
+                    let project = |c: &Camera3D| c.project_local(front, 800., 400.).0;
+                    let (x, y) = project(&cam);
+                    cam.orbit_drag(-12., 9., reduced);
+                    assert!((cam.target_yaw - yaw - 12. * 0.0085).abs() < 1e-6);
+                    assert!((cam.target_pitch - 0.8 - 9. * 0.0075).abs() < 1e-6);
+                    assert_eq!(cam.step(0.016, reduced), !reduced);
+                    let (left, down) = project(&cam);
+                    assert!(left < x && down > y);
+                    assert_eq!(cam.zoom, 1.);
+                    cam.orbit_drag(0., 1000., true);
+                    assert_eq!(cam.pitch, MAX_PITCH);
+                    cam.orbit_drag(0., -1000., true);
+                    assert_eq!(cam.pitch, MIN_PITCH);
+                }
+            }
+        }
+    }
 
     #[test]
     fn grid_painter_order_sorts_back_to_front_in_all_four_yaw_quadrants() {

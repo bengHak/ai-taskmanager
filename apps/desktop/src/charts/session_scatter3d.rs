@@ -6,7 +6,9 @@
 //! coverage denominator, orthogonal hover drop-lines, and click-to-open native
 //! right-side Session Detail sidebar.
 use super::{
-    KeyHasher, chart_pill, copy, format_compact_usd,
+    KeyHasher,
+    axes3d::Axes3D,
+    chart_pill, copy,
     kpi_tween::NumberTween,
     morph::{
         MorphSample, ParticleMorphEngine, paint_circle_quad, paint_static_endpoint_halo,
@@ -117,7 +119,33 @@ pub fn format_axis_val(axis: ClusterAxis, val: f64) -> String {
             exact_tokens(val.max(0.0).round() as u64)
         }
         ClusterAxis::TotalTokens => tokens(val.max(0.0).round() as u64),
-        ClusterAxis::EstimatedCostUsd => format_compact_usd(val),
+        ClusterAxis::EstimatedCostUsd => usd(val),
+    }
+}
+
+fn scatter_axes(axes: [ClusterAxis; 3], maxes: Option<[f64; 3]>, log_scale: bool) -> Axes3D {
+    Axes3D {
+        min: Vec3::new(-0.95, -0.75, -0.95),
+        max: Vec3::new(0.95, 0.75, 0.95),
+        labels: std::array::from_fn(|i| {
+            let axis = axes[i];
+            let range = if axis == ClusterAxis::ContextPct {
+                // Context is normalized against 100%, even when no session reached it.
+                "0 – 100%".into()
+            } else if let Some(maxes) = maxes {
+                let scale = if log_scale && axis.prefers_log() {
+                    copy::scale_log()
+                } else {
+                    copy::scale_linear()
+                };
+                let zero = format_axis_val(axis, 0.);
+                let max = format_axis_val(axis, maxes[i]);
+                format!("{zero} – {max} · {scale}")
+            } else {
+                "—".into()
+            };
+            (axis_label(axis), range)
+        }),
     }
 }
 
@@ -551,11 +579,17 @@ pub fn render_session_scatter3d(
         })
         .collect();
 
+    let guides = scatter_axes(
+        axes,
+        (!dataset.points.is_empty()).then_some(maxes),
+        log_scale,
+    );
+    let axes_description = guides.description();
     let stage_canvas = canvas(
         move |bounds, _, _| {
             bounds_paint.set(bounds);
         },
-        move |bounds, _, w, _| {
+        move |bounds, _, w, c| {
             let bw = f32::from(bounds.size.width);
             let bh = f32::from(bounds.size.height);
             if bw <= 8.0 || bh <= 8.0 {
@@ -597,19 +631,7 @@ pub fn render_session_scatter3d(
                     w.paint_path(path, rgba_with_alpha(BORDER_SUBTLE, 0.72 * target_opacity));
                 }
 
-                // Primary 3D X / Y / Z axes in brighter hairline
-                let mut axes_path = PathBuilder::stroke(px(1.1));
-                let (o_pt, _) = cam.project_px(Vec3::new(-0.95, -0.75, -0.95), origin, bw, bh);
-                let (x_end, _) = cam.project_px(Vec3::new(0.95, -0.75, -0.95), origin, bw, bh);
-                let (y_end, _) = cam.project_px(Vec3::new(-0.95, 0.75, -0.95), origin, bw, bh);
-                let (z_end, _) = cam.project_px(Vec3::new(-0.95, -0.75, 0.95), origin, bw, bh);
-                for end in [x_end, y_end, z_end] {
-                    axes_path.move_to(o_pt);
-                    axes_path.line_to(end);
-                }
-                if let Ok(path) = axes_path.build() {
-                    w.paint_path(path, rgba_with_alpha(CONTROL_BORDER, 0.9 * target_opacity));
-                }
+                guides.paint_lines(&cam, bounds, target_opacity, w);
 
                 // Subtle 80% context warning guide line on floor when X = Context %
                 if show_ctx_warn_plane {
@@ -719,6 +741,10 @@ pub fn render_session_scatter3d(
 
             // 4. Particle-Morph swarm & settle ripple overlay
             morph_payload.paint(bounds, w);
+            let marks = hit_buf.iter().map(|hit| {
+                Bounds::new(point(hit.sx, hit.sy), size(0., 0.)).dilate(hit.radius + 2.)
+            });
+            guides.paint_labels(&cam, bounds, marks, w, c);
         },
     )
     .size_full();
@@ -726,6 +752,7 @@ pub fn render_session_scatter3d(
     let mut stage = div()
         .id("usage-scatter-3d")
         .accessibility_id("usage-scatter-3d")
+        .aria_description(axes_description)
         .debug_selector(|| "usage-scatter-3d".into())
         .relative()
         .w_full()
@@ -850,53 +877,18 @@ pub fn render_session_scatter3d(
         );
     }
 
-    let stage = stage
-        .child(
-            row()
+    let stage = stage.when(dataset.points.is_empty(), |d| {
+        d.child(
+            div()
                 .absolute()
-                .left(px(10.))
-                .top(px(6.))
-                .gap(px(10.))
-                .child(mono(
-                    format!(
-                        "X: {} (0 – {})",
-                        axis_label(axes[0]),
-                        format_axis_val(axes[0], maxes[0])
-                    ),
-                    10.,
-                    MUTED,
-                ))
-                .child(mono(
-                    format!(
-                        "Y: {} (0 – {})",
-                        axis_label(axes[1]),
-                        format_axis_val(axes[1], maxes[1])
-                    ),
-                    10.,
-                    MUTED,
-                ))
-                .child(mono(
-                    format!(
-                        "Z: {} (0 – {})",
-                        axis_label(axes[2]),
-                        format_axis_val(axes[2], maxes[2])
-                    ),
-                    10.,
-                    MUTED,
-                )),
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(20.))
+                .child(txt(copy::scatter_empty(), 12., SUB).whitespace_normal()),
         )
-        .when(dataset.points.is_empty(), |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .px(px(20.))
-                    .child(txt(copy::scatter_empty(), 12., SUB).whitespace_normal()),
-            )
-        });
+    });
 
     // Bottom hovered (or selected) session reading bar OR legend
     let active_idx = state.hovered.or_else(|| {
@@ -969,4 +961,42 @@ pub fn render_session_scatter3d(
         .child(header2)
         .child(stage)
         .child(reading_bar)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn scatter_axis_labels_follow_presets_cyclers_and_scale() {
+        for loc in Locale::ALL {
+            aitm::locale::with_thread_locale(loc, || {
+                let mut state = SessionScatterState::default();
+                let maxes = Some([83., 12., 535.024872299998]);
+                let initial = scatter_axes(state.axes, maxes, true);
+                assert_eq!(
+                    initial.labels.each_ref().map(|l| l.0),
+                    [
+                        copy::metric_context_pct(),
+                        copy::metric_tool_calls(),
+                        copy::metric_tokens()
+                    ]
+                );
+                assert_eq!(initial.labels[0].1, "0 – 100%");
+                assert!(initial.labels[1].1.ends_with(copy::scale_log()));
+                state.apply_preset(ClusterPreset::TokensToolsCost);
+                let cost = scatter_axes(state.axes, maxes, false);
+                assert_eq!(cost.labels[0].0, copy::metric_tokens());
+                assert_eq!(cost.labels[2].0, copy::metric_cost());
+                assert!(cost.labels[2].1.contains("$535.02"));
+                assert!(cost.labels[2].1.ends_with(copy::scale_linear()));
+                assert_eq!(scatter_axes(state.axes, None, false).labels[2].1, "—");
+                state.cycle_axis(1);
+                state.cycle_axis(2);
+                let custom = scatter_axes(state.axes, maxes, true);
+                assert_eq!(custom.labels[1].0, copy::metric_failed_calls());
+                assert_eq!(custom.labels[2].0, copy::metric_turns());
+            });
+        }
+    }
 }

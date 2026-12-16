@@ -1,6 +1,6 @@
 use super::*;
 use super::{
-    charts::{amount, cost, detailed_cost, exact_amount, sessions},
+    charts::{amount, cost, exact_amount, sessions},
     toolbar::{compact_button, group_name, label, strip},
 };
 
@@ -268,7 +268,7 @@ impl Board {
                 tr(Msg::UsageTableTokens),
                 exact_amount(v.tokens),
                 tr(Msg::CommonCostUsd),
-                detailed_cost(v),
+                cost(v),
                 tr(Msg::CommonSessions),
                 sessions(v),
             );

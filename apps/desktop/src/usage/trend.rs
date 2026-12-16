@@ -1,5 +1,5 @@
 use super::{
-    charts::{detailed_cost, exact_amount, exact_cost, sessions},
+    charts::{cost, exact_amount, sessions},
     timeline::{Metric, Point as Sample, Scale, Timeline},
     toolbar::{compact_button, group_name},
     *,
@@ -16,9 +16,7 @@ fn reading(chart: &Timeline, sample: &Sample) -> String {
         return format!("{date} · {}", tr(Msg::UsageTrendNoRecords));
     };
     let unavailable = tr(Msg::UsageTrendUnavailable);
-    let costs = v
-        .cost_usd
-        .map_or_else(|| unavailable.into(), |_| detailed_cost(v));
+    let costs = v.cost_usd.map_or_else(|| unavailable.into(), |_| cost(v));
     let tokens = v
         .tokens
         .map_or_else(|| unavailable.into(), |n| exact_amount(Some(n)));
@@ -39,7 +37,7 @@ fn value_label(sample: &Sample, metric: Metric) -> String {
         Metric::Tokens => values
             .tokens
             .map_or_else(|| "?".into(), |n| exact_amount(Some(n))),
-        Metric::Cost => values.cost_usd.map_or_else(|| "?".into(), exact_cost),
+        Metric::Cost => values.cost_usd.map_or_else(|| "?".into(), usd),
     }
 }
 
@@ -173,9 +171,7 @@ fn tick_label(value: f64, metric: Metric) -> String {
     match metric {
         Metric::Tokens if value >= 100_000. => tokens(value as u64),
         Metric::Tokens => exact_tokens(value as u64),
-        Metric::Cost if value >= 100_000. => format!("${}", tokens(value as u64)),
-        Metric::Cost if value > 0. && value < 0.0001 => format!("${value:.1e}"),
-        Metric::Cost => exact_cost(value),
+        Metric::Cost => usd(value),
     }
 }
 
@@ -397,10 +393,17 @@ impl Board {
             ));
         }
         let mut y_axis = div().relative().w(px(axis_width)).h_full().flex_none();
+        let mut previous_tick = None;
         for idx in 0..=divisions {
+            let label = tick_label(idx as f64 * scale.step, metric);
+            // Multiple sub-cent ticks can round to the same label. Keep the grid and scale.
+            if metric == Metric::Cost && previous_tick.as_ref() == Some(&label) {
+                continue;
+            }
+            previous_tick = Some(label.clone());
             let y = (PLOT_HEIGHT * (1. - idx as f32 / divisions as f32) - 6.).max(-7.);
             y_axis = y_axis.child(
-                mono(tick_label(idx as f64 * scale.step, metric), 10.5, SUB)
+                mono(label, 10.5, SUB)
                     .absolute()
                     .top(px(y))
                     .right(px(8.))
@@ -709,6 +712,14 @@ impl Board {
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
+
+    #[core::prelude::v1::test]
+    fn cost_ticks_show_cents_even_when_the_grid_step_is_sub_cent_or_large() {
+        assert_eq!(tick_label(0.000002, Metric::Cost), "$0.00");
+        assert_eq!(tick_label(535.024872299998, Metric::Cost), "$535.02");
+        assert_eq!(tick_label(100_000., Metric::Cost), "$100000.00");
+        assert_eq!(tick_label(100_000., Metric::Tokens), "100k");
+    }
 
     fn draw(cx: &mut VisualTestContext) {
         cx.run_until_parked();
