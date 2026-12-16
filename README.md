@@ -1,14 +1,16 @@
 # AITM · AI Task Manager
 
-A desktop task manager that monitors Chrome chats, terminal agents, local models, and bots in a single window. Even after you close the window, the user-scoped collector keeps observing in the background. Select any session to inspect the evidence and timestamps behind tool executions, approval waits, and completed responses.
+AITM brings Chrome chats, terminal agents, local models, and bots into one desktop window. See which models are running, find a spike in token usage, check when a subscription limit resets, or trace a slow command back to its session.
 
-[![AITM product introduction preview](docs/media/aitm-intro.gif)](docs/media/aitm-intro.mp4)
+[![AITM demo showing running models in Explorer, a 3D usage spike, a subscription reset, and the slowest command’s session details](docs/media/aitm-intro.gif)](https://raw.githubusercontent.com/bengHak/ai-taskmanager/main/docs/media/aitm-intro.mp4)
 
-*Product overview · [Watch full HD intro video (1080p MP4)](docs/media/aitm-intro.mp4)*
+[Download the 24-second demo (1080p MP4)](https://raw.githubusercontent.com/bengHak/ai-taskmanager/main/docs/media/aitm-intro.mp4) · Silent, with sample data
 
 ![AITM desktop displaying 9 sample sessions in timeline view](docs/screens/gpui/monitor.png)
 
-By default, Explorer displays a status-grouped session list. Enable **Settings → General → Show Timeline** to view activity bars for all sessions on a shared time axis. You can also switch between **Tree List** and **Timeline** directly from the Explorer toolbar, and your choice persists across restarts. Selecting any session opens the right-side Session Detail sidebar alongside the Explorer list. [Session Detail](docs/screens/gpui/inspector.png) · [Performance](docs/screens/gpui/performance.png)
+**Explorer** groups sessions by status. Select a session to open **Session Detail** on the right and inspect tool calls, approval waits, and completed responses. The collector keeps monitoring in the background after you close the window.
+
+Switch from **Tree List** to **Timeline** in the Explorer toolbar to compare sessions on a shared time axis. You can also enable **Settings → General → Show Timeline**. AITM remembers your choice across restarts. [Session Detail](docs/screens/gpui/inspector.png) · [Performance](docs/screens/gpui/performance.png)
 
 > **Language:** AITM supports 8 languages (`English`, `Korean`, `Japanese`, `Simplified Chinese`, `Traditional Chinese`, `Spanish`, `German`, and `French`) and automatically detects your OS language on startup (falling back to English). Switch anytime in **Settings → General → Language**, or launch with `AITM_LOCALE=<code|auto>` (e.g., `AITM_LOCALE=en`, `ja`, `de`, `fr`, `zh-TW`), which also localizes the built-in `aitm demo` fixture.
 
