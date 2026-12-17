@@ -138,7 +138,34 @@ pub(super) fn compact_button(
 impl Board {
     pub(super) fn usage_modes(&self, mut heading: Div, table_only: bool, c: &Context<Self>) -> Div {
         let screen = self.usage.location.screen;
-        if screen == Screen::Time {
+        if matches!(screen, Screen::Overview | Screen::Models | Screen::Agents) {
+            for (three, label) in [(false, "2D"), (true, "3D")] {
+                let active = self.usage.location.report_3d == three && !table_only;
+                let view = if three {
+                    crate::charts::copy::view_skyline()
+                } else if screen == Screen::Agents {
+                    crate::charts::copy::view_table()
+                } else {
+                    crate::charts::copy::view_trend()
+                };
+                heading = heading.child(
+                    compact_button(
+                        format!("usage-mode-{label}"),
+                        label,
+                        active,
+                        c,
+                        move |b, _, _| b.switch_report_3d(three),
+                    )
+                    .aria_description(view)
+                    .aria_toggled(if active {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    })
+                    .tooltip(tip(format!("{label} · {view}"))),
+                );
+            }
+        } else if screen == Screen::Time {
             let cur_view = self.usage.location.time_view;
             for (view, label) in [
                 (TimeView::Trend, crate::charts::copy::view_trend()),
@@ -352,7 +379,7 @@ impl Board {
                 }),
             );
         }
-        if split {
+        if split || v.location.screen == Screen::Agents && !v.location.report_3d {
             nav = self.usage_modes(nav.child(div().flex_1()), false, c);
         }
         col().flex_none().child(header).child(line()).child(nav)
@@ -454,6 +481,7 @@ impl Board {
                     b.usage.location.query.scope.remove(i);
                     b.usage.scroll.set_offset(Point::default());
                     b.usage.location.page = 0;
+                    b.usage.location.series_page = 0;
                     b.usage.location.chart_zoom = None;
                     b.usage.location.selected = None;
                 },
@@ -510,6 +538,7 @@ impl Board {
         }
         self.usage.scroll.set_offset(Point::default());
         self.usage.location.page = 0;
+        self.usage.location.series_page = 0;
         self.usage.location.chart_zoom = None;
         self.usage.location.selected = None;
     }

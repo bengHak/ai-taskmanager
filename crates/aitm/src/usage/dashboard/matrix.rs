@@ -132,6 +132,7 @@ pub struct SkylineGrid {
     pub excluded_undated_records: usize,
     pub excluded_aggregate_records: usize,
     pub truncated_from_days: Option<i64>,
+    pub page: usize,
 }
 
 fn hour_occurrences_on_date(zone: Tz, date: NaiveDate, hour: u8) -> (u16, bool) {
@@ -352,60 +353,43 @@ impl Index {
 
     /// Build a Date × Local Hour 3D skyline grid over a selectable horizon (`14d | 30d | 60d | 90d`).
     pub fn skyline(&self, q: &Query, today: NaiveDate, horizon: SkylineHorizon) -> SkylineGrid {
-        let model_filter: HashSet<_> = q
-            .models
-            .iter()
-            .map(|(p, m)| (p.as_str(), m.as_str()))
-            .collect();
+        self.skyline_page(q, today, horizon, 0)
+    }
 
-        let requested = q.period.dates(today);
-        let max_days = i64::from(horizon.days());
-        let (start, end, truncated_from_days) = match requested {
-            Some((s, e)) => {
-                let span = (e - s).num_days() + 1;
-                if span > max_days {
-                    let clamped_start = e
-                        .checked_sub_days(Days::new(u64::from(horizon.days() - 1)))
-                        .unwrap_or(s);
-                    (clamped_start, e, Some(span))
-                } else {
-                    (s, e, None)
-                }
-            }
-            None => {
-                // `Period::All`: anchor to the latest observed day (or `today`) and show the latest `horizon` days.
-                let mut first_obs: Option<NaiveDate> = None;
-                let mut last_obs: Option<NaiveDate> = None;
-                for (v, b) in self.records.iter().zip(self.buckets.iter()) {
-                    if v.aggregate {
-                        continue;
-                    }
-                    let Some(b) = *b else { continue };
-                    if (!q.clients.is_empty() && !q.clients.contains(&v.client))
-                        || (!q.providers.is_empty() && !q.providers.contains(&v.provider))
-                        || (!model_filter.is_empty()
-                            && !model_filter.contains(&(v.provider.as_str(), v.model.as_str())))
-                        || !q
-                            .scope
-                            .iter()
-                            .all(|k| matches_scope(k, v, Some(b), &self.workspaces))
-                    {
-                        continue;
-                    }
-                    first_obs = Some(first_obs.map_or(b.day, |cur| cur.min(b.day)));
-                    last_obs = Some(last_obs.map_or(b.day, |cur| cur.max(b.day)));
-                }
-                let e = last_obs.unwrap_or(today);
-                let ideal_start = e
-                    .checked_sub_days(Days::new(u64::from(horizon.days() - 1)))
-                    .unwrap_or(e);
-                let truncated = first_obs.and_then(|f| {
-                    let span = (e - f).num_days() + 1;
-                    (span > max_days).then_some(span)
-                });
-                (ideal_start, e, truncated)
-            }
+    /// Page from newest to oldest without changing the comparison or table period.
+    pub fn skyline_page(
+        &self,
+        q: &Query,
+        today: NaiveDate,
+        horizon: SkylineHorizon,
+        page: usize,
+    ) -> SkylineGrid {
+        // Search is a row filter. Match the same key the table displays,
+        // including offsets for repeated hours, before merging wall-clock cells.
+        let needle = q.search.trim().to_lowercase();
+        let matched = || {
+            self.matching(q, today).filter(|&(v, b)| {
+                needle.is_empty()
+                    || super::group_key(q.group, v, b, &self.workspaces)
+                        .label()
+                        .to_lowercase()
+                        .contains(&needle)
+            })
         };
+        let (first, last) = q.period.dates(today).unwrap_or_else(|| {
+            let mut days = matched().filter_map(|(v, b)| (!v.aggregate).then_some(b?.day));
+            let initial = days.next().unwrap_or(today);
+            days.fold((initial, initial), |(a, b), day| (a.min(day), b.max(day)))
+        });
+        let span = ((last - first).num_days() + 1).max(1);
+        let limit = i64::from(horizon.days());
+        let page = page.min(((span - 1) / limit) as usize);
+        let end = last - Days::new(page as u64 * limit as u64);
+        let start = end
+            .checked_sub_days(Days::new((limit - 1) as u64))
+            .unwrap_or(first)
+            .max(first);
+        let truncated_from_days = (span > limit).then_some(span);
 
         let horizon_days = ((end - start).num_days() + 1).clamp(1, i64::from(u16::MAX)) as u16;
 
@@ -420,23 +404,12 @@ impl Index {
         let mut excluded_undated_records = 0usize;
         let mut excluded_aggregate_records = 0usize;
 
-        for (v, b) in self.records.iter().zip(self.buckets.iter()) {
-            if (!q.clients.is_empty() && !q.clients.contains(&v.client))
-                || (!q.providers.is_empty() && !q.providers.contains(&v.provider))
-                || (!model_filter.is_empty()
-                    && !model_filter.contains(&(v.provider.as_str(), v.model.as_str())))
-                || !q
-                    .scope
-                    .iter()
-                    .all(|k| matches_scope(k, v, *b, &self.workspaces))
-            {
-                continue;
-            }
+        for (v, b) in matched() {
             if v.aggregate {
                 excluded_aggregate_records += 1;
                 continue;
             }
-            let Some(b) = *b else {
+            let Some(b) = b else {
                 excluded_undated_records += 1;
                 continue;
             };
@@ -542,6 +515,7 @@ impl Index {
             excluded_undated_records,
             excluded_aggregate_records,
             truncated_from_days,
+            page,
         }
     }
 }
@@ -738,6 +712,19 @@ mod tests {
         let sky = index.skyline(&q, end, SkylineHorizon::Days14);
         assert_eq!(sky.horizon_days, 14);
         assert_eq!(sky.truncated_from_days, Some(41));
+        let page1 = index.skyline_page(&q, end, SkylineHorizon::Days14, 1);
+        let page2 = index.skyline_page(&q, end, SkylineHorizon::Days14, usize::MAX);
+        assert_eq!(page2.page, 2);
+        assert_eq!(page2.start, start);
+        assert_eq!(page2.horizon_days, 13);
+        assert_eq!(page2.end.succ_opt(), Some(page1.start));
+        assert_eq!(page1.end.succ_opt(), Some(sky.start));
+        let sum = [&sky, &page1, &page2]
+            .into_iter()
+            .flat_map(|p| &p.cells)
+            .filter_map(|c| c.values.tokens)
+            .sum::<i64>();
+        assert_eq!(Some(sum), index.report(&q, end).summary.tokens);
         assert_eq!(sky.cells.len(), 1);
         let cell = &sky.cells[0];
         assert_eq!(cell.date, end);

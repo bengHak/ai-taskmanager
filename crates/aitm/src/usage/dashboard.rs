@@ -422,13 +422,35 @@ impl Index {
         self.records.is_empty()
     }
 
-    fn group(&self, q: &Query, today: NaiveDate) -> Report {
+    // One scope predicate for the list and its time/category projection.
+    fn matching<'a>(
+        &'a self,
+        q: &'a Query,
+        today: NaiveDate,
+    ) -> impl Iterator<Item = (&'a Record, Option<Bucket>)> {
         let dates = q.period.dates(today);
         let model_filter: HashSet<_> = q
             .models
             .iter()
             .map(|(p, m)| (p.as_str(), m.as_str()))
             .collect();
+        self.records
+            .iter()
+            .zip(self.buckets.iter().copied())
+            .filter(move |&(v, b)| {
+                !(dates.is_some_and(|(s, e)| b.is_none_or(|b| b.day < s || b.day > e))
+                    || (!q.clients.is_empty() && !q.clients.contains(&v.client))
+                    || (!q.providers.is_empty() && !q.providers.contains(&v.provider))
+                    || (!model_filter.is_empty()
+                        && !model_filter.contains(&(v.provider.as_str(), v.model.as_str())))
+                    || !q
+                        .scope
+                        .iter()
+                        .all(|k| matches_scope(k, v, b, &self.workspaces)))
+            })
+    }
+
+    fn group(&self, q: &Query, today: NaiveDate) -> Report {
         let mut all = Accumulator::default();
         let mut groups = HashMap::<Key, Accumulator>::new();
         let mut models = HashMap::<(&str, &str), Accumulator>::new();
@@ -436,19 +458,7 @@ impl Index {
         let mut agent_models = HashMap::<(&str, &str), i64>::new();
         let mut days = BTreeSet::new();
         let mut unknown = Accumulator::default();
-        for (v, b) in self.records.iter().zip(self.buckets.iter().copied()) {
-            if dates.is_some_and(|(s, e)| b.is_none_or(|b| b.day < s || b.day > e))
-                || (!q.clients.is_empty() && !q.clients.contains(&v.client))
-                || (!q.providers.is_empty() && !q.providers.contains(&v.provider))
-                || (!model_filter.is_empty()
-                    && !model_filter.contains(&(v.provider.as_str(), v.model.as_str())))
-                || !q
-                    .scope
-                    .iter()
-                    .all(|k| matches_scope(k, v, b, &self.workspaces))
-            {
-                continue;
-            }
+        for (v, b) in self.matching(q, today) {
             all.add(v);
             let key = group_key(q.group, v, b, &self.workspaces);
             groups.entry(key).or_default().add(v);
@@ -774,11 +784,13 @@ fn compare_rows(a: &Row, b: &Row, sort: Sort, asc: bool) -> Ordering {
 mod cache;
 mod export;
 mod matrix;
+mod series;
 pub use export::Export;
 pub use matrix::{
     ProviderSlice, SkylineCell, SkylineGrid, SkylineHorizon, WeekdayHourCell, WeekdayHourCellState,
     WeekdayHourGrid, weekday_short_label,
 };
+pub use series::{CategoryGrid, CategorySeries, Interval, SeriesCell};
 
 /// Scriptable consumer of the same immutable observations as the desktop.
 pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {

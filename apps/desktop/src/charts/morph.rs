@@ -397,7 +397,12 @@ impl ParticleMorphEngine {
         }
     }
 
-    /// Snapshot live particle coordinates at progress `t` for interruptible retargeting.
+    /// The last actual geometry, also available after the transition has settled.
+    pub(crate) fn target_samples(&self) -> Vec<MorphSample> {
+        self.current_target.clone()
+    }
+
+    /// Snapshot live particle coordinates for interruptible retargeting.
     pub fn snapshot_at(&self, t: f32) -> Vec<MorphSample> {
         self.pairs
             .iter()

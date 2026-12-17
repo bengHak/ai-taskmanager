@@ -1,7 +1,9 @@
 use super::toolbar::{compact_button, strip};
 use super::*;
 use aitm::usage::{
-    quota_attribution::{AttributionBasis, BreakdownGroup, WindowFilter},
+    quota_attribution::{
+        self, AttributionBasis, BreakdownGroup, WindowFilter, WindowLocalActivity,
+    },
     quota_history::{
         self, QuotaHistoryQuery, QuotaProvenance, QuotaSnapshot, build_trajectory, normalize_scope,
         scan_codex_rollout_quotas,
@@ -22,6 +24,10 @@ fn provider_key(p: Provider) -> &'static str {
     }
 }
 
+fn account(sample: &Sample) -> (Option<String>, Option<String>) {
+    (sample.account_key.clone(), sample.account.clone())
+}
+
 fn history_window_key(scope: Option<&str>, duration_minutes: Option<i64>) -> String {
     format!(
         "{}:{}",
@@ -29,6 +35,27 @@ fn history_window_key(scope: Option<&str>, duration_minutes: Option<i64>) -> Str
         duration_minutes.unwrap_or(0)
     )
 }
+
+/// One block in each scroll view, with matching indices even when no sample exists.
+pub(super) struct Pair {
+    pub index: usize,
+    pub list_width: f32,
+    pub chart_width: Option<f32>,
+    pub chart: Option<Div>,
+}
+
+#[derive(PartialEq)]
+struct ActivityKey {
+    revision: i64,
+    catalog: Option<u64>,
+    window: api::Window,
+    checked: i64,
+    stale: bool,
+    basis: AttributionBasis,
+    now: i64,
+}
+
+type Overlay = (i64, i64, i64, Vec<(f32, f32)>);
 
 #[derive(Default)]
 struct Card {
@@ -39,7 +66,12 @@ struct Card {
     checked_at: Option<i64>,
     selected_window: Option<String>,
     ever_checked: bool,
+    // Rollout limits have no account id. After a known account switch,
+    // pre-switch frames must not become history for the new account.
+    rollout_since: Option<i64>,
     history: BTreeMap<String, Vec<QuotaSnapshot>>,
+    activity: Option<(ActivityKey, Arc<WindowLocalActivity>)>,
+    overlay: Option<Overlay>,
 }
 impl Drop for Card {
     fn drop(&mut self) {
@@ -58,6 +90,20 @@ pub(super) struct State {
     pub(super) basis: AttributionBasis,
     pub(super) toggled_repos: BTreeSet<String>,
 }
+// History owns presentation choices, never samples, tasks or auto-track consent.
+pub(super) struct Selection {
+    filter: WindowFilter,
+    group: BreakdownGroup,
+    basis: AttributionBasis,
+    repos: BTreeSet<String>,
+    cards: [CardSelection; 5],
+}
+struct CardSelection {
+    identity: Option<(Option<String>, Option<String>)>,
+    window: Option<String>,
+    expanded: bool,
+}
+
 impl State {
     fn card(&self, p: Provider) -> &Card {
         match p {
@@ -77,6 +123,46 @@ impl State {
             Provider::Copilot => &mut self.copilot,
         }
     }
+    pub(super) fn selection(&self) -> Selection {
+        Selection {
+            filter: self.window_filter,
+            group: self.breakdown_group,
+            basis: self.basis,
+            repos: self.toggled_repos.clone(),
+            cards: Provider::ALL.map(|p| {
+                let card = self.card(p);
+                CardSelection {
+                    identity: card
+                        .last
+                        .as_ref()
+                        .and_then(|o| o.sample.as_ref())
+                        .map(account),
+                    window: card.selected_window.clone(),
+                    expanded: card.expanded,
+                }
+            }),
+        }
+    }
+    pub(super) fn restore(&mut self, saved: Selection) {
+        self.window_filter = saved.filter;
+        self.breakdown_group = saved.group;
+        self.basis = saved.basis;
+        self.toggled_repos = saved.repos;
+        for (provider, selection) in Provider::ALL.into_iter().zip(saved.cards) {
+            let card = self.card_mut(provider);
+            if selection.identity
+                == card
+                    .last
+                    .as_ref()
+                    .and_then(|o| o.sample.as_ref())
+                    .map(account)
+            {
+                card.selected_window = selection.window;
+                card.expanded = selection.expanded;
+            }
+        }
+    }
+
     pub(super) fn is_checking(&self, p: Provider) -> bool {
         self.card(p).task.is_some()
     }
@@ -165,6 +251,20 @@ impl State {
             provenance: prov,
         })
         .collect();
+        self.codex.history.insert(
+            history_window_key(Some("codex"), Some(10080)),
+            vec![QuotaSnapshot {
+                provider: "codex".into(),
+                account_key: "qa-test-key".into(),
+                scope: "codex".into(),
+                duration_minutes: 10080,
+                resets_at_sec: resets_7d,
+                observed_at_sec: now_sec,
+                used_percent: 58.0,
+                stale: false,
+                provenance: QuotaProvenance::ProviderRpc,
+            }],
+        );
         self.codex.last = Some(Outcome {
             sample: Some(sample),
             failure: None,
@@ -234,13 +334,20 @@ impl Board {
         }
         card.ever_checked = true;
         let prior = card.last.as_ref().and_then(|r| r.sample.clone());
+        let identity = prior.as_ref().map(account);
+        let mut rollout_since = card.rollout_since;
         let cancel = Cancel::default();
         card.cancel = cancel.clone();
         card.task = Some(c.spawn(async move |this, c| {
-            let (out, history) = c
+            let (out, history, rollout_since) = c
                 .background_executor()
                 .spawn(async move {
                     let out = api::read(p, prior, cancel);
+                    if identity.is_some() && identity != out.sample.as_ref().map(account)
+                        || out.failure == Some(Failure::AccountChanged)
+                    {
+                        rollout_since = Some(chrono::Utc::now().timestamp());
+                    }
                     let mut history_map: BTreeMap<String, Vec<QuotaSnapshot>> = BTreeMap::new();
                     if let Some(sample) = &out.sample {
                         let prov = provider_key(p);
@@ -266,6 +373,7 @@ impl Board {
                                     provenance: QuotaProvenance::ProviderRpc,
                                 });
                                 if p == Provider::Codex
+                                    && sample.account_key.is_some()
                                     && let Some(codex_home) = quota_history::default_codex_home()
                                 {
                                     let backfill = scan_codex_rollout_quotas(
@@ -275,11 +383,15 @@ impl Board {
                                         dur,
                                         resets,
                                     );
-                                    to_record.extend(backfill);
+                                    to_record.extend(backfill.into_iter().filter(|snap| {
+                                        rollout_since
+                                            .is_none_or(|since| snap.observed_at_sec >= since)
+                                    }));
                                 }
                             }
                         }
-                        if !to_record.is_empty() {
+                        // Without a stable account key only this check can be attributed.
+                        if sample.account_key.is_some() && !to_record.is_empty() {
                             let _ = send(Request::RecordQuotaSnapshots {
                                 snapshots: to_record.clone(),
                             });
@@ -299,8 +411,10 @@ impl Board {
                                 duration_minutes: dur,
                                 resets_at_sec: resets,
                             };
-                            let snaps = send(Request::QuotaHistory { query })
-                                .ok()
+                            let snaps = sample
+                                .account_key
+                                .as_ref()
+                                .and_then(|_| send(Request::QuotaHistory { query }).ok())
                                 .and_then(|r| r.quota_history)
                                 .filter(|v| !v.is_empty())
                                 .unwrap_or_else(|| {
@@ -319,16 +433,36 @@ impl Board {
                             history_map.insert(wkey, snaps);
                         }
                     }
-                    (out, history_map)
+                    (out, history_map, rollout_since)
                 })
                 .await;
             let _ = this.update(c, |b, c| {
                 let card = b.usage.quota.card_mut(p);
                 card.task = None;
+                card.rollout_since = rollout_since;
+                let changed = card
+                    .last
+                    .as_ref()
+                    .and_then(|r| r.sample.as_ref())
+                    .map(account)
+                    != out.sample.as_ref().map(account);
+                if changed {
+                    card.expanded = false;
+                    card.selected_window = None;
+                }
                 card.last = Some(out);
                 card.checked_at = Some(chrono::Utc::now().timestamp());
-                if !history.is_empty() {
-                    card.history = history;
+                // A check replaces the entire account/cycle snapshot, including an
+                // empty result. Never retain a previous account's curve or tween.
+                card.history = history;
+                card.activity = None;
+                if changed {
+                    let chart = b.usage.quota_chart_mut(p);
+                    *chart = crate::charts::quota_trajectory::QuotaChartState {
+                        bg_auto_track: chart.bg_auto_track,
+                        show_local_overlay: chart.show_local_overlay,
+                        ..Default::default()
+                    };
                 }
                 c.notify();
             });
@@ -423,9 +557,45 @@ impl Board {
             .collect()
     }
 
-    /// Chart 1-3: Subscription Quota 2D Trajectory rendered directly below Section A's
-    /// selected window pills and above Section B's local repo/worktree/folder breakdown,
-    /// synced 1-to-1 with the active window pill (no duplicate window switcher).
+    // Cache the record scan across hover, drag and animation frames. The
+    // rolling upper bound has one-second precision in quota_attribution.
+    pub(super) fn quota_activity(
+        &mut self,
+        provider: Provider,
+        sample: &Sample,
+        window: &api::Window,
+        now: i64,
+    ) -> Option<Arc<WindowLocalActivity>> {
+        let (revision, index) = self.usage.index.as_ref()?;
+        let key = ActivityKey {
+            revision: *revision,
+            catalog: self.usage.workspace_revision,
+            window: window.clone(),
+            checked: sample.checked_at,
+            stale: sample.stale,
+            basis: self.usage.quota.basis,
+            now,
+        };
+        let card = self.usage.quota.card_mut(provider);
+        if let Some((old, data)) = &card.activity
+            && old == &key
+        {
+            return Some(data.clone());
+        }
+        let data = Arc::new(quota_attribution::analyze_window_local_activity(
+            index.records(),
+            &self.usage.workspace_lookup,
+            provider,
+            window,
+            sample.checked_at,
+            sample.stale,
+            key.basis,
+            now,
+        ));
+        card.activity = Some((key, data.clone()));
+        Some(data)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn quota_trajectory_section(
         &mut self,
@@ -445,22 +615,27 @@ impl Board {
             .card(provider)
             .history
             .get(&active_key)
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default();
         let traj = active_win
             .duration_minutes
             .zip(active_win.resets_at)
-            .and_then(|(dur, resets)| build_trajectory(dur, resets, now, &snaps));
-        let local_bins = if self.usage.quota_chart_mut(provider).show_local_overlay {
-            traj.as_ref()
-                .map(|tr| {
-                    self.local_activity_timing_bins(
-                        provider,
-                        tr.window_start_sec,
-                        tr.window_end_sec,
-                    )
-                })
-                .unwrap_or_default()
+            .and_then(|(dur, resets)| build_trajectory(dur, resets, now, snaps));
+        let local_bins = if self.usage.quota_chart_mut(provider).show_local_overlay
+            && let Some(tr) = &traj
+            && let Some((rev, _)) = &self.usage.index
+        {
+            let key = (*rev, tr.window_start_sec, tr.window_end_sec);
+            if let Some((rev, start, end, bins)) = &self.usage.quota.card(provider).overlay
+                && (*rev, *start, *end) == key
+            {
+                bins.clone()
+            } else {
+                let bins = self.local_activity_timing_bins(provider, key.1, key.2);
+                self.usage.quota.card_mut(provider).overlay =
+                    Some((key.0, key.1, key.2, bins.clone()));
+                bins
+            }
         } else {
             Vec::new()
         };
@@ -471,6 +646,7 @@ impl Board {
             &[],
             Some(active_window_label),
             &active_key,
+            active_win.used_percent,
             traj.as_ref(),
             &local_bins,
             width,
@@ -484,20 +660,19 @@ impl Board {
         let now = chrono::Utc::now().timestamp();
         self.maybe_auto_refresh_subscriptions(now, c);
 
-        let mut content = col().w_full().min_w_0().child(
-            strip()
-                .py(px(8.))
-                .child(title(tr(Msg::UsageSubTitle)))
-                .child(txt(tr(Msg::UsageQuotaSubtitle), 11.5, SUB)),
-        );
+        let chart_width = if width >= split::MIN_WIDTH {
+            Some(self.usage.split.chart_width(width))
+        } else {
+            self.usage.split.hide();
+            None
+        };
+        let list_width = chart_width.map_or(width, |v| width - v - 1.);
+        let mut charts = Vec::new();
+        let mut lists = Vec::new();
         let needle = self.usage_search.read(c).value().trim().to_lowercase();
-        for (provider, name) in [
-            (Provider::Codex, "OpenAI · Codex"),
-            (Provider::Claude, "Claude"),
-            (Provider::Antigravity, "Antigravity"),
-            (Provider::Grok, "Grok"),
-            (Provider::Copilot, "GitHub Copilot"),
-        ] {
+        let mut visible = Vec::new();
+        for provider in Provider::ALL {
+            let name = quota_attribution::provider_label(provider);
             let (matches_filter, checked_at, has_no_sample, checking, failure, sample) = {
                 let card = self.usage.quota.card(provider);
                 let matches = needle.is_empty()
@@ -524,15 +699,103 @@ impl Board {
             if !matches_filter {
                 continue;
             }
-            let mut head = strip()
-                .bg(rgb(SURFACE_DIM))
-                .py(px(6.))
-                .child(provider_icon::icon_svg(
-                    provider_icon::resolve(name, None),
-                    15.,
-                ))
-                .child(txt(name, 13., TEXT).font_weight(FontWeight::SEMIBOLD))
-                .child(div().flex_1());
+            visible.push((
+                provider,
+                name,
+                checked_at,
+                has_no_sample,
+                checking,
+                failure,
+                sample,
+            ));
+        }
+        let untouched = !visible.is_empty() && visible.iter().all(|v| v.2.is_none() && !v.4);
+        let selected = self
+            .usage
+            .location
+            .quota_provider
+            .filter(|p| visible.iter().any(|v| v.0 == *p))
+            .or_else(|| {
+                visible
+                    .iter()
+                    .find(|v| v.6.is_some())
+                    .or(visible.first())
+                    .map(|v| v.0)
+            });
+        for (index, (provider, name, checked_at, has_no_sample, checking, failure, sample)) in
+            visible.into_iter().enumerate()
+        {
+            let mut pair = Pair {
+                index,
+                list_width,
+                chart_width,
+                chart: None,
+            };
+            let active = selected == Some(provider);
+            let mut content = col().min_w_0().w_full();
+            let provider_header = |plot: bool| {
+                let target = if plot {
+                    tr(Msg::UsageSubTitle)
+                } else {
+                    crate::charts::copy::trajectory_title()
+                };
+                let label = format!("{name} · {target}");
+                let mut heading = strip()
+                    .bg(rgb(if active && chart_width.is_some() && !untouched {
+                        SELECTED
+                    } else {
+                        SURFACE_DIM
+                    }))
+                    .py(px(6.));
+                if chart_width.is_some() && !untouched {
+                    heading = heading.child(
+                        raw_control(
+                            format!("quota-link-{plot}-{provider:?}"),
+                            label.clone(),
+                            active,
+                            c,
+                            move |b, _, _| {
+                                b.usage.location.quota_provider = Some(provider);
+                                let peer = if plot {
+                                    &b.usage.sub_scroll
+                                } else {
+                                    &b.usage.chart_scroll
+                                };
+                                peer.scroll_to_top_of_item(index);
+                            },
+                        )
+                        .aria_selected(active)
+                        .debug_selector(move || format!("quota-link-{plot}-{provider:?}"))
+                        .tooltip(tip(label))
+                        .h(px(24.))
+                        .gap(px(6.))
+                        .px(px(5.))
+                        .child(provider_icon::icon_svg(
+                            provider_icon::resolve(name, None),
+                            15.,
+                        ))
+                        .child(
+                            txt(name, 13., if active { ACCENT } else { TEXT })
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(glyph(
+                            if plot { "arrow-right" } else { "arrow-left" },
+                            SUB,
+                            12.,
+                        )),
+                    );
+                } else {
+                    heading = heading
+                        .child(provider_icon::icon_svg(
+                            provider_icon::resolve(name, None),
+                            15.,
+                        ))
+                        .child(txt(name, 13., TEXT).font_weight(FontWeight::SEMIBOLD));
+                }
+                heading.child(div().flex_1())
+            };
+            let mut head = provider_header(false);
+            let plot_head = chart_width.map(|_| provider_header(true));
             if let Some(ts) = checked_at
                 && has_no_sample
             {
@@ -559,7 +822,8 @@ impl Board {
                     content = content.child(txt(reason(f), 12., AMBER).px(px(14.)).py(px(4.)));
                 }
                 if let Some(s) = &sample {
-                    content = content.child(self.subscription_data(provider, s, now, width, w, c));
+                    content =
+                        content.child(self.subscription_data(provider, s, now, &mut pair, w, c));
                 }
             } else if !checking {
                 content = content.child(
@@ -581,6 +845,85 @@ impl Board {
                         )),
                 );
             }
+            lists.push(content);
+            if let Some(heading) = plot_head {
+                let plot = pair.chart.unwrap_or_else(|| {
+                    let message = if checking {
+                        tr(Msg::SettingsUpdatesCheckingEllipsis)
+                    } else if let Some(f) = failure {
+                        reason(f)
+                    } else if sample.is_none() {
+                        tr(Msg::UsageSubNotChecked)
+                    } else if sample.as_ref().is_some_and(|s| s.windows.is_empty()) {
+                        tr(Msg::UsageSubWindowsUnavailable)
+                    } else {
+                        super::quota_breakdown::unmatched(self.usage.quota.window_filter)
+                    };
+                    txt(message, 11.5, SUB)
+                        .px(px(14.))
+                        .py(px(9.))
+                        .whitespace_normal()
+                });
+                charts.push(
+                    col()
+                        .w_full()
+                        .min_w_0()
+                        .child(line())
+                        .child(heading)
+                        .child(plot),
+                );
+            }
+        }
+        let mut panes = row()
+            .relative()
+            .items_stretch()
+            .gap_0()
+            .flex_1()
+            .min_h_0()
+            .min_w_0();
+        if lists.is_empty() {
+            lists.push(txt(tr(Msg::UsageTableNoMatchingRows), 12., SUB).p(px(14.)));
+        }
+        if untouched {
+            charts.clear();
+            charts.push(
+                col()
+                    .p(px(16.))
+                    .gap(px(8.))
+                    .child(title(crate::charts::copy::trajectory_title()))
+                    .child(
+                        txt(crate::charts::copy::trajectory_empty(), 12., SUB).whitespace_normal(),
+                    ),
+            );
+        }
+        if let Some(chart) = chart_width {
+            panes = panes
+                .child(
+                    div()
+                        .id("quota-charts")
+                        .debug_selector(|| "quota-charts".into())
+                        .w(px(chart))
+                        .flex_none()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.usage.chart_scroll)
+                        .children(charts),
+                )
+                .child(div().flex_none().w(px(1.)).bg(rgb(LINE)));
+        }
+        panes = panes.child(
+            div()
+                .id("usage-subscriptions")
+                .debug_selector(|| "quota-lists".into())
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.usage.sub_scroll)
+                .children(lists),
+        );
+        if let Some(chart) = chart_width {
+            panes = self.usage.split.finish_panes(panes, chart, w, c);
         }
         col()
             .flex_1()
@@ -590,7 +933,12 @@ impl Board {
             .child(self.usage_header(false, c))
             .child(self.quota_controls(c))
             .child(line())
-            .child(scroll("usage-subscriptions", content).track_scroll(&self.usage.sub_scroll))
+            .child(
+                strip()
+                    .child(title(tr(Msg::UsageSubTitle)))
+                    .child(txt(tr(Msg::UsageQuotaSubtitle), 11.5, SUB).whitespace_normal()),
+            )
+            .child(panes)
     }
 
     fn subscription_data(
@@ -598,7 +946,7 @@ impl Board {
         p: Provider,
         s: &Sample,
         now: i64,
-        width: f32,
+        pair: &mut Pair,
         w: &Window,
         c: &Context<Self>,
     ) -> Div {
@@ -606,7 +954,13 @@ impl Board {
         let account = s
             .account
             .as_ref()
-            .map(|a| format!("{} {}", tr(Msg::UsageSubAccount), &a[..6.min(a.len())]))
+            .map(|a| {
+                format!(
+                    "{} {}",
+                    tr(Msg::UsageSubAccount),
+                    a.chars().take(6).collect::<String>()
+                )
+            })
             .unwrap_or_else(|| tr(Msg::UsageSubCurrentAccount).into());
         let stale = s.stale || now.saturating_sub(s.checked_at) > 300;
         let mut meta = strip()
@@ -730,7 +1084,7 @@ impl Board {
                     .py(px(6.)),
             );
         } else {
-            out = out.child(self.quota_windows_and_breakdown(p, s, now, width, w, c));
+            out = out.child(self.quota_windows_and_breakdown(p, s, now, pair, w, c));
         }
         out
     }

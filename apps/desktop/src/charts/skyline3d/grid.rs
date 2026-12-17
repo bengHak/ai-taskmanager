@@ -5,6 +5,7 @@ use chrono::{DateTime, NaiveDate, Timelike, Utc};
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Grid {
     pub days: u16,
+    pub rows: u8,
     pub pitch: f32,
     pub x: f32,
     pub z: f32,
@@ -27,12 +28,18 @@ impl Grid {
                 .last()
                 .map_or((days - 1, 23), |cell| (cell.day_index, cell.hour))
         };
-        let pitch = 2.15 / f32::from(days.max(24));
+        Self::for_axes(days, 24, day, hour, current)
+    }
+
+    pub fn for_axes(days: u16, rows: u8, day: u16, hour: u8, current: bool) -> Self {
+        debug_assert!(days > 0 && rows > 0 && day < days && hour < rows);
+        let pitch = 2.15 / f32::from(days.max(rows.into()).max(5));
         Self {
             days,
+            rows,
             pitch,
             x: f32::from(days) * pitch / 2.,
-            z: 12. * pitch,
+            z: f32::from(rows) * pitch / 2.,
             day,
             hour,
             current,
@@ -44,7 +51,7 @@ impl Grid {
     pub fn slot(&self, day: u16, hour: u8) -> (u16, u8) {
         (
             (day + self.days - 1 - self.day) % self.days,
-            (hour + 23 - self.hour) % 24,
+            (hour + self.rows - 1 - self.hour) % self.rows,
         )
     }
 
@@ -65,7 +72,10 @@ impl Grid {
     }
 
     pub fn hour_labels(&self) -> String {
-        let h = self.hour;
+        Self::hour_range(self.hour)
+    }
+
+    pub fn hour_range(h: u8) -> String {
         match h {
             23 => "00 → 23".into(),
             0 => "01–23 → 00".into(),
@@ -104,7 +114,7 @@ impl Grid {
     }
 }
 
-pub(super) fn preset(camera: &mut Camera3D, view: CameraPreset, days: u16, reduced: bool) {
+pub(super) fn preset(camera: &mut Camera3D, view: CameraPreset, long_z: bool, reduced: bool) {
     camera.apply_preset(view, false);
     match view {
         CameraPreset::Iso => {
@@ -115,7 +125,7 @@ pub(super) fn preset(camera: &mut Camera3D, view: CameraPreset, days: u16, reduc
             // Keep the horizontal basis well defined at the pole and place
             // the longer dimension along the viewport's horizontal axis.
             camera.target_pitch = std::f32::consts::FRAC_PI_2 - 0.0001;
-            camera.target_yaw = if days < 24 {
+            camera.target_yaw = if long_z {
                 std::f32::consts::FRAC_PI_2
             } else {
                 0.
@@ -220,7 +230,7 @@ mod tests {
             grid.fitted(&camera, 975., 580.);
             assert_eq!((camera.yaw, camera.pitch, camera.zoom), pose);
         }
-        preset(&mut camera, CameraPreset::Iso, 7, true);
+        preset(&mut camera, CameraPreset::Iso, true, true);
         check_front(&Grid::new(&report, at(report.end, 13)), &camera, 6, 13);
         assert_eq!(
             original,
@@ -268,7 +278,7 @@ mod tests {
                         CameraPreset::Front,
                         CameraPreset::Side,
                     ] {
-                        preset(&mut pose, view, days, true);
+                        preset(&mut pose, view, days < 24, true);
                         let cam = grid.fitted(&pose, w, h);
                         for x in [-grid.x, grid.x] {
                             for y in [0., MAX_BAR_HEIGHT] {
@@ -291,7 +301,7 @@ mod tests {
                             );
                         }
                     }
-                    preset(&mut pose, CameraPreset::Iso, days, true);
+                    preset(&mut pose, CameraPreset::Iso, days < 24, true);
                     pose.set_mode(ProjectionMode::Perspective, true);
                     let cam = grid.fitted(&pose, w, h);
                     check_front(&grid, &cam, days - 1, 13);

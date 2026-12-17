@@ -417,3 +417,225 @@ fn virtual_tab_navigation_preserves_usage_split_skyline_and_back() {
         Screen::Overview
     );
 }
+
+#[core::prelude::v1::test]
+fn report_skyline_links_real_intervals_and_restores_camera_on_back_and_refresh() {
+    use crate::charts::skyline3d::{SkylineMetric, pick_skyline_hit};
+    let (app, mut cx, board) = fixture();
+    click(&mut cx, "usage-chart-true");
+    click(&mut cx, "usage-mode-3D");
+    app.read(|c| {
+        let v = &board.read(c).usage;
+        assert_eq!(v.skyline.metric, SkylineMetric::Cost);
+        assert_eq!(
+            v.results
+                .as_ref()
+                .unwrap()
+                .skyline
+                .as_ref()
+                .unwrap()
+                .cells
+                .len(),
+            168
+        );
+    });
+    click(&mut cx, "usage-mode-2D");
+    assert!(cx.debug_bounds("usage-trend-plot").is_some());
+    click(&mut cx, "usage-Models");
+    click(&mut cx, "usage-mode-3D");
+    click(&mut cx, "skyline-metric-Messages");
+    let stage = cx.debug_bounds("usage-skyline-3d").unwrap();
+    let center = stage.center();
+    cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
+    for i in 1..=12 {
+        cx.simulate_mouse_move(
+            center + point(px(i as f32), px(0.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+    }
+    cx.simulate_mouse_up(
+        center + point(px(12.), px(0.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.simulate_event(ScrollEvent {
+        position: center,
+        delta: ScrollDelta::Pixels(point(px(0.), px(65.))),
+        ..Default::default()
+    });
+    draw(&mut cx);
+    let pose = app.read(|c| {
+        let v = &board.read(c).usage;
+        assert_eq!(v.location.screen, Screen::Models);
+        assert!(v.skyline.camera.zoom > 1.);
+        assert_eq!(v.chart_scroll.offset(), Point::default());
+        (v.skyline.camera.yaw, v.skyline.camera.zoom)
+    });
+    cx.update(|_, c| {
+        board.update(c, |b, c| {
+            b.usage.index.as_mut().unwrap().0 += 1;
+            b.usage.results = None;
+            c.notify();
+        })
+    });
+    draw(&mut cx);
+    let (point, day) = app.read(|c| {
+        let v = &board.read(c).usage;
+        assert_eq!((v.skyline.camera.yaw, v.skyline.camera.zoom), pose);
+        let hits = v.skyline.hits.borrow();
+        let hit = hits.last().unwrap();
+        let face = hit.faces[2];
+        let local = face
+            .iter()
+            .fold((0., 0.), |(x, y), p| (x + p.0 / 4., y + p.1 / 4.));
+        let idx = pick_skyline_hit(&hits, local).unwrap();
+        let grid = v.results.as_ref().unwrap().categories.as_ref().unwrap();
+        let cell = &grid.series[0].cells[idx];
+        assert_eq!(cell.values.messages, Some(480));
+        (
+            v.skyline.canvas_bounds.get().origin + point(px(local.0), px(local.1)),
+            grid.intervals[usize::from(cell.column)].start,
+        )
+    });
+    cx.simulate_mouse_move(point, None, Modifiers::default());
+    draw(&mut cx);
+    assert!(app.read(|c| board.read(c).usage.skyline.hovered.is_some()));
+    cx.simulate_click(point, Modifiers::default());
+    draw(&mut cx);
+    app.read(|c| {
+        let v = &board.read(c).usage;
+        assert_eq!(v.location.screen, Screen::Projects);
+        assert_eq!(v.location.query.period, Period::Custom(day, day));
+        assert_eq!(
+            v.location.query.scope,
+            [Bucket::Model("openai".into(), "sample-model".into())]
+        );
+        assert_eq!(v.results.as_ref().unwrap().main.summary.messages, Some(480));
+    });
+    click(&mut cx, "usage-back");
+    app.read(|c| {
+        let v = &board.read(c).usage;
+        assert_eq!(v.location.screen, Screen::Models);
+        assert!(v.location.report_3d);
+        assert_eq!(v.location.selected, Some(0));
+        assert_eq!(v.skyline.metric, SkylineMetric::Messages);
+        assert_eq!((v.skyline.camera.yaw, v.skyline.camera.zoom), pose);
+    });
+    click(&mut cx, "skyline-cam-reset");
+    assert_eq!(app.read(|c| board.read(c).usage.skyline.camera.zoom), 1.);
+    click(&mut cx, "usage-Agents");
+    assert!(cx.debug_bounds("usage-rows").is_some());
+    assert!(cx.debug_bounds("usage-skyline-3d").is_none());
+    click(&mut cx, "usage-mode-3D");
+    click(&mut cx, "series-key-0");
+    assert_eq!(app.read(|c| board.read(c).usage.location.selected), Some(0));
+}
+
+#[core::prelude::v1::test]
+fn category_paging_survives_sort_and_reveals_a_different_table_page() {
+    let (app, mut cx, board) = fixture();
+    cx.update(|_, c| {
+        board.update(c, |b, c| {
+            let records = b
+                .usage
+                .index
+                .as_ref()
+                .unwrap()
+                .1
+                .records()
+                .iter()
+                .take(97)
+                .cloned()
+                .enumerate()
+                .map(|(i, mut r)| {
+                    r.model = format!("shared-prefix-for-identically-named-models-{i:03}");
+                    r
+                })
+                .collect();
+            b.usage.index = Some((2, Arc::new(Index::new(records, chrono_tz::UTC))));
+            c.notify();
+        })
+    });
+    draw(&mut cx);
+    click(&mut cx, "usage-Models");
+    click(&mut cx, "usage-mode-3D");
+    click(&mut cx, "series-next");
+    let key = app.read(|c| {
+        let v = &board.read(c).usage;
+        assert_eq!(v.location.series_page, 1);
+        let grid = v.results.as_ref().unwrap().categories.as_ref().unwrap();
+        assert_eq!(grid.series.len(), 97);
+        assert_eq!(v.skyline.hits.borrow().len(), 6);
+        grid.series[6].row.key.clone()
+    });
+    click(&mut cx, "series-key-0");
+    app.read(|c| {
+        let v = &board.read(c).usage;
+        let row = v.location.selected.unwrap();
+        assert_eq!(row, 90);
+        assert_eq!(v.location.page, 2);
+        assert_eq!(v.results.as_ref().unwrap().main.rows[row].key, key);
+    });
+    click(&mut cx, "sort-Name");
+    click(&mut cx, "series-key-0");
+    app.read(|c| {
+        let v = &board.read(c).usage;
+        assert_eq!(v.location.series_page, 1);
+        assert_eq!(
+            v.results.as_ref().unwrap().main.rows[v.location.selected.unwrap()].key,
+            key
+        );
+    });
+    cx.simulate_resize(size(px(820.), px(540.)));
+    draw(&mut cx);
+    click(&mut cx, "usage-mode-3D");
+    click(&mut cx, "series-previous");
+    let legend = cx.debug_bounds("series-key-0").unwrap();
+    assert!(legend.left() >= cx.debug_bounds("usage-skyline-3d").unwrap().right());
+    click(&mut cx, "series-key-0");
+    assert!(cx.debug_bounds("usage-rows").is_some());
+    click(&mut cx, "usage-mode-3D");
+    assert!(cx.debug_bounds("usage-skyline-3d").is_some());
+    click(&mut cx, "usage-mode-2D");
+    assert!(cx.debug_bounds("usage-trend-plot").is_some());
+}
+
+#[core::prelude::v1::test]
+fn category_controls_are_localized_and_bounded_in_both_layouts() {
+    for locale in aitm::locale::Locale::ALL {
+        aitm::locale::with_thread_locale(locale, || {
+            let (_app, mut cx, _board) = fixture();
+            for screen in ["usage-Models", "usage-Agents"] {
+                click(&mut cx, screen);
+                click(&mut cx, "usage-mode-3D");
+                for width in [1080., 820.] {
+                    cx.simulate_resize(size(
+                        px(width),
+                        px(if width == 820. { 540. } else { 760. }),
+                    ));
+                    draw(&mut cx);
+                    let stage = cx.debug_bounds("usage-skyline-3d").unwrap();
+                    let limit = cx
+                        .debug_bounds("usage-divider")
+                        .map_or(px(width), |b| b.center().x);
+                    for id in [
+                        "series-key-0",
+                        "skyline-metric-Cost",
+                        "skyline-metric-Messages",
+                        "skyline-cam-Side",
+                        "skyline-cam-reset",
+                    ] {
+                        let b = cx.debug_bounds(id).unwrap();
+                        assert!(
+                            b.left() >= px(0.) && b.right() <= limit,
+                            "{locale:?} {width} {id} at {b:?}"
+                        );
+                        assert!(!b.intersects(&stage), "{locale:?} {id} overlaps {stage:?}");
+                    }
+                    assert!(stage.size.height >= px(200.) && stage.right() <= limit);
+                }
+            }
+        });
+    }
+}

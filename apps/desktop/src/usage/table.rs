@@ -48,6 +48,40 @@ fn breakdown(v: &Metrics) -> String {
     .join("   ·   ")
 }
 
+// The 2D Agents view keeps its table. Miniatures use the same time bins
+// and one shared token scale as 3D, with gaps for absent observations.
+fn agent_trend(grid: &dashboard::CategoryGrid, key: &Bucket, width: f32) -> Div {
+    let mut strip = div().relative().w(px(width)).h(px(23.)).flex_none();
+    let Ok(index) = grid
+        .series
+        .binary_search_by(|s| s.row.key.display_order(key))
+    else {
+        return strip;
+    };
+    let step = width / grid.intervals.len().max(1) as f32;
+    let bar = (step * 0.72).clamp(1., 12.);
+    for cell in &grid.series[index].cells {
+        if let Some(value) = cell.values.tokens {
+            let x = (f32::from(cell.column) + 0.5) * step;
+            let h = (23. * value as f64 / grid.maxima[0].max(1.)) as f32;
+            let mark = div().absolute().bottom_0();
+            strip = strip.child(if value > 0 {
+                mark.left(px(x - bar / 2.))
+                    .w(px(bar))
+                    .h(px(h.max(1.)))
+                    .bg(rgb(ACCENT))
+            } else {
+                mark.left(px(x - 1.5))
+                    .size(px(3.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(SUB))
+            });
+        }
+    }
+    strip
+}
+
 impl Board {
     fn usage_page_to(&mut self, page: usize) {
         self.usage.location.page = page;
@@ -205,6 +239,8 @@ impl Board {
                 0.
             }
             < if q.group == Group::Hour { 182. } else { 144. };
+        let sparkline = q.group == Group::Agent && !r.key.report_3d && width >= 800.;
+        let spark_width = (width * 0.17).min(208.);
         let heading = |sort: Sort, text: &'static str| {
             let on = q.sort == sort;
             let name = if on {
@@ -229,6 +265,21 @@ impl Board {
             .gap(px(GAP))
             .min_w_0()
             .child(heading(Sort::Name, tr(Msg::UsageTableNameInterval)).flex_1());
+        if sparkline {
+            labels = labels.child(
+                txt(
+                    format!(
+                        "{} · {}",
+                        tr(Msg::UsageTableTrend),
+                        tr(Msg::UsageTableTokens)
+                    ),
+                    11.,
+                    SUB,
+                )
+                .w(px(spark_width))
+                .truncate(),
+            );
+        }
         let mut numbers = row().flex_none().gap(px(GAP)).justify_end();
         for &(sort, name, width) in &columns {
             numbers = numbers.child(heading(sort, name).w(px(width)).justify_end());
@@ -403,8 +454,23 @@ impl Board {
             let mut label_line = row()
                 .gap(px(GAP))
                 .min_w_0()
-                .child(icon(&item.key))
+                .map(|line| {
+                    if r.key.report_3d
+                        && let Some((rank, color)) = r.categories.as_ref().and_then(|grid| {
+                            crate::charts::skyline3d::lane_color(grid, loc.series_page, idx)
+                        })
+                    {
+                        line.child(
+                            mono(format!("#{rank}"), 11., color).font_weight(FontWeight::SEMIBOLD),
+                        )
+                    } else {
+                        line.child(icon(&item.key))
+                    }
+                })
                 .child(name_cell);
+            if sparkline && let Some(grid) = &r.categories {
+                label_line = label_line.child(agent_trend(grid, &item.key, spark_width));
+            }
             let mut numbers = row().flex_none().gap(px(GAP)).justify_end();
             for ((sort, _, width), val) in columns.iter().zip(vals) {
                 numbers = numbers.child(
@@ -444,6 +510,7 @@ impl Board {
             .bg(rgb(if selected { SELECTED } else { SURFACE }))
             .border_color(rgb(if selected { ACCENT } else { SURFACE }))
             .rounded(px(0.))
+            .aria_selected(selected)
             .debug_selector(move || format!("usage-row-{idx}"))
             .h(px(if q.group == Group::Agent
                 || count <= 10 && width < 800. && w.viewport_size().height >= px(760.)

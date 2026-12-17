@@ -2,6 +2,7 @@
 //! with pure-Rust isometric/perspective projection, drag orbit, scroll zoom,
 //! exact O(N) quadrant painter's order, front-to-back polygon picking,
 //! multi-provider tooltip disclosure, and shared 2D ↔ 3D Particle-Morph.
+mod category;
 mod grid;
 use super::{
     KeyHasher,
@@ -13,7 +14,8 @@ use super::{
 };
 use crate::i18n::{Msg, tr};
 use crate::{Board, provider_icon, style::*};
-use aitm::usage::dashboard::{Key as Bucket, SkylineCell, SkylineGrid, SkylineHorizon};
+use aitm::usage::dashboard::{Interval, Metrics, SkylineCell, SkylineGrid, SkylineHorizon};
+pub(crate) use category::{lane_color, render_categories};
 use chrono::{Timelike, Utc};
 use gpui::{prelude::*, *};
 use grid::Grid;
@@ -44,10 +46,14 @@ impl SkylineMetric {
     }
 
     pub fn value(self, cell: &SkylineCell) -> Option<f64> {
+        self.read(&cell.values)
+    }
+
+    fn read(self, values: &Metrics) -> Option<f64> {
         match self {
-            Self::Tokens => cell.values.tokens.map(|n| n as f64),
-            Self::Cost => cell.values.cost_usd,
-            Self::Messages => cell.values.messages.map(|n| n as f64),
+            Self::Tokens => values.tokens.map(|n| n as f64),
+            Self::Cost => values.cost_usd,
+            Self::Messages => values.messages.map(|n| n as f64),
         }
         .filter(|v| v.is_finite() && *v >= 0.0)
     }
@@ -83,6 +89,8 @@ pub struct SkylineState {
     clock_tick: Option<Task<()>>,
     pub dragging: Option<Point<Pixels>>,
     pub drag_moved: bool,
+    drag_origin: Option<Point<Pixels>>,
+    scene_key: Option<u64>,
     pub hovered: Option<usize>,
     pub hits: Rc<RefCell<Vec<SkylineHit>>>,
     pub canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -98,7 +106,7 @@ impl Default for SkylineState {
             distance: 4.1,
             ..Camera3D::default()
         };
-        grid::preset(&mut camera, CameraPreset::Iso, 0, true);
+        grid::preset(&mut camera, CameraPreset::Iso, false, true);
         Self {
             horizon: SkylineHorizon::Days30,
             metric: SkylineMetric::Tokens,
@@ -107,6 +115,8 @@ impl Default for SkylineState {
             last_frame: Instant::now(),
             dragging: None,
             drag_moved: false,
+            drag_origin: None,
+            scene_key: None,
             hovered: None,
             hits: Rc::new(RefCell::new(Vec::new())),
             canvas_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -256,6 +266,10 @@ fn skyline_hash(grid: &SkylineGrid, layout: Grid, metric: SkylineMetric, revisio
     h.push_str(&grid.start.to_string());
     h.push_str(&grid.end.to_string());
     h.push_u64(grid.cells.len() as u64);
+    for cell in &grid.cells {
+        h.push_u64(u64::from(cell.day_index) * 24 + u64::from(cell.hour));
+        h.push_u64(metric.value(cell).map_or(u64::MAX, f64::to_bits));
+    }
     h.finish()
 }
 
@@ -380,12 +394,15 @@ pub fn render_skyline3d(
     c: &Context<Board>,
 ) -> Div {
     let now = Instant::now();
-    let dt = now
-        .saturating_duration_since(state.last_frame)
-        .as_secs_f32();
-    state.last_frame = now;
-    let cam_moving = state.camera.step(dt, reduced);
-
+    let instant = Utc::now();
+    state.tick(
+        instant,
+        grid.timezone_name.parse().unwrap_or(chrono_tz::UTC),
+        now,
+        reduced,
+        w,
+        c,
+    );
     let metric = state.metric;
     let max_val = metric.max_in(grid);
     let budget = ParticleMorphEngine::budget_for_width(width);
@@ -400,23 +417,9 @@ pub fn render_skyline3d(
         } else {
             ((width - 48.0).max(260.0), stage_h)
         };
-    let instant = Utc::now();
     let layout = Grid::new(grid, instant);
-    if state.clock_tick.is_none() && !cfg!(test) {
-        let zone = grid.timezone_name.parse().unwrap_or(chrono_tz::UTC);
-        let local = instant.with_timezone(&zone);
-        let seconds = 3600 - local.minute() * 60 - local.second();
-        state.clock_tick = Some(c.spawn(async move |this, c| {
-            c.background_executor()
-                .timer(std::time::Duration::from_secs(seconds.into()))
-                .await;
-            let _ = this.update(c, |b, c| {
-                b.usage.skyline.clock_tick = None;
-                c.notify();
-            });
-        }));
-    }
     let key = skyline_hash(grid, layout, metric, revision);
+    state.change_scene(key);
     let cam_snapshot = state.camera.clone();
     state.morph.sync(
         key,
@@ -452,7 +455,7 @@ pub fn render_skyline3d(
             .peak_tween
             .sample(peak_cell.map(|_| peak_val), now, reduced);
 
-    if cam_moving || mframe.needs_frame || total_moving || peak_moving {
+    if mframe.needs_frame || total_moving || peak_moving {
         w.request_animation_frame();
     }
 
@@ -471,23 +474,13 @@ pub fn render_skyline3d(
             c,
             move |b, _, _| {
                 b.usage.skyline.horizon = h;
+                b.usage_plot_page(0);
                 b.usage.skyline.hovered = None;
             },
         ));
     }
     top_bar = top_bar.child(div().flex_1());
-    for m in SkylineMetric::ALL {
-        let active = state.metric == m;
-        top_bar = top_bar.child(chart_pill(
-            format!("skyline-metric-{m:?}"),
-            m.label(),
-            active,
-            c,
-            move |b, _, _| {
-                b.usage.skyline.metric = m;
-            },
-        ));
-    }
+    top_bar = metric_controls(top_bar, state, c);
     let mut providers_sorted: Vec<(String, i64)> = provider_totals.into_iter().collect();
     providers_sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
 
@@ -536,69 +529,33 @@ pub fn render_skyline3d(
             SUB,
         )));
     }
-    let mut cam_bar = row().flex_none().flex_wrap().gap(px(4.));
-
-    for (mode, label) in [
-        (ProjectionMode::Isometric, copy::projection_iso()),
-        (ProjectionMode::Perspective, copy::projection_persp()),
-    ] {
-        let on = state.camera.mode == mode;
-        cam_bar = cam_bar.child(chart_pill(
-            format!("skyline-proj-{mode:?}"),
-            label,
-            on,
-            c,
-            move |b, _, _| {
-                b.usage.skyline.camera.set_mode(mode, b.reduced);
-            },
-        ));
+    if providers_sorted.len() > 4 {
+        stats = stats.child(txt(format!("+{}", providers_sorted.len() - 4), 10.5, SUB));
     }
-    cam_bar = cam_bar.child(div().h(px(14.)).w(px(1.)).mx(px(4.)).bg(rgb(LINE)));
-    for (preset, label) in [
-        (CameraPreset::Iso, copy::cam_iso()),
-        (CameraPreset::Top, copy::cam_top()),
-        (CameraPreset::Front, copy::cam_front()),
-        (CameraPreset::Side, copy::cam_side()),
-    ] {
-        let mut target = state.camera.clone();
-        grid::preset(&mut target, preset, layout.days, false);
-        let selected = target.target_yaw == state.camera.target_yaw
-            && target.target_pitch == state.camera.target_pitch;
-        cam_bar = cam_bar.child(chart_pill(
-            format!("skyline-cam-{preset:?}"),
-            label,
-            selected,
-            c,
-            move |b, _, _| {
-                grid::preset(&mut b.usage.skyline.camera, preset, layout.days, b.reduced);
-            },
-        ));
+    if grid.excluded_aggregate_records > 0 || grid.excluded_undated_records > 0 {
+        stats = stats.child(
+            txt(
+                format!(
+                    "{} {}",
+                    tr(Msg::ChartsSeriesUnplaced),
+                    grid.excluded_aggregate_records + grid.excluded_undated_records
+                ),
+                10.5,
+                AMBER,
+            )
+            .whitespace_normal(),
+        );
     }
-    cam_bar = cam_bar.child(chart_pill(
-        "skyline-cam-reset",
-        copy::cam_reset(),
-        false,
-        c,
-        |b, _, _| {
-            b.usage
-                .skyline
-                .camera
-                .set_mode(ProjectionMode::Isometric, b.reduced);
-            grid::preset(&mut b.usage.skyline.camera, CameraPreset::Iso, 0, b.reduced);
-        },
-    ));
-
-    // Prepare immutable 3D geometry payload for canvas paint.
-    #[derive(Clone)]
-    struct DrawBar {
-        cell_index: usize,
-        day_index: u16,
-        hour: u8,
-        height: f32,
-        color: u32,
-        mixed: bool,
-        is_peak: bool,
+    if metric == SkylineMetric::Cost
+        && total_val.is_some()
+        && grid
+            .cells
+            .iter()
+            .any(|cell| cell.values.unpriced + cell.values.partial > 0)
+    {
+        stats = stats.child(txt(tr(Msg::UsageChartsPartial), 10.5, AMBER));
     }
+    let cam_bar = camera_controls(state, layout, copy::cam_side(), c);
     let peak_pos = peak_cell.map(|c| (c.day_index, c.hour));
     let mut bar_lookup: BTreeMap<(u16, u8), DrawBar> = BTreeMap::new();
     for (idx, cell) in grid.cells.iter().enumerate() {
@@ -623,18 +580,6 @@ pub fn render_skyline3d(
         );
     }
 
-    let horizon_days = grid.horizon_days.max(1);
-    let camera = state.camera.clone();
-    let hovered_idx = state.hovered;
-    let target_opacity = mframe.target_opacity;
-    let morph_payload = state.morph.paint_payload(mframe);
-    let hits_paint = state.hits.clone();
-    let bounds_paint = state.canvas_bounds.clone();
-    let bounds_move = state.canvas_bounds.clone();
-    let bounds_up = state.canvas_bounds.clone();
-    let hits_move = state.hits.clone();
-    let hits_click = state.hits.clone();
-
     let guides = skyline_axes(grid, layout, metric, total_val.is_some());
     let mut front = if layout.current {
         format!("{} {:02}:00", tr(Msg::UsageToolbarToday), layout.hour)
@@ -649,315 +594,31 @@ pub fn render_skyline3d(
         front.push_str(" · ");
         front.push_str(tr(Msg::UsageTrendNoRecords));
     }
-    let axes_description = format!(
-        "{} · {} · {front}",
-        guides.description(),
-        grid.timezone_name
-    );
-    let stage_canvas = canvas(
-        move |bounds, _, _| {
-            bounds_paint.set(bounds);
-        },
-        move |bounds, _, w, c| {
-            let bw = f32::from(bounds.size.width);
-            let bh = f32::from(bounds.size.height);
-            if bw <= 8.0 || bh <= 8.0 {
-                return;
-            }
-            let cam = layout.fitted(&camera, bw, bh);
-            let origin = bounds.origin;
-            let mut hit_buf = hits_paint.borrow_mut();
-            hit_buf.clear();
-
-            // 1. Floor grid & bounding axes (single batched PathBuilder::stroke for crisp speed)
-            if target_opacity > 0.02 {
-                let mut floor = PathBuilder::stroke(px(0.8));
-                for i in 0..=layout.days {
-                    let fx = f32::from(i) * layout.pitch - layout.x;
-                    let (a, _) = cam.project_px(Vec3::new(fx, 0., -layout.z), origin, bw, bh);
-                    let (b, _) = cam.project_px(Vec3::new(fx, 0., layout.z), origin, bw, bh);
-                    floor.move_to(a);
-                    floor.line_to(b);
-                }
-                for i in 0..=24 {
-                    let fz = i as f32 * layout.pitch - layout.z;
-                    let (a, _) = cam.project_px(Vec3::new(-layout.x, 0., fz), origin, bw, bh);
-                    let (b, _) = cam.project_px(Vec3::new(layout.x, 0., fz), origin, bw, bh);
-                    floor.move_to(a);
-                    floor.line_to(b);
-                }
-                if let Ok(path) = floor.build() {
-                    w.paint_path(path, rgba_with_alpha(BORDER_SUBTLE, 0.85 * target_opacity));
-                }
-
-                guides.paint_lines(&cam, bounds, target_opacity, w);
-
-                // 2. Exact O(N) Quadrant Painter's Order (no Z-fighting in any yaw quadrant!)
-                let (rev_x, rev_z) = cam.grid_painter_order();
-                let (sx_sign, sz_sign) = cam.visible_face_signs();
-                let hx = layout.half_side();
-                let hz = hx;
-                // Outline the nearest time slot even when there is no observation.
-                // This is a floor annotation, never a bar or a pick target.
-                let mut outline = PathBuilder::stroke(px(1.6));
-                let (cx, cz) = layout.center(layout.day, layout.hour);
-                let corners = [(-hx, -hz), (hx, -hz), (hx, hz), (-hx, hz)].map(|(dx, dz)| {
-                    cam.project_px(Vec3::new(cx + dx, 0., cz + dz), origin, bw, bh)
-                        .0
-                });
-                outline.add_polygon(&corners, true);
-                if let Ok(path) = outline.build() {
-                    w.paint_path(path, rgba_with_alpha(ACCENT, target_opacity));
-                }
-
-                let days_iter: Vec<u16> = if rev_x {
-                    (0..horizon_days).rev().collect()
-                } else {
-                    (0..horizon_days).collect()
-                };
-                let hours_iter: Vec<u8> = if rev_z {
-                    (0..24u8).rev().collect()
-                } else {
-                    (0..24u8).collect()
-                };
-
-                let mut peak_screen: Option<(f32, f32, u32)> = None;
-
-                for &d in &days_iter {
-                    for &hr in &hours_iter {
-                        let Some(bar) = bar_lookup.get(&(d, hr)) else {
-                            continue;
-                        };
-                        let (wx, wz) = layout.center(bar.day_index, bar.hour);
-                        let h = bar.height;
-                        let hovered = hovered_idx == Some(bar.cell_index);
-
-                        let proj = |x: f32, y: f32, z: f32| -> (Point<Pixels>, (f32, f32)) {
-                            let ((lx, ly), _) = cam.project_local(Vec3::new(x, y, z), bw, bh);
-                            (origin + point(px(lx), px(ly)), (lx, ly))
-                        };
-
-                        // 8 corners needed for the 3 visible faces
-                        let x_face = wx + sx_sign * hx;
-                        let z_face = wz + sz_sign * hz;
-
-                        // Top face (+Y)
-                        let t0 = proj(wx - hx, h, wz - hz);
-                        let t1 = proj(wx + hx, h, wz - hz);
-                        let t2 = proj(wx + hx, h, wz + hz);
-                        let t3 = proj(wx - hx, h, wz + hz);
-
-                        // Visible X side face
-                        let xf0 = proj(x_face, 0.0, wz - hz);
-                        let xf1 = proj(x_face, 0.0, wz + hz);
-                        let xf2 = proj(x_face, h, wz + hz);
-                        let xf3 = proj(x_face, h, wz - hz);
-
-                        // Visible Z side face
-                        let zf0 = proj(wx - hx, 0.0, z_face);
-                        let zf1 = proj(wx + hx, 0.0, z_face);
-                        let zf2 = proj(wx + hx, h, z_face);
-                        let zf3 = proj(wx - hx, h, z_face);
-
-                        let boost = if hovered { 1.24 } else { 1.0 };
-                        let col_z = shade_rgb(bar.color, 0.56 * boost);
-                        let col_x = shade_rgb(bar.color, 0.78 * boost);
-                        let col_top = shade_rgb(bar.color, 1.12 * boost);
-
-                        for (pts, face_col) in [
-                            ([zf0.0, zf1.0, zf2.0, zf3.0], col_z),
-                            ([xf0.0, xf1.0, xf2.0, xf3.0], col_x),
-                            ([t0.0, t1.0, t2.0, t3.0], col_top),
-                        ] {
-                            let mut poly = PathBuilder::fill();
-                            poly.add_polygon(&pts, true);
-                            if let Ok(path) = poly.build() {
-                                w.paint_path(path, rgba_with_alpha(face_col, target_opacity));
-                            }
-                        }
-
-                        // Subtle rim highlight on hovered bar or mixed-provider cap indicator
-                        let is_front = bar.day_index == layout.day && bar.hour == layout.hour;
-                        if hovered || bar.mixed || is_front {
-                            let mut rim = PathBuilder::stroke(px(if hovered || is_front {
-                                1.6
-                            } else {
-                                0.7
-                            }));
-                            rim.move_to(t0.0);
-                            rim.line_to(t1.0);
-                            rim.line_to(t2.0);
-                            rim.line_to(t3.0);
-                            rim.close();
-                            if let Ok(path) = rim.build() {
-                                w.paint_path(
-                                    path,
-                                    rgba_with_alpha(
-                                        if is_front || hovered { TEXT } else { TEXT_SOFT },
-                                        if hovered || is_front {
-                                            0.95 * target_opacity
-                                        } else {
-                                            0.32 * target_opacity
-                                        },
-                                    ),
-                                );
-                            }
-                        }
-
-                        if bar.is_peak {
-                            let ((px_c, py_c), _) = cam.project_local(Vec3::new(wx, h, wz), bw, bh);
-                            peak_screen = Some((px_c, py_c, bar.color));
-                        }
-
-                        hit_buf.push(SkylineHit {
-                            cell_index: bar.cell_index,
-                            faces: [
-                                [zf0.1, zf1.1, zf2.1, zf3.1],
-                                [xf0.1, xf1.1, xf2.1, xf3.1],
-                                [t0.1, t1.1, t2.1, t3.1],
-                            ],
-                        });
-                    }
-                }
-
-                if let Some((px_c, py_c, col_hex)) = peak_screen {
-                    paint_static_endpoint_halo(
-                        w,
-                        origin,
-                        px_c,
-                        py_c,
-                        col_hex,
-                        0.90 * target_opacity,
-                    );
-                }
-            }
-
-            // 3. Particle-Morph swarm & settle ripple overlay
-            morph_payload.paint(bounds, w);
-            let marks = hit_buf.iter().map(|hit| {
-                let (x, y) = hit.faces[0][0];
-                let mut area = Bounds::new(point(x, y), size(0., 0.));
-                for &(x, y) in hit.faces.iter().flatten() {
-                    area = area.union(&Bounds::new(point(x, y), size(0., 0.)));
-                }
-                area
-            });
-            let caption = paint_slot_label(layout, &cam, bounds, &front, w, c);
-            guides.paint_labels(&cam, bounds, marks.chain(caption), w, c);
-        },
-    )
-    .absolute()
-    .inset_0()
-    .size_full();
-
-    let cell_drill_targets: Rc<Vec<(chrono::NaiveDate, u8, i32)>> = Rc::new(
-        grid.cells
-            .iter()
-            .map(|c| (c.date, c.hour, c.first_offset))
-            .collect(),
-    );
-
-    let stage = div()
-        .id("usage-skyline-3d")
-        .accessibility_id("usage-skyline-3d")
-        .aria_label(copy::skyline_title())
-        .aria_description(axes_description)
-        .debug_selector(|| "usage-skyline-3d".into())
-        .relative()
-        .w_full()
-        .flex_1()
-        .min_h(px(204.))
-        .rounded(px(6.))
-        .bg(rgb(BG))
-        .border_1()
-        .border_color(rgb(BORDER_SUBTLE))
-        .overflow_hidden()
-        .cursor_grab()
-        .on_mouse_down(
-            MouseButton::Left,
-            c.listener(|b, e: &MouseDownEvent, _, _| {
-                b.usage.skyline.dragging = Some(e.position);
-                b.usage.skyline.drag_moved = false;
-            }),
-        )
-        .on_mouse_move(c.listener(move |b, e: &MouseMoveEvent, _, c| {
-            if let Some(prev) = b.usage.skyline.dragging {
-                let dx = f32::from(e.position.x - prev.x);
-                let dy = f32::from(e.position.y - prev.y);
-                if dx.abs() + dy.abs() > 1.5 {
-                    b.usage.skyline.drag_moved = true;
-                }
-                b.usage.skyline.camera.orbit_drag(dx, dy, b.reduced);
-                b.usage.skyline.dragging = Some(e.position);
-                c.notify();
-            } else {
-                let bounds = bounds_move.get();
-                let local = (
-                    f32::from(e.position.x - bounds.origin.x),
-                    f32::from(e.position.y - bounds.origin.y),
-                );
-                let picked = pick_skyline_hit(&hits_move.borrow(), local);
-                if b.usage.skyline.hovered != picked {
-                    b.usage.skyline.hovered = picked;
-                    c.notify();
-                }
-            }
-        }))
-        .on_mouse_up(
-            MouseButton::Left,
-            c.listener(move |b, e: &MouseUpEvent, w, c| {
-                let was_click =
-                    b.usage.skyline.dragging.take().is_some() && !b.usage.skyline.drag_moved;
-                if was_click {
-                    let bounds = bounds_up.get();
-                    let local = (
-                        f32::from(e.position.x - bounds.origin.x),
-                        f32::from(e.position.y - bounds.origin.y),
-                    );
-                    if let Some(idx) = pick_skyline_hit(&hits_click.borrow(), local)
-                        && let Some(&(d, hr, off)) = cell_drill_targets.get(idx)
-                    {
-                        b.open_usage_bucket(Bucket::Hour(d, hr, off), w, c);
-                        c.notify();
-                    }
-                }
-            }),
-        )
-        .on_mouse_up_out(
-            MouseButton::Left,
-            c.listener(|b, _, _, _| {
-                b.usage.skyline.dragging = None;
-            }),
-        )
-        .on_hover(c.listener(|b, hovered: &bool, _, c| {
-            if !*hovered && b.usage.skyline.hovered.is_some() {
-                b.usage.skyline.hovered = None;
-                c.notify();
-            }
-        }))
-        .on_scroll(c.listener(|b, e: &ScrollEvent, _, c| {
-            let dy = match e.delta {
-                ScrollDelta::Lines(p) => p.y * 0.08,
-                ScrollDelta::Pixels(p) => f32::from(p.y) * 0.0025,
-            };
-            if dy.abs() > 1e-4 {
-                b.usage.skyline.camera.zoom_by(dy, b.reduced);
-                c.stop_propagation();
-                c.notify();
-            }
-        }))
-        .child(stage_canvas)
-        .when(grid.cells.is_empty(), |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(txt(copy::skyline_empty(), 12., SUB)),
-            )
-        });
+    let targets = grid
+        .cells
+        .iter()
+        .map(|cell| Target::Hour(cell.date, cell.hour, cell.first_offset, cell.has_dst_repeat))
+        .collect();
+    let empty = if grid.cells.is_empty() {
+        Some(copy::skyline_empty())
+    } else if total_val.is_none() {
+        Some(copy::cell_metric_unavailable())
+    } else if max_val == 0. {
+        Some(tr(Msg::UsageTrendObservedZero))
+    } else {
+        None
+    };
+    let stage = Scene {
+        layout,
+        bar_lookup,
+        targets,
+        guides,
+        front,
+        timezone: grid.timezone_name.clone(),
+        title: copy::skyline_title(),
+        empty,
+    }
+    .render(state, mframe, c);
 
     // Bottom reading strip or hint
     let reading_bar = if let Some(idx) = state.hovered
@@ -992,24 +653,548 @@ pub fn render_skyline3d(
         .py(px(9.))
         .gap(px(8.))
         .child(top_bar);
+    if let Some(days) = grid.truncated_from_days {
+        let page = grid.page;
+        let pages = (days as usize).div_ceil(usize::from(state.horizon.days()));
+        let mut paging = row().flex_none().gap(px(6.)).flex_wrap();
+        if page + 1 < pages {
+            paging = paging.child(chart_pill(
+                "skyline-older",
+                tr(Msg::UsageTrendOlderRange),
+                false,
+                c,
+                move |b, _, _| b.usage_plot_page(page + 1),
+            ));
+        }
+        paging = paging.child(mono(
+            format!("{} – {}   ·   {} / {pages}", grid.start, grid.end, page + 1),
+            11.,
+            SUB,
+        ));
+        if page > 0 {
+            paging = paging.child(chart_pill(
+                "skyline-newer",
+                tr(Msg::UsageTrendNewerRange),
+                false,
+                c,
+                move |b, _, _| b.usage_plot_page(page - 1),
+            ));
+        } else {
+            paging = paging.child(
+                txt(
+                    copy::skyline_truncated(grid.horizon_days, days),
+                    10.5,
+                    AMBER,
+                )
+                .whitespace_normal(),
+            );
+        }
+        card = card.child(paging);
+    }
     if w.viewport_size().height < px(650.) {
         card = card.child(stage).child(cam_bar).child(stats);
     } else {
         card = card.child(cam_bar).child(stats).child(stage);
     }
     card = card.child(reading_bar);
-
-    if let Some(orig_days) = grid.truncated_from_days {
-        card = card.child(txt(
-            copy::skyline_truncated(grid.horizon_days, orig_days),
-            10.5,
-            AMBER,
-        ));
-    }
-
     card
 }
 
+impl SkylineState {
+    fn change_scene(&mut self, key: u64) {
+        if self.scene_key != Some(key) {
+            self.scene_key = Some(key);
+            self.hovered = None;
+            self.dragging = None;
+            self.hits.borrow_mut().clear();
+        }
+    }
+    fn tick(
+        &mut self,
+        instant: chrono::DateTime<Utc>,
+        zone: chrono_tz::Tz,
+        now: Instant,
+        reduced: bool,
+        w: &Window,
+        c: &Context<Board>,
+    ) {
+        let state = self;
+
+        let dt = now
+            .saturating_duration_since(state.last_frame)
+            .as_secs_f32();
+        state.last_frame = now;
+        let cam_moving = state.camera.step(dt, reduced);
+
+        if cam_moving {
+            w.request_animation_frame();
+        }
+        if state.clock_tick.is_none() && !cfg!(test) {
+            let local = instant.with_timezone(&zone);
+            let seconds = 3600 - local.minute() * 60 - local.second();
+            state.clock_tick = Some(c.spawn(async move |this, c| {
+                c.background_executor()
+                    .timer(std::time::Duration::from_secs(seconds.into()))
+                    .await;
+                let _ = this.update(c, |b, c| {
+                    b.usage.skyline.clock_tick = None;
+                    c.notify();
+                });
+            }));
+        }
+    }
+}
+fn metric_controls(mut top_bar: Div, state: &SkylineState, c: &Context<Board>) -> Div {
+    for m in SkylineMetric::ALL {
+        let active = state.metric == m;
+        top_bar = top_bar.child(chart_pill(
+            format!("skyline-metric-{m:?}"),
+            m.label(),
+            active,
+            c,
+            move |b, _, _| {
+                b.usage.skyline.metric = m;
+            },
+        ));
+    }
+    top_bar
+}
+fn camera_controls(
+    state: &SkylineState,
+    layout: Grid,
+    side: &'static str,
+    c: &Context<Board>,
+) -> Div {
+    let long_z = layout.days < u16::from(layout.rows);
+    let mut cam_bar = row().flex_none().flex_wrap().gap(px(4.));
+
+    for (mode, label) in [
+        (ProjectionMode::Isometric, copy::projection_iso()),
+        (ProjectionMode::Perspective, copy::projection_persp()),
+    ] {
+        let on = state.camera.mode == mode;
+        cam_bar = cam_bar.child(chart_pill(
+            format!("skyline-proj-{mode:?}"),
+            label,
+            on,
+            c,
+            move |b, _, _| {
+                b.usage.skyline.camera.set_mode(mode, b.reduced);
+            },
+        ));
+    }
+    cam_bar = cam_bar.child(div().h(px(14.)).w(px(1.)).mx(px(4.)).bg(rgb(LINE)));
+    for (preset, label) in [
+        (CameraPreset::Iso, copy::cam_iso()),
+        (CameraPreset::Top, copy::cam_top()),
+        (CameraPreset::Front, copy::cam_front()),
+        (CameraPreset::Side, side),
+    ] {
+        let mut target = state.camera.clone();
+        grid::preset(&mut target, preset, long_z, false);
+        let selected = target.target_yaw == state.camera.target_yaw
+            && target.target_pitch == state.camera.target_pitch;
+        cam_bar = cam_bar.child(chart_pill(
+            format!("skyline-cam-{preset:?}"),
+            label,
+            selected,
+            c,
+            move |b, _, _| {
+                grid::preset(&mut b.usage.skyline.camera, preset, long_z, b.reduced);
+            },
+        ));
+    }
+    cam_bar = cam_bar.child(chart_pill(
+        "skyline-cam-reset",
+        copy::cam_reset(),
+        false,
+        c,
+        |b, _, _| {
+            b.usage
+                .skyline
+                .camera
+                .set_mode(ProjectionMode::Isometric, b.reduced);
+            grid::preset(
+                &mut b.usage.skyline.camera,
+                CameraPreset::Iso,
+                false,
+                b.reduced,
+            );
+        },
+    ));
+
+    cam_bar
+}
+#[derive(Clone)]
+struct DrawBar {
+    cell_index: usize,
+    day_index: u16,
+    hour: u8,
+    height: f32,
+    color: u32,
+    mixed: bool,
+    is_peak: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Target {
+    Hour(chrono::NaiveDate, u8, i32, bool),
+    Category(usize, Interval),
+}
+
+/// Shared square-column mesh, camera fit, painter order, hover and picking.
+/// Only axis labels, slot identities and actions depend on the source report.
+struct Scene {
+    layout: Grid,
+    bar_lookup: BTreeMap<(u16, u8), DrawBar>,
+    targets: Vec<Target>,
+    guides: Axes3D,
+    front: String,
+    timezone: String,
+    title: &'static str,
+    empty: Option<&'static str>,
+}
+impl Scene {
+    fn render(
+        self,
+        state: &SkylineState,
+        mframe: super::morph::MorphFrame,
+        c: &Context<Board>,
+    ) -> Stateful<Div> {
+        let Self {
+            layout,
+            bar_lookup,
+            targets,
+            guides,
+            front,
+            timezone,
+            title,
+            empty,
+        } = self;
+        let axes_description = format!("{} · {timezone} · {front}", guides.description());
+        let horizon_days = layout.days;
+        let camera = state.camera.clone();
+        let hovered_idx = state.hovered;
+        let target_opacity = mframe.target_opacity;
+        let morph_payload = state.morph.paint_payload(mframe);
+        let hits_paint = state.hits.clone();
+        let bounds_paint = state.canvas_bounds.clone();
+        let bounds_move = state.canvas_bounds.clone();
+        let bounds_up = state.canvas_bounds.clone();
+        let hits_move = state.hits.clone();
+        let hits_click = state.hits.clone();
+
+        let stage_canvas = canvas(
+            move |bounds, _, _| {
+                bounds_paint.set(bounds);
+            },
+            move |bounds, _, w, c| {
+                let bw = f32::from(bounds.size.width);
+                let bh = f32::from(bounds.size.height);
+                if bw <= 8.0 || bh <= 8.0 {
+                    return;
+                }
+                let cam = layout.fitted(&camera, bw, bh);
+                let origin = bounds.origin;
+                let mut hit_buf = hits_paint.borrow_mut();
+                hit_buf.clear();
+
+                // 1. Floor grid & bounding axes (single batched PathBuilder::stroke for crisp speed)
+                if target_opacity > 0.02 {
+                    let mut floor = PathBuilder::stroke(px(0.8));
+                    for i in 0..=layout.days {
+                        let fx = f32::from(i) * layout.pitch - layout.x;
+                        let (a, _) = cam.project_px(Vec3::new(fx, 0., -layout.z), origin, bw, bh);
+                        let (b, _) = cam.project_px(Vec3::new(fx, 0., layout.z), origin, bw, bh);
+                        floor.move_to(a);
+                        floor.line_to(b);
+                    }
+                    for i in 0..=layout.rows {
+                        let fz = i as f32 * layout.pitch - layout.z;
+                        let (a, _) = cam.project_px(Vec3::new(-layout.x, 0., fz), origin, bw, bh);
+                        let (b, _) = cam.project_px(Vec3::new(layout.x, 0., fz), origin, bw, bh);
+                        floor.move_to(a);
+                        floor.line_to(b);
+                    }
+                    if let Ok(path) = floor.build() {
+                        w.paint_path(path, rgba_with_alpha(BORDER_SUBTLE, 0.85 * target_opacity));
+                    }
+
+                    guides.paint_lines(&cam, bounds, target_opacity, w);
+
+                    // 2. Exact O(N) Quadrant Painter's Order (no Z-fighting in any yaw quadrant!)
+                    let (rev_x, rev_z) = cam.grid_painter_order();
+                    let (sx_sign, sz_sign) = cam.visible_face_signs();
+                    let hx = layout.half_side();
+                    let hz = hx;
+                    // Outline the nearest time slot even when there is no observation.
+                    // This is a floor annotation, never a bar or a pick target.
+                    let mut outline = PathBuilder::stroke(px(1.6));
+                    let (cx, cz) = layout.center(layout.day, layout.hour);
+                    let corners = [(-hx, -hz), (hx, -hz), (hx, hz), (-hx, hz)].map(|(dx, dz)| {
+                        cam.project_px(Vec3::new(cx + dx, 0., cz + dz), origin, bw, bh)
+                            .0
+                    });
+                    outline.add_polygon(&corners, true);
+                    if let Ok(path) = outline.build() {
+                        w.paint_path(path, rgba_with_alpha(ACCENT, target_opacity));
+                    }
+
+                    let days_iter: Vec<u16> = if rev_x {
+                        (0..horizon_days).rev().collect()
+                    } else {
+                        (0..horizon_days).collect()
+                    };
+                    let hours_iter: Vec<u8> = if rev_z {
+                        (0..layout.rows).rev().collect()
+                    } else {
+                        (0..layout.rows).collect()
+                    };
+
+                    let mut peak_screen: Option<(f32, f32, u32)> = None;
+
+                    for &d in &days_iter {
+                        for &hr in &hours_iter {
+                            let Some(bar) = bar_lookup.get(&(d, hr)) else {
+                                continue;
+                            };
+                            let (wx, wz) = layout.center(bar.day_index, bar.hour);
+                            let h = bar.height;
+                            let hovered = hovered_idx == Some(bar.cell_index);
+
+                            let proj = |x: f32, y: f32, z: f32| -> (Point<Pixels>, (f32, f32)) {
+                                let ((lx, ly), _) = cam.project_local(Vec3::new(x, y, z), bw, bh);
+                                (origin + point(px(lx), px(ly)), (lx, ly))
+                            };
+
+                            // 8 corners needed for the 3 visible faces
+                            let x_face = wx + sx_sign * hx;
+                            let z_face = wz + sz_sign * hz;
+
+                            // Top face (+Y)
+                            let t0 = proj(wx - hx, h, wz - hz);
+                            let t1 = proj(wx + hx, h, wz - hz);
+                            let t2 = proj(wx + hx, h, wz + hz);
+                            let t3 = proj(wx - hx, h, wz + hz);
+
+                            // Visible X side face
+                            let xf0 = proj(x_face, 0.0, wz - hz);
+                            let xf1 = proj(x_face, 0.0, wz + hz);
+                            let xf2 = proj(x_face, h, wz + hz);
+                            let xf3 = proj(x_face, h, wz - hz);
+
+                            // Visible Z side face
+                            let zf0 = proj(wx - hx, 0.0, z_face);
+                            let zf1 = proj(wx + hx, 0.0, z_face);
+                            let zf2 = proj(wx + hx, h, z_face);
+                            let zf3 = proj(wx - hx, h, z_face);
+
+                            let boost = if hovered { 1.24 } else { 1.0 };
+                            let col_z = shade_rgb(bar.color, 0.56 * boost);
+                            let col_x = shade_rgb(bar.color, 0.78 * boost);
+                            let col_top = shade_rgb(bar.color, 1.12 * boost);
+
+                            for (pts, face_col) in [
+                                ([zf0.0, zf1.0, zf2.0, zf3.0], col_z),
+                                ([xf0.0, xf1.0, xf2.0, xf3.0], col_x),
+                                ([t0.0, t1.0, t2.0, t3.0], col_top),
+                            ] {
+                                let mut poly = PathBuilder::fill();
+                                poly.add_polygon(&pts, true);
+                                if let Ok(path) = poly.build() {
+                                    w.paint_path(path, rgba_with_alpha(face_col, target_opacity));
+                                }
+                            }
+
+                            // Subtle rim highlight on hovered bar or mixed-provider cap indicator
+                            let is_front = bar.day_index == layout.day && bar.hour == layout.hour;
+                            if hovered || bar.mixed || is_front {
+                                let mut rim = PathBuilder::stroke(px(if hovered || is_front {
+                                    1.6
+                                } else {
+                                    0.7
+                                }));
+                                rim.move_to(t0.0);
+                                rim.line_to(t1.0);
+                                rim.line_to(t2.0);
+                                rim.line_to(t3.0);
+                                rim.close();
+                                if let Ok(path) = rim.build() {
+                                    w.paint_path(
+                                        path,
+                                        rgba_with_alpha(
+                                            if is_front || hovered { TEXT } else { TEXT_SOFT },
+                                            if hovered || is_front {
+                                                0.95 * target_opacity
+                                            } else {
+                                                0.32 * target_opacity
+                                            },
+                                        ),
+                                    );
+                                }
+                            }
+
+                            if bar.is_peak {
+                                let ((px_c, py_c), _) =
+                                    cam.project_local(Vec3::new(wx, h, wz), bw, bh);
+                                peak_screen = Some((px_c, py_c, bar.color));
+                            }
+
+                            hit_buf.push(SkylineHit {
+                                cell_index: bar.cell_index,
+                                faces: [
+                                    [zf0.1, zf1.1, zf2.1, zf3.1],
+                                    [xf0.1, xf1.1, xf2.1, xf3.1],
+                                    [t0.1, t1.1, t2.1, t3.1],
+                                ],
+                            });
+                        }
+                    }
+
+                    if let Some((px_c, py_c, col_hex)) = peak_screen {
+                        paint_static_endpoint_halo(
+                            w,
+                            origin,
+                            px_c,
+                            py_c,
+                            col_hex,
+                            0.90 * target_opacity,
+                        );
+                    }
+                }
+
+                // 3. Particle-Morph swarm & settle ripple overlay
+                morph_payload.paint(bounds, w);
+                let marks = hit_buf.iter().map(|hit| {
+                    let (x, y) = hit.faces[0][0];
+                    let mut area = Bounds::new(point(x, y), size(0., 0.));
+                    for &(x, y) in hit.faces.iter().flatten() {
+                        area = area.union(&Bounds::new(point(x, y), size(0., 0.)));
+                    }
+                    area
+                });
+                let caption = paint_slot_label(layout, &cam, bounds, &front, w, c);
+                guides.paint_labels(&cam, bounds, marks.chain(caption), w, c);
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
+
+        div()
+            .id("usage-skyline-3d")
+            .accessibility_id("usage-skyline-3d")
+            .role(Role::Image)
+            .aria_label(title)
+            .aria_description(axes_description)
+            .debug_selector(|| "usage-skyline-3d".into())
+            .relative()
+            .w_full()
+            .flex_1()
+            .min_h(px(204.))
+            .rounded(px(6.))
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .overflow_hidden()
+            .cursor_grab()
+            .on_mouse_down(
+                MouseButton::Left,
+                c.listener(|b, e: &MouseDownEvent, _, _| {
+                    b.usage.skyline.dragging = Some(e.position);
+                    b.usage.skyline.drag_origin = Some(e.position);
+                    b.usage.skyline.drag_moved = false;
+                }),
+            )
+            .on_mouse_move(c.listener(move |b, e: &MouseMoveEvent, _, c| {
+                if let Some(prev) = b.usage.skyline.dragging {
+                    let dx = f32::from(e.position.x - prev.x);
+                    let dy = f32::from(e.position.y - prev.y);
+                    if b.usage.skyline.drag_origin.is_some_and(|p| {
+                        (e.position.x - p.x).abs() + (e.position.y - p.y).abs() > px(3.)
+                    }) {
+                        b.usage.skyline.drag_moved = true;
+                    }
+                    b.usage.skyline.camera.orbit_drag(dx, dy, b.reduced);
+                    b.usage.skyline.dragging = Some(e.position);
+                    c.notify();
+                } else {
+                    let bounds = bounds_move.get();
+                    let local = (
+                        f32::from(e.position.x - bounds.origin.x),
+                        f32::from(e.position.y - bounds.origin.y),
+                    );
+                    let picked = pick_skyline_hit(&hits_move.borrow(), local);
+                    if b.usage.skyline.hovered != picked {
+                        b.usage.skyline.hovered = picked;
+                        c.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                c.listener(move |b, e: &MouseUpEvent, w, c| {
+                    let was_click =
+                        b.usage.skyline.dragging.take().is_some() && !b.usage.skyline.drag_moved;
+                    if was_click {
+                        let bounds = bounds_up.get();
+                        let local = (
+                            f32::from(e.position.x - bounds.origin.x),
+                            f32::from(e.position.y - bounds.origin.y),
+                        );
+                        if let Some(idx) = pick_skyline_hit(&hits_click.borrow(), local)
+                            && let Some(&target) = targets.get(idx)
+                        {
+                            match target {
+                                Target::Hour(day, hour, offset, repeat) => {
+                                    b.open_skyline_hour(day, hour, offset, repeat, w, c)
+                                }
+                                Target::Category(row, interval) => {
+                                    b.open_category_interval(row, interval, w, c)
+                                }
+                            }
+                            c.notify();
+                        }
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                c.listener(|b, _, _, _| {
+                    b.usage.skyline.dragging = None;
+                }),
+            )
+            .on_hover(c.listener(|b, hovered: &bool, _, c| {
+                if !*hovered && b.usage.skyline.hovered.is_some() {
+                    b.usage.skyline.hovered = None;
+                    c.notify();
+                }
+            }))
+            .on_scroll(c.listener(|b, e: &ScrollEvent, _, c| {
+                let dy = match e.delta {
+                    ScrollDelta::Lines(p) => p.y * 0.08,
+                    ScrollDelta::Pixels(p) => f32::from(p.y) * 0.0025,
+                };
+                if dy.abs() > 1e-4 {
+                    b.usage.skyline.camera.zoom_by(dy, b.reduced);
+                    c.stop_propagation();
+                    c.notify();
+                }
+            }))
+            .child(stage_canvas)
+            .when_some(empty, |d, message| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(txt(message, 12., SUB)),
+                )
+            })
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

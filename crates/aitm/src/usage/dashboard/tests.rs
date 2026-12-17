@@ -568,3 +568,248 @@ fn repo_worktree_and_folder_groups_preserve_deleted_worktrees_and_never_export_p
         }
     }
 }
+
+#[test]
+fn category_cells_reconcile_filtered_lists_without_inventing_timestamps() {
+    let today = date("2026-11-01");
+    for zone in [
+        chrono_tz::America::New_York,
+        chrono_tz::Asia::Seoul,
+        chrono_tz::UTC,
+    ] {
+        let index = Index::new(fixture(), zone);
+        for group in [
+            Group::Model,
+            Group::Agent,
+            Group::ClientModel,
+            Group::Provider,
+        ] {
+            for period in [Period::Today, Period::All, Period::Week] {
+                for variant in 0..6 {
+                    let mut q = Query {
+                        group,
+                        period,
+                        ..Default::default()
+                    };
+                    match variant {
+                        1 => {
+                            q.clients.insert("claude".into());
+                        }
+                        2 => {
+                            q.providers.insert("openai".into());
+                        }
+                        3 => {
+                            q.models.insert(("anthropic".into(), "same".into()));
+                        }
+                        4 => q.scope.push(Key::Profile(1)),
+                        5 => q.search = "SAME".into(),
+                        _ => {}
+                    }
+                    let report = index.report(&q, today);
+                    let data = index.category_grid(&q, today, &report);
+                    assert_eq!(data.series.len(), report.rows.len());
+                    for item in &data.series {
+                        assert!(Arc::ptr_eq(&report.rows[item.row_index], &item.row));
+                        let mut tokens = None;
+                        let mut messages = None;
+                        let mut cost = None;
+                        for values in item.cells.iter().map(|c| &c.values).chain([&item.unplaced]) {
+                            if let Some(v) = values.tokens {
+                                *tokens.get_or_insert(0_i64) += v;
+                            }
+                            if let Some(v) = values.messages {
+                                *messages.get_or_insert(0_i64) += v;
+                            }
+                            if let Some(v) = values.cost_usd {
+                                *cost.get_or_insert(0.) += v;
+                            }
+                        }
+                        assert_eq!(tokens, item.row.values.tokens);
+                        assert_eq!(messages, item.row.values.messages);
+                        assert_eq!(cost, item.row.values.cost_usd);
+                        assert_eq!(item.unplaced.requests, item.row.values.requests);
+                        assert!(
+                            item.cells
+                                .iter()
+                                .all(|cell| data.intervals.get(usize::from(cell.column)).is_some())
+                        );
+                    }
+                    q.sort = Sort::Name;
+                    q.ascending = true;
+                    let reordered = index.category_grid(&q, today, &index.report(&q, today));
+                    assert!(
+                        data.series
+                            .iter()
+                            .map(|s| &s.row.key)
+                            .eq(reordered.series.iter().map(|s| &s.row.key))
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn time_series_keep_dst_offsets_midnight_zero_missing_and_search_distinct() {
+    let today = date("2026-11-01");
+    let index = Index::new(fixture(), chrono_tz::America::New_York);
+    let mut q = Query {
+        group: Group::Model,
+        period: Period::Today,
+        ..Default::default()
+    };
+    let series = index.category_grid(&q, today, &index.report(&q, today));
+    assert_eq!(series.intervals.len(), 24);
+    let repeated = &series
+        .series
+        .iter()
+        .find(|s| s.row.key == Key::Model("anthropic".into(), "same".into()))
+        .unwrap()
+        .cells;
+    assert_eq!(repeated.len(), 1);
+    assert_eq!(repeated[0].column, 1);
+    assert_eq!(repeated[0].values.messages, Some(2));
+    assert_eq!(repeated[0].values.cost_usd, Some(0.2));
+    assert_eq!(repeated[0].values.unpriced, 1);
+    q.group = Group::Hour;
+    q.search = "01:00 −04:00".into();
+    let hourly = index.skyline(&q, today, SkylineHorizon::Days14);
+    assert_eq!(hourly.cells.len(), 1);
+    assert_eq!(hourly.cells[0].values.messages, Some(1));
+    assert!(!hourly.cells[0].has_dst_repeat);
+    q.search.clear();
+    let both = index.skyline(&q, today, SkylineHorizon::Days14);
+    assert!(
+        both.cells
+            .iter()
+            .any(|c| c.has_dst_repeat && c.hour == 1 && c.values.messages == Some(2))
+    );
+    q.group = Group::Agent;
+    q.period = Period::Week;
+    let mut events = vec![
+        obs("codex", "m", "s", "2026-10-31T14:59:59Z", 10, 0, None),
+        obs("codex", "m", "s", "2026-10-31T15:00:00Z", 0, 0, Some(0.)),
+    ];
+    events[1].cache_write = 0;
+    events[1].output = 0;
+    let seoul = Index::new(events, chrono_tz::Asia::Seoul);
+    let series = seoul.category_grid(&q, today, &seoul.report(&q, today));
+    assert_eq!(series.series[0].cells.len(), 2);
+    assert_eq!(series.series[0].cells[0].column, 5);
+    assert_eq!(series.series[0].cells[0].values.cost_usd, None);
+    assert_eq!(series.series[0].cells[1].column, 6);
+    assert_eq!(series.series[0].cells[1].values.tokens, Some(0));
+    assert_eq!(series.series[0].cells[1].values.cost_usd, Some(0.));
+    q.search = "not present".into();
+    assert!(
+        seoul
+            .category_grid(&q, today, &seoul.report(&q, today))
+            .series
+            .is_empty()
+    );
+}
+
+#[test]
+fn long_sparse_series_cover_every_day_and_every_category_with_stable_scale() {
+    let today = date("2026-11-01");
+    let events = (0..137)
+        .map(|n| {
+            let mut r = obs(
+                "codex",
+                &format!("shared-prefix-long-model-{n:03}"),
+                "s",
+                "2026-11-01T01:00:00Z",
+                n,
+                0,
+                Some(n as f64 / 10.),
+            );
+            r.at = Some(r.at.unwrap() - n * 86_400_000 * 3);
+            r
+        })
+        .collect();
+    let idx = Index::new(events, chrono_tz::UTC);
+    let q = Query {
+        period: Period::All,
+        group: Group::Model,
+        ..Default::default()
+    };
+    let grid = idx.category_grid(&q, today, &idx.report(&q, today));
+    assert_eq!(grid.series.len(), 137);
+    assert_eq!(
+        grid.series.iter().map(|r| r.cells.len()).sum::<usize>(),
+        137
+    );
+    assert_eq!(grid.maxima, [144., 13.6, 1.]);
+    assert!(grid.intervals.len() <= 31);
+    assert_eq!(
+        grid.intervals.first().unwrap().start,
+        today - Days::new(408)
+    );
+    assert_eq!(grid.intervals.last().unwrap().end, today);
+    for pair in grid.intervals.windows(2) {
+        assert_eq!(pair[0].end.succ_opt(), Some(pair[1].start));
+    }
+    for series in grid.series {
+        let cell = &series.cells[0];
+        let interval = grid.intervals[usize::from(cell.column)];
+        let mut selected = q.clone();
+        selected.period = Period::Custom(interval.start, interval.end);
+        selected.scope.push(series.row.key.clone());
+        assert_eq!(
+            idx.report(&selected, today).summary.tokens,
+            cell.values.tokens
+        );
+    }
+}
+
+#[test]
+#[ignore = "release scaling check for the desktop category grid"]
+fn usage_series_100k() {
+    let today = date("2026-11-01");
+    let events = (0..100_000)
+        .map(|i| {
+            let mut r = obs(
+                if i % 3 == 0 { "claude" } else { "codex" },
+                &format!("model-{}", i % 257),
+                &format!("session-{i:06}"),
+                "2026-11-01T10:30:00Z",
+                i % 19000,
+                i % 800,
+                Some((i % 1000) as f64 / 100.),
+            );
+            r.at = Some(r.at.unwrap() - i % 8760 * 3_600_000);
+            r
+        })
+        .collect();
+    let index = Index::new(events, chrono_tz::Asia::Seoul);
+    for group in [Group::Model, Group::Agent] {
+        let query = Query {
+            period: Period::Year,
+            group,
+            ..Default::default()
+        };
+        let report = index.report(&query, today);
+        let mut samples = Vec::new();
+        for _ in 0..10 {
+            let start = std::time::Instant::now();
+            let grid = index.category_grid(&query, today, &report);
+            samples.push(start.elapsed());
+            assert_eq!(grid.series.len(), report.rows.len());
+            assert_eq!(
+                grid.series
+                    .iter()
+                    .flat_map(|s| &s.cells)
+                    .filter_map(|cell| cell.values.tokens)
+                    .sum::<i64>(),
+                report.summary.tokens.unwrap()
+            );
+        }
+        samples.sort();
+        println!(
+            "{group:?}, {} categories, 100k events, 10 background projections, median {:?}, max {:?}",
+            report.rows.len(),
+            samples[5],
+            samples[9]
+        );
+    }
+}

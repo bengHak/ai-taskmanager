@@ -76,6 +76,7 @@ impl Results {
         self.key.screen == Screen::Activity
             || self.heatmap.is_some()
             || self.skyline.is_some()
+            || self.key.report_3d && self.categories.is_some()
             || self.chart.is_some()
     }
 
@@ -167,18 +168,9 @@ impl Board {
             );
         }
         let mut body = col().w_full().flex_1().child(summary).child(line());
-        if !split && screen != Screen::Agents {
+        if !split && (screen != Screen::Agents || r.key.report_3d) {
             let mut heading = self.usage_modes(strip(), table_only, c);
             if paired {
-                if !matches!(screen, Screen::Time | Screen::Activity) {
-                    heading = heading.child(compact_button(
-                        "usage-show-chart",
-                        crate::charts::copy::view_trend(),
-                        !table_only,
-                        c,
-                        |b, _, _| b.usage.location.compact_table = false,
-                    ));
-                }
                 heading = heading.child(compact_button(
                     "usage-show-table",
                     crate::charts::copy::view_table(),
@@ -244,10 +236,7 @@ impl Board {
             );
         }
         if split {
-            panes = panes.child(self.usage.split.handle(chart_width, w, c));
-            if self.usage.split.dragging() {
-                panes = panes.child(div().absolute().inset_0().occlude().cursor_col_resize());
-            }
+            panes = self.usage.split.finish_panes(panes, chart_width, w, c);
         }
         body.child(panes)
     }
@@ -256,39 +245,34 @@ impl Board {
         let screen = r.key.screen;
         let mut body = col().w_full().min_h_full();
         let reduced = self.reduced;
-        if screen == Screen::Activity {
-            if r.key.activity_3d
-                && let Some(sky) = &r.skyline
-            {
-                body = body.child(crate::charts::skyline3d::render_skyline3d(
-                    &mut self.usage.skyline,
-                    sky,
-                    r.key.revision,
-                    width,
-                    reduced,
-                    w,
-                    c,
-                ));
-            } else {
-                body = body.child(self.usage_activity(r, c));
-            }
+        if let Some(grid) = &r.categories {
+            body = body.child(crate::charts::skyline3d::render_categories(
+                &mut self.usage.skyline,
+                grid,
+                self.usage.location.series_page,
+                r.key.revision,
+                width,
+                reduced,
+                w,
+                c,
+            ));
+        } else if let Some(sky) = &r.skyline {
+            body = body.child(crate::charts::skyline3d::render_skyline3d(
+                &mut self.usage.skyline,
+                sky,
+                r.key.revision,
+                width,
+                reduced,
+                w,
+                c,
+            ));
+        } else if screen == Screen::Activity {
+            body = body.child(self.usage_activity(r, c));
         } else if screen == Screen::Time && r.key.time_view == TimeView::Heatmap {
             if let Some(grid) = &r.heatmap {
                 body = body.child(crate::charts::heatmap::render_heatmap(
                     &mut self.usage.heatmap,
                     grid,
-                    r.key.revision,
-                    width,
-                    reduced,
-                    w,
-                    c,
-                ));
-            }
-        } else if screen == Screen::Time && r.key.time_view == TimeView::Skyline {
-            if let Some(sky) = &r.skyline {
-                body = body.child(crate::charts::skyline3d::render_skyline3d(
-                    &mut self.usage.skyline,
-                    sky,
                     r.key.revision,
                     width,
                     reduced,
@@ -350,6 +334,35 @@ impl Board {
             );
         }
         body
+    }
+
+    pub(super) fn switch_report_3d(&mut self, three: bool) {
+        use crate::charts::skyline3d::SkylineMetric;
+        let v = &mut self.usage;
+        v.location.compact_table = false;
+        v.chart_scroll.set_offset(Point::default());
+        if v.location.report_3d == three {
+            return;
+        }
+        v.location.report_3d = three;
+        v.skyline.hovered = None;
+        v.chart_hover = None;
+        if v.location.screen != Screen::Agents {
+            if three {
+                v.skyline.metric = if v.location.cost_chart {
+                    SkylineMetric::Cost
+                } else {
+                    SkylineMetric::Tokens
+                };
+                v.skyline
+                    .morph
+                    .seed_outgoing(v.trend_morph.target_samples());
+            } else {
+                v.location.cost_chart = v.skyline.metric == SkylineMetric::Cost;
+                v.trend_morph
+                    .seed_outgoing(v.skyline.morph.target_samples());
+            }
+        }
     }
 
     pub(super) fn switch_time_view(&mut self, next: TimeView) {

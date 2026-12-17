@@ -124,6 +124,20 @@ impl Split {
         true
     }
 
+    pub(super) fn finish_panes(
+        &mut self,
+        panes: Div,
+        chart: f32,
+        w: &Window,
+        c: &Context<Board>,
+    ) -> Div {
+        panes
+            .child(self.handle(chart, w, c))
+            .when(self.dragging(), |pane| {
+                pane.child(div().absolute().inset_0().occlude().cursor_col_resize())
+            })
+    }
+
     pub(super) fn handle(&mut self, chart: f32, w: &Window, c: &Context<Board>) -> Control {
         let focus = self
             .focus

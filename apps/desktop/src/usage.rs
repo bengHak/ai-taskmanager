@@ -78,9 +78,12 @@ struct Location {
     breakdown: bool,
     compare: bool,
     time_view: TimeView,
+    report_3d: bool,
     activity_3d: bool,
     projects_3d: bool,
     compact_table: bool,
+    series_page: usize,
+    quota_provider: Option<aitm::usage::subscriptions::Provider>,
 }
 
 struct HistoryEntry {
@@ -91,11 +94,13 @@ struct HistoryEntry {
     rows: Point<Pixels>,
     chart: Point<Pixels>,
     subscriptions: Point<Pixels>,
+    quota_selection: Option<subscriptions::Selection>,
     heatmap_metric: crate::charts::heatmap::HeatmapMetric,
     skyline_metric: crate::charts::skyline3d::SkylineMetric,
     horizon: SkylineHorizon,
     camera: crate::charts::projection3d::Camera3D,
     tab_switch: bool,
+    reveal_row: Option<usize>,
 }
 
 impl HistoryEntry {
@@ -128,9 +133,11 @@ struct QueryKey {
     screen: Screen,
     compare: bool,
     time_view: TimeView,
+    report_3d: bool,
     activity_3d: bool,
     projects_3d: bool,
     skyline_horizon: SkylineHorizon,
+    horizon_page: usize,
 }
 
 struct Results {
@@ -143,6 +150,7 @@ struct Results {
     comparison: Option<comparison::State>,
     heatmap: Option<WeekdayHourGrid>,
     skyline: Option<SkylineGrid>,
+    categories: Option<dashboard::CategoryGrid>,
     usage_sessions: Arc<HashMap<(String, String), SessionUsageMetrics>>,
 }
 
@@ -259,10 +267,15 @@ impl Board {
         if !value.trim().is_empty() {
             self.usage.location.compact_table = true;
         }
+        if self.usage.location.screen == Screen::Subscriptions {
+            self.usage.sub_scroll.set_offset(Point::default());
+            self.usage.chart_scroll.set_offset(Point::default());
+        }
         self.usage.location.query.search = value;
         self.usage.legacy.page = 0;
         self.usage.scroll.set_offset(Point::default());
         self.usage.location.page = 0;
+        self.usage.location.series_page = 0;
         self.usage.location.selected = None;
     }
     fn poll_dashboard(&mut self, c: &mut Context<Self>) {
@@ -389,8 +402,17 @@ impl Board {
             compare: self.usage.location.screen == Screen::Models && self.usage.location.compare,
             time_view: self.usage.location.time_view,
             activity_3d: self.usage.location.activity_3d,
+            report_3d: self.usage.location.report_3d,
             projects_3d: self.usage.location.projects_3d,
             skyline_horizon: self.usage.skyline.horizon,
+            horizon_page: if matches!(
+                self.usage.location.screen,
+                Screen::Overview | Screen::Time | Screen::Activity
+            ) {
+                self.usage.location.series_page
+            } else {
+                0
+            },
         })
     }
 
@@ -444,8 +466,10 @@ impl Board {
                     && r.key.compare == key.compare
                     && r.key.time_view == key.time_view
                     && r.key.activity_3d == key.activity_3d
+                    && r.key.report_3d == key.report_3d
                     && r.key.projects_3d == key.projects_3d
                     && r.key.skyline_horizon == key.skyline_horizon
+                    && r.key.horizon_page == key.horizon_page
             })
             .cloned();
         if self.usage.calculation.is_none() {
@@ -477,10 +501,11 @@ impl Board {
                                 trend.group = Group::Week;
                             }
                         }
-                        let timeline = if matches!(
-                            key.screen,
-                            Screen::Overview | Screen::Time | Screen::Activity | Screen::Models
-                        ) {
+                        let timeline = if !key.report_3d
+                            && matches!(
+                                key.screen,
+                                Screen::Overview | Screen::Time | Screen::Activity | Screen::Models
+                            ) {
                             let mut rows = if trend == key.query {
                                 main.rows.to_vec()
                             } else {
@@ -501,21 +526,24 @@ impl Board {
                         } else {
                             vec![]
                         };
-                        let chart =
-                            matches!(key.screen, Screen::Overview | Screen::Time | Screen::Models)
-                                .then(|| {
-                                    timeline::Timeline::new(
-                                        &timeline,
-                                        trend.group,
-                                        trend.period.dates(key.today).or_else(|| {
-                                            (trend.group == Group::Week)
-                                                .then(|| main.first_day.zip(main.last_day))
-                                                .flatten()
-                                        }),
-                                        index.timezone,
-                                    )
-                                })
-                                .flatten();
+                        let chart = (!key.report_3d
+                            && matches!(
+                                key.screen,
+                                Screen::Overview | Screen::Time | Screen::Models
+                            ))
+                        .then(|| {
+                            timeline::Timeline::new(
+                                &timeline,
+                                trend.group,
+                                trend.period.dates(key.today).or_else(|| {
+                                    (trend.group == Group::Week)
+                                        .then(|| main.first_day.zip(main.last_day))
+                                        .flatten()
+                                }),
+                                index.timezone,
+                            )
+                        })
+                        .flatten();
                         let detail = key.detail.as_ref().map(|session| {
                             let mut q = key.query.clone();
                             q.search.clear();
@@ -539,8 +567,19 @@ impl Board {
                             .then(|| index.weekday_hour_matrix(&key.query, key.today));
                         let skyline = ((key.screen == Screen::Time
                             && key.time_view == TimeView::Skyline)
-                            || (key.screen == Screen::Activity && key.activity_3d))
-                            .then(|| index.skyline(&key.query, key.today, key.skyline_horizon));
+                            || (key.screen == Screen::Activity && key.activity_3d)
+                            || (key.screen == Screen::Overview && key.report_3d))
+                            .then(|| {
+                                index.skyline_page(
+                                    &key.query,
+                                    key.today,
+                                    key.skyline_horizon,
+                                    key.horizon_page,
+                                )
+                            });
+                        let categories = (key.screen == Screen::Agents
+                            || key.report_3d && key.screen == Screen::Models)
+                            .then(|| index.category_grid(&key.query, key.today, &main));
                         let usage_sessions = if key.screen == Screen::Projects && key.projects_3d {
                             Arc::new(usage_session_map(&index, &key.query, key.today))
                         } else {
@@ -556,6 +595,7 @@ impl Board {
                             comparison,
                             heatmap,
                             skyline,
+                            categories,
                             usage_sessions,
                         })
                     })
@@ -581,11 +621,14 @@ impl Board {
             rows: v.scroll.offset(),
             chart: v.chart_scroll.offset(),
             subscriptions: v.sub_scroll.offset(),
+            quota_selection: (v.location.screen == Screen::Subscriptions)
+                .then(|| v.quota.selection()),
             heatmap_metric: v.heatmap.metric,
             skyline_metric: v.skyline.metric,
             horizon: v.skyline.horizon,
             camera: v.skyline.camera.clone(),
             tab_switch,
+            reveal_row: None,
         });
     }
 
@@ -600,8 +643,14 @@ impl Board {
         v.detail = entry.detail;
         v.return_focus = entry.return_focus;
         v.scroll.set_offset(entry.rows);
+        if let Some(index) = entry.reveal_row {
+            v.scroll.scroll_to_item(index % table::PAGE);
+        }
         v.chart_scroll.set_offset(entry.chart);
         v.sub_scroll.set_offset(entry.subscriptions);
+        if let Some(saved) = entry.quota_selection {
+            v.quota.restore(saved);
+        }
         v.heatmap.metric = entry.heatmap_metric;
         v.skyline.metric = entry.skyline_metric;
         v.skyline.horizon = entry.horizon;
@@ -624,6 +673,7 @@ impl Board {
         };
         v.query.ascending = group == Group::Profile;
         v.page = 0;
+        v.series_page = 0;
         v.selected = None;
         v.chart_zoom = None;
         self.usage.chart_hover = None;
@@ -656,6 +706,7 @@ impl Board {
         }
         self.save_usage_location(true, w, c);
         self.usage.location.screen = screen;
+        self.usage.location.report_3d = false;
         self.usage.location.compact_table = false;
         if screen == Screen::Activity {
             self.usage.location.query.period = Period::Year;
@@ -703,12 +754,78 @@ impl Board {
         }
         self.usage.location.query.scope.push(key);
         self.usage.location.screen = screen;
+        self.usage.location.report_3d = false;
         self.usage.location.compact_table = true;
         self.usage.location.projects_3d = false;
         self.set_usage_group(group);
         self.usage_search.update(c, |s, c| s.set_value("", w, c));
         self.root.focus(w, c);
     }
+    pub(crate) fn open_skyline_hour(
+        &mut self,
+        day: NaiveDate,
+        hour: u8,
+        offset: i32,
+        repeated: bool,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        // The plot merges repeated fall-back hours. Never drop the second
+        // offset when opening the combined cell.
+        if repeated {
+            self.open_usage_bucket(Bucket::Profile(hour), w, c);
+            self.usage.location.query.period = Period::Custom(day, day);
+        } else {
+            self.open_usage_bucket(Bucket::Hour(day, hour, offset), w, c);
+        }
+    }
+
+    pub(crate) fn usage_plot_page(&mut self, page: usize) {
+        self.usage.location.series_page = page;
+        self.usage.skyline.hovered = None;
+    }
+
+    pub(crate) fn reveal_category(&mut self, index: usize, w: &mut Window, c: &mut Context<Self>) {
+        self.usage.location.page = index / table::PAGE;
+        self.usage.location.selected = Some(index);
+        self.usage.location.compact_table = true;
+        self.usage.scroll.scroll_to_item(index % table::PAGE);
+        self.usage
+            .table_focus
+            .as_ref()
+            .unwrap_or(&self.root)
+            .focus(w, c);
+    }
+
+    pub(crate) fn open_category_interval(
+        &mut self,
+        row: usize,
+        interval: dashboard::Interval,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        let Some(key) = self
+            .usage
+            .results
+            .as_ref()
+            .and_then(|r| r.main.rows.get(row))
+            .map(|r| r.key.clone())
+        else {
+            return;
+        };
+        self.usage.location.selected = Some(row);
+        self.usage.location.page = row / table::PAGE;
+        self.open_usage_bucket(key, w, c);
+        if let Some(entry) = self.usage.history.last_mut() {
+            entry.reveal_row = Some(row);
+        }
+        let q = &mut self.usage.location.query;
+        q.period = Period::Custom(interval.start, interval.end);
+        if let Some(hour) = interval.hour {
+            q.scope.push(Bucket::Profile(hour));
+        }
+    }
+
     fn back_usage(&mut self, w: &mut Window, c: &mut Context<Self>) {
         if self.usage.menu.take().is_some() {
             self.root.focus(w, c);
@@ -739,6 +856,7 @@ impl Board {
             self.save_usage_location(false, w, c);
             self.usage.location.query.scope.push(key);
             self.usage.location.screen = Screen::Time;
+            self.usage.location.report_3d = false;
             self.usage.location.time_view = TimeView::Trend;
             self.usage.location.compact_table = false;
             self.set_usage_group(Group::Day);
@@ -770,6 +888,7 @@ impl Board {
             )
         });
         self.usage.location.page = 0;
+        self.usage.location.series_page = 0;
         self.usage.location.chart_zoom = None;
         self.usage.chart_hover = None;
         self.usage.chart_scroll.set_offset(Point::default());
@@ -784,6 +903,7 @@ impl Board {
         self.usage.location.compare ^= true;
         self.usage.location.compact_table = self.usage.location.compare;
         self.usage.location.page = 0;
+        self.usage.location.series_page = 0;
         self.usage.location.selected = None;
         self.usage.scroll.set_offset(Point::default());
     }
@@ -795,6 +915,19 @@ impl Board {
         w: &mut Window,
         c: &mut Context<Self>,
     ) -> bool {
+        if self.usage.show_legacy {
+            return false;
+        }
+        let k = e.keystroke.key.as_str();
+        if !search
+            && !e.keystroke.modifiers.platform
+            && !e.keystroke.modifiers.alt
+            && !e.keystroke.modifiers.control
+            && self.usage.split.key(k, w)
+        {
+            c.stop_propagation();
+            return true;
+        }
         if self.usage.location.screen == Screen::Subscriptions {
             if e.keystroke.key == "escape" && !search {
                 self.back_usage(w, c);
@@ -814,19 +947,6 @@ impl Board {
                 return true;
             }
             return false;
-        }
-        if self.usage.show_legacy {
-            return false;
-        }
-        let k = e.keystroke.key.as_str();
-        if !search
-            && !e.keystroke.modifiers.platform
-            && !e.keystroke.modifiers.alt
-            && !e.keystroke.modifiers.control
-            && self.usage.split.key(k, w)
-        {
-            c.stop_propagation();
-            return true;
         }
         let editing_dates = matches!(self.usage.menu, Some(toolbar::Menu::Dates(_)));
         if k == "escape" && (!search || editing_dates || self.usage.detail.is_some()) {
@@ -948,10 +1068,7 @@ impl Board {
         c: &mut Context<Self>,
     ) -> Div {
         self.usage.chart_count.set(0);
-        if self.usage.show_legacy
-            || self.usage.location.screen == Screen::Subscriptions
-            || self.usage.detail.is_some() && compact
-        {
+        if self.usage.show_legacy || self.usage.detail.is_some() && compact {
             self.usage.split.hide();
         }
         if self.usage.show_legacy {

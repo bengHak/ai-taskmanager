@@ -405,6 +405,10 @@ fn folder_display_label(folder: &FolderBreakdown) -> String {
     }
 }
 
+pub(super) fn unmatched(filter: WindowFilter) -> &'static str {
+    copy::no_matching_window(filter)
+}
+
 impl Board {
     pub(super) fn quota_controls(&self, c: &Context<Self>) -> Div {
         let q = &self.usage.quota;
@@ -427,6 +431,8 @@ impl Board {
                 c,
                 move |b, _, _| {
                     b.usage.quota.window_filter = filter;
+                    b.usage.chart_scroll.set_offset(Point::default());
+                    b.usage.sub_scroll.set_offset(Point::default());
                 },
             ));
         }
@@ -495,12 +501,14 @@ impl Board {
         provider: Provider,
         sample: &Sample,
         now: i64,
-        width: f32,
+        pair: &mut subscriptions::Pair,
         w: &Window,
         c: &Context<Self>,
     ) -> Div {
         let window_filter = self.usage.quota.window_filter;
-        let basis = self.usage.quota.basis;
+        let width = pair.list_width;
+        let pair_index = pair.index;
+        let split = pair.chart_width.is_some();
         let matching: Vec<(usize, &QuotaWindow)> = sample
             .windows
             .iter()
@@ -554,14 +562,11 @@ impl Board {
         };
 
         // ── Section A: Provider-reported quota window cards ──
-        // Size pills so 2 fit comfortably per row at 820px compact width (wrapping 3+ long
-        // Antigravity/Claude pills cleanly onto a second row instead of crushing titles or
-        // local reset timestamps), while 3-4 fit on one row at 1440px wide width.
-        let avail = (width - density::PAGE_PAD_X * 2. - 12.).max(220.);
-        let pill_w = if width >= 960. {
-            328.
+        let avail = width - density::PAGE_PAD_X * 2.;
+        let pill_w = if width < 600. {
+            avail
         } else {
-            ((avail - 8.) / 2.).clamp(272., 360.).min(avail)
+            ((avail - 8.) / 2.).min(376.)
         };
         let mut pills = row()
             .w_full()
@@ -664,7 +669,13 @@ impl Board {
                     b.usage
                         .quota
                         .set_selected_window(provider, select_key.clone());
+                    b.usage.location.quota_provider = Some(provider);
+                    b.usage.quota_chart_mut(provider).hovered_point = None;
+                    if split {
+                        b.usage.chart_scroll.scroll_to_top_of_item(pair_index);
+                    }
                 })
+                .aria_selected(selected)
                 .debug_selector(move || win_dbg.clone())
                 .h(px(72.))
                 .w(px(pill_w))
@@ -735,19 +746,23 @@ impl Board {
         }
         out = out.child(pills);
 
-        // ── Chart 1-3: Subscription Quota 2D Trajectory (synced to selected window pill) ──
-        out = out.child(self.quota_trajectory_section(
+        let chart = self.quota_trajectory_section(
             provider,
             &active_win,
             &active_window_label,
             now,
-            width,
+            pair.chart_width.unwrap_or(width),
             w,
             c,
-        ));
+        );
+        if split {
+            pair.chart = Some(chart);
+        } else {
+            out = out.child(chart);
+        }
 
         // ── Section B: Strictly separated local activity during this window ──
-        let Some((_, index)) = &self.usage.index else {
+        let Some(act) = self.quota_activity(provider, sample, &active_win, now) else {
             if matches!(self.usage.status, Some(Status::Scanning) | None) {
                 out = out.child(
                     txt(copy::loading_local(), 11.5, SUB)
@@ -758,21 +773,11 @@ impl Board {
             return out;
         };
 
-        let act = quota_attribution::analyze_window_local_activity(
-            index.records(),
-            &self.usage.workspace_lookup,
-            provider,
-            &active_win,
-            sample.checked_at,
-            sample.stale,
-            basis,
-            now,
-        );
-
+        let zone = self.usage.index.as_ref().unwrap().1.timezone;
         let range_label = act
             .bounds
             .as_ref()
-            .map(|b| fmt_range(b.start_ms, b.end_ms, index.timezone))
+            .map(|b| fmt_range(b.start_ms, b.end_ms, zone))
             .unwrap_or_else(|| "—".into());
 
         // Clear heading + provenance strip explicitly separating local activity from provider quota.
@@ -905,7 +910,7 @@ impl Board {
     ) -> Div {
         let by_folder = self.usage.quota.breakdown_group == BreakdownGroup::Folder;
         let show_bar = width >= 740.;
-        let show_tokens = width >= 860.;
+        let show_tokens = width >= 520.;
         let show_branch = width >= 960.;
         let bar_w = if width >= 980. { 72. } else { 52. };
         let share_w = if width >= 940. { 88. } else { 78. };
@@ -1590,6 +1595,7 @@ impl Board {
         }
         query.scope.push(target);
         self.usage.location.screen = Screen::Projects;
+        self.usage.location.report_3d = false;
         self.usage.location.projects_3d = false;
         self.usage.location.query = query;
         self.usage.location.page = 0;
@@ -2145,36 +2151,22 @@ mod tests {
             // Pills 0 and 1 sit side-by-side without horizontal overlap.
             if pill_bounds.len() >= 2 {
                 assert!(
-                    pill_bounds[1].left() >= pill_bounds[0].right(),
+                    pill_bounds[1].left() >= pill_bounds[0].right()
+                        || pill_bounds[1].top() >= pill_bounds[0].bottom(),
                     "{provider} pills 0 and 1 overlapped at {width}x{height}: {:?} vs {:?}",
                     pill_bounds[0],
                     pill_bounds[1]
                 );
             }
             if pill_bounds.len() >= 3 {
-                if width < 960. {
-                    // At 820px compact width, 3 pills wrap cleanly onto a second row instead of crushing titles.
-                    assert!(
-                        pill_bounds[2].top() >= pill_bounds[0].bottom(),
-                        "{provider} pill 2 should wrap to row 2 at {width}x{height}: {:?} vs {:?}",
-                        pill_bounds[2],
-                        pill_bounds[0]
-                    );
-                } else {
-                    // At 1440px wide width, all 3 pills sit on one row without overlapping.
-                    assert!(
-                        (pill_bounds[2].top() - pill_bounds[0].top()).abs() < px(1.),
-                        "{provider} pill 2 should remain on row 1 at {width}x{height}: {:?} vs {:?}",
-                        pill_bounds[2],
-                        pill_bounds[0]
-                    );
-                    assert!(
-                        pill_bounds[2].left() >= pill_bounds[1].right(),
-                        "{provider} pills 1 and 2 overlapped at {width}x{height}: {:?} vs {:?}",
-                        pill_bounds[1],
-                        pill_bounds[2]
-                    );
-                }
+                assert!(
+                    pill_bounds[2].top() >= pill_bounds[0].bottom(),
+                    "{provider} third limit should wrap within the list pane"
+                );
+                assert!(
+                    pill_bounds[2].left() >= pill_bounds[1].right()
+                        || pill_bounds[2].top() >= pill_bounds[1].bottom()
+                );
             }
         }
 
@@ -2414,6 +2406,193 @@ mod tests {
                 "reset timestamp missing in {loc:?}: {reset_line}"
             );
         }
+    }
+
+    #[core::prelude::v1::test]
+    fn quota_window_values_switch_on_the_first_frame_while_the_curve_morphs() {
+        use crate::charts::morph::MorphClock;
+        for (width, height) in [(820., 540.), (1280., 800.)] {
+            for reduced in [false, true] {
+                let mut app = TestAppContext::single();
+                app.update(gpui::init);
+                let window = app.open_window(size(px(width), px(height)), |w, c| {
+                    let feed = c.new(|_| Feed::new());
+                    let updater = c.new(|_| update::Updater::new());
+                    let mut b = Board::new(w, c, &feed, &updater);
+                    seed_board(&mut b);
+                    b.usage
+                        .quota
+                        .seed_codex_for_test(chrono::Utc::now().timestamp());
+                    b.reduced = reduced;
+                    b
+                });
+                let board = window.root(&mut app).unwrap();
+                let mut cx = VisualTestContext::from_window(window.into(), &app);
+                draw(&mut cx);
+                const FIVE: &str = "quota-kpis-Codex-codex:300-74.0%-70.0%";
+                const WEEK: &str = "quota-kpis-Codex-codex:10080-58.0%-71.4%";
+                assert!(cx.debug_bounds(FIVE).is_some());
+                for (button, expected) in [("quota-win-Codex-1", WEEK), ("quota-win-Codex-0", FIVE)]
+                {
+                    let pos = cx.debug_bounds(button).unwrap().center();
+                    cx.update(|_, c| {
+                        board.update(c, |b, _| {
+                            b.usage
+                                .quota_chart_mut(Provider::Codex)
+                                .morph
+                                .set_clock(MorphClock::Fixed(0.));
+                        })
+                    });
+                    cx.simulate_click(pos, Modifiers::default());
+                    for progress in [0., 0.5, 1.] {
+                        let frame = cx.update(|w, c| {
+                            board.update(c, |b, c| {
+                                b.usage
+                                    .quota_chart_mut(Provider::Codex)
+                                    .morph
+                                    .set_clock(MorphClock::Fixed(progress));
+                                c.notify();
+                            });
+                            w.draw(c).clear(c);
+                            board.update(c, |b, _| {
+                                b.usage
+                                    .quota_chart_mut(Provider::Codex)
+                                    .morph
+                                    .frame(Instant::now(), reduced)
+                            })
+                        });
+                        assert!(
+                            cx.debug_bounds(expected).is_some(),
+                            "{width}px, reduced={reduced}, t={progress}, expected {expected}"
+                        );
+                        assert_eq!(frame.progress, if reduced { 1. } else { progress });
+                        assert_eq!(frame.particle_opacity > 0., !reduced && progress == 0.5);
+                    }
+                }
+            }
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn subscription_split_routes_input_and_restores_both_panes() {
+        let mut app = TestAppContext::single();
+        app.update(gpui::init);
+        let window = app.open_window(size(px(1280.), px(800.)), |w, c| {
+            let feed = c.new(|_| Feed::new());
+            let updater = c.new(|_| update::Updater::new());
+            let mut b = Board::new(w, c, &feed, &updater);
+            seed_board(&mut b);
+            b.reduced = true;
+            b
+        });
+        let board = window.root(&mut app).unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), &app);
+        let paint = |cx: &mut VisualTestContext| {
+            draw(cx);
+            draw(cx);
+        };
+        paint(&mut cx);
+        let click = |cx: &mut VisualTestContext, id: &'static str| {
+            let p = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(p, Modifiers::default());
+            paint(cx);
+        };
+        let offsets = || {
+            app.read(|c| {
+                let v = &board.read(c).usage;
+                (v.chart_scroll.offset().y, v.sub_scroll.offset().y)
+            })
+        };
+        let left = cx.debug_bounds("quota-charts").unwrap();
+        let right = cx.debug_bounds("quota-lists").unwrap();
+        assert!(left.right() < right.left());
+        assert!(cx.debug_bounds("quota-win-Codex-0").unwrap().left() > right.left());
+        let wheel = |cx: &mut VisualTestContext, position| {
+            cx.simulate_event(ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(point(px(0.), px(-122.))),
+                ..Default::default()
+            });
+            paint(cx);
+        };
+        wheel(&mut cx, left.center());
+        let (chart, list) = offsets();
+        assert!(chart < px(0.) && list == px(0.));
+        wheel(&mut cx, right.center());
+        assert_eq!(offsets().0, chart);
+        assert!(offsets().1 < px(0.));
+        click(&mut cx, "quota-filter-5h");
+        assert_eq!(offsets(), (px(0.), px(0.)));
+        assert!(cx.debug_bounds("quota-win-Codex-1").is_none());
+        click(&mut cx, "quota-filter-all");
+        click(&mut cx, "quota-win-Codex-1");
+        assert_eq!(
+            app.read(|c| board.read(c).usage.location.quota_provider),
+            Some(Provider::Codex)
+        );
+        let handle =
+            |cx: &mut VisualTestContext| cx.debug_bounds("usage-divider").unwrap().center();
+        let initial = handle(&mut cx);
+        click(&mut cx, "usage-divider");
+        cx.simulate_keystrokes("home");
+        paint(&mut cx);
+        assert_eq!(
+            cx.debug_bounds("quota-charts").unwrap().size.width,
+            px(484.)
+        );
+        cx.simulate_keystrokes("end");
+        paint(&mut cx);
+        assert_eq!(cx.debug_bounds("quota-lists").unwrap().size.width, px(520.));
+        cx.simulate_keystrokes("enter");
+        paint(&mut cx);
+        assert_eq!(handle(&mut cx), initial);
+        let to = point(px(52.), px(271.));
+        cx.simulate_mouse_down(initial, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        paint(&mut cx);
+        assert_eq!(
+            cx.debug_bounds("quota-charts").unwrap().size.width,
+            px(484.)
+        );
+        cx.simulate_keystrokes("escape");
+        paint(&mut cx);
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        paint(&mut cx);
+        assert_eq!(handle(&mut cx), initial);
+        wheel(&mut cx, left.center());
+        wheel(&mut cx, right.center());
+        let before = offsets();
+        let target = cx.debug_bounds("quota-repo-Codex-0").unwrap().center();
+        assert!(right.contains(&target));
+        click(&mut cx, "quota-repo-Codex-0");
+        assert_eq!(
+            app.read(|c| board.read(c).usage.location.screen),
+            Screen::Projects
+        );
+        // Simulate a second visit while Projects is on the stack.
+        cx.update(|_, c| {
+            board.update(c, |b, _| {
+                b.usage.quota.window_filter = WindowFilter::FiveHour;
+                b.usage
+                    .quota
+                    .set_selected_window(Provider::Codex, "Codex:300".into());
+            })
+        });
+        click(&mut cx, "usage-back");
+        assert_eq!(offsets(), before);
+        app.read(|c| {
+            let v = &board.read(c).usage;
+            assert_eq!(v.location.screen, Screen::Subscriptions);
+            assert_eq!(
+                v.quota.selected_window(Provider::Codex),
+                Some("Codex:10080")
+            );
+        });
+        cx.simulate_resize(size(px(820.), px(540.)));
+        paint(&mut cx);
+        assert!(cx.debug_bounds("usage-divider").is_none());
+        assert!(cx.debug_bounds("quota-charts").is_none());
+        assert_eq!(cx.debug_bounds("quota-lists").unwrap().size.width, px(820.));
     }
 
     #[core::prelude::v1::test]

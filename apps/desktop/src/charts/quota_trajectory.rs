@@ -5,12 +5,11 @@
 //! - Dashed diagonal ideal-pace reference line & dashed projected-exhaustion ray.
 //! - Glowing white-ringed active endpoint halo (`0%` idle CPU at rest + finite settle ripple).
 //! - Particle-Morph transition when switching quota windows (`5h ↔ Weekly ↔ Model`)
-//!   or recording a fresh check, plus tabular monospace KPI `NumberTween`.
+//!   or recording a fresh check. Numeric labels always show the selected reading.
 //! - Strict Product Goal #4 compliance: optional local-activity timing overlay is
 //!   OFF by default, sits in a separate bottom strip, and never maps onto quota %.
 use super::{
     KeyHasher, chart_pill, copy,
-    kpi_tween::NumberTween,
     morph::{
         MorphSample, ParticleMorphEngine, paint_circle_quad, paint_static_endpoint_halo,
         rgba_with_alpha,
@@ -31,8 +30,6 @@ pub struct QuotaChartState {
     pub bg_auto_track: bool,
     pub hovered_point: Option<usize>,
     pub morph: ParticleMorphEngine,
-    pub used_tween: NumberTween,
-    pub elapsed_tween: NumberTween,
     pub plot_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
@@ -202,6 +199,7 @@ pub fn render_quota_trajectory(
     tabs: &[WindowTab],
     active_window_badge: Option<&str>,
     active_key: &str,
+    reported_used: Option<f64>,
     trajectory: Option<&QuotaTrajectory>,
     local_bins: &[(f32, f32)], // optional normalized (x_frac, height_frac) timing bars
     width: f32,
@@ -291,20 +289,7 @@ pub fn render_quota_trajectory(
     );
     let mframe = state.morph.frame(now, reduced);
 
-    let latest_used = traj
-        .points
-        .iter()
-        .rev()
-        .find(|p| !p.stale)
-        .or_else(|| traj.points.last())
-        .map(|p| p.used_percent);
-    let (used_anim, used_moving) = state.used_tween.sample(latest_used, now, reduced);
-    let (elapsed_anim, elapsed_moving) =
-        state
-            .elapsed_tween
-            .sample(Some(traj.elapsed_fraction * 100.0), now, reduced);
-
-    if mframe.needs_frame || used_moving || elapsed_moving {
+    if mframe.needs_frame {
         w.request_animation_frame();
     }
 
@@ -334,34 +319,28 @@ pub fn render_quota_trajectory(
         traj.points.len().to_string()
     };
 
+    // The curve can morph between windows. Its labels must agree with the
+    // selected card, reset and forecast even on the first frame of a switch.
+    // An older history point cannot substitute for a missing current reading.
+    let used = reported_used
+        .filter(|v| v.is_finite())
+        .map_or_else(|| "—".into(), |v| format!("{v:.1}%"));
+    let elapsed = format!("{:.1}%", traj.elapsed_fraction * 100.);
     let kpi_strip = row()
+        .debug_selector(|| format!("quota-kpis-{provider:?}-{active_key}-{used}-{elapsed}"))
         .gap(px(16.))
         .flex_wrap()
         .child(
             row()
                 .gap(px(6.))
                 .child(txt(copy::trajectory_used_label(), 11., SUB))
-                .child(
-                    mono(
-                        used_anim.map_or_else(|| "—".into(), |v| format!("{v:.1}%")),
-                        16.,
-                        line_color,
-                    )
-                    .font_weight(FontWeight::SEMIBOLD),
-                ),
+                .child(mono(used, 16., line_color).font_weight(FontWeight::SEMIBOLD)),
         )
         .child(
             row()
                 .gap(px(6.))
                 .child(txt(copy::trajectory_elapsed_label(), 11., SUB))
-                .child(
-                    mono(
-                        elapsed_anim.map_or_else(|| "—".into(), |v| format!("{v:.1}%")),
-                        13.,
-                        TEXT,
-                    )
-                    .font_weight(FontWeight::MEDIUM),
-                ),
+                .child(mono(elapsed, 13., TEXT).font_weight(FontWeight::MEDIUM)),
         )
         .child(
             row()

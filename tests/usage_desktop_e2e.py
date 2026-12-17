@@ -559,10 +559,11 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
                 ui("wait","--text","SuperGrok","--timeout","25000")
                 ui("wait","--text","Premium","--timeout","25000")
                 capture("subscriptions-top")
-                # Scroll down inside Usage -> Subscriptions to inspect Antigravity, Grok, and GitHub Copilot.
-                ui("scroll", "--x", "400", "--y", "350", "--direction", "down", "--pages", "3", "--no-screenshot")
+                # Target the provider list in the split layout or the single compact column.
+                list_x = {"compact":"400", "medium":"1040", "wide":"1160"}[size]
+                ui("scroll", "--x", list_x, "--y", "350", "--direction", "down", "--pages", "3", "--no-screenshot")
                 capture("subscriptions-mid")
-                ui("scroll", "--x", "400", "--y", "350", "--direction", "down", "--pages", "8", "--no-screenshot")
+                ui("scroll", "--x", list_x, "--y", "350", "--direction", "down", "--pages", "8", "--no-screenshot")
                 capture("subscriptions-bottom")
                 print(f"Passed subscriptions visual capture in {lang} at {size} (5 providers + extra credits).", flush=True)
                 return
@@ -619,6 +620,33 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
                 button(loc("Copy ID","ID 복사"))
                 click(loc("Close","닫기"))
                 click(loc("Back","뒤로"))
+            # Keep the original list, metric and Back path available in all three
+            # report views, including the compact layout and category legend.
+            def report_mode(mode):
+                toggle = r"toggle button .*?" + mode + r", Value: "
+                ui("click", "--element-index", find(toggle+"0"), "--no-screenshot")
+                button("CSV")
+                find(toggle+"1")
+            report_mode("3D")
+            button(loc("Top","상단"))
+            capture("overview-skyline")
+            click(loc("Models","모델"))
+            report_mode("3D")
+            find(r"button #1 · ")
+            click(loc("Cost (USD)","비용 (USD)"))
+            find(r"button #1 · .*?" + re.escape(loc("Cost (USD)","비용 (USD)")))
+            capture("models-skyline")
+            click(loc("Agents","에이전트"))
+            report_mode("3D")
+            find(r"button #1 · ")
+            capture("agents-skyline")
+            click("#1 · ",False)
+            button(loc("Token breakdown","토큰 내역"))
+            click(back)
+            find(r"toggle button .*?3D, Value: 1")
+            find(r"button #1 · .*?" + re.escape(loc("Cost (USD)","비용 (USD)")))
+            click(back)
+            report_mode("2D")
             click(loc("Activity","활동"))
             ui("wait","--text",loc("Active days","활동일"))
             button("CSV")
