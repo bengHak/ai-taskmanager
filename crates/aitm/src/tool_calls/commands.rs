@@ -408,6 +408,23 @@ pub struct CommandMetrics {
     pub failed: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_streaks: Option<FailureStreaks>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency: Option<CommandLatency>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandLatency {
+    pub p50_elapsed_ms: Option<i64>,
+    pub p95_elapsed_ms: Option<i64>,
+}
+
+impl CommandLatency {
+    pub(crate) fn from_samples(samples: &mut [i64]) -> Self {
+        Self {
+            p50_elapsed_ms: super::percentile_mut(samples, 50),
+            p95_elapsed_ms: super::percentile_95_mut(samples),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -494,6 +511,7 @@ impl Observation {
             known_outcomes: self.known_outcomes,
             failed: self.failed,
             failure_streaks: None,
+            latency: None,
         }
     }
 }
@@ -575,6 +593,19 @@ impl CommandAggregation {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn command_latency_selects_observed_values_at_nearest_ranks() {
+        for n in [0, 1, 2, 3, 19, 20, 21, 39, 40, 41, 200, 211] {
+            let mut samples: Vec<_> = (0..n).rev().collect();
+            let latency = CommandLatency::from_samples(&mut samples);
+            assert_eq!(latency.p50_elapsed_ms, (n > 0).then_some((n - 1) / 2));
+            assert_eq!(latency.p95_elapsed_ms, (n > 0).then_some(n - n / 20 - 1));
+        }
+        let ties = CommandLatency::from_samples(&mut [i64::MAX, 0, i64::MAX, 0]);
+        assert_eq!(ties.p50_elapsed_ms, Some(0));
+        assert_eq!(ties.p95_elapsed_ms, Some(i64::MAX));
+    }
 
     #[test]
     fn labels_use_only_fixed_executable_and_subcommand_names() {

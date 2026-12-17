@@ -2437,9 +2437,10 @@ impl Store {
         query: &tool_calls::StatsQuery,
         now_ms: i64,
         failure_streaks: bool,
+        latency: bool,
     ) -> Result<tool_calls::commands::CommandReport> {
         use std::collections::BTreeMap;
-        use tool_calls::commands::{CommandReport, Observation, StreakTracker};
+        use tool_calls::commands::{CommandLatency, CommandReport, Observation, StreakTracker};
 
         let (mut filters, mut binds) = Self::stats_scope(query, now_ms);
         filters.push("(t.started_at IS NULL OR t.started_at<=?)");
@@ -2461,7 +2462,7 @@ impl Store {
             filters.push(&selected);
         }
         let mut summary = Observation::default();
-        let mut groups = BTreeMap::<_, Observation>::new();
+        let mut groups = BTreeMap::<_, (Observation, Vec<i64>)>::new();
         self.scan_commands(
             &filters,
             &binds,
@@ -2470,7 +2471,12 @@ impl Store {
             tracker.as_mut().map(|tracker| (selected.as_str(), tracker)),
             |command, _, elapsed, failed| {
                 summary.observe(elapsed, failed);
-                groups.entry(command).or_default().observe(elapsed, failed);
+                let (observed, samples) = groups.entry(command).or_default();
+                observed.observe(elapsed, failed);
+                // Only the opt-in report retains samples, never call payloads.
+                if latency && let Some(ms) = elapsed {
+                    samples.push(ms);
+                }
             },
         )?;
         let streaks = tracker.map(StreakTracker::finish);
@@ -2478,9 +2484,10 @@ impl Store {
         summary.failure_streaks = streaks.as_ref().map(|(total, _)| *total);
         let mut by_command: Vec<_> = groups
             .into_iter()
-            .map(|(command, observed)| {
+            .map(|(command, (observed, mut samples))| {
                 let name = command.map_or_else(|| "Unclassified".into(), |command| command.label());
                 let mut metrics = observed.metrics();
+                metrics.latency = latency.then(|| CommandLatency::from_samples(&mut samples));
                 metrics.failure_streaks = streaks.as_ref().map(|(_, groups)| {
                     command
                         .and_then(|key| groups.get(&key).copied())
@@ -3818,7 +3825,7 @@ mod tests {
         assert_eq!(find("git diff").current.calls, 0);
         assert_eq!(find("git diff").previous.total_elapsed_ms, Some(125));
         assert_eq!(find("git diff").previous.known_outcomes, 0);
-        let report = store.command_stats(&query, now, false).unwrap();
+        let report = store.command_stats(&query, now, false, false).unwrap();
         assert_eq!(report.summary.calls, commands.current.shell_calls);
         assert_eq!(report.by_command.len(), 3);
         assert_eq!(report.by_command[0].0, "git status");

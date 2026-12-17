@@ -1,5 +1,6 @@
 """Exercise command statistics through the debug and packaged CLI/collector pairs."""
 from contextlib import closing
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -98,6 +99,7 @@ def exercise_command_stats(cli, env):
 
     help_text = run("--help").stdout
     assert b"--by-command" in help_text and b"--failure-streaks" in help_text
+    assert b"--latency" in help_text and b"ceil(p*n/100)" in help_text
     for args, diagnostic in [
         ((), "requires --stats"),
         (("--stats", "--canonical"), "cannot be combined with --canonical"),
@@ -140,6 +142,8 @@ def exercise_command_stats(cli, env):
                 f"{row.get('command', 'All commands')} calls={row['calls']} known={row['known_outcomes']} "
                 f"failed={value('failed')} timed={row['timed']} total={value('total_elapsed_ms', 'ms')} "
                 f"mean={value('mean_elapsed_ms', 'ms')}")
+            if "--latency" in args and "command" in row:
+                expected_line += f" p50={value('p50_elapsed_ms', 'ms')} p95={value('p95_elapsed_ms', 'ms')}"
             if streaks:
                 s = row["failure_streaks"]
                 total = "unavailable" if s["total_elapsed_ms"] is None else f"{s['total_elapsed_ms']}ms"
@@ -178,7 +182,86 @@ def exercise_command_stats(cli, env):
     print("Passed command stats in text and JSON: git status 2 calls, 0/2 failed, 2000/1000 ms total/mean; "
           "cargo test 1/1 failed, 9000/9000 ms; npm test unavailable. Verified filters, 36000 ms control, "
           "privacy, invalid combinations, unclassified calls, timing edges and 211-call aggregation.", flush=True)
+    exercise_latency(Path(env["AITM_HOME"]), run, report, metrics)
     exercise_streaks(Path(env["AITM_HOME"]), run, report, metrics)
+
+
+def exercise_latency(profile, run, report, metrics):
+    mode = ("--stats", "--by-command")
+    for options in [(), ("--stats",), ("--by-command",), (*mode, "--failure-streaks"), (*mode, "--ingest"),
+                    (*mode, "--canonical"), (*mode, "--status", "failed"), (*mode, "--tool", "PRIVATE_TOOL"),
+                    (*mode, "--limit", "1"), (*mode, "--offset", "200"), (*mode, "--oldest")]:
+        rejected = run("--latency", *options, "--json", check=False)
+        diagnostic = options[2] if len(options) > 2 else "--latency requires --stats --by-command"
+        assert rejected.returncode and not rejected.stdout and diagnostic.encode() in rejected.stderr
+
+    # Reproduce the v0.1.90 package comparison with two interleaved sessions.
+    scope = ("--source", "codex", "--since", "1h")
+    sessions = ("PRIVATE_LATENCY_A", "PRIVATE_LATENCY_B")
+    commands = ("cargo test", "git status")
+    durations = ([0] + [100] * 186 + [200] + [15100] * 12 + [None],
+                 [0] + [1000] * 198 + [2000, None])
+    now = int(time.time() * 1000)
+    rows = []
+    for i, pair in enumerate(zip(*durations)):
+        for j, ms in enumerate(pair):
+            start = now - 3_400_000 + i * 16_000 + j * 500
+            end = start + ms if ms is not None else None
+            rows.append((sessions[j], f"PRIVATE_LATENCY_{j}_{i}", i, "completed" if ms is not None else "running",
+                         start, end, ms, now, commands[j], False if ms is not None else None))
+    with closing(sqlite3.connect(profile / "events.sqlite3")) as db, db:
+        db.executemany(
+            """INSERT INTO tool_calls
+               (source,session_id,call_uid,seq,tool_name,canonical_name,category,target_summary,
+                status,started_at,ended_at,duration_ms,origin,updated_at,command_label,command_failed)
+               VALUES ('codex',?,?,?,'exec_command','shell','shell','PRIVATE_PAYLOAD',
+                       ?,?,?,?,'transcript',?,?,?)""", reversed(rows))
+        # List mode intentionally omits the two internal command fields.
+        assert db.execute(
+            "SELECT command_label,command_failed FROM tool_calls WHERE source='codex' ORDER BY started_at"
+        ).fetchall() == [row[8:] for row in rows]
+    pages = [json.loads(run(*scope, "--oldest", "--offset", offset, "--limit", "200", "--json").stdout)
+             for offset in ("0", "200", "400")]
+    assert [len(p["items"]) for p in pages] == [200, 200, 2]
+    keys = ("session_id", "call_uid", "seq", "status", "started_at", "ended_at", "duration_ms")
+    assert [tuple(item.get(k) for k in keys) for p in pages for item in p["items"]] == [row[:7] for row in rows]
+
+    # Digests of the original v0.1.90 text and pretty-printed JSON, including the final newline.
+    for fmt, digest in [((), "bab0fb84c5ed24c0ac06ad99434a058008cfce9525d209c1f22e336e3c494a78"),
+                        (("--json",), "c520bd189c306385920e80409ae9a25fedbdd5b5a18214e52fb53ef6b5e01171")]:
+        raw = run(*mode, *scope, *fmt).stdout.replace(b"\r\n", b"\n")
+        assert hashlib.sha256(raw).hexdigest() == digest, raw
+        print(f"Command stats match v0.1.90 {'JSON' if fmt else 'text'} SHA-256 {digest}", flush=True)
+
+    def latency(*args):
+        return report("--latency", *args)
+
+    data = latency(*scope)
+    assert data == dict(
+        scope=dict(source="filtered", session="all", search="all"), period="1h",
+        summary=metrics(402, 400, 0, 400, 400000, 1000),
+        by_command=[dict(command=name, **metrics(201, 200, 0, 200, 200000, 1000),
+                         p50_elapsed_ms=p50, p95_elapsed_ms=p95)
+                    for name, p50, p95 in [("cargo test", 100, 15100), ("git status", 1000, 1000)]])
+    print(f"Command latency text + JSON, codex 1h, pages 200+200+2: {json.dumps(data)}", flush=True)
+    assert latency(*scope, "--session", sessions[0])["by_command"] == data["by_command"][:1]
+    assert latency(*scope, "--search", "GIT STATUS")["by_command"] == data["by_command"][1:]
+    with closing(sqlite3.connect(profile / "events.sqlite3")) as db, db:
+        db.execute("DELETE FROM tool_calls WHERE source='codex' AND session_id IN (?,?)", sessions)
+
+    def values(*args):
+        return [(r["command"], r["calls"], r["timed"], r["p50_elapsed_ms"], r["p95_elapsed_ms"])
+                for r in latency(*args)["by_command"]]
+
+    assert values(*SCOPE) == [("git status", 2, 2, 0, 2000), ("cargo test", 1, 1, 9000, 9000),
+                              ("npm test", 1, 0, None, None)]
+    assert values(*SCOPE, "--search", "PRIVATE_ZERO") == [("git status", 1, 1, 0, 0)]
+    assert values(*SCOPE, "--search", "PRIVATE_OTHER") == [("npm test", 1, 0, None, None)]
+    assert values(*SCOPE, "--search", "PRIVATE_NO_MATCH") == []
+    assert values("--session", "edges") == [("rg", 6, 2, 100, 200), ("Unclassified", 2, 2, 0, 50)]
+    assert values("--session", "many") == [("cargo check", 211, 211, 105, 200)]
+    print("Passed command latency filters, zero, missing, empty, single, ties, fractional ranks, "
+          "unclassified and excluded calls, privacy and incompatible options.", flush=True)
 
 
 def exercise_streaks(profile, run, report, metrics):

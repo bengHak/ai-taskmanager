@@ -26,13 +26,17 @@ Exit 0 for diagnosis or at least one verified repair. Exit 2 if no repair was ve
 const TOOL_CALLS_HELP: &str = "Usage:
   aitm tool-calls [--source S] [--session ID] [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
                   [--tool NAME] [--canonical] [--status ST] [--limit N] [--offset N] [--oldest]
-  aitm tool-calls --stats [--canonical | --by-command [--failure-streaks]] [--source S] [--session ID]
+  aitm tool-calls --stats [--canonical | --by-command [--failure-streaks | --latency]]
+                  [--source S] [--session ID]
                   [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
 List mode: --canonical matches --tool against canonical names.
 Stats mode: --canonical groups by canonical tool name. --by-command groups shell calls
 by recognized command or Unclassified. Both use the full filtered set (default period: all).
 Command failures count only known outcomes. Total and mean elapsed time in milliseconds
 use timed calls only. Missing measurements are unavailable (null in JSON).
+Add --latency to --stats --by-command for P50 and P95 elapsed milliseconds per label.
+Use all n timed calls after filters and before pagination, including zero. Each percentile
+is the value at rank ceil(p*n/100) in ascending order, starting at rank 1.
 Add --failure-streaks to --stats --by-command to rank by calls in runs of 2+ consecutive
 known failures of the same label per source and session, in start order. Search gaps,
 other calls, tied starts and observed overlaps break runs. Streak time sums timed calls.";
@@ -1155,6 +1159,8 @@ struct CommandStatsLine {
     mean_elapsed_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     failure_streaks: Option<tool_calls::commands::FailureStreaks>,
+    #[serde(flatten)]
+    latency: Option<tool_calls::commands::CommandLatency>,
 }
 
 impl CommandStatsLine {
@@ -1168,6 +1174,7 @@ impl CommandStatsLine {
             total_elapsed_ms: metrics.total_elapsed_ms,
             mean_elapsed_ms: metrics.mean_elapsed_ms,
             failure_streaks: metrics.failure_streaks,
+            latency: metrics.latency,
         }
     }
 
@@ -1185,6 +1192,13 @@ impl CommandStatsLine {
             ms(self.total_elapsed_ms),
             ms(self.mean_elapsed_ms)
         );
+        if let Some(latency) = &self.latency {
+            print!(
+                "  p50={}  p95={}",
+                ms(latency.p50_elapsed_ms),
+                ms(latency.p95_elapsed_ms)
+            );
+        }
         if let Some(streaks) = self.failure_streaks {
             print!(
                 "  | runs={}  streak_calls={}  streak_timed={}  streak_total={}",
@@ -1202,6 +1216,7 @@ fn print_command_stats(
     query: tool_calls::StatsQuery,
     json_out: bool,
     failure_streaks: bool,
+    latency: bool,
 ) -> Result<()> {
     use tool_calls::TimeWindow;
 
@@ -1226,6 +1241,7 @@ fn print_command_stats(
     let report = send(Request::CommandStats {
         query,
         failure_streaks,
+        latency,
     })
     .context("cannot load command stats, use the collector from the matching AITM package")?
     .command_stats
@@ -1233,6 +1249,14 @@ fn print_command_stats(
     ensure!(
         !failure_streaks || report.summary.failure_streaks.is_some(),
         "failure streaks require the collector from the matching AITM package"
+    );
+    ensure!(
+        !latency
+            || report
+                .by_command
+                .iter()
+                .all(|(_, row)| row.latency.is_some()),
+        "command latency requires the collector from the matching AITM package"
     );
     let summary = CommandStatsLine::new(None, report.summary);
     let rows: Vec<_> = report
@@ -1281,6 +1305,7 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut stats = false;
     let mut by_command = false;
     let mut failure_streaks = false;
+    let mut latency = false;
     let mut json_out = false;
     let mut ingest = false;
 
@@ -1324,6 +1349,7 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--stats" => stats = true,
             "--by-command" => by_command = true,
             "--failure-streaks" => failure_streaks = true,
+            "--latency" => latency = true,
             "--json" => json_out = true,
             "--ingest" => ingest = true,
             "--help" | "-h" => {
@@ -1334,6 +1360,14 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
         }
     }
 
+    ensure!(
+        !latency || (stats && by_command),
+        "--latency requires --stats --by-command"
+    );
+    ensure!(
+        !latency || !failure_streaks,
+        "--latency cannot be combined with --failure-streaks"
+    );
     ensure!(
         !failure_streaks || (stats && by_command),
         "--failure-streaks requires --stats --by-command"
@@ -1445,7 +1479,7 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
             command_model: None,
         };
         if by_command {
-            return print_command_stats(query, json_out, failure_streaks);
+            return print_command_stats(query, json_out, failure_streaks, latency);
         }
         let report = send(Request::ToolCallStats { query })?
             .tool_call_stats

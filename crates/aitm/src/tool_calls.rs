@@ -1104,25 +1104,27 @@ fn first_non_empty_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
+fn nearest_rank_index(n: usize, p: u8) -> Option<usize> {
+    debug_assert!((1..=100).contains(&p));
+    // Widen before multiplying. Rank zero means there are no samples.
+    let rank = (u128::from(p) * n as u128).div_ceil(100) as usize;
+    rank.checked_sub(1)
+}
+
 /// Compute nearest-rank p95 from a sorted slice of non-negative durations (ms).
 pub fn percentile_95(sorted_durations: &[i64]) -> Option<i64> {
-    if sorted_durations.is_empty() {
-        return None;
-    }
-    let n = sorted_durations.len();
-    // Nearest-rank index: ceil(0.95 * n) - 1
-    let rank = (95 * n).div_ceil(100).saturating_sub(1);
-    sorted_durations.get(rank.min(n - 1)).copied()
+    let index = nearest_rank_index(sorted_durations.len(), 95)?;
+    Some(sorted_durations[index])
 }
 
 /// Compute exact nearest-rank p95 in O(n) average time by partially partitioning in place.
 pub fn percentile_95_mut(durations: &mut [i64]) -> Option<i64> {
-    if durations.is_empty() {
-        return None;
-    }
-    let n = durations.len();
-    let rank = (95 * n).div_ceil(100).saturating_sub(1).min(n - 1);
-    let (_, value, _) = durations.select_nth_unstable(rank);
+    percentile_mut(durations, 95)
+}
+
+fn percentile_mut(durations: &mut [i64], p: u8) -> Option<i64> {
+    let index = nearest_rank_index(durations.len(), p)?;
+    let (_, value, _) = durations.select_nth_unstable(index);
     Some(*value)
 }
 
@@ -1300,5 +1302,8 @@ mod tests {
         assert_eq!(percentile_95(&[100]), Some(100));
         let vals: Vec<i64> = (1..=100).map(|n| n * 10).collect();
         assert_eq!(percentile_95(&vals), Some(950));
+        let n = usize::MAX;
+        assert_eq!(nearest_rank_index(n, 95), Some(n - n / 20 - 1));
+        assert_eq!(nearest_rank_index(n, 50), Some(n / 2));
     }
 }
