@@ -87,6 +87,31 @@ fn heading_cell(label: &'static str, width: f32) -> Div {
         .truncate()
 }
 
+impl GlobalState {
+    // Commands are an allowlist, so indexing once on response/sort/filter
+    // changes is cheap. Scrolling never sorts or clones the aggregate rows.
+    pub(super) fn index_commands(&mut self) {
+        self.command_rows.clear();
+        let Some(stats) = self.stats.as_ref().and_then(|s| s.commands.as_ref()) else {
+            return;
+        };
+        let comparing = stats.previous.is_some();
+        let sort = if !comparing && self.command_sort == Sort::Change {
+            Sort::Calls
+        } else {
+            self.command_sort
+        };
+        self.command_rows.extend((0..stats.rows.len()).filter(|&i| {
+            let row = &stats.rows[i];
+            !self.command_failures_only
+                || row.current.failed > 0
+                || (comparing && row.previous.failed > 0)
+        }));
+        self.command_rows
+            .sort_unstable_by(|&i, &j| sort.compare(&stats.rows[i], &stats.rows[j]));
+    }
+}
+
 impl Board {
     pub(super) fn command_stats_pane(&self, pad_x: f32, loc: Locale, c: &Context<Self>) -> Div {
         let state = &self.tool_calls.global;
@@ -148,6 +173,9 @@ impl Board {
                     |b, _, _| {
                         b.tool_calls.global.command_failures_only =
                             !b.tool_calls.global.command_failures_only;
+                        b.tool_calls.global.index_commands();
+                        b.tool_calls.global.stats_scroll[StatsTab::Command as usize]
+                            .set_offset(Point::default());
                     },
                 )
                 .aria_toggled(if failures_only {
@@ -218,13 +246,7 @@ impl Board {
                     .whitespace_normal(),
             );
         }
-        let mut rows: Vec<_> = stats
-            .rows
-            .iter()
-            .filter(|row| {
-                !failures_only || row.current.failed > 0 || (comparing && row.previous.failed > 0)
-            })
-            .collect();
+        let rows = &state.command_rows;
         if rows.is_empty() {
             let message = if failures_only {
                 tr_for(loc, Msg::ToolCallsCommandsNoFailedCmds)
@@ -265,6 +287,9 @@ impl Board {
             };
             button(id, label, active, c, move |b, _, _| {
                 b.tool_calls.global.command_sort = order;
+                b.tool_calls.global.index_commands();
+                b.tool_calls.global.stats_scroll[StatsTab::Command as usize]
+                    .set_offset(Point::default());
             })
             .aria_selected(active)
             .h(px(21.))
@@ -321,76 +346,96 @@ impl Board {
                 Sort::Failed,
             ));
 
-        rows.sort_by(|a, b| sort.compare(a, b));
-        for cmd in rows {
-            let name = cmd.name.clone();
-            let previous = cmd.current.calls == 0;
-            body = body.child(
-                row()
-                    .px(px(pad_x))
-                    .py(px(4.))
-                    .gap(px(7.))
-                    .min_h(px(26.))
-                    .border_b_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .child(
-                        raw_control(
-                            format!("tc-command-{name}"),
-                            name.clone(),
-                            false,
-                            c,
-                            move |b, _, _| b.tool_calls.global.select_command(&name, previous),
-                        )
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(22.))
-                        .border_color(gpui::transparent_black())
-                        .bg(gpui::transparent_black())
-                        .hover(|s| s.bg(rgb(HOVER)))
-                        .child(
-                            mono(cmd.name.clone(), 12., ACCENT)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .truncate(),
-                        ),
-                    )
-                    .child(metric_cell(cmd, comparing, CALLS_W, |m| {
-                        exact_tokens(m.calls)
-                    }))
-                    .when(comparing, |line| {
-                        line.child(
-                            mono(change_text(cmd), 11., TEXT_SOFT)
-                                .w(px(CHANGE_W))
-                                .flex_none()
-                                .truncate(),
-                        )
-                    })
-                    .child(metric_cell(cmd, comparing, TOTAL_W, |m| {
-                        format_duration_ms(m.total_elapsed_ms)
-                    }))
-                    .child(metric_cell(cmd, comparing, MEAN_W, |m| {
-                        format_duration_ms(m.mean_elapsed_ms)
-                    }))
-                    .child(metric_cell(cmd, comparing, TIMED_W, |m| {
-                        if m.calls == 0 {
-                            "—".into()
-                        } else {
-                            fraction(m.timed, m.calls)
-                        }
-                    }))
-                    .child(metric_cell(cmd, comparing, FAILED_W, |m| {
-                        if m.known_outcomes == 0 {
-                            "—".into()
-                        } else {
-                            fraction(m.failed, m.known_outcomes)
-                        }
-                    })),
-            );
-        }
+        let height = if comparing { 42. } else { 31. };
+        body = body.child(virtual_rows::rows(
+            c,
+            0..rows.len(),
+            move |i| i as f32 * height,
+            move |b, range, c| {
+                let mut body = col().w_full();
+                let state = &b.tool_calls.global;
+                let Some(stats) = state.stats.as_ref().and_then(|s| s.commands.as_ref()) else {
+                    return body;
+                };
+                for &i in &state.command_rows[range] {
+                    let cmd = &stats.rows[i];
+                    let name = cmd.name.clone();
+                    let previous = cmd.current.calls == 0;
+                    body = body.child(
+                        row()
+                            .px(px(pad_x))
+                            .py(px(4.))
+                            .gap(px(7.))
+                            .h(px(height))
+                            .flex_none()
+                            .border_b_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .child(
+                                raw_control(
+                                    format!("tc-command-{name}"),
+                                    name.clone(),
+                                    false,
+                                    c,
+                                    move |b, _, _| {
+                                        b.tool_calls.global.select_command(&name, previous)
+                                    },
+                                )
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(22.))
+                                .border_color(gpui::transparent_black())
+                                .bg(gpui::transparent_black())
+                                .hover(|s| s.bg(rgb(HOVER)))
+                                .child(
+                                    mono(cmd.name.clone(), 12., ACCENT)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .truncate(),
+                                ),
+                            )
+                            .child(metric_cell(cmd, comparing, CALLS_W, |m| {
+                                exact_tokens(m.calls)
+                            }))
+                            .when(comparing, |line| {
+                                line.child(
+                                    mono(change_text(cmd), 11., TEXT_SOFT)
+                                        .w(px(CHANGE_W))
+                                        .flex_none()
+                                        .truncate(),
+                                )
+                            })
+                            .child(metric_cell(cmd, comparing, TOTAL_W, |m| {
+                                format_duration_ms(m.total_elapsed_ms)
+                            }))
+                            .child(metric_cell(cmd, comparing, MEAN_W, |m| {
+                                format_duration_ms(m.mean_elapsed_ms)
+                            }))
+                            .child(metric_cell(cmd, comparing, TIMED_W, |m| {
+                                if m.calls == 0 {
+                                    "—".into()
+                                } else {
+                                    fraction(m.timed, m.calls)
+                                }
+                            }))
+                            .child(metric_cell(cmd, comparing, FAILED_W, |m| {
+                                if m.known_outcomes == 0 {
+                                    "—".into()
+                                } else {
+                                    fraction(m.failed, m.known_outcomes)
+                                }
+                            })),
+                    );
+                }
+                body
+            },
+        ));
         col()
             .min_h_0()
             .flex_1()
             .child(coverage)
             .child(header)
-            .child(tool_calls_scroll("tool-calls-command-scroll", body))
+            .child(
+                tool_calls_scroll("tool-calls-command-scroll", body)
+                    .track_scroll(&state.stats_scroll[StatsTab::Command as usize]),
+            )
     }
 }

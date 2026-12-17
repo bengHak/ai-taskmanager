@@ -186,6 +186,19 @@ public static class WindowClick {
     [DllImport("user32.dll", SetLastError = true)]
     static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
 
+    public static void Key(IntPtr window, int key) {
+        if (!PostMessage(window, 0x0100, new IntPtr(key), new IntPtr(1)) ||
+            !PostMessage(window, 0x0101, new IntPtr(key), new IntPtr(unchecked((int)0xc0000001))))
+            throw new Win32Exception();
+    }
+
+    public static void WheelDown(IntPtr window, int screenX, int screenY) {
+        // WM_MOUSEWHEEL uses physical screen coordinates, as do UIA bounds.
+        var position = new IntPtr((screenY << 16) | (screenX & 0xffff));
+        if (!PostMessage(window, 0x020A, new IntPtr((-8 * 120) << 16), position))
+            throw new Win32Exception();
+    }
+
     public static void At(IntPtr window, int x, int y) {
         var previous = SetThreadDpiAwarenessContext(new IntPtr(-4)); // Per-monitor DPI aware v2.
         try {
@@ -314,6 +327,16 @@ if ($Action -eq 'SlowestToolCalls') {
     $arrow = [char]0x25BE
     $clear = [char]0x2715
 
+    function Send-LogKey([int]$Code, [int]$Count = 1) {
+        # Post to the isolated test window only. Never send global input.
+        $process = Get-TestDesktop | Select-Object -First 1
+        if (!$process -or $process.MainWindowHandle -eq [IntPtr]::Zero) { throw 'Missing desktop window.' }
+        [WindowClick]::Key($process.MainWindowHandle, 0x1B) # Escape from search
+        for ($i = 0; $i -lt $Count; $i++) {
+            [WindowClick]::Key($process.MainWindowHandle, $Code)
+        }
+    }
+
     function Wait-LogRow([int]$Index, [string]$Target, [string]$Tool = 'exec_command') {
         $null = Wait-UI "$Tool $dot $Target" -AutomationId "tc-log-row-$Index" -Prefix
     }
@@ -322,6 +345,22 @@ if ($Action -eq 'SlowestToolCalls') {
     Click-Button -AutomationId 'tc-win-1h'
     Click-Button -AutomationId 'tc-layout-log'
     $null = Wait-UI 'Tool Call Log (214)'
+    Wait-LogRow 0 'echo git status qa-control'
+    # Exercise the real GPUI wheel route before checking exact keyboard positions.
+    # Require a later row to be mounted and the original first row to be gone.
+    $rect = (Wait-UI -AutomationId 'tc-log-row-3').Current.BoundingRectangle
+    if ($rect.IsEmpty) { throw 'No visible log row for the wheel check.' }
+    $process = Get-TestDesktop | Select-Object -First 1
+    if (!$process -or $process.MainWindowHandle -eq [IntPtr]::Zero) { throw 'Missing desktop window.' }
+    [WindowClick]::WheelDown($process.MainWindowHandle, ($rect.X + $rect.Width / 2), ($rect.Y + $rect.Height / 2))
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        Start-Sleep -Milliseconds 100
+        $first = Wait-UI -AutomationIdPrefix 'tc-log-row-'
+        if ($first.Current.AutomationId -match '^tc-log-row-[1-9][0-9]*$') { break }
+        if ($timer.Elapsed.TotalSeconds -gt 10) { throw 'Wheel did not advance the virtual log viewport.' }
+    } while ($true)
+    Send-LogKey 0x24 # Home
     Wait-LogRow 0 'echo git status qa-control'
     Click-Button 'Slowest first' -AutomationId 'tc-log-sort-slowest'
     Wait-LogRow 0 'git status qa-other-client' 'Bash'
@@ -350,9 +389,11 @@ if ($Action -eq 'SlowestToolCalls') {
     $null = Wait-UI "Command: git status $clear" -AutomationId 'tc-log-pill-command'
     $null = Wait-UI 'Tool Call Log (211)'
     Wait-LogRow 0 'git status qa-rank-untimed'
+    Send-LogKey 0x28 99 # Down one row at a time
     Wait-LogRow 99 'git status qa-rank-099'
     Click-Button -AutomationId 'tc-log-sort-oldest'
     Wait-LogRow 0 'git status qa-rank-210'
+    Send-LogKey 0x28 99 # Down one row at a time
     Wait-LogRow 99 'git status qa-rank-111'
     Click-Button -AutomationId 'tc-log-sort-slowest'
     Wait-LogRow 0 'git status qa-rank-slowest'
@@ -376,18 +417,27 @@ if ($Action -eq 'SlowestToolCalls') {
     $null = Wait-UI '0ms'
     Click-Button -AutomationId 'tc-log-status-all'
     $null = Wait-UI 'Tool Call Log (211)'
-    Click-Button 'Load more (111 remaining)' -AutomationId 'tc-log-load-more'
-    $null = Wait-UI 'Load more (11 remaining)' -AutomationId 'tc-log-load-more'
+    Wait-LogRow 0 'git status qa-rank-slowest'
+    Send-LogKey 0x28 99
+    Wait-LogRow 99 'git status qa-rank-084'
+    Wait-LogRow 100 'git status qa-rank-097'
+    Send-LogKey 0x28 100
+    Wait-LogRow 199 'git status qa-rank-promoted'
+    Wait-LogRow 200 'git status qa-rank-190'
     $updateFile = Join-Path $env:AITM_HOME 'slowest-update.jsonl'
     $ingest = Start-Process -FilePath (Join-Path $Package 'aitm.exe') -ArgumentList 'tool-calls', '--ingest' `
         -RedirectStandardInput $updateFile -NoNewWindow -Wait -PassThru
     if ($ingest.ExitCode -ne 0) { throw "Could not ingest the updated duration and new call (exit $($ingest.ExitCode))." }
     $null = Wait-UI 'Tool Call Log (212)'
+    Wait-LogRow 201 'git status qa-rank-190'
+    Send-LogKey 0x24 # Home
     Wait-LogRow 0 'git status qa-rank-slowest'
     Wait-LogRow 1 'git status qa-rank-promoted'
     Wait-LogRow 2 'git status qa-rank-added'
-    Click-Button 'Load more (11 remaining)' -AutomationId 'tc-log-load-more'
+    Send-LogKey 0x23 # End
     Wait-LogRow 211 'git status qa-rank-invalid'
+    Send-LogKey 0x24
+    Wait-LogRow 0 'git status qa-rank-slowest'
 
     Click-Button "Open session $dot QA Command Session" -AutomationId 'tc-log-session-0'
     $null = Wait-UI 'Session Detail'

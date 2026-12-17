@@ -37,6 +37,7 @@ def main():
     parser.add_argument("--command-mean", action="store_true", help="Exercise By Command mean elapsed ranking")
     parser.add_argument("--slowest-tool-calls", action="store_true", help="Exercise the global Log's Slowest-first order")
     parser.add_argument("--session-tool-calls", action="store_true", help="Exercise Session Detail tool call disclosure")
+    parser.add_argument("--virtual-scroll", action="store_true", help="Verify History and Tool Calls automatic paging")
     parser.add_argument("--captures", type=Path, help="Save screenshots of the native window")
     args = parser.parse_args()
     binaries = args.bin_dir.resolve()
@@ -950,6 +951,108 @@ def main():
                   "combined source/model/search, empty state, restoring rows, global reset and prior-only drill-down "
                   "under the existing Log status rules.")
 
+        def seed_scroll_fixture():
+            now = dt.datetime.now(dt.timezone.utc)
+            event = dict(schema_version=1, event_id="qa-scroll-start", source_id="Codex",
+                         session_id="qa-scroll", observer_id="fixture", epoch=1, seq=1,
+                         observed_at=now.isoformat(), evidence="fixture", kind="agent.state",
+                         payload={"state": "working"})
+            # Keep the log session's steps short enough that its nested viewport
+            # is on-screen when opened. History has its own long session.
+            other = dict(event, event_id="qa-calls-start", session_id="qa-calls", seq=2)
+            cli("replay", input=json.dumps(event) + "\n" + json.dumps(other) + "\n")
+            ms = int(now.timestamp() * 1000)
+            marks = [dict(at=ms - i * 1700000, phase="Completed", run="fixture", call="",
+                          evidence=f"history-{i:05}") for i in range(283)]
+            with closing(sqlite3.connect(Path(env["AITM_HOME"]) / "events.sqlite3")) as db, db:
+                updated = db.execute(
+                    "UPDATE sessions SET body=json_set(body,'$.title',?,'$.marks',json(?)) "
+                    "WHERE source='Codex' AND id='qa-scroll'", ("Scroll fixture", json.dumps(marks)))
+                assert updated.rowcount == 1
+                updated = db.execute(
+                    "UPDATE sessions SET body=json_set(body,'$.title','Calls fixture','$.marks',json('[]')) "
+                    "WHERE source='Codex' AND id='qa-calls'")
+                assert updated.rowcount == 1
+                db.executemany(
+                    """INSERT INTO tool_calls
+                       (source,session_id,call_uid,seq,tool_name,canonical_name,category,target_summary,
+                        status,started_at,ended_at,duration_ms,model,origin,updated_at,command_label,command_failed)
+                       VALUES ('Codex','qa-calls',?,?,'exec_command','shell','shell',?,
+                               'completed',?,?,125,'qa-model','transcript',?,'git status',0)""",
+                    ((f"call-{i:05}", 10037-i, f"git status log-{i:05}", ms-i//3*1000-125,
+                      ms-i//3*1000, ms) for i in range(10037)))
+
+        def virtual_scroll():
+            # Check the actual accessibility rows. Consecutive pages must overlap,
+            # never skipping a record or mounting the entire result set.
+            def visible(prefix, until):
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    current = tree("--max-elements", "550")
+                    rows = [int(n) for n in re.findall(
+                        r"^\s*\d+ button [^\n]*?" + prefix + r"-(\d{5})\b", current, re.M)]
+                    if rows and until(rows):
+                        assert rows == list(range(rows[0], rows[-1]+1)) and len(rows) < 50, rows
+                        return rows
+                    time.sleep(.1)
+                raise AssertionError(f"{prefix} did not reach expected range, saw {rows}")
+
+            def traverse(prefix, target):
+                rows = visible(prefix, lambda rows: rows[0] == 0)
+                seen = set(rows)
+                while rows[-1] < target:
+                    last = rows[-1]
+                    key("PageDown")
+                    rows = visible(prefix, lambda rows: rows[-1] > last)
+                    assert rows[0] <= last + 1, (last, rows)
+                    seen.update(rows)
+                assert seen == set(range(rows[-1]+1))
+                print(f"{prefix} reached rows 0..{rows[-1]} with no gaps. {len(rows)} mounted.", flush=True)
+                return rows
+
+            press("History")
+            rows = traverse("history", 260)
+            key("End")
+            last = visible("history", lambda rows: rows[-1] == 282)
+            key("PageUp")
+            retained = visible("history", lambda rows: rows[0] < last[0])
+            press(f"event-Codex-qa-scroll-{retained[5]}")
+            wait("Session Detail")
+            absent("git status log-")
+            button("Close")
+            assert visible("history", lambda rows: retained[5] in rows) == retained
+            key("Home")
+            visible("history", lambda rows: rows[0] == 0)
+            press("Tool Calls")
+            press("tc-layout-log")
+            wait("Tool Call Log (10,037)")
+            rows = traverse("log", 210)
+            key("End")
+            last = visible("log", lambda rows: rows[-1] == 10036)
+            key("PageUp")
+            retained = visible("log", lambda rows: rows[0] < last[0])
+            index = retained[5]
+            press(f"tc-log-row-{index}")
+            wait(f"call-{index:05}")
+            press(f"tc-log-row-{index}")
+            absent(f"call-{index:05}")
+            press(f"tc-log-session-{index}")
+            wait("Session Detail")
+            press("session-tool-calls-toggle")
+            press("session-tc-row-0")
+            wait("call-00000")
+            press("session-tc-row-0")
+            button("Close")
+            assert visible("log", lambda rows: index in rows) == retained
+            press("History")
+            key("End")
+            visible("history", lambda rows: rows[-1] == 282)
+            press("Tool Calls")
+            assert visible("log", lambda rows: index in rows) == retained
+            key("Home")
+            visible("log", lambda rows: rows[0] == 0)
+            print("Passed reverse, End, deep row and session actions, detail return, and keyboard navigation across tabs.")
+
         def slowest_tool_calls():
             english = env.get("AITM_LOCALE") == "en"
 
@@ -969,9 +1072,6 @@ def main():
                         return
                     time.sleep(.1)
                 raise AssertionError((markers, rows[:len(markers)]))
-
-            def remaining(count):
-                wait(tr(f"이전 툴콜 더 보기 ({count}개 남음)", f"Load more ({count} remaining)"))
 
             press(tr("툴콜", "Tool Calls"))
             press("tc-win-1h")
@@ -1022,16 +1122,28 @@ def main():
             wait("text 0ms")
             press("tc-log-status-all")
             log(211)
-            remaining(111)
-            press("tc-log-load-more")
-            remaining(11)
+            key("Escape")  # Leave the search field before navigating the log.
+            absent(tr("이전 툴콜 더 보기", "Load more"))
+            assert "qa-rank-097" not in tree("--max-elements", "600")
+            # Cross the original 100-row page boundary using the viewport.
+            for _ in range(40):
+                key("PageDown")
+                if "qa-rank-097" in tree("--max-elements", "600"):
+                    break
+            wait("qa-rank-097")
+            key("End")
+            wait("qa-rank-invalid")
+            absent("qa-rank-slowest")
             update = Path(env["AITM_HOME"]) / "slowest-update.jsonl"
             cli("tool-calls", "--ingest", input=update.read_text(encoding="utf-8"))
             log(212)
-            top("qa-rank-slowest", "qa-rank-promoted", "qa-rank-added")
-            remaining(11)
-            press("tc-log-load-more")
             wait("qa-rank-invalid")
+            key("Home")
+            top("qa-rank-slowest", "qa-rank-promoted", "qa-rank-added")
+            key("End")
+            wait("qa-rank-invalid")
+            key("Home")
+            top("qa-rank-slowest", "qa-rank-promoted", "qa-rank-added")
             absent(tr("이전 툴콜 더 보기", "Load more"))
             press("tc-log-session-0")
             wait(tr("세션 상세", "Session Detail"))
@@ -1119,11 +1231,13 @@ def main():
             print("Passed session Tool Calls default, toggle, live refresh, session switch, reopen, and full log.")
 
         try:
-            if (args.local_only or args.doctor_only or args.codex_doctor or args.doctor_fix_gui
+            if (args.virtual_scroll or args.local_only or args.doctor_only or args.codex_doctor or args.doctor_fix_gui
                     or args.chrome_transport or args.command_drilldown or args.command_triage
                     or args.command_mean or args.session_tool_calls or args.slowest_tool_calls):
                 env["AITM_SKIP_ONBOARDING"] = "1"
-            if args.doctor_only:
+            if args.virtual_scroll:
+                env["AITM_LOCALE"] = "en"
+            elif args.doctor_only:
                 env.setdefault("AITM_LOCALE", "en")
                 env.update(GEMINI_CLI_HOME=directory, ORCA_DATA_DIR=directory)
                 provider = Path(directory) / "antigravity-cli"
@@ -1145,8 +1259,13 @@ def main():
                     or args.session_tool_calls or args.slowest_tool_calls):
                 seed_command_drilldown(Path(env["AITM_HOME"]), cli, triage=args.command_triage,
                                        slowest=args.slowest_tool_calls, mean=args.command_mean)
+            if args.virtual_scroll:
+                seed_scroll_fixture()
             desktop = start("aitm-desktop")
             tree()
+            if args.virtual_scroll:
+                virtual_scroll()
+                return
             if args.command_triage:
                 command_triage()
                 return
@@ -1502,6 +1621,14 @@ def main():
             button("툴콜 18")
             # Filter inside per-session Tool Calls section via top-tool chip.
             click(r"button exec_command \d+")
+            # The six recent steps can place the entire nested list below the
+            # inspector's fold. Scroll its parent before looking up a virtual row.
+            current = tree()
+            if "cargo test -p aitm --test lifecycle" not in current:
+                recent = re.search(r"^\s*(\d+) text 최근 단계", current, re.M)
+                assert recent, current
+                ui("scroll", "--element-index", recent[1], "--direction", "down",
+                   "--pages", "1", "--no-screenshot")
             wait("cargo test -p aitm --test lifecycle")
             # Expand the failed tool-call row inline to inspect call ID, model, and error summary.
             click(r"button exec_command · cargo test -p aitm --test lifecycle · 실패")
@@ -1551,21 +1678,34 @@ def main():
             set_field("툴콜 검색", "")
             wait("전체 툴콜 로그 (51건)")
             capture("14-tool-calls")
+            # Keep the target in the virtual viewport so its absence tests privacy.
+            set_field("툴콜 검색", "oauth_callback")
+            wait("전체 툴콜 로그 (4건)")
+            wait("cargo test oauth_callback")
             # Settings privacy toggle hides tool argument summaries across Tool Calls tab & Detail sidebar.
             button("설정")
             button("일반")
             click(r"checkbox .*도구 인자 요약 표시")
             assert (Path(env["AITM_HOME"]) / "hide-tool-targets").is_file()
             button("툴콜")
+            wait("전체 툴콜 로그 (4건)")
+            wait("Bash")
+            absent("cargo test oauth_callback")
+            set_field("툴콜 검색", "")
             wait("전체 툴콜 로그 (51건)")
             wait("exec_command")
             absent("cargo test oauth_callback")
+            set_field("툴콜 검색", "oauth_callback")
+            wait("전체 툴콜 로그 (4건)")
             button("설정")
             button("일반")
             click(r"checkbox .*도구 인자 요약 표시")
             assert not (Path(env["AITM_HOME"]) / "hide-tool-targets").exists()
             button("툴콜")
             wait("cargo test oauth_callback")
+
+            set_field("툴콜 검색", "")
+            wait("전체 툴콜 로그 (51건)")
 
             button("모니터")
             button("경쟁 제품 조사")

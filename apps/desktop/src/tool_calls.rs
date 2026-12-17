@@ -8,6 +8,8 @@ use aitm::tool_calls::{
 use std::{cmp::Ordering, collections::HashSet};
 
 mod commands;
+#[cfg(test)]
+mod scroll_tests;
 
 const FALLBACK_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
 
@@ -185,10 +187,89 @@ pub(super) fn is_unsupported_daemon_error(msg: &str) -> bool {
 struct PagedListCache {
     scope: Option<ListScope>,
     items: Vec<ToolCallRecord>,
+    start: usize,
     total: usize,
     has_more: bool,
     revision: u64,
-    loading_more: bool,
+    scroll: ScrollHandle,
+    last: Option<(ListScope, Option<u64>, Instant)>,
+    task: Option<Task<()>>,
+    error: Option<FetchError>,
+    drawer: Option<(usize, ToolCallRecord)>,
+}
+
+const CACHE_LIMIT: usize = MAX_LIST_LIMIT * 3;
+const PREFETCH: usize = 32;
+
+fn identity(rec: &ToolCallRecord) -> (&str, &str, &str) {
+    (&rec.source, &rec.session_id, &rec.call_uid)
+}
+
+#[derive(Clone, Copy)]
+struct LogColumns {
+    pad_x: f32,
+    compact: bool,
+    loc: Locale,
+}
+
+impl LogColumns {
+    fn widths(self) -> (f32, f32, f32, f32, f32) {
+        let status = if self.loc.is_cjk() {
+            78.
+        } else if self.compact {
+            88.
+        } else {
+            96.
+        };
+        let session = if self.compact { 120. } else { 156. };
+        (8., status, session, 144., 60.)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Log {
+    Global,
+    Session,
+}
+
+impl Log {
+    fn height(self) -> f32 {
+        match self {
+            Self::Global => 32.,
+            Self::Session => 30.,
+        }
+    }
+
+    fn state(self, board: &Board) -> &PagedListCache {
+        match self {
+            Self::Global => &board.tool_calls.global.list,
+            Self::Session => &board.tool_calls.session.list,
+        }
+    }
+
+    fn state_mut(self, board: &mut Board) -> &mut PagedListCache {
+        match self {
+            Self::Global => &mut board.tool_calls.global.list,
+            Self::Session => &mut board.tool_calls.session.list,
+        }
+    }
+
+    fn scope(self, b: &Board, c: &App) -> Option<ListScope> {
+        match self {
+            Self::Global => Some(
+                b.tool_calls
+                    .global
+                    .list_scope(&b.tool_calls_search.read(c).value()),
+            ),
+            Self::Session => {
+                let state = &b.tool_calls.session;
+                Some(state.list_scope(
+                    state.key.as_ref()?,
+                    &b.session_tool_calls_search.read(c).value(),
+                ))
+            }
+        }
+    }
 }
 
 struct LoadedPrefix {
@@ -248,47 +329,109 @@ fn compare_slowest(a: &ToolCallRecord, b: &ToolCallRecord) -> Ordering {
 
 impl PagedListCache {
     fn clear(&mut self) {
-        self.scope = None;
-        self.items.clear();
-        self.total = 0;
-        self.has_more = false;
-        self.revision = 0;
-        self.loading_more = false;
+        *self = Self::default();
     }
 
-    fn apply_page(&mut self, scope: ListScope, page: ListPage, append: bool) {
-        if append && self.scope.as_ref() == Some(&scope) {
-            let mut seen: HashSet<(String, String, String)> = self
-                .items
-                .iter()
-                .map(|r| (r.source.clone(), r.session_id.clone(), r.call_uid.clone()))
-                .collect();
-            for item in page.items {
-                let key = (
-                    item.source.clone(),
-                    item.session_id.clone(),
-                    item.call_uid.clone(),
-                );
-                if seen.insert(key) {
-                    self.items.push(item);
-                }
+    fn end(&self) -> usize {
+        self.start + self.items.len()
+    }
+
+    fn at(&self, index: usize) -> Option<&ToolCallRecord> {
+        self.items.get(index.checked_sub(self.start)?)
+    }
+
+    fn drawer_height(&self, log: Log) -> f32 {
+        (f32::from(self.scroll.max_offset().y + self.scroll.bounds().size.height)
+            - self.total.max(self.end()) as f32 * log.height())
+        .max(0.)
+    }
+
+    fn first_visible(&self, log: Log) -> usize {
+        let height = log.height();
+        let mut y = -f32::from(self.scroll.offset().y);
+        if let Some((index, _)) = &self.drawer {
+            let base = (*index + 1) as f32 * height;
+            if y >= base {
+                y = (y - self.drawer_height(log)).max(base - height);
             }
+        }
+        (y / height) as usize
+    }
+
+    fn apply_page(&mut self, scope: ListScope, mut page: ListPage, append: bool) {
+        let same = self.scope.as_ref() == Some(&scope)
+            && self.revision == page.revision
+            && self.total == page.total;
+        if same && append && page.offset == self.end() {
+            // Compare borrowed identities in the bounded window, never copy
+            // strings for every record the user has ever scrolled past.
+            let seen: HashSet<_> = self.items.iter().map(identity).collect();
+            page.items.retain(|r| !seen.contains(&identity(r)));
+            self.items.append(&mut page.items);
+            let discard = self.items.len().saturating_sub(CACHE_LIMIT);
+            self.items.drain(..discard);
+            self.start += discard;
+        } else if same && page.offset + page.items.len() == self.start && page.offset < self.start {
+            self.start = page.offset;
+            page.items.append(&mut self.items);
+            page.items.truncate(CACHE_LIMIT);
+            self.items = page.items;
         } else {
             self.scope = Some(scope);
+            self.start = page.offset;
             self.items = page.items;
         }
-        self.total = page.total.max(self.items.len());
-        self.has_more = page.has_more && self.items.len() < self.total;
+        self.total = page.total.max(self.end());
+        self.has_more = self.end() < self.total;
         self.revision = page.revision;
-        self.loading_more = false;
     }
 
+    fn apply_window(&mut self, log: Log, scope: ListScope, page: ListPage) {
+        let old = self.first_visible(log);
+        let anchor = self.at(old).filter(|_| self.scroll.offset().y < px(0.));
+        let changed = self.revision != page.revision || self.total != page.total;
+        if changed
+            && let Some(anchor) = anchor
+            && let Some(i) = page
+                .items
+                .iter()
+                .position(|r| identity(r) == identity(anchor))
+        {
+            let delta = (page.offset + i) as f32 - old as f32;
+            self.scroll
+                .set_offset(self.scroll.offset() - point(px(0.), px(delta * log.height())));
+        }
+        let drawer_height = self.drawer_height(log);
+        if let Some((idx, record)) = &mut self.drawer {
+            if let Some(i) = page
+                .items
+                .iter()
+                .position(|r| identity(r) == identity(record))
+            {
+                *idx = page.offset + i;
+                *record = page.items[i].clone();
+            } else if changed {
+                // An evicted drawer above this viewport must not pull the
+                // anchored row up when a fresh collector revision replaces it.
+                if *idx < old {
+                    self.scroll
+                        .set_offset(self.scroll.offset() + point(px(0.), px(drawer_height)));
+                }
+                self.drawer = None;
+            }
+        }
+        let append = page.offset == self.end();
+        self.apply_page(scope, page, append);
+        self.error = None;
+    }
+
+    #[cfg(test)]
     fn remaining(&self) -> usize {
-        self.total.saturating_sub(self.items.len())
+        self.total.saturating_sub(self.end())
     }
 
     fn loaded_prefix(&self, scope: &ListScope) -> Option<LoadedPrefix> {
-        if self.scope.as_ref() != Some(scope) {
+        if self.start != 0 || self.scope.as_ref() != Some(scope) {
             return None;
         }
         Some(LoadedPrefix {
@@ -297,6 +440,104 @@ impl PagedListCache {
             revision: self.revision,
             last: self.items.last()?.clone(),
         })
+    }
+
+    fn request(&self, log: Log, scope: &ListScope, refresh: bool) -> Option<ReadWindow> {
+        let first = self.first_visible(log).min(self.total.saturating_sub(1));
+        let visible =
+            ((f32::from(self.scroll.bounds().size.height) / log.height()).ceil() as usize).max(1);
+        let end = first + visible + PREFETCH;
+        let skip = first >= self.end() || first + visible <= self.start;
+        let forward = self.has_more && end >= self.end();
+        let backward = self.start > 0 && first < self.start + PREFETCH;
+        if !(refresh || forward || backward || skip && self.total > 0) {
+            return None;
+        }
+
+        let (offset, limit) = if refresh || skip {
+            (first.saturating_sub(PREFETCH), MAX_LIST_LIMIT)
+        } else if backward {
+            let count = self.start.min(MAX_LIST_LIMIT);
+            (self.start - count, count)
+        } else {
+            (self.end(), MAX_LIST_LIMIT)
+        };
+        Some(ReadWindow {
+            first,
+            offset,
+            limit,
+            total: self.total,
+            revision: self.revision,
+            anchor: self
+                .at(first)
+                .filter(|_| first > 0)
+                .map(|r| (r.source.clone(), r.session_id.clone(), r.call_uid.clone())),
+            // Preserve the collector's prefix-boundary semantics for a short
+            // list. Deep seeks and live refreshes never replay the entire log.
+            prefix: (self.end() <= MAX_LIST_LIMIT && !skip && !backward)
+                .then(|| self.loaded_prefix(scope))
+                .flatten(),
+            extend: !refresh,
+        })
+    }
+}
+
+struct ReadWindow {
+    first: usize,
+    offset: usize,
+    limit: usize,
+    total: usize,
+    revision: u64,
+    anchor: Option<(String, String, String)>,
+    prefix: Option<LoadedPrefix>,
+    extend: bool,
+}
+
+impl ReadWindow {
+    fn fetch(
+        self,
+        scope: &ListScope,
+        mut fetch: impl FnMut(ListQuery) -> Result<ListPage, FetchError>,
+    ) -> Result<Option<ListPage>, FetchError> {
+        let mut page = if self.total == 0 || self.prefix.is_some() {
+            let Some(page) = fetch_global_list(scope, self.prefix, self.extend, false, &mut fetch)?
+            else {
+                return Ok(None);
+            };
+            page
+        } else {
+            fetch(scope.to_query(self.offset, self.limit))?
+        };
+        if page.total == 0 {
+            page.offset = 0;
+        } else if page.total != self.total || page.revision != self.revision {
+            // A revision can invalidate a forward or reverse prefetch. Try
+            // the current position, then the other end of a burst of inserts.
+            let has_anchor = |page: &ListPage| {
+                self.anchor.as_ref().is_some_and(|(source, session, uid)| {
+                    page.items
+                        .iter()
+                        .any(|r| identity(r) == (source.as_str(), session.as_str(), uid.as_str()))
+                })
+            };
+            let first = self.first.min(page.total - 1);
+            if !has_anchor(&page)
+                && (first < page.offset || first >= page.offset + page.items.len())
+            {
+                page = fetch(scope.to_query(first.saturating_sub(PREFETCH), MAX_LIST_LIMIT))?;
+            }
+            if self.anchor.is_some() && !has_anchor(&page) && page.total > self.total {
+                let shifted = first.saturating_add(page.total - self.total);
+                if shifted >= page.offset + page.items.len() {
+                    let alternate =
+                        fetch(scope.to_query(shifted.saturating_sub(PREFETCH), MAX_LIST_LIMIT))?;
+                    if has_anchor(&alternate) {
+                        page = alternate;
+                    }
+                }
+            }
+        }
+        Ok(Some(page))
     }
 }
 
@@ -344,7 +585,7 @@ fn fetch_global_list(
             boundary = None;
         }
         offset = page.items.len();
-        if !page.has_more || (boundary.is_none() && offset >= depth) {
+        if !page.has_more || offset >= CACHE_LIMIT || (boundary.is_none() && offset >= depth) {
             if boundary.is_none() {
                 page.items.truncate(depth);
             }
@@ -356,8 +597,12 @@ fn fetch_global_list(
         } else {
             DEFAULT_LIST_LIMIT
         };
-        let next = fetch(scope.to_query(offset, remaining))?;
-        if next.revision != page.revision || next.total != page.total || next.offset != offset {
+        let next = fetch(scope.to_query(offset, remaining.min(CACHE_LIMIT - offset)))?;
+        if next.items.is_empty()
+            || next.revision != page.revision
+            || next.total != page.total
+            || next.offset != offset
+        {
             // The collector changed while rebuilding. Leave the visible cache intact and retry.
             return Ok(None);
         }
@@ -375,10 +620,12 @@ pub(super) struct GlobalState {
     pub layout: LayoutMode,
     pub stats_tab: StatsTab,
     command_sort: commands::Sort,
+    command_rows: Vec<usize>,
+    stats_scroll: [ScrollHandle; 4],
     command_failures_only: bool,
     show_command_coverage: bool,
     loaded_command_query: Option<StatsQuery>,
-    command_refresh_task: Option<Task<()>>,
+    window_refresh_task: Option<Task<()>>,
     pub selected_tool: Option<String>,
     pub selected_canonical: Option<String>,
     selected_command: Option<CommandFilter>,
@@ -387,20 +634,25 @@ pub(super) struct GlobalState {
     pub session_filter: Option<(Key, String)>,
     pub status_filter: StatusFilter,
     pub order: SortOrder,
-    pub expanded_call: Option<String>,
     force_refresh: bool,
     last_stats_key: Option<(StatsQuery, Option<u64>, Instant)>,
-    last_list_key: Option<(ListScope, Option<u64>, Instant)>,
     stats: Option<StatsResponse>,
     list: PagedListCache,
-    list_paged: bool,
     error: Option<FetchError>,
-    list_error: Option<FetchError>,
     stats_task: Option<Task<()>>,
-    list_task: Option<Task<()>>,
 }
 
 impl GlobalState {
+    pub(super) fn scroll_key(&self, key: &str, compact: bool, w: &Window) -> bool {
+        let stats = &self.stats_scroll[self.stats_tab as usize];
+        let scroll = match self.layout.effective(compact) {
+            LayoutMode::Stats => stats,
+            LayoutMode::Split if stats.bounds().contains(&w.mouse_position()) => stats,
+            _ => &self.list.scroll,
+        };
+        virtual_rows::scroll_key(scroll, key)
+    }
+
     pub(super) fn has_active_filters(&self, search: &str) -> bool {
         self.source_filter.is_some()
             || self.selected_tool.is_some()
@@ -420,11 +672,12 @@ impl GlobalState {
         self.selected_canonical = None;
         self.selected_command = None;
         self.command_failures_only = false;
+        self.index_commands();
         self.selected_source_cross = None;
         self.selected_model = None;
         self.session_filter = None;
         self.status_filter = StatusFilter::All;
-        self.expanded_call = None;
+        self.list.drawer = None;
     }
 
     fn jump_to_session(&mut self, key: Key, label: String, compact: bool) {
@@ -480,13 +733,13 @@ impl GlobalState {
             name: name.to_owned(),
             previous,
         });
-        self.expanded_call = None;
+        self.list.drawer = None;
         self.layout = LayoutMode::Log;
     }
 
     fn clear_command(&mut self) {
         if self.selected_command.take().is_some() {
-            self.expanded_call = None;
+            self.list.drawer = None;
         }
     }
 
@@ -583,39 +836,33 @@ impl GlobalState {
 pub(super) struct SessionState {
     pub key: Option<Key>,
     section_expanded: bool,
+    clear_search: bool,
     pub tool_filter: Option<String>,
     pub status_filter: StatusFilter,
     pub order: SortOrder,
-    pub expanded_call: Option<String>,
     force_refresh: bool,
     last_stats_key: Option<(StatsQuery, Option<u64>, Instant)>,
-    last_list_key: Option<(ListScope, Option<u64>, Instant)>,
     stats: Option<StatsResponse>,
     list: PagedListCache,
     error: Option<FetchError>,
     stats_task: Option<Task<()>>,
-    list_task: Option<Task<()>>,
 }
 
 impl SessionState {
+    pub(super) fn scroll_key(&self, key: &str, w: &Window) -> bool {
+        self.section_expanded
+            && self.list.scroll.bounds().contains(&w.mouse_position())
+            && virtual_rows::scroll_key(&self.list.scroll, key)
+    }
+
     pub(super) fn reset_for_session(&mut self, key: Option<Key>) {
-        if self.key == key {
-            return;
+        if self.key != key {
+            *self = Self {
+                key,
+                clear_search: true,
+                ..Default::default()
+            };
         }
-        self.key = key;
-        self.section_expanded = false;
-        self.tool_filter = None;
-        self.status_filter = StatusFilter::All;
-        self.order = SortOrder::NewestFirst;
-        self.expanded_call = None;
-        self.force_refresh = false;
-        self.last_stats_key = None;
-        self.last_list_key = None;
-        self.stats = None;
-        self.list.clear();
-        self.error = None;
-        self.stats_task = None;
-        self.list_task = None;
     }
 
     fn has_active_filters(&self, search: &str) -> bool {
@@ -659,6 +906,14 @@ pub(super) struct View {
 }
 
 impl View {
+    pub(super) fn search_changed(&mut self, session: bool) {
+        if session {
+            self.session.list.drawer = None;
+        } else {
+            self.global.list.drawer = None;
+        }
+    }
+
     pub(super) fn on_session_selected(&mut self, key: Option<Key>) {
         self.session.reset_for_session(key);
         self.session.section_expanded = false;
@@ -666,9 +921,11 @@ impl View {
 
     pub(super) fn on_collector_reconnected(&mut self) {
         self.global.error = None;
-        self.global.list_error = None;
+        self.global.list.error = None;
         self.global.force_refresh = true;
         self.session.error = None;
+        self.session.list.error = None;
+        self.session.list.last = None;
         self.session.force_refresh = true;
     }
 }
@@ -862,6 +1119,7 @@ fn record_session_label(data: &feed::FeedSnapshot, rec: &ToolCallRecord) -> Stri
         })
 }
 
+#[cfg(test)]
 fn load_more_label_for(remaining: usize, loc: Locale) -> String {
     let count_s = remaining.to_string();
     fmt_for(loc, Msg::ToolCallsLoadMore, &[("count", &count_s)])
@@ -1056,18 +1314,24 @@ impl Board {
         let unsupported = is_unsupported_source(s);
         if self.tool_calls.session.key.as_ref() != Some(&key) {
             self.tool_calls.session.reset_for_session(Some(key.clone()));
-            if !self.session_tool_calls_search.read(c).value().is_empty() {
-                self.session_tool_calls_search
-                    .update(c, |input, c| input.set_value("", w, c));
-            }
         }
-        if unsupported || self.status.is_some() {
+        if std::mem::take(&mut self.tool_calls.session.clear_search)
+            && !self.session_tool_calls_search.read(c).value().is_empty()
+        {
+            self.session_tool_calls_search
+                .update(c, |input, c| input.set_value("", w, c));
+        }
+        if unsupported {
+            return;
+        }
+        if self.status.is_some() {
+            if self.tool_calls.session.section_expanded {
+                self.sync_log(Log::Session, false, c);
+            }
             return;
         }
         let rev = self.tool_calls_revision;
-        let search = self.session_tool_calls_search.read(c).value().to_string();
         let stats_query = self.tool_calls.session.stats_query(&key);
-        let list_scope = self.tool_calls.session.list_scope(&key, &search);
         let force = std::mem::take(&mut self.tool_calls.session.force_refresh);
         let had_error = self.tool_calls.session.error.is_some();
 
@@ -1114,92 +1378,24 @@ impl Board {
             }));
         }
 
-        if self.tool_calls.session.list_task.is_none()
-            && should_refetch(
-                self.tool_calls.session.last_list_key.as_ref(),
-                &list_scope,
-                rev,
-                force,
-                had_error,
-            )
-        {
-            self.fetch_session_tool_calls_page(key, list_scope, 0, false, rev, c);
+        if self.tool_calls.session.section_expanded {
+            self.sync_log(Log::Session, force, c);
         }
     }
 
-    fn fetch_session_tool_calls_page(
-        &mut self,
-        key: Key,
-        scope: ListScope,
-        offset: usize,
-        append: bool,
-        rev: Option<u64>,
-        c: &mut Context<Self>,
-    ) {
-        if self.tool_calls.session.list_task.is_some() {
-            return;
-        }
-        if append {
-            self.tool_calls.session.list.loading_more = true;
-        } else {
-            self.tool_calls.session.last_list_key = Some((scope.clone(), rev, Instant::now()));
-        }
-        let query = scope.to_query(offset, DEFAULT_LIST_LIMIT);
-        self.tool_calls.session.list_task = Some(c.spawn(async move |this, c| {
-            let result = c
-                .background_executor()
-                .spawn(async move {
-                    send(Request::ToolCalls { query })
-                        .map_err(|e| classify_ipc_error(&e))
-                        .and_then(|reply| reply.tool_calls.ok_or(FetchError::UnsupportedDaemon))
-                })
-                .await;
-            let _ = this.update(c, |b, c| {
-                b.tool_calls.session.list_task = None;
-                b.tool_calls.session.list.loading_more = false;
-                if b.tool_calls.session.key.as_ref() != Some(&key) {
-                    return;
-                }
-                match result {
-                    Ok(page) => {
-                        b.tool_calls.session.list.apply_page(scope, page, append);
-                        b.tool_calls.session.error = None;
-                    }
-                    Err(err) => {
-                        b.tool_calls.session.error = Some(err);
-                    }
-                }
-                c.notify();
-            });
-        }));
-    }
-
-    fn load_more_session_tool_calls(&mut self, c: &mut Context<Self>) {
-        let Some(key) = self.tool_calls.session.key.clone() else {
-            return;
-        };
-        let search = self.session_tool_calls_search.read(c).value().to_string();
-        let scope = self.tool_calls.session.list_scope(&key, &search);
-        let offset = self.tool_calls.session.list.items.len();
-        let rev = self.tool_calls_revision;
-        self.fetch_session_tool_calls_page(key, scope, offset, true, rev, c);
-    }
-
-    fn refresh_command_window(&mut self, c: &mut Context<Self>) {
+    fn refresh_tool_window(&mut self, c: &mut Context<Self>) {
         let state = &mut self.tool_calls.global;
-        if state.stats_tab != StatsTab::Command
-            || state.layout == LayoutMode::Log
-            || state.window == TimeWindow::All
-        {
-            state.command_refresh_task = None;
-        } else if state.command_refresh_task.is_none() {
-            state.command_refresh_task = Some(c.spawn(async move |this, c| {
+        if state.window == TimeWindow::All {
+            state.window_refresh_task = None;
+        } else if state.window_refresh_task.is_none() {
+            state.window_refresh_task = Some(c.spawn(async move |this, c| {
                 c.background_executor().timer(Duration::from_secs(30)).await;
                 let _ = this.update(c, |b, c| {
                     let state = &mut b.tool_calls.global;
-                    state.command_refresh_task = None;
+                    state.window_refresh_task = None;
                     if b.page == Page::ToolCalls {
                         state.last_stats_key = None;
+                        state.list.last = None;
                         c.notify();
                     }
                 });
@@ -1207,15 +1403,28 @@ impl Board {
         }
     }
 
-    fn sync_global_tool_calls(&mut self, c: &mut Context<Self>) {
-        if self.status.is_some() {
-            return;
-        }
+    fn sync_global_tool_calls(&mut self, show_log: bool, c: &mut Context<Self>) {
         let rev = self.tool_calls_revision;
         let search = self.tool_calls_search.read(c).value().to_string();
         let stats_query = self.tool_calls.global.stats_query(&search);
-        let list_scope = self.tool_calls.global.list_scope(&search);
-        let force = self.tool_calls.global.force_refresh;
+        let state = &mut self.tool_calls.global;
+        let force = std::mem::take(&mut state.force_refresh);
+        if state
+            .last_stats_key
+            .as_ref()
+            .is_some_and(|(q, _, _)| q != &stats_query)
+        {
+            state.stats_task = None;
+            state.last_stats_key = None;
+            state.stats = None;
+            state.loaded_command_query = None;
+            state.error = None;
+            state.stats_scroll = Default::default();
+        }
+        if self.status.is_some() {
+            self.sync_log(Log::Global, false, c);
+            return;
+        }
         let had_error = self.tool_calls.global.error.is_some();
 
         if self.tool_calls.global.stats_task.is_none()
@@ -1243,11 +1452,18 @@ impl Board {
                     .await;
                 let _ = this.update(c, |b, c| {
                     b.tool_calls.global.stats_task = None;
+                    let search = b.tool_calls_search.read(c).value();
+                    if b.tool_calls.global.stats_query(&search) != stats_query {
+                        b.tool_calls.global.last_stats_key = None;
+                        c.notify();
+                        return;
+                    }
                     match result {
                         Ok(stats) => {
                             b.tool_calls.global.loaded_command_query =
                                 stats_query.include_commands.then_some(stats_query);
                             b.tool_calls.global.stats = Some(stats);
+                            b.tool_calls.global.index_commands();
                             b.tool_calls.global.error = None;
                         }
                         Err(err) => {
@@ -1259,110 +1475,101 @@ impl Board {
             }));
         }
 
-        let state = &mut self.tool_calls.global;
-        if state
-            .last_list_key
-            .as_ref()
-            .is_some_and(|(requested, _, _)| requested != &list_scope)
-        {
-            state.list_task = None;
-            state.last_list_key = None;
-            state.list_error = None;
-        }
-        if state
-            .list
-            .scope
-            .as_ref()
-            .is_some_and(|scope| scope != &list_scope)
-        {
-            state.list.clear();
-            state.list_paged = false;
-        }
-        if state.list_task.is_none()
-            && (state.list.loading_more
-                || should_refetch(
-                    state.last_list_key.as_ref(),
-                    &list_scope,
-                    rev,
-                    force,
-                    state.list_error.is_some(),
-                ))
-        {
-            state.force_refresh = false;
-            self.fetch_global_tool_calls_page(list_scope, rev, force, c);
+        if show_log {
+            self.sync_log(Log::Global, force, c);
+        } else if force {
+            self.tool_calls.global.list.last = None;
         }
     }
 
-    fn fetch_global_tool_calls_page(
+    fn sync_log(&mut self, log: Log, force: bool, c: &mut Context<Self>) {
+        self.sync_log_with(log, force, c, |request| {
+            send(request)
+                .map_err(|e| classify_ipc_error(&e))?
+                .tool_calls
+                .ok_or(FetchError::UnsupportedDaemon)
+        });
+    }
+
+    fn sync_log_with(
         &mut self,
-        scope: ListScope,
-        rev: Option<u64>,
+        log: Log,
         force: bool,
         c: &mut Context<Self>,
+        mut fetch: impl FnMut(Request) -> Result<ListPage, FetchError> + Send + 'static,
     ) {
-        let state = &mut self.tool_calls.global;
-        state.last_list_key = Some((scope.clone(), rev, Instant::now()));
-        let prefix = if state.list_paged {
-            state.list.loaded_prefix(&scope)
-        } else {
-            None
+        let Some(scope) = log.scope(self, c) else {
+            return;
         };
-        let load_more = state.list.loading_more;
-        let request_scope = scope.clone();
-        state.list_task = Some(c.spawn(async move |this, c| {
+        let rev = self.tool_calls_revision;
+        let offline = self.status.is_some();
+        let cache = log.state_mut(self);
+        if cache.last.as_ref().is_some_and(|(key, _, _)| key != &scope)
+            || cache.scope.as_ref().is_some_and(|key| key != &scope)
+        {
+            cache.clear();
+        }
+        if offline || cache.task.is_some() {
+            return;
+        }
+        let refresh = should_refetch(
+            cache.last.as_ref(),
+            &scope,
+            rev,
+            force,
+            cache.error.is_some(),
+        );
+        if !refresh && cache.error.is_some() {
+            return;
+        }
+        let Some(request) = cache.request(log, &scope, refresh) else {
+            return;
+        };
+        cache.last = Some((scope.clone(), rev, Instant::now()));
+        let key = scope.clone();
+        cache.task = Some(c.spawn(async move |this, c| {
             let result = c
                 .background_executor()
                 .spawn(async move {
-                    fetch_global_list(&request_scope, prefix, load_more, force, |query| {
-                        let request = match &request_scope.command {
+                    request.fetch(&key, |query| {
+                        let request = match &key.command {
                             Some(command) => Request::CommandToolCalls {
                                 query,
                                 command: command.clone(),
                             },
                             None => Request::ToolCalls { query },
                         };
-                        send(request)
-                            .map_err(|e| classify_ipc_error(&e))
-                            .and_then(|reply| reply.tool_calls.ok_or(FetchError::UnsupportedDaemon))
+                        let page = fetch(request)?;
+                        if page.items.is_empty() && page.has_more {
+                            return Err(FetchError::Transport(
+                                tr(Msg::ToolCallsLoadLogFailed).into(),
+                            ));
+                        }
+                        Ok(page)
                     })
                 })
                 .await;
+
             let _ = this.update(c, |b, c| {
-                let state = &mut b.tool_calls.global;
-                state.list_task = None;
-                let search = b.tool_calls_search.read(c).value().to_string();
-                if state.list_scope(&search) != scope {
-                    state.last_list_key = None;
-                    state.list.loading_more = false;
-                } else if !state.force_refresh {
+                let current = log.scope(b, c);
+                let revision = b.tool_calls_revision;
+                let cache = log.state_mut(b);
+                cache.task = None;
+                if current.as_ref() != Some(&scope) {
+                    cache.clear();
+                } else {
                     match result {
-                        Ok(Some(page))
-                            if b.tool_calls_revision == rev
-                                || b.tool_calls_revision == Some(page.revision) =>
-                        {
-                            let append = page.offset != 0;
-                            state.list.apply_page(scope, page, append);
-                            state.list_error = None;
+                        Ok(Some(page)) if revision == rev || revision == Some(page.revision) => {
+                            cache.last = Some((scope.clone(), revision, Instant::now()));
+                            cache.apply_window(log, scope, page);
                         }
-                        Ok(_) => state.last_list_key = None,
-                        Err(err) => {
-                            state.list.loading_more = false;
-                            state.list_error = Some(err);
-                        }
+                        Ok(_) => cache.last = None,
+                        Err(error) => cache.error = Some(error),
                     }
                 }
                 c.notify();
             });
         }));
-    }
-
-    fn load_more_global_tool_calls(&mut self, c: &mut Context<Self>) {
-        let state = &mut self.tool_calls.global;
-        if state.list_task.is_none() && state.list.has_more {
-            state.list_paged = true;
-            state.list.loading_more = true;
-            self.sync_global_tool_calls(c);
-        }
     }
 
     /// Per-session Tool Calls section shared by all Session Detail layouts.
@@ -1501,7 +1708,9 @@ impl Board {
             return card;
         }
 
-        if let Some(FetchError::UnsupportedDaemon) = &state.error {
+        if let Some(FetchError::UnsupportedDaemon) =
+            state.list.error.as_ref().or(state.error.as_ref())
+        {
             return card.child(
                 row()
                     .flex_wrap()
@@ -1518,6 +1727,31 @@ impl Board {
                         true,
                         c,
                         |b, _, c| b.restart_collector(c),
+                    )),
+            );
+        }
+
+        if let Some(FetchError::Transport(error)) =
+            state.list.error.as_ref().or(state.error.as_ref())
+        {
+            card = card.child(
+                row()
+                    .child(
+                        txt(
+                            fmt_for(loc, Msg::ToolCallsQueryFailed, &[("err", error)]),
+                            11.5,
+                            AMBER,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal(),
+                    )
+                    .child(button(
+                        "session-tc-retry",
+                        tr_for(loc, Msg::CommonRetry),
+                        false,
+                        c,
+                        |b, _, _| b.tool_calls.session.force_refresh = true,
                     )),
             );
         }
@@ -1549,7 +1783,7 @@ impl Board {
                             } else {
                                 b.tool_calls.session.tool_filter = Some(name.clone());
                             }
-                            b.tool_calls.session.expanded_call = None;
+                            b.tool_calls.session.list.drawer = None;
                         },
                     )
                     .aria_selected(active)
@@ -1646,7 +1880,7 @@ impl Board {
                         c,
                         move |b, _, _| {
                             b.tool_calls.session.status_filter = status_f;
-                            b.tool_calls.session.expanded_call = None;
+                            b.tool_calls.session.list.drawer = None;
                         },
                     )
                     .aria_selected(active)
@@ -1688,12 +1922,13 @@ impl Board {
                 .debug_selector(|| "session-tool-calls-list".into())
                 .w_full()
                 .max_h(px(340.))
-                .overflow_y_scroll(),
+                .overflow_y_scroll()
+                .track_scroll(&state.list.scroll),
         );
 
         // Full paginated list
         if state.list.items.is_empty() {
-            let loading = state.list_task.is_some() || state.stats_task.is_some();
+            let loading = state.list.task.is_some() || state.stats_task.is_some();
             let message = if loading {
                 div().child(txt(tr_for(loc, Msg::ToolCallsLoadingCalls), 11.5, MUTED))
             } else if has_filters {
@@ -1728,114 +1963,187 @@ impl Board {
             return card.child(list.child(message));
         }
 
-        let mut list_rows = col()
-            .w_full()
-            .gap(px(2.))
-            .debug_selector(|| "session-tool-call-rows".into());
-        for (idx, rec) in state.list.items.iter().enumerate() {
-            let expanded = state.expanded_call.as_deref() == Some(rec.call_uid.as_str());
-            let uid = rec.call_uid.clone();
-            let cat_color = category_color(rec.category);
-            let st_color = status_color(rec.status);
-            let target = visible_target(rec, self.show_tool_targets);
-            let aria = match target {
-                Some(t_str) => format!(
-                    "{} · {} · {}",
-                    rec.tool_name,
-                    t_str,
-                    status_label_for(rec.status, loc)
-                ),
-                None => format!("{} · {}", rec.tool_name, status_label_for(rec.status, loc)),
-            };
-            let mut item_row = raw_control(
-                format!("session-tc-row-{idx}"),
-                aria,
-                expanded,
-                c,
-                move |b, _, _| {
-                    if b.tool_calls.session.expanded_call.as_deref() == Some(uid.as_str()) {
-                        b.tool_calls.session.expanded_call = None;
-                    } else {
-                        b.tool_calls.session.expanded_call = Some(uid.clone());
-                    }
-                },
-            )
-            .debug_selector(|| format!("session-tc-row-{idx}"))
-            .w_full()
-            .min_w_0()
-            .h(px(28.))
-            .px(px(6.))
-            .gap(px(5.))
-            .bg(if expanded {
-                rgb(SELECTED)
+        card.child(
+            list.child(
+                self.log_rows(Log::Session, 6., true, loc, c)
+                    .debug_selector(|| "session-tool-call-rows".into()),
+            ),
+        )
+    }
+
+    fn session_log_row(
+        &self,
+        idx: usize,
+        rec: &ToolCallRecord,
+        expanded: bool,
+        loc: Locale,
+        c: &Context<Self>,
+    ) -> Div {
+        let cat_color = category_color(rec.category);
+        let st_color = status_color(rec.status);
+        let target = visible_target(rec, self.show_tool_targets);
+        let aria = match target {
+            Some(t_str) => format!(
+                "{} · {} · {}",
+                rec.tool_name,
+                t_str,
+                status_label_for(rec.status, loc)
+            ),
+            None => format!("{} · {}", rec.tool_name, status_label_for(rec.status, loc)),
+        };
+        let mut item_row = raw_control(
+            format!("session-tc-row-{idx}"),
+            aria,
+            expanded,
+            c,
+            move |b, _, _| b.toggle_call(Log::Session, idx),
+        )
+        .debug_selector(|| format!("session-tc-row-{idx}"))
+        .w_full()
+        .min_w_0()
+        .h(px(28.))
+        .px(px(6.))
+        .gap(px(5.))
+        .bg(if expanded {
+            rgb(SELECTED)
+        } else {
+            gpui::transparent_black().into()
+        })
+        .border_color(if expanded {
+            tint(ACCENT, 0.35)
+        } else {
+            gpui::transparent_black().into()
+        })
+        .hover(move |s| {
+            if expanded {
+                s.bg(tint(ACCENT, 0.20))
             } else {
-                gpui::transparent_black().into()
-            })
-            .border_color(if expanded {
-                tint(ACCENT, 0.35)
-            } else {
-                gpui::transparent_black().into()
-            })
-            .hover(move |s| {
-                if expanded {
-                    s.bg(tint(ACCENT, 0.20))
-                } else {
-                    s.bg(rgb(RAISED))
-                }
-            })
-            .child(dot(st_color))
-            .child(
-                mono(rec.tool_name.clone(), 11., cat_color)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .max_w(px(110.))
+                s.bg(rgb(RAISED))
+            }
+        })
+        .child(dot(st_color))
+        .child(
+            mono(rec.tool_name.clone(), 11., cat_color)
+                .font_weight(FontWeight::SEMIBOLD)
+                .max_w(px(110.))
+                .truncate(),
+        );
+
+        if let Some(target_text) = target {
+            item_row = item_row.child(
+                mono(target_text.to_owned(), 10.5, SUB)
+                    .flex_1()
+                    .min_w_0()
                     .truncate(),
             );
-
-            if let Some(target_text) = target {
-                item_row = item_row.child(
-                    mono(target_text.to_owned(), 10.5, SUB)
-                        .flex_1()
-                        .min_w_0()
-                        .truncate(),
-                );
-            } else {
-                item_row = item_row.child(div().flex_1());
-            }
-
-            item_row = item_row
-                .child(mono(format_duration_ms(rec.duration_ms), 10.5, TEXT_SOFT))
-                .child(mono(record_clock(rec), 10., DIM));
-
-            list_rows = list_rows.child(item_row);
-            if expanded {
-                list_rows = list_rows.child(call_detail_drawer(rec, self.show_tool_targets, loc));
-            }
+        } else {
+            item_row = item_row.child(div().flex_1());
         }
 
-        if state.list.has_more {
-            let remaining = state.list.remaining();
-            let loading_more = state.list.loading_more;
-            list_rows = list_rows.child(
-                row().pt(px(4.)).justify_center().child(
-                    button(
-                        "session-tc-load-more",
-                        if loading_more {
-                            tr_for(loc, Msg::CommonLoading).into()
-                        } else {
-                            load_more_label_for(remaining, loc)
-                        },
-                        false,
-                        c,
-                        |b, _, c| b.load_more_session_tool_calls(c),
-                    )
-                    .h(px(24.))
-                    .px(px(10.))
-                    .text_size(px(11.)),
-                ),
-            );
-        }
+        item_row = item_row
+            .child(mono(format_duration_ms(rec.duration_ms), 10.5, TEXT_SOFT))
+            .child(mono(record_clock(rec), 10., DIM));
 
-        card.child(list.child(list_rows))
+        div().w_full().h(px(Log::Session.height())).child(item_row)
+    }
+
+    fn toggle_call(&mut self, log: Log, idx: usize) {
+        let cache = log.state_mut(self);
+        let Some(record) = cache.at(idx).cloned() else {
+            return;
+        };
+        let close = cache
+            .drawer
+            .as_ref()
+            .is_some_and(|(old, r)| *old == idx && identity(r) == identity(&record));
+        if cache
+            .drawer
+            .as_ref()
+            .is_some_and(|(old, _)| *old < cache.first_visible(log))
+        {
+            cache
+                .scroll
+                .set_offset(cache.scroll.offset() + point(px(0.), px(cache.drawer_height(log))));
+        }
+        cache.drawer = (!close).then_some((idx, record));
+    }
+
+    fn log_rows(&self, log: Log, pad_x: f32, compact: bool, loc: Locale, c: &Context<Self>) -> Div {
+        let cache = log.state(self);
+        let count = cache.total.max(cache.end());
+        let drawer = cache.drawer.as_ref().filter(|(idx, _)| *idx < count);
+        let run = |range| {
+            virtual_rows::rows(
+                c,
+                range,
+                move |i| i as f32 * log.height(),
+                move |b, range, c| {
+                    let list = log.state(b);
+                    let mut body = col().w_full();
+                    let mut pending = false;
+                    for idx in range {
+                        let Some(rec) = list.at(idx) else {
+                            let message = if list.error.is_some() {
+                                Msg::ToolCallsLoadLogFailed
+                            } else {
+                                Msg::ToolCallsLoadingCalls
+                            };
+                            body = body.child(
+                                row().h(px(log.height())).px(px(pad_x)).when(!pending, |r| {
+                                    r.child(txt(tr_for(loc, message), 11., MUTED))
+                                }),
+                            );
+                            pending = true;
+                            continue;
+                        };
+                        let selected = list
+                            .drawer
+                            .as_ref()
+                            .is_some_and(|(i, r)| *i == idx && identity(r) == identity(rec));
+                        body = match log {
+                            Log::Session => {
+                                body.child(b.session_log_row(idx, rec, selected, loc, c))
+                            }
+                            Log::Global => body.child(b.global_log_row(
+                                idx,
+                                rec,
+                                selected,
+                                LogColumns {
+                                    pad_x,
+                                    compact,
+                                    loc,
+                                },
+                                c,
+                            )),
+                        };
+                    }
+                    body
+                },
+            )
+        };
+        // A single expanded drawer is a normal auto-height sibling between
+        // two virtual runs. Wrapping, resize and long errors need no estimates.
+        if let Some((index, record)) = drawer {
+            let drawer = call_detail_drawer(record, self.show_tool_targets, loc);
+            let drawer = match log {
+                Log::Session => div().pb(px(2.)).child(drawer),
+                Log::Global => div()
+                    .w_full()
+                    .px(px(pad_x))
+                    .py(px(4.))
+                    .bg(rgb(SURFACE_DIM))
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .child(drawer),
+            };
+            col()
+                .w_full()
+                .child(run(0..index + 1))
+                .child(drawer)
+                .child(run(index + 1..count))
+        } else {
+            col().w_full().child(run(0..count))
+        }
     }
 
     /// Top-level Tool Calls page with a KPI strip and tool/command/source/model
@@ -1847,8 +2155,6 @@ impl Board {
         compact: bool,
         c: &mut Context<Self>,
     ) -> Div {
-        self.sync_global_tool_calls(c);
-        self.refresh_command_window(c);
         let loc = locale();
         let pad_x = if compact {
             density::PAGE_PAD_X_COMPACT
@@ -1858,6 +2164,8 @@ impl Board {
         let board_w = board_available_width(viewport_width, self.detail);
         let narrow_pane = compact || board_w < COMPACT_BREAKPOINT;
         let effective_layout = self.tool_calls.global.layout.effective(narrow_pane);
+        self.sync_global_tool_calls(effective_layout != LayoutMode::Stats, c);
+        self.refresh_tool_window(c);
         let showing_commands = effective_layout != LayoutMode::Log
             && self.tool_calls.global.stats_tab == StatsTab::Command;
         let command_log = effective_layout == LayoutMode::Log
@@ -1906,7 +2214,7 @@ impl Board {
                             command.previous = false;
                         }
                         b.tool_calls.global.window = win;
-                        b.tool_calls.global.expanded_call = None;
+                        b.tool_calls.global.list.drawer = None;
                     },
                 )
                 .aria_selected(active)
@@ -2012,10 +2320,14 @@ impl Board {
         if self.tool_calls.global.source_picker_open {
             let mut sources: BTreeSet<String> = self
                 .data
-                .sessions
+                .session_index
                 .iter()
-                .filter(|s| !is_unsupported_source(s))
-                .map(|s| s.source.clone())
+                .filter(|(_, ids)| {
+                    ids.values()
+                        .next()
+                        .is_some_and(|&i| !is_unsupported_source(&self.data.sessions[i]))
+                })
+                .map(|(source, _)| source.clone())
                 .collect();
             if let Some(stats) = &self.tool_calls.global.stats {
                 for row_src in &stats.by_source {
@@ -2076,7 +2388,8 @@ impl Board {
         // Daemon unsupported or transport error banner
         let state = &self.tool_calls.global;
         let list_error = state
-            .list_error
+            .list
+            .error
             .as_ref()
             .filter(|_| effective_layout != LayoutMode::Stats);
         if let Some(err) = list_error.or(state.error.as_ref()) {
@@ -2105,6 +2418,15 @@ impl Board {
                     .border_b_1()
                     .border_color(rgb(BORDER_SUBTLE))
                     .child(txt(msg, 11.5, AMBER).flex_1().min_w_0().whitespace_normal())
+                    .when(!show_restart, |r| {
+                        r.child(button(
+                            "tc-log-retry",
+                            tr_for(loc, Msg::CommonRetry),
+                            false,
+                            c,
+                            |b, _, _| b.tool_calls.global.force_refresh = true,
+                        ))
+                    })
                     .when(show_restart, |r| {
                         r.child(button(
                             "tc-restart-collector",
@@ -2455,11 +2777,11 @@ impl Board {
             ),
         };
 
-        col()
-            .min_w_0()
-            .child(tab_bar)
-            .child(header)
-            .child(tool_calls_scroll("tool-calls-stats-scroll", rows))
+        col().min_w_0().child(tab_bar).child(header).child(
+            tool_calls_scroll("tool-calls-stats-scroll", rows).track_scroll(
+                &self.tool_calls.global.stats_scroll[self.tool_calls.global.stats_tab as usize],
+            ),
+        )
     }
 
     fn stats_by_tool_table(
@@ -2569,168 +2891,180 @@ impl Board {
         }
 
         let canonical_mode = self.tool_calls.global.group_by_canonical;
-        let mut body = col().w_full();
-        for (idx, item) in rows.iter().enumerate() {
-            let selected = if canonical_mode {
-                self.tool_calls.global.selected_canonical.as_deref()
-                    == Some(item.canonical_name.as_str())
-            } else {
-                self.tool_calls.global.selected_tool.as_deref() == Some(item.name.as_str())
-            };
-            let cat_color = category_color(item.category);
-            let bar_ratio = (item.share_pct as f32 / 100.0).clamp(0.02, 1.0);
-            let name_for_click = item.name.clone();
-            let canonical_for_click = item.canonical_name.clone();
-            let aria = format!(
-                "{} · {} ({:.1}%)",
-                item.name,
-                exact_tokens(item.call_count),
-                item.share_pct
-            );
-            let name_cell = row()
-                .w(px(if compact { 140. } else { 190. }))
-                .flex_none()
-                .gap(px(5.))
-                .child(
-                    txt(if selected { "▸" } else { " " }, 11., ACCENT)
-                        .w(px(8.))
-                        .flex_none(),
-                )
-                .child(dot(cat_color))
-                .child(
-                    mono(item.name.clone(), 12., if selected { ACCENT } else { TEXT })
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .flex_1()
-                        .min_w_0()
-                        .truncate(),
-                )
-                .when(canonical_mode && item.raw_aliases.len() > 1, |r| {
-                    r.child(
-                        mono(format!("+{}", item.raw_aliases.len()), 10., MUTED)
-                            .id(format!("tc-tool-aliases-{idx}"))
-                            .tooltip(tip(item.raw_aliases.join(", "))),
-                    )
-                });
+        let body = col().w_full().child(virtual_rows::rows(
+            c,
+            0..rows.len(),
+            |i| i as f32 * 30.,
+            move |b, range, c| {
+                let mut body = col().w_full();
+                let Some(stats) = &b.tool_calls.global.stats else {
+                    return body;
+                };
+                for idx in range {
+                    let item = &stats.by_tool[idx];
+                    let selected = if canonical_mode {
+                        b.tool_calls.global.selected_canonical.as_deref()
+                            == Some(item.canonical_name.as_str())
+                    } else {
+                        b.tool_calls.global.selected_tool.as_deref() == Some(item.name.as_str())
+                    };
+                    let cat_color = category_color(item.category);
+                    let bar_ratio = (item.share_pct as f32 / 100.0).clamp(0.02, 1.0);
+                    let name_for_click = item.name.clone();
+                    let canonical_for_click = item.canonical_name.clone();
+                    let aria = format!(
+                        "{} · {} ({:.1}%)",
+                        item.name,
+                        exact_tokens(item.call_count),
+                        item.share_pct
+                    );
+                    let name_cell = row()
+                        .w(px(if compact { 140. } else { 190. }))
+                        .flex_none()
+                        .gap(px(5.))
+                        .child(
+                            txt(if selected { "▸" } else { " " }, 11., ACCENT)
+                                .w(px(8.))
+                                .flex_none(),
+                        )
+                        .child(dot(cat_color))
+                        .child(
+                            mono(item.name.clone(), 12., if selected { ACCENT } else { TEXT })
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate(),
+                        )
+                        .when(canonical_mode && item.raw_aliases.len() > 1, |r| {
+                            r.child(
+                                mono(format!("+{}", item.raw_aliases.len()), 10., MUTED)
+                                    .id(format!("tc-tool-aliases-{idx}"))
+                                    .tooltip(tip(item.raw_aliases.join(", "))),
+                            )
+                        });
 
-            let share_cell = row()
-                .flex_1()
-                .min_w(px(90.))
-                .gap(px(6.))
-                .child(
-                    mono(format!("{:>4.1}%", item.share_pct), 11., SUB)
-                        .w(px(40.))
-                        .flex_none(),
-                )
-                .child(
-                    div()
+                    let share_cell = row()
                         .flex_1()
-                        .h(px(6.))
-                        .rounded(px(3.))
-                        .bg(rgb(TRACK))
-                        .overflow_hidden()
+                        .min_w(px(90.))
+                        .gap(px(6.))
+                        .child(
+                            mono(format!("{:>4.1}%", item.share_pct), 11., SUB)
+                                .w(px(40.))
+                                .flex_none(),
+                        )
                         .child(
                             div()
-                                .h_full()
+                                .flex_1()
+                                .h(px(6.))
                                 .rounded(px(3.))
-                                .w(relative(bar_ratio))
-                                .bg(rgb(cat_color)),
-                        ),
-                );
+                                .bg(rgb(TRACK))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .rounded(px(3.))
+                                        .w(relative(bar_ratio))
+                                        .bg(rgb(cat_color)),
+                                ),
+                        );
 
-            let last_used = item
-                .last_used_at
-                .filter(|&ts| ts > 0)
-                .map(clock)
-                .unwrap_or_else(|| "—".into());
+                    let last_used = item
+                        .last_used_at
+                        .filter(|&ts| ts > 0)
+                        .map(clock)
+                        .unwrap_or_else(|| "—".into());
 
-            let row_el = raw_control(
-                format!("tc-stat-tool-{idx}"),
-                aria,
-                selected,
-                c,
-                move |b, _, _| {
-                    b.tool_calls.global.click_tool_row(
-                        &name_for_click,
-                        &canonical_for_click,
-                        switch_to_log,
-                    );
-                },
-            )
-            .aria_selected(selected)
-            .w_full()
-            .h(px(30.))
-            .px(px(pad_x))
-            .gap(px(8.))
-            .rounded_none()
-            .border_0()
-            .border_b_1()
-            .border_color(rgb(BORDER_SUBTLE))
-            .bg(rgb(if selected {
-                SELECTED
-            } else if idx % 2 == 1 {
-                SURFACE_DIM
-            } else {
-                BG
-            }))
-            .hover(move |s| {
-                s.bg(if selected {
-                    tint(ACCENT, 0.22)
-                } else {
-                    rgb(HOVER)
-                })
-            })
-            .child(name_cell)
-            .child(
-                mono(exact_tokens(item.call_count), 11.5, TEXT)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(64.))
-                    .flex_none(),
-            )
-            .child(share_cell)
-            .when(!compact, |r| {
-                r.child(
-                    mono(item.session_count.to_string(), 11., SUB)
-                        .w(px(64.))
+                    let row_el = raw_control(
+                        format!("tc-stat-tool-{idx}"),
+                        aria,
+                        selected,
+                        c,
+                        move |b, _, _| {
+                            b.tool_calls.global.click_tool_row(
+                                &name_for_click,
+                                &canonical_for_click,
+                                switch_to_log,
+                            );
+                        },
+                    )
+                    .aria_selected(selected)
+                    .w_full()
+                    .h(px(30.))
+                    .px(px(pad_x))
+                    .gap(px(8.))
+                    .rounded_none()
+                    .border_0()
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .bg(rgb(if selected {
+                        SELECTED
+                    } else if idx % 2 == 1 {
+                        SURFACE_DIM
+                    } else {
+                        BG
+                    }))
+                    .hover(move |s| {
+                        s.bg(if selected {
+                            tint(ACCENT, 0.22)
+                        } else {
+                            rgb(HOVER)
+                        })
+                    })
+                    .child(name_cell)
+                    .child(
+                        mono(exact_tokens(item.call_count), 11.5, TEXT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .w(px(64.))
+                            .flex_none(),
+                    )
+                    .child(share_cell)
+                    .when(!compact, |r| {
+                        r.child(
+                            mono(item.session_count.to_string(), 11., SUB)
+                                .w(px(64.))
+                                .flex_none(),
+                        )
+                    })
+                    .child(
+                        mono(format_duration_ms(item.avg_duration_ms), 11., SUB)
+                            .w(px(60.))
+                            .flex_none(),
+                    )
+                    .child(
+                        mono(format_duration_ms(item.p95_duration_ms), 11., SUB)
+                            .w(px(60.))
+                            .flex_none(),
+                    )
+                    .when(!compact, |r| {
+                        r.child(
+                            mono(format_duration_ms(item.total_duration_ms), 11., MUTED)
+                                .w(px(68.))
+                                .flex_none(),
+                        )
+                    })
+                    .child(
+                        mono(
+                            item.error_count.to_string(),
+                            11.,
+                            if item.error_count > 0 { RED_SOFT } else { DIM },
+                        )
+                        .font_weight(if item.error_count > 0 {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .w(px(56.))
                         .flex_none(),
-                )
-            })
-            .child(
-                mono(format_duration_ms(item.avg_duration_ms), 11., SUB)
-                    .w(px(60.))
-                    .flex_none(),
-            )
-            .child(
-                mono(format_duration_ms(item.p95_duration_ms), 11., SUB)
-                    .w(px(60.))
-                    .flex_none(),
-            )
-            .when(!compact, |r| {
-                r.child(
-                    mono(format_duration_ms(item.total_duration_ms), 11., MUTED)
-                        .w(px(68.))
-                        .flex_none(),
-                )
-            })
-            .child(
-                mono(
-                    item.error_count.to_string(),
-                    11.,
-                    if item.error_count > 0 { RED_SOFT } else { DIM },
-                )
-                .font_weight(if item.error_count > 0 {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .w(px(56.))
-                .flex_none(),
-            )
-            .when(!compact, |r| {
-                r.child(mono(last_used, 10.5, MUTED).w(px(74.)).flex_none())
-            });
+                    )
+                    .when(!compact, |r| {
+                        r.child(mono(last_used, 10.5, MUTED).w(px(74.)).flex_none())
+                    });
 
-            body = body.child(row_el);
-        }
+                    body = body.child(row_el);
+                }
+                body
+            },
+        ));
         (header, body)
     }
 
@@ -2806,102 +3140,114 @@ impl Board {
             );
         }
 
-        let mut body = col().w_full();
-        for (idx, item) in rows.iter().enumerate() {
-            let selected = self.tool_calls.global.selected_source_cross.as_deref()
-                == Some(item.source.as_str());
-            let src_click = item.source.clone();
-            let label = display_service_name(&item.source).into_owned();
-            let top_text = item
-                .top_tools
-                .iter()
-                .take(4)
-                .map(|(tool, count)| format!("{tool} ({count})"))
-                .collect::<Vec<_>>()
-                .join(" · ");
+        let body = col().w_full().child(virtual_rows::rows(
+            c,
+            0..rows.len(),
+            |i| i as f32 * 30.,
+            move |b, range, c| {
+                let mut body = col().w_full();
+                let Some(stats) = &b.tool_calls.global.stats else {
+                    return body;
+                };
+                for idx in range {
+                    let item = &stats.by_source[idx];
+                    let selected = b.tool_calls.global.selected_source_cross.as_deref()
+                        == Some(item.source.as_str());
+                    let src_click = item.source.clone();
+                    let label = display_service_name(&item.source).into_owned();
+                    let top_text = item
+                        .top_tools
+                        .iter()
+                        .take(4)
+                        .map(|(tool, count)| format!("{tool} ({count})"))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
 
-            let row_el = raw_control(
-                format!("tc-stat-source-{idx}"),
-                format!("{label} · {}", exact_tokens(item.call_count)),
-                selected,
-                c,
-                move |b, _, _| {
-                    b.tool_calls
-                        .global
-                        .click_source_row(&src_click, switch_to_log);
-                },
-            )
-            .aria_selected(selected)
-            .w_full()
-            .h(px(30.))
-            .px(px(pad_x))
-            .gap(px(8.))
-            .rounded_none()
-            .border_0()
-            .border_b_1()
-            .border_color(rgb(BORDER_SUBTLE))
-            .bg(rgb(if selected {
-                SELECTED
-            } else if idx % 2 == 1 {
-                SURFACE_DIM
-            } else {
-                BG
-            }))
-            .hover(move |s| {
-                s.bg(if selected {
-                    tint(ACCENT, 0.22)
-                } else {
-                    rgb(HOVER)
-                })
-            })
-            .child(
-                row()
-                    .w(px(if compact { 145. } else { 190. }))
-                    .flex_none()
-                    .gap(px(5.))
+                    let row_el = raw_control(
+                        format!("tc-stat-source-{idx}"),
+                        format!("{label} · {}", exact_tokens(item.call_count)),
+                        selected,
+                        c,
+                        move |b, _, _| {
+                            b.tool_calls
+                                .global
+                                .click_source_row(&src_click, switch_to_log);
+                        },
+                    )
+                    .aria_selected(selected)
+                    .w_full()
+                    .h(px(30.))
+                    .px(px(pad_x))
+                    .gap(px(8.))
+                    .rounded_none()
+                    .border_0()
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .bg(rgb(if selected {
+                        SELECTED
+                    } else if idx % 2 == 1 {
+                        SURFACE_DIM
+                    } else {
+                        BG
+                    }))
+                    .hover(move |s| {
+                        s.bg(if selected {
+                            tint(ACCENT, 0.22)
+                        } else {
+                            rgb(HOVER)
+                        })
+                    })
                     .child(
-                        txt(if selected { "▸" } else { " " }, 11., ACCENT)
-                            .w(px(8.))
+                        row()
+                            .w(px(if compact { 145. } else { 190. }))
+                            .flex_none()
+                            .gap(px(5.))
+                            .child(
+                                txt(if selected { "▸" } else { " " }, 11., ACCENT)
+                                    .w(px(8.))
+                                    .flex_none(),
+                            )
+                            .children(provider_icon::source_icon_opt(&item.source, 13.))
+                            .child(
+                                txt(label, 12., if selected { ACCENT } else { TEXT })
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        mono(exact_tokens(item.call_count), 11.5, TEXT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .w(px(66.))
                             .flex_none(),
                     )
-                    .children(provider_icon::source_icon_opt(&item.source, 13.))
                     .child(
-                        txt(label, 12., if selected { ACCENT } else { TEXT })
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex_1()
-                            .min_w_0()
-                            .truncate(),
-                    ),
-            )
-            .child(
-                mono(exact_tokens(item.call_count), 11.5, TEXT)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(66.))
-                    .flex_none(),
-            )
-            .child(
-                mono(item.unique_tools.to_string(), 11., SUB)
-                    .w(px(68.))
-                    .flex_none(),
-            )
-            .child(
-                mono(item.session_count.to_string(), 11., SUB)
-                    .w(px(66.))
-                    .flex_none(),
-            )
-            .child(
-                mono(
-                    item.error_count.to_string(),
-                    11.,
-                    if item.error_count > 0 { RED_SOFT } else { DIM },
-                )
-                .w(px(58.))
-                .flex_none(),
-            )
-            .child(mono(top_text, 11., SUB).flex_1().min_w(px(120.)).truncate());
+                        mono(item.unique_tools.to_string(), 11., SUB)
+                            .w(px(68.))
+                            .flex_none(),
+                    )
+                    .child(
+                        mono(item.session_count.to_string(), 11., SUB)
+                            .w(px(66.))
+                            .flex_none(),
+                    )
+                    .child(
+                        mono(
+                            item.error_count.to_string(),
+                            11.,
+                            if item.error_count > 0 { RED_SOFT } else { DIM },
+                        )
+                        .w(px(58.))
+                        .flex_none(),
+                    )
+                    .child(mono(top_text, 11., SUB).flex_1().min_w(px(120.)).truncate());
 
-            body = body.child(row_el);
-        }
+                    body = body.child(row_el);
+                }
+                body
+            },
+        ));
         (header, body)
     }
 
@@ -2976,107 +3322,119 @@ impl Board {
             );
         }
 
-        let mut body = col().w_full();
-        for (idx, item) in rows.iter().enumerate() {
-            let selected =
-                self.tool_calls.global.selected_model.as_deref() == Some(item.model.as_str());
-            let model_click = item.model.clone();
-            let top_text = item
-                .top_tools
-                .iter()
-                .take(4)
-                .map(|(tool, count)| format!("{tool} ({count})"))
-                .collect::<Vec<_>>()
-                .join(" · ");
+        let body = col().w_full().child(virtual_rows::rows(
+            c,
+            0..rows.len(),
+            |i| i as f32 * 30.,
+            move |b, range, c| {
+                let mut body = col().w_full();
+                let Some(stats) = &b.tool_calls.global.stats else {
+                    return body;
+                };
+                for idx in range {
+                    let item = &stats.by_model[idx];
+                    let selected =
+                        b.tool_calls.global.selected_model.as_deref() == Some(item.model.as_str());
+                    let model_click = item.model.clone();
+                    let top_text = item
+                        .top_tools
+                        .iter()
+                        .take(4)
+                        .map(|(tool, count)| format!("{tool} ({count})"))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
 
-            let row_el = raw_control(
-                format!("tc-stat-model-{idx}"),
-                format!("{} · {}", item.model, exact_tokens(item.call_count)),
-                selected,
-                c,
-                move |b, _, _| {
-                    b.tool_calls
-                        .global
-                        .click_model_row(&model_click, switch_to_log);
-                },
-            )
-            .aria_selected(selected)
-            .w_full()
-            .h(px(30.))
-            .px(px(pad_x))
-            .gap(px(8.))
-            .rounded_none()
-            .border_0()
-            .border_b_1()
-            .border_color(rgb(BORDER_SUBTLE))
-            .bg(rgb(if selected {
-                SELECTED
-            } else if idx % 2 == 1 {
-                SURFACE_DIM
-            } else {
-                BG
-            }))
-            .hover(move |s| {
-                s.bg(if selected {
-                    tint(ACCENT, 0.22)
-                } else {
-                    rgb(HOVER)
-                })
-            })
-            .child(
-                row()
-                    .w(px(if compact { 145. } else { 200. }))
-                    .flex_none()
-                    .gap(px(5.))
+                    let row_el = raw_control(
+                        format!("tc-stat-model-{idx}"),
+                        format!("{} · {}", item.model, exact_tokens(item.call_count)),
+                        selected,
+                        c,
+                        move |b, _, _| {
+                            b.tool_calls
+                                .global
+                                .click_model_row(&model_click, switch_to_log);
+                        },
+                    )
+                    .aria_selected(selected)
+                    .w_full()
+                    .h(px(30.))
+                    .px(px(pad_x))
+                    .gap(px(8.))
+                    .rounded_none()
+                    .border_0()
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .bg(rgb(if selected {
+                        SELECTED
+                    } else if idx % 2 == 1 {
+                        SURFACE_DIM
+                    } else {
+                        BG
+                    }))
+                    .hover(move |s| {
+                        s.bg(if selected {
+                            tint(ACCENT, 0.22)
+                        } else {
+                            rgb(HOVER)
+                        })
+                    })
                     .child(
-                        txt(if selected { "▸" } else { " " }, 11., ACCENT)
-                            .w(px(8.))
+                        row()
+                            .w(px(if compact { 145. } else { 200. }))
+                            .flex_none()
+                            .gap(px(5.))
+                            .child(
+                                txt(if selected { "▸" } else { " " }, 11., ACCENT)
+                                    .w(px(8.))
+                                    .flex_none(),
+                            )
+                            .child(
+                                mono(
+                                    item.model.clone(),
+                                    11.5,
+                                    if selected { ACCENT } else { TEXT },
+                                )
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate(),
+                            ),
+                    )
+                    .when(!compact, |r| {
+                        r.child(
+                            txt(display_service_name(&item.source).into_owned(), 11.5, SUB)
+                                .w(px(130.))
+                                .flex_none()
+                                .truncate(),
+                        )
+                    })
+                    .child(
+                        mono(exact_tokens(item.call_count), 11.5, TEXT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .w(px(66.))
+                            .flex_none(),
+                    )
+                    .child(
+                        mono(item.unique_tools.to_string(), 11., SUB)
+                            .w(px(68.))
                             .flex_none(),
                     )
                     .child(
                         mono(
-                            item.model.clone(),
-                            11.5,
-                            if selected { ACCENT } else { TEXT },
+                            item.error_count.to_string(),
+                            11.,
+                            if item.error_count > 0 { RED_SOFT } else { DIM },
                         )
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .flex_1()
-                        .min_w_0()
-                        .truncate(),
-                    ),
-            )
-            .when(!compact, |r| {
-                r.child(
-                    txt(display_service_name(&item.source).into_owned(), 11.5, SUB)
-                        .w(px(130.))
-                        .flex_none()
-                        .truncate(),
-                )
-            })
-            .child(
-                mono(exact_tokens(item.call_count), 11.5, TEXT)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(66.))
-                    .flex_none(),
-            )
-            .child(
-                mono(item.unique_tools.to_string(), 11., SUB)
-                    .w(px(68.))
-                    .flex_none(),
-            )
-            .child(
-                mono(
-                    item.error_count.to_string(),
-                    11.,
-                    if item.error_count > 0 { RED_SOFT } else { DIM },
-                )
-                .w(px(58.))
-                .flex_none(),
-            )
-            .child(mono(top_text, 11., SUB).flex_1().min_w(px(120.)).truncate());
+                        .w(px(58.))
+                        .flex_none(),
+                    )
+                    .child(mono(top_text, 11., SUB).flex_1().min_w(px(120.)).truncate());
 
-            body = body.child(row_el);
-        }
+                    body = body.child(row_el);
+                }
+                body
+            },
+        ));
         (header, body)
     }
 
@@ -3089,14 +3447,7 @@ impl Board {
         c: &Context<Self>,
     ) -> Div {
         let state = &self.tool_calls.global;
-        let empty = PagedListCache::default();
-        let list = if state.selected_command.is_some()
-            && state.list.scope.as_ref() != Some(&state.list_scope(search_val))
-        {
-            &empty
-        } else {
-            &state.list
-        };
+        let list = &state.list;
         let has_filters = state.has_active_filters(search_val);
         let count = exact_tokens(list.total as u64);
         let log_title = fmt_for(
@@ -3159,7 +3510,7 @@ impl Board {
                     c,
                     move |b, _, _| {
                         b.tool_calls.global.status_filter = status_f;
-                        b.tool_calls.global.expanded_call = None;
+                        b.tool_calls.global.list.drawer = None;
                     },
                 )
                 .aria_selected(active)
@@ -3192,7 +3543,7 @@ impl Board {
                 button(id, label, active, c, move |b, _, _| {
                     if b.tool_calls.global.order != order {
                         b.tool_calls.global.order = order;
-                        b.tool_calls.global.expanded_call = None;
+                        b.tool_calls.global.list.drawer = None;
                     }
                 })
                 .aria_selected(active)
@@ -3218,17 +3569,12 @@ impl Board {
             );
         }
 
-        let column_gap = 8.;
-        let status_width = if loc.is_cjk() {
-            78.
-        } else if compact {
-            88.
-        } else {
-            96.
-        };
-        let session_width = if compact { 120. } else { 156. };
-        let source_width = 144.;
-        let duration_width = 60.;
+        let (column_gap, status_width, session_width, source_width, duration_width) = LogColumns {
+            pad_x,
+            compact,
+            loc,
+        }
+        .widths();
         // Sticky table header (28px)
         let header = table_heading()
             .px(px(pad_x))
@@ -3282,9 +3628,9 @@ impl Board {
             );
 
         if list.items.is_empty() {
-            let empty_msg = if self.tool_calls.global.list_error.is_some() {
+            let empty_msg = if self.tool_calls.global.list.error.is_some() {
                 tr_for(loc, Msg::ToolCallsLoadLogFailed)
-            } else if self.tool_calls.global.list_task.is_some() {
+            } else if self.tool_calls.global.list.task.is_some() {
                 tr_for(loc, Msg::ToolCallsLoadingLog)
             } else if has_filters {
                 tr_for(loc, Msg::ToolCallsNoMatchActiveFilters)
@@ -3314,215 +3660,191 @@ impl Board {
                 ));
         }
 
-        let mut rows_col = col().w_full();
-        for (idx, rec) in list.items.iter().enumerate() {
-            let expanded =
-                self.tool_calls.global.expanded_call.as_deref() == Some(rec.call_uid.as_str());
-            let uid = rec.call_uid.clone();
-            let cat_color = category_color(rec.category);
-            let st_color = status_color(rec.status);
-            let sess_label = record_session_label(&self.data, rec);
-            let sess_source = rec.source.clone();
-            let sess_id = rec.session_id.clone();
-            let sess_name_for_click = sess_label.clone();
-            let target = visible_target(rec, self.show_tool_targets);
-            let row_aria = match target {
-                Some(t_str) => format!(
-                    "{} · {} · {} · {}",
-                    rec.tool_name,
-                    t_str,
-                    sess_label,
-                    status_label_for(rec.status, loc)
-                ),
-                None => format!(
-                    "{} · {} · {}",
-                    rec.tool_name,
-                    sess_label,
-                    status_label_for(rec.status, loc)
-                ),
-            };
-
-            let session_control = raw_control(
-                format!("tc-log-session-{idx}"),
-                format!("{} · {sess_label}", tr_for(loc, Msg::ToolCallsOpenSession)),
-                false,
-                c,
-                move |b, _, c| {
-                    b.open_session_from_tool_call(
-                        sess_source.clone(),
-                        sess_id.clone(),
-                        sess_name_for_click.clone(),
-                        c,
-                    );
-                },
+        col().min_w_0().child(toolbar).child(header).child(
+            tool_calls_scroll(
+                "tool-calls-log-scroll",
+                self.log_rows(Log::Global, pad_x, compact, loc, c),
             )
-            .w(px(session_width))
-            .flex_none()
-            .overflow_hidden()
-            .h(px(22.))
-            .px(px(4.))
-            .rounded(px(4.))
-            .border_color(gpui::transparent_black())
-            .bg(gpui::transparent_black())
-            .hover(|s| s.bg(rgb(RAISED)))
-            .tooltip(tip(sess_label.clone()))
-            .child(
-                txt(sess_label, 11.5, TEXT_SOFT)
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_ellipsis_middle(),
-            );
+            .track_scroll(&list.scroll),
+        )
+    }
 
-            let row_el = raw_control(
-                format!("tc-log-row-{idx}"),
-                row_aria,
-                expanded,
-                c,
-                move |b, _, _| {
-                    if b.tool_calls.global.expanded_call.as_deref() == Some(uid.as_str()) {
-                        b.tool_calls.global.expanded_call = None;
-                    } else {
-                        b.tool_calls.global.expanded_call = Some(uid.clone());
-                    }
-                },
-            )
-            .aria_selected(expanded)
-            .w_full()
-            .h(px(32.))
-            .px(px(pad_x))
-            .gap(px(column_gap))
-            .rounded_none()
-            .border_0()
-            .border_b_1()
-            .border_color(rgb(BORDER_SUBTLE))
-            .bg(rgb(if expanded {
-                SELECTED
-            } else if idx % 2 == 1 {
-                SURFACE_DIM
+    fn global_log_row(
+        &self,
+        idx: usize,
+        rec: &ToolCallRecord,
+        expanded: bool,
+        columns: LogColumns,
+        c: &Context<Self>,
+    ) -> Div {
+        let LogColumns {
+            pad_x,
+            compact,
+            loc,
+        } = columns;
+        let (column_gap, status_width, session_width, source_width, duration_width) =
+            columns.widths();
+        let cat_color = category_color(rec.category);
+        let st_color = status_color(rec.status);
+        let sess_label = record_session_label(&self.data, rec);
+        let sess_source = rec.source.clone();
+        let sess_id = rec.session_id.clone();
+        let sess_name_for_click = sess_label.clone();
+        let target = visible_target(rec, self.show_tool_targets);
+        let row_aria = match target {
+            Some(t_str) => format!(
+                "{} · {} · {} · {}",
+                rec.tool_name,
+                t_str,
+                sess_label,
+                status_label_for(rec.status, loc)
+            ),
+            None => format!(
+                "{} · {} · {}",
+                rec.tool_name,
+                sess_label,
+                status_label_for(rec.status, loc)
+            ),
+        };
+
+        let session_control = raw_control(
+            format!("tc-log-session-{idx}"),
+            format!("{} · {sess_label}", tr_for(loc, Msg::ToolCallsOpenSession)),
+            false,
+            c,
+            move |b, _, c| {
+                b.open_session_from_tool_call(
+                    sess_source.clone(),
+                    sess_id.clone(),
+                    sess_name_for_click.clone(),
+                    c,
+                );
+            },
+        )
+        .w(px(session_width))
+        .flex_none()
+        .overflow_hidden()
+        .h(px(22.))
+        .px(px(4.))
+        .rounded(px(4.))
+        .border_color(gpui::transparent_black())
+        .bg(gpui::transparent_black())
+        .hover(|s| s.bg(rgb(RAISED)))
+        .tooltip(tip(sess_label.clone()))
+        .child(
+            txt(sess_label, 11.5, TEXT_SOFT)
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_ellipsis_middle(),
+        );
+
+        let row_el = raw_control(
+            format!("tc-log-row-{idx}"),
+            row_aria,
+            expanded,
+            c,
+            move |b, _, _| b.toggle_call(Log::Global, idx),
+        )
+        .debug_selector(|| format!("tc-log-row-{idx}"))
+        .aria_selected(expanded)
+        .w_full()
+        .h(px(32.))
+        .px(px(pad_x))
+        .gap(px(column_gap))
+        .rounded_none()
+        .border_0()
+        .border_b_1()
+        .border_color(rgb(BORDER_SUBTLE))
+        .bg(rgb(if expanded {
+            SELECTED
+        } else if idx % 2 == 1 {
+            SURFACE_DIM
+        } else {
+            BG
+        }))
+        .hover(move |s| {
+            s.bg(if expanded {
+                tint(ACCENT, 0.22)
             } else {
-                BG
-            }))
-            .hover(move |s| {
-                s.bg(if expanded {
-                    tint(ACCENT, 0.22)
-                } else {
-                    rgb(HOVER)
-                })
+                rgb(HOVER)
             })
-            .child(mono(record_clock(rec), 11., MUTED).w(px(64.)).flex_none())
-            .child(
+        })
+        .child(mono(record_clock(rec), 11., MUTED).w(px(64.)).flex_none())
+        .child(
+            row()
+                .w(px(status_width))
+                .flex_none()
+                .overflow_hidden()
+                .gap(px(5.))
+                .child(dot(st_color))
+                .child(
+                    txt(status_label_for(rec.status, loc), 11., st_color)
+                        .font_weight(FontWeight::MEDIUM)
+                        .min_w_0()
+                        .truncate(),
+                ),
+        )
+        .child(
+            mono(rec.tool_name.clone(), 11.5, cat_color)
+                .font_weight(FontWeight::SEMIBOLD)
+                .w(px(if compact { 116. } else { 144. }))
+                .flex_none()
+                .truncate(),
+        )
+        .when(self.show_tool_targets, |r| {
+            r.child(
+                mono(target.unwrap_or("—").to_owned(), 11., SUB)
+                    .flex_1()
+                    .min_w(px(120.))
+                    .truncate(),
+            )
+        })
+        .when(!self.show_tool_targets, |r| r.child(div().flex_1()))
+        .child(div().w(px(session_width)).flex_none())
+        .when(!compact, |r| {
+            r.child(
                 row()
-                    .w(px(if loc.is_cjk() {
-                        78.
-                    } else if compact {
-                        88.
-                    } else {
-                        96.
-                    }))
+                    .w(px(source_width))
                     .flex_none()
                     .overflow_hidden()
                     .gap(px(5.))
-                    .child(dot(st_color))
+                    .children(provider_icon::source_icon_opt(&rec.source, 12.))
                     .child(
-                        txt(status_label_for(rec.status, loc), 11., st_color)
-                            .font_weight(FontWeight::MEDIUM)
+                        txt(display_service_name(&rec.source).into_owned(), 11., MUTED)
+                            .flex_1()
                             .min_w_0()
                             .truncate(),
                     ),
             )
+        })
+        .child(
+            mono(format_duration_ms(rec.duration_ms), 11., TEXT_SOFT)
+                .w(px(duration_width))
+                .flex_none(),
+        );
+
+        // Keep the session action separate from the row button in the accessibility tree.
+        let session_right = pad_x
+            + duration_width
+            + column_gap
+            + if compact {
+                0.
+            } else {
+                source_width + column_gap
+            };
+        div()
+            .w_full()
+            .h(px(Log::Global.height()))
+            .relative()
+            .child(row_el)
             .child(
-                mono(rec.tool_name.clone(), 11.5, cat_color)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .w(px(if compact { 116. } else { 144. }))
-                    .flex_none()
-                    .truncate(),
+                div()
+                    .absolute()
+                    .top(px(4.5))
+                    .right(px(session_right))
+                    .child(session_control),
             )
-            .when(self.show_tool_targets, |r| {
-                r.child(
-                    mono(target.unwrap_or("—").to_owned(), 11., SUB)
-                        .flex_1()
-                        .min_w(px(120.))
-                        .truncate(),
-                )
-            })
-            .when(!self.show_tool_targets, |r| r.child(div().flex_1()))
-            .child(div().w(px(session_width)).flex_none())
-            .when(!compact, |r| {
-                r.child(
-                    row()
-                        .w(px(source_width))
-                        .flex_none()
-                        .overflow_hidden()
-                        .gap(px(5.))
-                        .children(provider_icon::source_icon_opt(&rec.source, 12.))
-                        .child(
-                            txt(display_service_name(&rec.source).into_owned(), 11., MUTED)
-                                .flex_1()
-                                .min_w_0()
-                                .truncate(),
-                        ),
-                )
-            })
-            .child(
-                mono(format_duration_ms(rec.duration_ms), 11., TEXT_SOFT)
-                    .w(px(duration_width))
-                    .flex_none(),
-            );
-
-            // Keep the session action separate from the row button in the accessibility tree.
-            let session_right = pad_x
-                + duration_width
-                + column_gap
-                + if compact {
-                    0.
-                } else {
-                    source_width + column_gap
-                };
-            rows_col = rows_col.child(
-                div().relative().child(row_el).child(
-                    div()
-                        .absolute()
-                        .top(px(4.5))
-                        .right(px(session_right))
-                        .child(session_control),
-                ),
-            );
-            if expanded {
-                rows_col = rows_col.child(
-                    div()
-                        .w_full()
-                        .px(px(pad_x))
-                        .py(px(4.))
-                        .bg(rgb(SURFACE_DIM))
-                        .border_b_1()
-                        .border_color(rgb(BORDER_SUBTLE))
-                        .child(call_detail_drawer(rec, self.show_tool_targets, loc)),
-                );
-            }
-        }
-
-        if list.has_more {
-            let remaining = list.remaining();
-            let loading_more = list.loading_more;
-            rows_col = rows_col.child(row().py(px(8.)).justify_center().child(button(
-                "tc-log-load-more",
-                if loading_more {
-                    tr_for(loc, Msg::CommonLoading).into()
-                } else {
-                    load_more_label_for(remaining, loc)
-                },
-                false,
-                c,
-                |b, _, c| b.load_more_global_tool_calls(c),
-            )));
-        }
-
-        col()
-            .min_w_0()
-            .child(toolbar)
-            .child(header)
-            .child(tool_calls_scroll("tool-calls-log-scroll", rows_col))
     }
 
     fn reset_global_tool_calls(&mut self, w: &mut Window, c: &mut Context<Self>) {
@@ -3682,7 +4004,14 @@ mod tests {
         cx.simulate_click(first.center(), Modifiers::default());
         draw(&mut cx);
         assert_eq!(
-            app.read(|c| board.read(c).tool_calls.session.expanded_call.clone()),
+            app.read(|c| board
+                .read(c)
+                .tool_calls
+                .session
+                .list
+                .drawer
+                .as_ref()
+                .map(|(_, call)| call.call_uid.clone())),
             Some("call-0".into())
         );
 
@@ -3755,7 +4084,7 @@ mod tests {
             cx.update(|_, c| {
                 board.update(c, |b, c| {
                     b.tool_calls.session.list.items.truncate(count);
-                    b.tool_calls.session.expanded_call = None;
+                    b.tool_calls.session.list.drawer = None;
                     c.notify();
                 });
             });

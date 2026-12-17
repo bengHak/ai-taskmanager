@@ -25,6 +25,7 @@ mod tool_calls;
 mod top_bar;
 mod update;
 mod usage;
+mod virtual_rows;
 
 use aitm::{
     Phase, Resource, Session, Snapshot,
@@ -118,6 +119,7 @@ struct Board {
     show_all_events: bool,
     event_limit: usize,
     history_filter: Option<detail::HistoryFilter>,
+    history: detail::History,
     expanded: BTreeSet<String>,
     resource: Option<String>,
     perf_running_only: bool,
@@ -207,13 +209,13 @@ impl Board {
             }),
             c.subscribe(&tool_calls_search, |b, _, e: &InputEvent, c| {
                 if matches!(e, InputEvent::Change) {
-                    b.tool_calls.global.expanded_call = None;
+                    b.tool_calls.search_changed(false);
                     c.notify();
                 }
             }),
             c.subscribe(&session_tool_calls_search, |b, _, e: &InputEvent, c| {
                 if matches!(e, InputEvent::Change) {
-                    b.tool_calls.session.expanded_call = None;
+                    b.tool_calls.search_changed(true);
                     c.notify();
                 }
             }),
@@ -277,6 +279,7 @@ impl Board {
             show_all_events: false,
             event_limit: detail::EVENT_PAGE_SIZE,
             history_filter: None,
+            history: Default::default(),
             expanded: BTreeSet::new(),
             resource: None,
             perf_running_only: performance::DEFAULT_RUNNING_ONLY,
@@ -892,7 +895,12 @@ impl Board {
         self.detail = false;
         self.show_all_events = false;
         self.editing = false;
-        self.sync_selected_row(w, c);
+        if matches!(self.page, Page::History | Page::ToolCalls) {
+            // The focused row may have been virtualized out of the tree.
+            self.root.focus(w, c);
+        } else {
+            self.sync_selected_row(w, c);
+        }
     }
     fn leave(&mut self, w: &mut Window, c: &mut Context<Self>) {
         if self.page == Page::Onboarding {
@@ -1073,6 +1081,24 @@ impl Board {
             || self.page == Page::Onboarding
         {
             return;
+        } else if !search
+            && !k.modifiers.platform
+            && !k.modifiers.control
+            && (self.detail && self.tool_calls.session.scroll_key(key, w)
+                || list_visible
+                    && match self.page {
+                        Page::History => self.history.key(key),
+                        Page::ToolCalls => self.tool_calls.global.scroll_key(
+                            key,
+                            board_available_width(f32::from(w.viewport_size().width), self.detail)
+                                < COMPACT_BREAKPOINT,
+                            w,
+                        ),
+                        _ => false,
+                    })
+        {
+            // Keep receiving keys when a focused virtual row leaves the viewport.
+            self.root.focus(w, c);
         } else if self.page == Page::Monitor
             && list_visible
             && ((search && key == "down") || (!search && matches!(key, "down" | "up" | "j" | "k")))

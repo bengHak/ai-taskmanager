@@ -329,3 +329,91 @@ fn divider_routes_drags_outside_the_grip_and_preserves_preference() {
     click(&mut cx, "usage-back");
     assert_eq!(handle(&mut cx).x, initial.x);
 }
+
+#[core::prelude::v1::test]
+fn virtual_tab_navigation_preserves_usage_split_skyline_and_back() {
+    use crate::charts::skyline3d::SkylineMetric;
+    let (app, mut cx, board) = fixture();
+    click(&mut cx, "usage-Time");
+    click(&mut cx, "usage-time-view-Skyline");
+    click(&mut cx, "skyline-horizon-60d");
+    click(&mut cx, "skyline-metric-Cost");
+    click(&mut cx, "skyline-cam-Front");
+    click(&mut cx, "usage-next");
+    let divider = cx.debug_bounds("usage-divider").unwrap().center();
+    click(&mut cx, "usage-divider");
+    cx.simulate_keystrokes("right");
+    draw(&mut cx);
+    let split = cx.debug_bounds("usage-divider").unwrap().center();
+    assert_eq!(split.x, divider.x + px(24.));
+    let rows = cx.debug_bounds("usage-rows").unwrap();
+    cx.simulate_event(ScrollEvent {
+        position: rows.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-200.))),
+        ..Default::default()
+    });
+    draw(&mut cx);
+    let (offset, yaw) = app.read(|c| {
+        let v = &board.read(c).usage;
+        (v.scroll.offset(), v.skyline.camera.yaw)
+    });
+    assert!(offset.y < px(0.));
+    cx.update(|_, c| {
+        board.update(c, |b, _| {
+            b.status = Some("Synthetic fixture".into());
+            b.data = Rc::new(feed::FeedSnapshot::from_snapshot(Snapshot {
+                sessions: vec![Session {
+                    source: "Codex".into(),
+                    id: "usage-scroll".into(),
+                    marks: (0..300)
+                        .map(|i| aitm::Mark {
+                            at: 1_750_000_000_000 - i * 1_000,
+                            phase: Phase::Completed,
+                            run: "fixture".into(),
+                            call: format!("command-{i}"),
+                            evidence: "exec_command".into(),
+                        })
+                        .collect(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }));
+        })
+    });
+    click(&mut cx, "nav-tab-history");
+    cx.simulate_keystrokes("pagedown");
+    draw(&mut cx);
+    let history = app.read(|c| board.read(c).history.scroll.offset());
+    assert!(history.y < px(0.));
+    click(&mut cx, "nav-tab-tool-calls");
+    cx.simulate_keystrokes("cmd-k");
+    draw(&mut cx);
+    cx.update(|w, c| {
+        assert!(
+            board
+                .read(c)
+                .tool_calls_search
+                .focus_handle(c)
+                .is_focused(w)
+        )
+    });
+    cx.simulate_keystrokes("escape");
+    click(&mut cx, "nav-tab-history");
+    assert_eq!(app.read(|c| board.read(c).history.scroll.offset()), history);
+    click(&mut cx, "nav-tab-usage");
+    assert_eq!(cx.debug_bounds("usage-divider").unwrap().center(), split);
+    app.read(|c| {
+        let v = &board.read(c).usage;
+        assert_eq!(v.location.time_view, TimeView::Skyline);
+        assert_eq!(v.location.page, 1);
+        assert_eq!(v.scroll.offset(), offset);
+        assert_eq!(v.skyline.camera.yaw, yaw);
+        assert_eq!(v.skyline.horizon, SkylineHorizon::Days60);
+        assert_eq!(v.skyline.metric, SkylineMetric::Cost);
+    });
+    click(&mut cx, "usage-back");
+    assert_eq!(
+        app.read(|c| board.read(c).usage.location.screen),
+        Screen::Overview
+    );
+}
