@@ -160,6 +160,10 @@ The summary and each `by_command` row show `calls`, `known_outcomes`, `failed`, 
 
 Rows are sorted by call count descending, then by command name. Unrecognized shell calls share the `Unclassified` row. Command labels omit arguments, paths and output. Omit `--by-command` for the usual tool breakdown, or use `--canonical` instead for canonical tool names. `--by-command` requires `--stats` and conflicts with `--canonical` and `--ingest`. The list options `--tool`, `--status`, `--limit`, `--offset` and `--oldest` cannot be used with `--stats`.
 
+To find which commands failed repeatedly in a session, run `aitm tool-calls --stats --by-command --failure-streaks --since 24h` with optional `--json`. This ranks commands by calls in streaks, then all matching calls (both descending), then name. Ordinary totals stay intact. The summary and each command add `failure_streaks` with the number of distinct `runs`, their `calls`, the `timed` subset and its summed `total_elapsed_ms`. Two failures measured at 9,000 ms each count as one run, two calls and 18,000 ms. With no measured spans the sum is unavailable.
+
+A run is a maximal sequence of at least two known failures of the same recognized label, ordered by start within one source and session in the selected period. A success, unknown result, other tool or label, unclassified call or search miss breaks the sequence. Tied starts and calls with observed overlaps are excluded from runs and break them. Undated calls have no place in the sequence. A missing end leaves timing unknown. Labels can cover different arguments, and a streak alone establishes no retry, cause or potential savings.
+
 ### Token Usage
 
 **Usage** opens on the last seven local calendar days. Select a day in Overview to inspect its hours, then choose a model or agent to find the contributing sessions. The 24-hour profile combines the same wall-clock hour across dates. The timeline distinguishes repeated hours by UTC offset. The Activity calendar covers the latest twelve months.

@@ -39,6 +39,8 @@ pub enum Request {
     // Older collectors must reject this mode instead of returning ordinary tool stats.
     CommandStats {
         query: crate::tool_calls::StatsQuery,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        failure_streaks: bool,
     },
     RecordToolCalls {
         records: Vec<crate::tool_calls::ToolCallRecord>,

@@ -235,9 +235,16 @@ fn main() -> Result<()> {
                         tool_call_stats = Some(stats);
                         return Ok(None);
                     }
-                    Request::CommandStats { query } => {
+                    Request::CommandStats {
+                        query,
+                        failure_streaks,
+                    } => {
                         let now_ms = chrono::Utc::now().timestamp_millis();
-                        command_stats = Some(db.lock().unwrap().command_stats(&query, now_ms)?);
+                        command_stats = Some(db.lock().unwrap().command_stats(
+                            &query,
+                            now_ms,
+                            failure_streaks,
+                        )?);
                         return Ok(None);
                     }
                     Request::RecordToolCalls { records } => {

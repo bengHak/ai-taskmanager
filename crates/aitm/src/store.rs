@@ -2359,6 +2359,7 @@ impl Store {
             &binds,
             &search,
             now_ms,
+            None,
             |command, start, elapsed, failed| {
                 result.observe(command, start, elapsed, failed);
             },
@@ -2372,14 +2373,30 @@ impl Store {
         &self,
         query: &tool_calls::StatsQuery,
         now_ms: i64,
+        failure_streaks: bool,
     ) -> Result<tool_calls::commands::CommandReport> {
         use std::collections::BTreeMap;
-        use tool_calls::commands::{CommandReport, Observation};
+        use tool_calls::commands::{CommandReport, Observation, StreakTracker};
 
-        let (mut filters, mut binds) = Self::stats_filters(query, now_ms);
-        filters.push(COMMAND_CANDIDATES);
+        let (mut filters, mut binds) = Self::stats_scope(query, now_ms);
         filters.push("(t.started_at IS NULL OR t.started_at<=?)");
         binds.push(now_ms.into());
+        let mut tracker = failure_streaks.then(StreakTracker::default);
+        // In streak mode keep intervening calls as boundaries. The membership
+        // predicate moves to SELECT, so its parameters precede the WHERE binds.
+        let mut selected = COMMAND_CANDIDATES.to_owned();
+        if let Some((search, like)) = Self::stats_search(query) {
+            selected.push_str(" AND ");
+            selected.push_str(search);
+            if failure_streaks {
+                binds.insert(0, like);
+            } else {
+                binds.push(like);
+            }
+        }
+        if !failure_streaks {
+            filters.push(&selected);
+        }
         let mut summary = Observation::default();
         let mut groups = BTreeMap::<_, Observation>::new();
         self.scan_commands(
@@ -2387,22 +2404,36 @@ impl Store {
             &binds,
             "",
             now_ms,
+            tracker.as_mut().map(|tracker| (selected.as_str(), tracker)),
             |command, _, elapsed, failed| {
                 summary.observe(elapsed, failed);
                 groups.entry(command).or_default().observe(elapsed, failed);
             },
         )?;
+        let streaks = tracker.map(StreakTracker::finish);
+        let mut summary = summary.metrics();
+        summary.failure_streaks = streaks.as_ref().map(|(total, _)| *total);
         let mut by_command: Vec<_> = groups
             .into_iter()
             .map(|(command, observed)| {
                 let name = command.map_or_else(|| "Unclassified".into(), |command| command.label());
-                (name, observed.metrics())
+                let mut metrics = observed.metrics();
+                metrics.failure_streaks = streaks.as_ref().map(|(_, groups)| {
+                    command
+                        .and_then(|key| groups.get(&key).copied())
+                        .unwrap_or_default()
+                });
+                (name, metrics)
             })
             .collect();
-        by_command
-            .sort_by(|(a, left), (b, right)| right.calls.cmp(&left.calls).then_with(|| a.cmp(b)));
+        by_command.sort_by(|(a, left), (b, right)| {
+            let rank = |m: &tool_calls::commands::CommandMetrics| {
+                (m.failure_streaks.map(|s| s.calls), m.calls)
+            };
+            rank(right).cmp(&rank(left)).then_with(|| a.cmp(b))
+        });
         Ok(CommandReport {
-            summary: summary.metrics(),
+            summary,
             by_command,
         })
     }
@@ -2413,6 +2444,7 @@ impl Store {
         binds: &[rusqlite::types::Value],
         search: &str,
         now_ms: i64,
+        mut timeline: Option<(&str, &mut tool_calls::commands::StreakTracker)>,
         mut observe: impl FnMut(
             Option<tool_calls::commands::Command>,
             Option<i64>,
@@ -2422,11 +2454,18 @@ impl Store {
     ) -> Result<()> {
         use tool_calls::commands;
 
+        let (extra, order) = match &timeline {
+            Some((selected, _)) => (
+                format!(",t.session_id,({selected})"),
+                "ORDER BY t.source DESC,t.session_id DESC,t.started_at ASC",
+            ),
+            None => (String::new(), ""),
+        };
         let sql = format!(
             "SELECT t.source,t.tool_name,t.origin,t.status,t.started_at,t.ended_at,
                     t.command_label,t.command_failed,
-                    CASE WHEN t.command_label IS NULL THEN t.target_summary END
-             FROM tool_calls t WHERE {}",
+                    CASE WHEN t.command_label IS NULL THEN t.target_summary END{extra}
+             FROM tool_calls t WHERE {} {order}",
             filters.join(" AND "),
         );
         let mut statement = self.0.prepare(&sql)?;
@@ -2438,16 +2477,6 @@ impl Store {
             let status = row.get_ref(3)?.as_str()?;
             let start = row.get::<_, Option<i64>>(4)?.filter(|at| *at > 0);
             let end: Option<i64> = row.get(5)?;
-            let command = commands::stored_command(
-                source,
-                tool,
-                origin,
-                row.get_ref(6)?.as_str_or_null()?,
-                row.get_ref(8)?.as_str_or_null()?,
-            );
-            if !commands::matches_search(command, source, tool, search) {
-                continue;
-            }
             let elapsed = match (start, end) {
                 (Some(s), Some(e))
                     if e >= s
@@ -2458,21 +2487,40 @@ impl Store {
                 }
                 _ => None,
             };
+            if let Some((_, tracker)) = &mut timeline
+                && !row.get::<_, bool>(10)?
+            {
+                tracker.observe(source, row.get_ref(9)?.as_str()?, start, elapsed, None);
+                continue;
+            }
+            let command = commands::stored_command(
+                source,
+                tool,
+                origin,
+                row.get_ref(6)?.as_str_or_null()?,
+                row.get_ref(8)?.as_str_or_null()?,
+            );
+            if !commands::matches_search(command, source, tool, search) {
+                continue;
+            }
             let failed = row
                 .get::<_, Option<bool>>(7)?
                 .or_else(|| commands::legacy_outcome(source, origin, status));
+            if let Some((_, tracker)) = &mut timeline {
+                let failure = command.filter(|_| failed == Some(true));
+                tracker.observe(source, row.get_ref(9)?.as_str()?, start, elapsed, failure);
+            }
             observe(command, start, elapsed, failed);
         }
         Ok(())
     }
 
-    fn stats_filters(
+    fn stats_scope(
         query: &tool_calls::StatsQuery,
         now_ms: i64,
     ) -> (Vec<&'static str>, Vec<rusqlite::types::Value>) {
         use rusqlite::types::Value as SqlVal;
 
-        let search = query.search.trim().to_lowercase();
         let mut where_parts = Vec::new();
         let mut binds: Vec<SqlVal> = Vec::new();
 
@@ -2488,22 +2536,27 @@ impl Store {
             where_parts.push("t.started_at>=?");
             binds.push(SqlVal::Integer(cutoff));
         }
-        if !search.is_empty() {
-            let escaped = escape_like(&search);
-            let like = format!("%{escaped}%");
-            where_parts.push(
-                "(lower(t.tool_name) LIKE ? ESCAPE '\\' \
-                  OR lower(t.canonical_name) LIKE ? ESCAPE '\\' \
-                  OR lower(coalesce(t.target_summary,'')) LIKE ? ESCAPE '\\' \
-                  OR lower(coalesce(t.model,'')) LIKE ? ESCAPE '\\' \
-                  OR lower(t.source) LIKE ? ESCAPE '\\' \
-                  OR lower(coalesce(t.command_label,'')) LIKE ? ESCAPE '\\')",
-            );
-            for _ in 0..6 {
-                binds.push(SqlVal::Text(like.clone()));
-            }
-        }
         (where_parts, binds)
+    }
+
+    fn stats_search(
+        query: &tool_calls::StatsQuery,
+    ) -> Option<(&'static str, rusqlite::types::Value)> {
+        let search = query.search.trim().to_lowercase();
+        if search.is_empty() {
+            return None;
+        }
+        let escaped = escape_like(&search);
+        let like = format!("%{escaped}%");
+        Some((
+            "(lower(t.tool_name) LIKE :search ESCAPE '\\' \
+              OR lower(t.canonical_name) LIKE :search ESCAPE '\\' \
+              OR lower(coalesce(t.target_summary,'')) LIKE :search ESCAPE '\\' \
+              OR lower(coalesce(t.model,'')) LIKE :search ESCAPE '\\' \
+              OR lower(t.source) LIKE :search ESCAPE '\\' \
+              OR lower(coalesce(t.command_label,'')) LIKE :search ESCAPE '\\')",
+            like.into(),
+        ))
     }
 
     pub fn tool_call_stats(
@@ -2517,7 +2570,11 @@ impl Store {
             .include_commands
             .then(|| self.tool_command_stats(query, now_ms))
             .transpose()?;
-        let (where_parts, binds) = Self::stats_filters(query, now_ms);
+        let (mut where_parts, mut binds) = Self::stats_scope(query, now_ms);
+        if let Some((search, like)) = Self::stats_search(query) {
+            where_parts.push(search);
+            binds.push(like);
+        }
         let where_sql = if where_parts.is_empty() {
             String::new()
         } else {
@@ -3698,7 +3755,7 @@ mod tests {
         assert_eq!(find("git diff").current.calls, 0);
         assert_eq!(find("git diff").previous.total_elapsed_ms, Some(125));
         assert_eq!(find("git diff").previous.known_outcomes, 0);
-        let report = store.command_stats(&query, now).unwrap();
+        let report = store.command_stats(&query, now, false).unwrap();
         assert_eq!(report.summary.calls, commands.current.shell_calls);
         assert_eq!(report.by_command.len(), 3);
         assert_eq!(report.by_command[0].0, "git status");

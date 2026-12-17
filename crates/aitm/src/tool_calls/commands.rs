@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+mod streaks;
+pub use streaks::FailureStreaks;
+pub(crate) use streaks::StreakTracker;
+
 const MAX_COMMAND_BYTES: usize = 8_192;
 const MAX_WORDS: usize = 24;
 const EXECUTABLES: &[(&str, &[&str])] = &[
@@ -402,6 +406,8 @@ pub struct CommandMetrics {
     pub mean_elapsed_ms: Option<i64>,
     pub known_outcomes: u64,
     pub failed: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_streaks: Option<FailureStreaks>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -487,6 +493,7 @@ impl Observation {
                 .then(|| (self.elapsed_ms / i128::from(self.timed)) as i64),
             known_outcomes: self.known_outcomes,
             failed: self.failed,
+            failure_streaks: None,
         }
     }
 }

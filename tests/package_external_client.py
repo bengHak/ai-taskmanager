@@ -94,6 +94,10 @@ def check(package, root, version, command, system_install=False):
             print(f"Isolated collector snapshot contained one session: {ascii(session['id'])}, Cline, {phase}.",
                   flush=True)
             if not system_install:
+                for binary in (cli, daemon):
+                    with binary.open("rb") as contents:
+                        digest = hashlib.file_digest(contents, "sha256").hexdigest()
+                    print(f"Packaged {binary.name} SHA-256 {digest}", flush=True)
                 exercise_command_stats(cli, env)
                 exercise_subscription_resets(cli, env)
         finally:
