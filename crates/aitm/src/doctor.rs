@@ -127,6 +127,9 @@ pub enum Scope {
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct IssueGroup {
+    /// Only set for desktop display. CLI grouping and serialized reports stay redacted.
+    #[serde(skip)]
+    pub display_source: Option<String>,
     pub component: &'static str,
     pub finding: Finding,
     pub count: usize,
@@ -241,6 +244,9 @@ pub struct Check {
     pub at: Option<i64>,
     #[serde(skip)]
     data_file: bool,
+    /// Local display only. The copied report and CLI never expose raw source IDs.
+    #[serde(skip)]
+    pub display_source: Option<String>,
 }
 impl Check {
     pub fn new(component: &'static str, finding: Finding, at: Option<i64>) -> Self {
@@ -248,6 +254,7 @@ impl Check {
             component,
             finding,
             at,
+            display_source: None,
             data_file: false,
         }
     }
@@ -283,6 +290,7 @@ impl Report {
             component,
             finding,
             at,
+            display_source: None,
             data_file: false,
         });
     }
@@ -702,7 +710,11 @@ fn terminal_finding(s: &Session, phase: Phase, when: i64, checked: i64) -> Findi
     }
 }
 
-fn inspect(mut target: Target) -> Result<Inspection> {
+fn inspect(target: Target) -> Result<Inspection> {
+    inspect_scoped(target, false)
+}
+
+fn inspect_scoped(mut target: Target, desktop: bool) -> Result<Inspection> {
     ensure!(
         target.source.as_deref() != Some("Chrome") || target.session.is_none(),
         "use the exact Chrome source with its profile suffix, or --session without --source"
@@ -912,7 +924,11 @@ fn inspect(mut target: Target) -> Result<Inspection> {
         let (f, seen) = source_check(src, &snap, online, at);
         source_findings.insert(src.to_owned(), f);
         let name = public_name(src);
-        r.check(name, f, seen);
+        let mut check = Check::new(name, f, seen);
+        if name == "Source" {
+            check.display_source = Some(src.to_owned());
+        }
+        r.checks.push(check);
         #[cfg(windows)]
         if matches!(src, "Codex" | "Antigravity") {
             r.check(name, Finding::OpenFilesUnsupported, None);
@@ -922,6 +938,7 @@ fn inspect(mut target: Target) -> Result<Inspection> {
                 component: name,
                 finding: file,
                 at: None,
+                display_source: None,
                 data_file: true,
             });
             if file != Finding::FileReadable {
@@ -1034,19 +1051,20 @@ fn inspect(mut target: Target) -> Result<Inspection> {
     } else {
         // Global or source-scoped inspection across active observation issues and safe system fixes.
         let mut items_map = BTreeMap::new();
-        let mut add_item = |component: &'static str, finding: Finding, fixable: bool| {
-            *items_map
-                .entry((component, finding, fixable))
-                .or_insert(0usize) += 1;
-        };
+        let mut add_item =
+            |component: &'static str, finding: Finding, fixable: bool, source: Option<&str>| {
+                *items_map
+                    .entry((component, finding, fixable, source.map(str::to_owned)))
+                    .or_insert(0usize) += 1;
+            };
         let mut fixable_system = 0;
         if let Some((component, finding)) = plan.restart_collector {
             fixable_system += 1;
-            add_item(component, finding, true);
+            add_item(component, finding, true, None);
         }
         if let Some(finding) = plan.register_chrome_host {
             fixable_system += 1;
-            add_item("Chrome host", finding, true);
+            add_item("Chrome host", finding, true, None);
         }
 
         let mut issue_sessions = 0usize;
@@ -1066,15 +1084,16 @@ fn inspect(mut target: Target) -> Result<Inspection> {
         }) {
             issue_sessions += 1;
             let comp = public_name(&s.source);
+            let name = (desktop && comp == "Source").then_some(s.source.as_str());
             let paused = snap.paused.contains(&s.source);
             if paused {
                 paused_sessions += 1;
-                add_item(comp, Finding::Paused, false);
+                add_item(comp, Finding::Paused, false, name);
                 continue;
             }
             if s.phase() == Phase::Failed {
                 failed_sessions += 1;
-                add_item(comp, Finding::Failed, false);
+                add_item(comp, Finding::Failed, false, name);
                 continue;
             }
             let (finding, fixable) = if is_web(&s.source) {
@@ -1120,7 +1139,7 @@ fn inspect(mut target: Target) -> Result<Inspection> {
                 );
                 (Finding::Disconnected, false)
             };
-            add_item(comp, finding, fixable);
+            add_item(comp, finding, fixable, name);
             if fixable {
                 fixable_sessions += 1;
                 plan.sessions.push(index);
@@ -1152,12 +1171,15 @@ fn inspect(mut target: Target) -> Result<Inspection> {
         }
         let items = items_map
             .into_iter()
-            .map(|((component, finding, fixable), count)| IssueGroup {
-                component,
-                finding,
-                count,
-                fixable: if fixable { count } else { 0 },
-            })
+            .map(
+                |((component, finding, fixable, display_source), count)| IssueGroup {
+                    display_source,
+                    component,
+                    finding,
+                    count,
+                    fixable: if fixable { count } else { 0 },
+                },
+            )
             .collect();
         r.summary = Some(Summary {
             scope,
@@ -1593,8 +1615,193 @@ fn perform_batch_fix(mut active: Inspection) -> Result<Report> {
     Ok(report)
 }
 
+/// Kept in memory only. Never add session identities to the exported report.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DesktopPlan {
+    pub action: Action,
+    pub target: Target,
+    instance: Option<String>,
+    sessions: Vec<PlannedSession>,
+    extension: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PlannedSession {
+    source: String,
+    id: String,
+    run: Option<String>,
+    issue: Option<crate::IssueMarker>,
+}
+
+impl DesktopPlan {
+    pub fn sessions(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.sessions
+            .iter()
+            .map(|s| (s.source.as_str(), s.id.as_str()))
+    }
+    pub fn web_count(&self) -> usize {
+        self.sessions.iter().filter(|s| is_web(&s.source)).count()
+    }
+}
+
+fn desktop_plan(i: &Inspection, action: Action) -> Option<DesktopPlan> {
+    if !i.report.actions.contains(&action) {
+        return None;
+    }
+    let mut sessions = Vec::new();
+    let mut add = |s: &Session| {
+        sessions.push(PlannedSession {
+            source: s.source.clone(),
+            id: s.id.clone(),
+            run: s.current_run().map(|(id, _)| id.clone()),
+            issue: s.current_issue(),
+        })
+    };
+    match action {
+        Action::Fix if i.target.session.is_none() => {
+            // System operations have their own review. In particular a restart
+            // must not silently re-plan a batch against a different collector.
+            if i.plan.sessions.is_empty() {
+                return None;
+            }
+            for &index in &i.plan.sessions {
+                add(&i.snapshot.sessions[index]);
+            }
+        }
+        Action::Fix | Action::Resync => add(i.session.as_ref()?),
+        Action::Resume if i.target.session.is_some() => return None,
+        Action::Restart | Action::RegisterHost if i.target.source.is_some() => return None,
+        _ => {}
+    }
+    sessions.sort_by(|a, b| (&a.source, &a.id).cmp(&(&b.source, &b.id)));
+    Some(DesktopPlan {
+        target: i.target.clone(),
+        action,
+        sessions,
+        instance: i.cursor.as_ref().map(|c| c.instance.clone()),
+        extension: if action == Action::RegisterHost {
+            Some(
+                crate::setup::chrome_host_status()
+                    .extension_id()?
+                    .to_owned(),
+            )
+        } else {
+            None
+        },
+    })
+}
+
+/// Keep explicit pauses separate from a gap which existed before pausing.
+/// Store::observe only appends the pause mark to a connected session.
+pub fn pause_only(s: &Session) -> bool {
+    s.observation_lost()
+        && s.phase() != Phase::Failed
+        && s.marks
+            .last()
+            .is_some_and(|m| m.phase == Phase::Gap && m.evidence == "사용자 관측 중지")
+}
+
+pub fn desktop_diagnose(target: Target) -> Result<(Report, Vec<DesktopPlan>)> {
+    Ok(desktop_report(inspect_scoped(target, true)?))
+}
+
+fn desktop_report(i: Inspection) -> (Report, Vec<DesktopPlan>) {
+    let plans: Vec<_> = i
+        .report
+        .actions
+        .iter()
+        .filter_map(|&a| desktop_plan(&i, a))
+        .collect();
+    let mut r = i.report;
+    r.actions = plans.iter().map(|p| p.action).collect();
+    if let Some(summary) = &mut r.summary {
+        if summary.scope != Scope::Global {
+            summary.fixable_total = summary.fixable_sessions;
+            summary.fixable_system = 0;
+            summary.items.retain(|item| {
+                !matches!(item.component, "IPC" | "Build" | "Chrome host") || item.fixable == 0
+            });
+        }
+        let paused: Vec<_> = i
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.has_unacknowledged_issue()
+                    && i.snapshot.paused.contains(&s.source)
+                    && i.target.session.as_ref().is_none_or(|id| id == &s.id)
+                    && match i.target.source.as_deref() {
+                        None => true,
+                        Some("Chrome") => is_web(&s.source),
+                        Some(src) => src == s.source,
+                    }
+            })
+            .collect();
+        let quiet = paused.iter().filter(|s| pause_only(s)).count();
+        summary.issue_sessions = summary.issue_sessions.saturating_sub(quiet);
+        for s in paused.iter().filter(|s| !pause_only(s)) {
+            let finding = if s.phase() == Phase::Failed {
+                Finding::Failed
+            } else {
+                Finding::Disconnected
+            };
+            if summary.scope != Scope::Session {
+                summary.items.push(IssueGroup {
+                    display_source: (public_name(&s.source) == "Source").then(|| s.source.clone()),
+                    component: public_name(&s.source),
+                    finding,
+                    count: 1,
+                    fixable: 0,
+                });
+            }
+        }
+        if quiet > 0 && summary.scope == Scope::Session {
+            r.guidance.retain(|f| {
+                *f != Finding::CheckAccess
+                    || r.checks
+                        .iter()
+                        .any(|c| c.data_file && c.finding != Finding::FileReadable)
+            });
+        }
+        if quiet > 0 {
+            for check in &mut r.checks {
+                if (check.component == "Sessions"
+                    && check.finding == Finding::IssuesDetected
+                    && summary.issue_sessions == 0)
+                    || (summary.scope == Scope::Session
+                        && matches!(check.finding, Finding::Disconnected | Finding::GapUnknown)
+                        && matches!(check.component, "Session" | "History"))
+                {
+                    check.finding = Finding::Paused;
+                }
+            }
+        }
+    }
+    (r, plans)
+}
+
+pub fn desktop_repair(plan: DesktopPlan) -> Result<(Report, Vec<DesktopPlan>)> {
+    let mut i = inspect(plan.target.clone())?;
+    ensure!(
+        desktop_plan(&i, plan.action).as_ref() == Some(&plan),
+        "diagnosis changed"
+    );
+    if plan.action == Action::Fix {
+        i.plan.restart_collector = None;
+        i.plan.register_chrome_host = None;
+    }
+    let result = repair_inspection(i, plan.action)?;
+    let (mut report, plans) = desktop_diagnose(plan.target)?;
+    report.repair = result.repair;
+    report.repair_summary = result.repair_summary;
+    Ok((report, plans))
+}
+
 pub fn repair(target: Target, action: Action) -> Result<Report> {
-    let i = inspect(target)?;
+    repair_inspection(inspect(target)?, action)
+}
+
+fn repair_inspection(i: Inspection, action: Action) -> Result<Report> {
     if !i.report.actions.contains(&action) {
         let mut report = i.report;
         report.repair = Some(Finding::NotApplicable);
@@ -1647,6 +1854,133 @@ pub fn repair(target: Target, action: Action) -> Result<Report> {
 mod tests {
     use super::*;
     use crate::{Outcome, Service};
+
+    fn isolated_inspection() -> Inspection {
+        let mut snapshot = Snapshot::default();
+        for id in ["original", "other"] {
+            snapshot.sessions.push(Session {
+                source: "Codex".into(),
+                id: id.into(),
+                runs: [(
+                    "run".into(),
+                    crate::Run {
+                        phase: Phase::Generating,
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            });
+        }
+        Inspection {
+            target: Target::default(),
+            session: None,
+            cursor: None,
+            snapshot,
+            plan: FixPlan {
+                restart_collector: Some(("IPC", Finding::Offline)),
+                register_chrome_host: None,
+                sessions: vec![0],
+            },
+            report: Report {
+                checked_at: 0,
+                app_version: VERSION,
+                app_build: crate::COLLECTOR_BUILD_ID,
+                collector_version: None,
+                collector_build: None,
+                checks: vec![Check::new("Sessions", Finding::IssuesDetected, None)],
+                actions: vec![Action::Fix, Action::Restart],
+                guidance: vec![],
+                repair: None,
+                repair_summary: None,
+                summary: Some(Summary {
+                    scope: Scope::Global,
+                    issue_sessions: 1,
+                    fixable_sessions: 0,
+                    fixable_system: 0,
+                    fixable_total: 0,
+                    paused_sessions: 1,
+                    failed_sessions: 0,
+                    manual_sessions: 0,
+                    items: vec![],
+                }),
+            },
+        }
+    }
+
+    #[test]
+    fn desktop_repair_binds_identity_issue_and_scope_without_system_fallback() {
+        let mut i = isolated_inspection();
+        let plan = desktop_plan(&i, Action::Fix).unwrap();
+        assert_eq!(plan.sessions().collect::<Vec<_>>(), [("Codex", "original")]);
+        i.plan.sessions[0] = 1;
+        assert!(desktop_plan(&i, Action::Fix).unwrap() != plan);
+        i.plan.sessions[0] = 0;
+        i.snapshot.sessions[0].progress += 1;
+        assert!(desktop_plan(&i, Action::Fix).unwrap() != plan);
+        i.plan.sessions.clear();
+        assert!(desktop_plan(&i, Action::Fix).is_none());
+        i.target.source = Some("Codex".into());
+        assert!(desktop_plan(&i, Action::Restart).is_none());
+        i.target.session = Some("original".into());
+        assert!(desktop_plan(&i, Action::Fix).is_none());
+        i.session = Some(i.snapshot.sessions[0].clone());
+        assert_eq!(desktop_plan(&i, Action::Fix).unwrap().sessions().count(), 1);
+        let group = IssueGroup {
+            display_source: Some("private-source".into()),
+            component: "Source",
+            finding: Finding::Paused,
+            count: 1,
+            fixable: 0,
+        };
+        assert!(
+            !serde_json::to_string(&group)
+                .unwrap()
+                .contains("private-source")
+        );
+        let mut c = Check::new("Source", Finding::Idle, None);
+        c.display_source = Some("private-source".into());
+        assert!(
+            !serde_json::to_string(&c)
+                .unwrap()
+                .contains("private-source")
+        );
+    }
+
+    #[test]
+    fn deliberate_pause_alone_is_quiet_but_prior_gap_and_failure_stay_visible() {
+        for (phase, evidence, issue) in [
+            (Phase::Generating, "사용자 관측 중지", None),
+            (
+                Phase::Generating,
+                "observer timed out",
+                Some(Finding::Disconnected),
+            ),
+            (Phase::Failed, "사용자 관측 중지", Some(Finding::Failed)),
+        ] {
+            let mut i = isolated_inspection();
+            i.snapshot.sessions.truncate(1);
+            i.snapshot.paused.push("Codex".into());
+            let s = &mut i.snapshot.sessions[0];
+            s.runs.get_mut("run").unwrap().phase = phase;
+            s.marks.push(crate::Mark {
+                at: 1,
+                phase: Phase::Gap,
+                run: String::new(),
+                call: String::new(),
+                evidence: evidence.into(),
+            });
+            let (report, _) = desktop_report(i);
+            let summary = report.summary.unwrap();
+            assert_eq!(summary.issue_sessions, usize::from(issue.is_some()));
+            assert_eq!(summary.paused_sessions, 1);
+            if let Some(f) = issue {
+                assert!(summary.items.iter().any(|item| item.finding == f));
+            } else {
+                assert_eq!(report.checks[0].finding, Finding::Paused);
+            }
+        }
+    }
 
     #[test]
     fn refresh_ack_alone_stale_or_unrelated_signals_do_not_verify() {
@@ -1753,6 +2087,7 @@ mod tests {
             component: "Codex",
             finding: Finding::Missing,
             at: None,
+            display_source: None,
             data_file: true,
         };
         for loc in Locale::ALL {
@@ -1951,6 +2286,7 @@ mod tests {
                 component: "Sessions",
                 finding: Finding::IssuesDetected,
                 at: None,
+                display_source: None,
                 data_file: false,
             }],
             actions: vec![Action::Fix],
@@ -1967,12 +2303,14 @@ mod tests {
                 manual_sessions: 0,
                 items: vec![
                     IssueGroup {
+                        display_source: None,
                         component: "Codex",
                         finding: Finding::Completed,
                         count: 1,
                         fixable: 1,
                     },
                     IssueGroup {
+                        display_source: None,
                         component: "Orca",
                         finding: Finding::Paused,
                         count: 1,

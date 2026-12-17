@@ -243,11 +243,10 @@ impl Board {
                 section == SettingsSection::General && self.update_status.has_available_update();
             let show_issue_dot = section == SettingsSection::Observation
                 && (self.status.is_some()
-                    || self
-                        .data
-                        .sessions
-                        .iter()
-                        .any(|s| s.has_unacknowledged_issue()));
+                    || self.data.sessions.iter().any(|s| {
+                        s.has_unacknowledged_issue()
+                            && !(self.data.is_paused(&s.source) && aitm::doctor::pause_only(s))
+                    }));
             let nav_dot = if show_update_dot {
                 Some(ACCENT)
             } else if show_issue_dot {
@@ -263,11 +262,12 @@ impl Board {
                     c,
                     move |b, _, c| {
                         if b.settings_section != section {
+                            b.doctor.cancel_review();
                             b.settings_section = section;
                             if section == SettingsSection::Connections {
                                 b.refresh_chrome_host();
                             } else if section == SettingsSection::Observation {
-                                b.run_doctor(None, c);
+                                b.check_doctor(c);
                             }
                             b.notice.clear();
                         }
@@ -334,7 +334,7 @@ impl Board {
                     b.observation_search
                         .update(c, |input, c| input.set_value("", w, c));
                     b.notice.clear();
-                    b.run_doctor(None, c);
+                    b.check_doctor(c);
                 },
             ));
             if let Some(guide) = source_guide(src) {
@@ -344,6 +344,7 @@ impl Board {
                     false,
                     c,
                     move |b, _, _| {
+                        b.doctor.cancel_review();
                         b.settings_section = SettingsSection::Connections;
                         b.expanded.insert(guide.into());
                         b.notice.clear();
@@ -1428,119 +1429,142 @@ impl Board {
 
         let hover_applies = matches!(selected, Mode::Auto | Mode::Capsule);
 
-        body.child(preview_card)
-            .child(
-                col()
-                    .py(px(8.))
-                    .gap(px(6.))
-                    .border_b_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .child(preference_title(
-                        tr(Msg::SettingsDisplayMode),
-                        tr(Msg::SettingsDisplayModeDesc),
-                    ))
-                    .child(mode_choices)
-                    .child(txt(mode_description, 11.5, SUB).whitespace_normal()),
-            )
-            .child(
-                row()
-                    .py(px(8.))
-                    .gap(px(16.))
-                    .border_b_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .child(preference_title(
-                        tr(Msg::SettingsShowIssueIndicator),
-                        tr(Msg::SettingsShowIssueIndicatorDesc),
-                    ))
-                    .child(setting_switch(
-                        "top-bar-issue-indicator",
-                        tr(Msg::SettingsShowIssueIndicator),
-                        prefs.show_issue_indicator,
-                        c,
-                        |b, _, c| {
-                            let next = !top_bar::preferences().show_issue_indicator;
-                            b.notice = top_bar::set_show_issue_indicator(next, c)
-                                .err()
-                                .map_or_else(String::new, |e| {
-                                    let err_s = e.to_string();
-                                    fmt(Msg::SettingsSaveIssueIndicatorFailed, &[("err", &err_s)])
-                                });
-                        },
-                    )),
-            )
-            .child(
-                txt(tr(Msg::SettingsExpandedPanelOptions), 11., MUTED)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .pt(px(8.))
-                    .pb(px(2.)),
-            )
-            .child(
-                row()
-                    .when(compact, |r| r.flex_wrap())
-                    .py(px(8.))
-                    .gap(px(if compact { 10. } else { 16. }))
-                    .border_b_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .child(preference_title(
-                        tr(Msg::SettingsMaxRunningSessions),
-                        tr(Msg::SettingsMaxRunningDesc),
-                    ))
-                    .child(row_limit_choices),
-            )
-            .child(
-                row()
-                    .py(px(8.))
-                    .gap(px(16.))
-                    .border_b_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .child(preference_title(
-                        tr(Msg::SettingsShowLiveMetrics),
-                        tr(Msg::SettingsShowLiveMetricsDesc),
-                    ))
-                    .child(setting_switch(
-                        "top-bar-metrics",
-                        tr(Msg::SettingsShowLiveMetrics),
-                        prefs.show_metrics,
-                        c,
-                        |b, _, c| {
-                            let next = !top_bar::preferences().show_metrics;
-                            b.notice = top_bar::set_show_metrics(next, c).err().map_or_else(
-                                String::new,
-                                |e| {
-                                    let err_s = e.to_string();
-                                    fmt(Msg::SettingsSaveLiveMetricFailed, &[("err", &err_s)])
-                                },
-                            );
-                        },
-                    )),
-            )
-            .child(
-                row()
-                    .py(px(8.))
-                    .gap(px(16.))
-                    .child(
-                        preference_title(
-                            tr(Msg::SettingsExpandNotchHover),
-                            tr(Msg::SettingsExpandNotchHoverDesc),
-                        )
-                        .when(!hover_applies, |col| {
-                            col.child(txt(tr(Msg::SettingsHoverAppliesNote), 11.5, MUTED))
-                        }),
-                    )
-                    .child(setting_switch(
-                        "top-bar-hover",
+        let body = body.child(preview_card).child(
+            col()
+                .py(px(8.))
+                .gap(px(6.))
+                .border_b_1()
+                .border_color(rgb(BORDER_SUBTLE))
+                .child(preference_title(
+                    tr(Msg::SettingsDisplayMode),
+                    tr(Msg::SettingsDisplayModeDesc),
+                ))
+                .child(mode_choices)
+                .child(txt(mode_description, 11.5, SUB).whitespace_normal()),
+        );
+        if !selected.enabled() {
+            // Read-only values have no click, keyboard or accessibility action.
+            let value = |on| tr(if on { Msg::CommonOn } else { Msg::CommonOff }).to_owned();
+            let mut saved = col()
+                .gap(px(10.))
+                .py(px(10.))
+                .child(txt(tr(Msg::SettingsInactiveSaved), 12., SUB).whitespace_normal());
+            for (label, state) in [
+                (
+                    Msg::SettingsShowIssueIndicator,
+                    value(prefs.show_issue_indicator),
+                ),
+                (Msg::SettingsMaxRunningSessions, prefs.row_limit.to_string()),
+                (Msg::SettingsShowLiveMetrics, value(prefs.show_metrics)),
+                (Msg::SettingsExpandNotchHover, value(prefs.hover_expand)),
+            ] {
+                saved = saved.child(
+                    row()
+                        .child(txt(tr(label), 12., MUTED).flex_1().whitespace_normal())
+                        .child(tag(state, MUTED)),
+                );
+            }
+            return body.child(saved);
+        }
+        body.child(
+            row()
+                .py(px(8.))
+                .gap(px(16.))
+                .border_b_1()
+                .border_color(rgb(BORDER_SUBTLE))
+                .child(preference_title(
+                    tr(Msg::SettingsShowIssueIndicator),
+                    tr(Msg::SettingsShowIssueIndicatorDesc),
+                ))
+                .child(setting_switch(
+                    "top-bar-issue-indicator",
+                    tr(Msg::SettingsShowIssueIndicator),
+                    prefs.show_issue_indicator,
+                    c,
+                    |b, _, c| {
+                        let next = !top_bar::preferences().show_issue_indicator;
+                        b.notice = top_bar::set_show_issue_indicator(next, c)
+                            .err()
+                            .map_or_else(String::new, |e| {
+                                let err_s = e.to_string();
+                                fmt(Msg::SettingsSaveIssueIndicatorFailed, &[("err", &err_s)])
+                            });
+                    },
+                )),
+        )
+        .child(
+            txt(tr(Msg::SettingsExpandedPanelOptions), 11., MUTED)
+                .font_weight(FontWeight::SEMIBOLD)
+                .pt(px(8.))
+                .pb(px(2.)),
+        )
+        .child(
+            row()
+                .when(compact, |r| r.flex_wrap())
+                .py(px(8.))
+                .gap(px(if compact { 10. } else { 16. }))
+                .border_b_1()
+                .border_color(rgb(BORDER_SUBTLE))
+                .child(preference_title(
+                    tr(Msg::SettingsMaxRunningSessions),
+                    tr(Msg::SettingsMaxRunningDesc),
+                ))
+                .child(row_limit_choices),
+        )
+        .child(
+            row()
+                .py(px(8.))
+                .gap(px(16.))
+                .border_b_1()
+                .border_color(rgb(BORDER_SUBTLE))
+                .child(preference_title(
+                    tr(Msg::SettingsShowLiveMetrics),
+                    tr(Msg::SettingsShowLiveMetricsDesc),
+                ))
+                .child(setting_switch(
+                    "top-bar-metrics",
+                    tr(Msg::SettingsShowLiveMetrics),
+                    prefs.show_metrics,
+                    c,
+                    |b, _, c| {
+                        let next = !top_bar::preferences().show_metrics;
+                        b.notice = top_bar::set_show_metrics(next, c).err().map_or_else(
+                            String::new,
+                            |e| {
+                                let err_s = e.to_string();
+                                fmt(Msg::SettingsSaveLiveMetricFailed, &[("err", &err_s)])
+                            },
+                        );
+                    },
+                )),
+        )
+        .child(
+            row()
+                .py(px(8.))
+                .gap(px(16.))
+                .child(
+                    preference_title(
                         tr(Msg::SettingsExpandNotchHover),
-                        prefs.hover_expand,
-                        c,
-                        |b, _, c| {
-                            b.notice = top_bar::set_hover(!top_bar::hover_enabled(), c)
-                                .err()
-                                .map_or_else(String::new, |e| {
-                                    let err_s = e.to_string();
-                                    fmt(Msg::SettingsSaveHoverFailed, &[("err", &err_s)])
-                                });
-                        },
-                    )),
-            )
+                        tr(Msg::SettingsExpandNotchHoverDesc),
+                    )
+                    .when(!hover_applies, |col| {
+                        col.child(txt(tr(Msg::SettingsHoverAppliesNote), 11.5, MUTED))
+                    }),
+                )
+                .child(setting_switch(
+                    "top-bar-hover",
+                    tr(Msg::SettingsExpandNotchHover),
+                    prefs.hover_expand,
+                    c,
+                    |b, _, c| {
+                        b.notice = top_bar::set_hover(!top_bar::hover_enabled(), c)
+                            .err()
+                            .map_or_else(String::new, |e| {
+                                let err_s = e.to_string();
+                                fmt(Msg::SettingsSaveHoverFailed, &[("err", &err_s)])
+                            });
+                    },
+                )),
+        )
     }
 }

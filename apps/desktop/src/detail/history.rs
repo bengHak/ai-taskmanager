@@ -223,6 +223,15 @@ impl Board {
                     } else {
                         tr(Msg::DetailNoEventsRecorded)
                     }))
+                    .when(!query.is_empty() && self.history_filter.is_some(), |p| {
+                        p.child(button(
+                            "history-clear-search",
+                            tr(Msg::CommonClearSearch),
+                            false,
+                            c,
+                            |b, w, c| b.search.update(c, |s, c| s.set_value("", w, c)),
+                        ))
+                    })
                     .when(!query.is_empty() || self.history_filter.is_some(), |p| {
                         p.child(button(
                             "clear-history",
@@ -342,7 +351,9 @@ impl Board {
             .child(
                 row()
                     .px(px(pad_x))
-                    .h(px(density::SUBHEADER_H))
+                    .min_h(px(density::SUBHEADER_H))
+                    .flex_wrap()
+                    .flex_none()
                     .gap(px(8.))
                     .bg(rgb(SURFACE_DIM))
                     .border_b_1()
@@ -353,7 +364,25 @@ impl Board {
                         density::ICON_BADGE_ROW,
                         density::ICON_GLYPH_ROW,
                     ))
-                    .child(title(tr(Msg::DetailHistory)).flex_1())
+                    .child(
+                        title(tr(Msg::HistorySessionEvents))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(
+                        button(
+                            "history-failed-calls",
+                            tr(Msg::HistoryFailedCalls),
+                            false,
+                            c,
+                            |b, w, c| b.open_failed_calls(w, c),
+                        )
+                        .bg(gpui::transparent_black())
+                        .text_color(rgb(ACCENT))
+                        .text_size(px(11.5)),
+                    )
+                    .child(div().w(px(1.)).h(px(16.)).bg(rgb(LINE)))
                     .children(HistoryFilter::ALL.into_iter().map(|filter| {
                         let on = self.history_filter == Some(filter);
                         button(filter.label(), filter.label(), on, c, move |b, _, _| {

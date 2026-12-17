@@ -226,6 +226,11 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
             ui("click","--element-index",button(name,exact,occurrence),"--no-screenshot")
         def key(key):
             ui("press-key","--key",key,"--no-screenshot")
+        def export_formats():
+            click(loc("Export report", "보고서 내보내기"))
+            button("CSV")
+            button("JSON")
+            click(loc("Done", "닫기"))
         def custom_dates():
             custom = loc("Custom", "직접 선택")
             start = loc("Start date", "시작일")
@@ -285,7 +290,7 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
                 draft(end, "2026-12-10", state)
                 return state
 
-            button("CSV")
+            export_formats()
             click(custom)
             edit(start, "2026-12-09")
             edit(end, "2026-12-10")
@@ -304,9 +309,9 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
             report(658, original)
             capture("date-dismissed")
 
-            explorer = loc("Explorer", "모니터")
+            explorer = loc("Session Explorer", "세션 탐색기")
             agents = loc("Agents", "에이전트")
-            for label in [loc("Client", "클라이언트"), agents, explorer]:
+            for label in [loc("Filter · Client", "필터 · 클라이언트"), agents, explorer]:
                 open_original()
                 reject_reversed()
                 click(label)
@@ -385,7 +390,7 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
                 capture(name)
 
             click(loc("Models", "모델"))
-            button("CSV")
+            export_formats()
             set_dates("2026-12-10", "2026-12-11")
             has_text("330")
             button(compare)
@@ -397,8 +402,7 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
             else:
                 click(compare)
             button(hide)
-            button("CSV")
-            button("JSON")
+            export_formats()
             has_text("2026-12-10 – 2026-12-11")
             has_text("2026-12-08 – 2026-12-09")
             for text in ["330", "300", "+30"]:
@@ -420,7 +424,7 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
             has_text("2026-12-12 – 2026-12-12")
             click(loc("Back", "뒤로"))
             button(legacy)
-            click(loc("Client", "클라이언트"))
+            click(loc("Filter · Client", "필터 · 클라이언트"))
             click("Claude Code")
             click(loc("Done", "닫기"))
             for text in ["30", "12", "+18"]:
@@ -428,13 +432,13 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
             assert legacy not in tree()
             click("Claude Code  ×")
             has_text("+3")
-            click(loc("Provider", "공급자"))
+            click(loc("Filter · Provider", "필터 · 공급자"))
             click("openai")
             click(loc("Done", "닫기"))
             for text in ["45", "60", "-15"]:
                 has_text(text)
             assert f"qa-shared-model · unknown · {change}" not in tree()
-            click(loc("Model", "모델"), occurrence=1 if lang == "en" else 2)
+            click(loc("Filter · Model", "필터 · 모델"))
             click("qa-shared-model · openai")
             click(loc("Done", "닫기"))
             for text in ["45", "20", "+25"]:
@@ -584,12 +588,12 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
                 (root/"allow-scan").touch()
                 click("Done")
                 click("Overview")
-            button("CSV")
+            export_formats()
             back = loc("Back", "뒤로")
             assert f"button {back}\n" not in tree()
             capture("overview")
             click(spike+" · ",False)
-            find("button "+re.escape(loc("24-hour profile","24시간 프로필")))
+            find("button "+re.escape(loc("Group by · 24-hour profile","그룹 기준 · 24시간 프로필")))
             button(back)
             capture("hourly")
             click(spike+" 16:00",False)
@@ -625,9 +629,10 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
             def report_mode(mode):
                 toggle = r"toggle button .*?" + mode + r", Value: "
                 ui("click", "--element-index", find(toggle+"0"), "--no-screenshot")
-                button("CSV")
+                export_formats()
                 find(toggle+"1")
             report_mode("3D")
+            click(loc("View angle", "시점"))
             button(loc("Top","상단"))
             capture("overview-skyline")
             click(loc("Models","모델"))
@@ -649,7 +654,7 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
             report_mode("2D")
             click(loc("Activity","활동"))
             ui("wait","--text",loc("Active days","활동일"))
-            button("CSV")
+            export_formats()
             capture("activity")
             click(loc("Subscriptions","구독"))
             click(loc("Check OpenAI · Codex","OpenAI · Codex 확인"))

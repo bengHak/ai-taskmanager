@@ -3,10 +3,7 @@
 use super::{
     KeyHasher, chart_pill, copy,
     kpi_tween::{NumberTween, SegmentedPillGlider},
-    morph::{
-        MorphEmitter, MorphSample, ParticleMorphEngine, paint_circle_quad,
-        paint_static_endpoint_halo, rgba_with_alpha,
-    },
+    morph::{MorphEmitter, MorphSample, ParticleMorphEngine, rgba_with_alpha},
 };
 use crate::{Board, style::*};
 use aitm::usage::dashboard::{
@@ -335,7 +332,7 @@ pub fn render_heatmap(
             active_cells += 1;
             match metric.value(cell) {
                 Some(v) => {
-                    if v > max_val || (peak_cell.is_none() && v >= 0.0) {
+                    if v > max_val {
                         max_val = v;
                         peak_cell = Some(cell);
                     }
@@ -433,7 +430,7 @@ pub fn render_heatmap(
         .child(
             row()
                 .gap(px(6.))
-                .child(txt(copy::peak_slot_label(), 11., SUB))
+                .child(txt(format!("◆ {}", copy::peak_slot_label()), 11., SUB))
                 .child(mono(peak_text, 12., accent).font_weight(FontWeight::SEMIBOLD)),
         )
         .child(
@@ -624,25 +621,20 @@ pub fn render_heatmap(
                                     ),
                                     BorderStyle::default(),
                                 ));
-                                if cell.is_peak && !is_hovered {
-                                    paint_static_endpoint_halo(
-                                        w,
-                                        bounds.origin,
-                                        x + cw * 0.5,
-                                        y + ch * 0.5,
-                                        accent,
-                                        0.85 * target_opacity,
-                                    );
-                                } else if is_hovered {
-                                    paint_circle_quad(
-                                        w,
-                                        bounds.origin,
-                                        x + cw * 0.5,
-                                        y + ch * 0.5,
-                                        2.8,
-                                        TEXT,
-                                        0.9 * target_opacity,
-                                    );
+                                if cell.is_peak {
+                                    // A filled diamond remains visible inside the hover outline.
+                                    let mut diamond = PathBuilder::fill();
+                                    let center =
+                                        bounds.origin + point(px(x + cw * 0.5), px(y + ch * 0.5));
+                                    let r = px((cw.min(ch) * 0.29).clamp(2.5, 5.));
+                                    diamond.move_to(center + point(px(0.), -r));
+                                    diamond.line_to(center + point(r, px(0.)));
+                                    diamond.line_to(center + point(px(0.), r));
+                                    diamond.line_to(center + point(-r, px(0.)));
+                                    diamond.close();
+                                    if let Ok(path) = diamond.build() {
+                                        w.paint_path(path, rgba_with_alpha(BG, target_opacity));
+                                    }
                                 }
                             }
                         },

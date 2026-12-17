@@ -147,6 +147,7 @@ fn usage_back_restores_filtered_pages_chart_and_detail_without_tab_loops() {
     click(&mut cx, "usage-time-view-Skyline");
     click(&mut cx, "skyline-horizon-60d");
     click(&mut cx, "skyline-metric-Cost");
+    click(&mut cx, "skyline-camera-options");
     click(&mut cx, "skyline-cam-Front");
     click(&mut cx, "sort-Cost");
     cx.update(|w, c| {
@@ -338,6 +339,7 @@ fn virtual_tab_navigation_preserves_usage_split_skyline_and_back() {
     click(&mut cx, "usage-time-view-Skyline");
     click(&mut cx, "skyline-horizon-60d");
     click(&mut cx, "skyline-metric-Cost");
+    click(&mut cx, "skyline-camera-options");
     click(&mut cx, "skyline-cam-Front");
     click(&mut cx, "usage-next");
     let divider = cx.debug_bounds("usage-divider").unwrap().center();
@@ -609,6 +611,9 @@ fn category_controls_are_localized_and_bounded_in_both_layouts() {
             for screen in ["usage-Models", "usage-Agents"] {
                 click(&mut cx, screen);
                 click(&mut cx, "usage-mode-3D");
+                if cx.debug_bounds("skyline-cam-Side").is_none() {
+                    click(&mut cx, "skyline-camera-options");
+                }
                 for width in [1080., 820.] {
                     cx.simulate_resize(size(
                         px(width),
@@ -800,4 +805,113 @@ fn same_chart_resize_and_divider_drag_do_not_morph_compressed_hours() {
     assert!(!app.read(|c| board.read(c).usage.trend_morph.is_active()));
     click(&mut cx, "usage-group-Day");
     assert!(app.read(|c| board.read(c).usage.trend_morph.is_active()));
+}
+
+#[core::prelude::v1::test]
+fn daily_trend_survives_models_search_menus_and_reflow_without_restarting_particles() {
+    let (app, mut cx, board) = fixture();
+    app.read(|c| {
+        let r = board.read(c).usage.results.as_ref().unwrap();
+        let mut models = r.key.clone();
+        models.screen = Screen::Models;
+        models.query.group = Group::Model;
+        models.query.search = "empty".into();
+        assert!(r.key.shares_trend(&models, &r.main));
+        models.query.clients.insert("codex".into());
+        assert!(!r.key.shares_trend(&models, &r.main));
+        models.query.clients.clear();
+        let mut overview = r.key.clone();
+        overview.query.period = Period::Year;
+        models.query.period = Period::Year;
+        assert!(!overview.shares_trend(&models, &r.main), "weekly vs daily");
+    });
+    cx.update(|_, c| board.update(c, |b, _| b.reduced = false));
+    click(&mut cx, "usage-Models");
+    assert!(
+        !app.read(|c| board.read(c).usage.trend_morph.is_active()),
+        "same daily trend restarted on Models"
+    );
+    for (width, height) in [(1440., 900.), (1060., 760.), (820., 540.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        draw(&mut cx);
+        click(&mut cx, "usage-mode-2D");
+        for menu in ["usage-filter-Models", "usage-export"] {
+            click(&mut cx, menu);
+            let bars = trend::PAINTED_BARS.with_borrow(Clone::clone);
+            assert_eq!(bars.len(), 7, "{width} {menu} lost painted bars");
+            for (i, id) in [
+                "usage-chart-bar-0",
+                "usage-chart-bar-1",
+                "usage-chart-bar-2",
+                "usage-chart-bar-3",
+                "usage-chart-bar-4",
+                "usage-chart-bar-5",
+                "usage-chart-bar-6",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let hit = cx.debug_bounds(id).unwrap();
+                let bar = bars[i];
+                assert!(bar.size.width > px(0.) && bar.size.height > px(0.));
+                assert!(hit.contains(&bar.center()), "{id} {bar:?} vs {hit:?}");
+            }
+            click(&mut cx, "usage-menu-done");
+        }
+        if width > 1200. {
+            for text in ["zz", "no-synthetic-match", ""] {
+                cx.update(|w, c| {
+                    board.update(c, |b, c| {
+                        b.usage_search.update(c, |s, c| s.set_value(text, w, c));
+                        b.usage_search_changed(text.into());
+                        let current = b.update_usage_report(c);
+                        assert!(
+                            current.is_some_and(|r| r.chart.is_some()),
+                            "lost graph while table search was pending"
+                        );
+                    })
+                });
+                draw(&mut cx);
+                assert!(cx.debug_bounds("usage-chart-bar-6").is_some());
+                assert_eq!(cx.debug_bounds("usage-row-0").is_none(), !text.is_empty());
+            }
+        }
+        assert!(!app.read(|c| board.read(c).usage.trend_morph.is_active()));
+    }
+}
+
+#[core::prelude::v1::test]
+fn compact_usage_reaches_end_above_footer_with_export_and_recovery_open() {
+    let (app, mut cx, board) = fixture();
+    cx.simulate_resize(size(px(820.), px(540.)));
+    cx.update(|_, c| {
+        board.update(c, |b, c| {
+            b.usage.status = Some(Status::Failed);
+            b.status = None;
+            assert!(b.can_recollect());
+            b.usage.refresh = true;
+            assert!(!b.can_recollect());
+            b.usage.refresh = false;
+            c.notify();
+        })
+    });
+    draw(&mut cx);
+    click(&mut cx, "usage-export");
+    let pane = cx.debug_bounds("usage-plot-pane").unwrap();
+    assert!(pane.bottom() <= px(540. - density::FOOTER_H + 0.5));
+    let scroll = app.read(|c| board.read(c).usage.chart_scroll.clone());
+    assert!(scroll.max_offset().y > px(0.));
+    cx.simulate_event(ScrollEvent {
+        position: pane.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-1500.))),
+        ..Default::default()
+    });
+    draw(&mut cx);
+    assert!((scroll.offset().y + scroll.max_offset().y).abs() < px(1.));
+    let plot = cx.debug_bounds("usage-trend-plot").unwrap();
+    assert!(plot.bottom() + px(27.) < pane.bottom());
+    click(&mut cx, "usage-menu-done");
+    cx.simulate_keystrokes("cmd-k");
+    draw(&mut cx);
+    cx.update(|w, c| assert!(board.read(c).usage_search.focus_handle(c).is_focused(w)));
 }

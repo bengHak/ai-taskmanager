@@ -204,6 +204,11 @@ impl Board {
                 .text_size(px(11.)),
             );
 
+        coverage = coverage.child(
+            txt(tr(Msg::ToolCallsCommandOutcomeNote), 11., SUB)
+                .w_full()
+                .whitespace_normal(),
+        );
         let mut body = col().w_full();
         if coverage_open {
             let detail = |message: &str| txt(message.to_owned(), 11., SUB).whitespace_normal();
@@ -360,7 +365,10 @@ impl Board {
                 for &i in &state.command_rows[range] {
                     let cmd = &stats.rows[i];
                     let name = cmd.name.clone();
-                    let previous = cmd.current.calls == 0;
+                    let previous = cmd.current.calls == 0
+                        || (state.command_failures_only
+                            && cmd.current.failed == 0
+                            && cmd.previous.failed > 0);
                     body = body.child(
                         row()
                             .px(px(pad_x))
@@ -376,8 +384,9 @@ impl Board {
                                     name.clone(),
                                     false,
                                     c,
-                                    move |b, _, _| {
-                                        b.tool_calls.global.select_command(&name, previous)
+                                    move |b, w, c| {
+                                        b.tool_calls.global.select_command(&name, previous);
+                                        b.root.focus(w, c);
                                     },
                                 )
                                 .flex_1()

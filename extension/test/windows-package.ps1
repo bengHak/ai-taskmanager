@@ -637,6 +637,9 @@ if ($Action -eq 'CommandMean') {
     $null = Wait-UI "Source: Codex $arrow" -AutomationId 'tc-source-toggle'
     $null = Wait-UI "Model: command-model $clear" -AutomationId 'tc-log-pill-model'
     $null = Wait-UI "Command: git status $clear" -AutomationId 'tc-log-pill-command'
+    $null = Wait-UI 'Tool Call Log (1)'
+    $null = Wait-UI "exec_command $dot git status qa-timed" -AutomationId 'tc-log-row-0' -Prefix
+    Click-Button 'Failed commands' -AutomationId 'tc-command-outcome'
     $null = Wait-UI 'Tool Call Log (2)'
     $field = Wait-UI -AutomationId 'tc-search' -Editable
     if ($field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value -ne 'exec') {
@@ -699,6 +702,11 @@ if ($Action -eq 'CommandTriage') {
     $null = Wait-UI "exec_command $dot git diff qa-prior-failure $dot QA Command Session $dot Interrupted" -AutomationId 'tc-log-row-0'
     Click-Button -AutomationId 'tc-log-status-failed'
     $null = Wait-UI 'No tool calls match the active filters.'
+    Click-Button -AutomationId 'tc-log-status-interrupted'
+    $null = Wait-UI 'Tool Call Log (1)'
+    $null = Wait-UI "exec_command $dot git diff qa-prior-failure $dot QA Command Session $dot Interrupted" -AutomationId 'tc-log-row-0'
+    Click-Button -AutomationId 'tc-log-status-unknown'
+    $null = Wait-UI 'No tool calls match the active filters.'
     Click-Button -AutomationId 'tc-log-reset'
     Click-Button -AutomationId 'tc-layout-stats'
     Assert-CommandOrder @('git status', 'npm run', 'cargo build', 'cargo check', 'git log', 'git show', 'git diff', 'cargo test', 'echo')
@@ -722,7 +730,10 @@ if ($Action -eq 'UsageComparison') {
 
     Click-Button 'Usage'
     Click-Button 'Models'
+    Click-Button 'Export report' -AutomationId 'usage-export'
     $null = Wait-UI 'CSV'
+    $null = Wait-UI 'JSON'
+    Click-Button 'Done' -AutomationId 'usage-menu-done'
     Set-DateRange '2026-12-10' '2026-12-11'
     Click-Button 'Compare previous'
     foreach ($label in "2026-12-10 $dash 2026-12-11", "2026-12-08 $dash 2026-12-09", '330', '300', '+30',
@@ -739,23 +750,23 @@ if ($Action -eq 'UsageComparison') {
             "gpt-5-legacy $dot openai $dot Previous only $dot Token change -40") {
         $null = Wait-UI $label
     }
-    Click-Button 'Provider' -AutomationId 'usage-filter-Providers'
+    Click-Button "Filter $dot Provider" -AutomationId 'usage-filter-Providers'
     $null = Wait-UI 'Done' -AutomationId 'usage-menu-done'
     Click-Button 'openai' -AutomationIdPrefix 'usage-choice-'
-    $null = Wait-UI "Provider $dot 1" -AutomationId 'usage-filter-Providers'
+    $null = Wait-UI "Filter $dot Provider $dot 1" -AutomationId 'usage-filter-Providers'
     foreach ($label in '45', '60', '-15', "qa-shared-model $dot openai $dot Token change +25") {
         $null = Wait-UI $label
     }
     Write-Output 'The same-day comparison and provider filter passed.'
-    Click-Button 'Model' -AutomationId 'usage-filter-Models'
+    Click-Button "Filter $dot Model" -AutomationId 'usage-filter-Models'
     $null = Wait-UI 'Done' -AutomationId 'usage-menu-done'
     Click-Button "qa-shared-model $dot openai" -AutomationIdPrefix 'usage-choice-'
-    $null = Wait-UI "Model $dot 1" -AutomationId 'usage-filter-Models'
+    $null = Wait-UI "Filter $dot Model $dot 1" -AutomationId 'usage-filter-Models'
     foreach ($label in '45', '20', '+25', "qa-shared-model $dot openai $dot Token change +25") {
         $null = Wait-UI $label
     }
     Click-Button "qa-shared-model $dot openai" -AutomationIdPrefix 'usage-choice-'
-    $null = Wait-UI 'Model' -AutomationId 'usage-filter-Models'
+    $null = Wait-UI "Filter $dot Model" -AutomationId 'usage-filter-Models'
     $null = Wait-UI '-15'
     Set-DateRange '2026-12-03' '2026-12-03'
     $null = Wait-UI 'No token counts observed in either period. Undated records are excluded.'
@@ -797,7 +808,7 @@ if ($Action -eq 'Preview') {
         } while ($timer.Elapsed.TotalSeconds -lt 35)
         if (!$preview) { throw 'The preview launcher did not start a separate packaged desktop.' }
         $previewDesktopId = $preview.Id
-        Click-Button 'Explorer'
+        Click-Button 'Session Explorer'
         foreach ($title in 'Fix login error', 'News digest bot', 'Test hardening', 'Migration review', `
                 'Research gathering', 'Market research', 'Draft docs', 'Code review', 'Competitor analysis') {
             $null = Wait-UI "$title " -Prefix
@@ -873,7 +884,7 @@ if ($Action -eq 'Register') {
         } finally { $key.Dispose() }
     } finally { $base.Dispose() }
 } else {
-    Click-Button 'Explorer'
+    Click-Button 'Session Explorer'
     $null = Wait-UI "$SessionTitle " -Prefix
     Stop-TestDesktop
 }

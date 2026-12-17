@@ -264,6 +264,23 @@ pub struct Store(Connection, u64, u64);
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let mut db = Connection::open(path)?;
+        // Use the same fallback as scan_commands before COUNT, LIMIT and OFFSET.
+        db.create_scalar_function(
+            "aitm_command_failed",
+            4,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |args| {
+                Ok(args
+                    .get::<Option<bool>>(0)?
+                    .or(tool_calls::commands::legacy_outcome(
+                        args.get_raw(1).as_str()?,
+                        args.get_raw(2).as_str()?,
+                        args.get_raw(3).as_str()?,
+                    ))
+                    == Some(true))
+            },
+        )?;
         db.create_scalar_function(
             "aitm_matches_command",
             7,
@@ -421,6 +438,33 @@ impl Store {
         ensure!(s.results.contains_key(result), "unknown result");
         s.results.insert(result.into(), value);
         save(&tx, &s)?;
+        tx.commit()?;
+        Ok(())
+    }
+    /// Compare and update only the result IDs shown at click time. A stale
+    /// selection rolls back the entire batch, including during undo.
+    pub fn ack_results(
+        &mut self,
+        targets: &[(String, String, Vec<String>)],
+        value: bool,
+    ) -> Result<()> {
+        ensure!(!targets.is_empty(), "empty result batch");
+        let tx = self.0.transaction()?;
+        for (source, id, results) in targets {
+            let mut session = load(&tx, source, id)?;
+            ensure!(
+                !results.is_empty() && !session.id.is_empty(),
+                "unknown result batch"
+            );
+            for result in results {
+                ensure!(
+                    session.results.get(result) == Some(&!value),
+                    "result changed"
+                );
+                session.results.insert(result.clone(), value);
+            }
+            save(&tx, &session)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -2126,7 +2170,7 @@ impl Store {
         query: &tool_calls::ListQuery,
         now_ms: i64,
     ) -> Result<tool_calls::ListPage> {
-        self.list_tool_calls_scoped(query, now_ms, None)
+        self.list_tool_calls_scoped(query, now_ms, None, false)
     }
 
     pub fn list_command_tool_calls(
@@ -2139,7 +2183,20 @@ impl Store {
             tool_calls::commands::parse_label(&command.name).is_some(),
             "Unknown command label"
         );
-        self.list_tool_calls_scoped(query, now_ms, Some(command))
+        self.list_tool_calls_scoped(query, now_ms, Some(command), false)
+    }
+
+    pub fn list_failed_command_calls(
+        &self,
+        query: &tool_calls::ListQuery,
+        command: &tool_calls::commands::CommandFilter,
+        now_ms: i64,
+    ) -> Result<tool_calls::ListPage> {
+        ensure!(
+            tool_calls::commands::parse_label(&command.name).is_some(),
+            "Unknown command label"
+        );
+        self.list_tool_calls_scoped(query, now_ms, Some(command), true)
     }
 
     fn list_tool_calls_scoped(
@@ -2147,6 +2204,7 @@ impl Store {
         query: &tool_calls::ListQuery,
         now_ms: i64,
         command: Option<&tool_calls::commands::CommandFilter>,
+        failures_only: bool,
     ) -> Result<tool_calls::ListPage> {
         use rusqlite::types::Value as SqlVal;
 
@@ -2186,6 +2244,11 @@ impl Store {
         let cutoff = query.window.cutoff_ms(now_ms);
         if let Some(command) = command {
             where_parts.push(COMMAND_CANDIDATES.into());
+            if failures_only {
+                where_parts.push(
+                    "aitm_command_failed(t.command_failed,t.source,t.origin,t.status)".into(),
+                );
+            }
             if let Some(cutoff) = cutoff {
                 where_parts.push("t.started_at>0 AND t.started_at>=? AND t.started_at<=?".into());
                 let (start, end) = if command.previous {
@@ -3818,6 +3881,43 @@ mod tests {
         command.previous = true;
         let prior = store.list_command_tool_calls(&list, &command, now).unwrap();
         assert_eq!(prior.total, 1);
+        assert_eq!(
+            store
+                .list_failed_command_calls(&list, &command, now)
+                .unwrap()
+                .total,
+            0
+        );
+        store.0.execute("UPDATE tool_calls SET status='interrupted',command_failed=1 WHERE call_uid='old-diff'",[]).unwrap();
+        let observed = store
+            .tool_call_stats(&query, now)
+            .unwrap()
+            .commands
+            .unwrap();
+        let row = observed.rows.iter().find(|r| r.name == "git diff").unwrap();
+        assert_eq!((row.previous.failed, row.previous.known_outcomes), (1, 1));
+        assert_eq!(
+            store
+                .list_failed_command_calls(&list, &command, now)
+                .unwrap()
+                .total,
+            1
+        );
+        for (status, total) in [
+            (ToolCallStatus::Failed, 0),
+            (ToolCallStatus::Interrupted, 1),
+            (ToolCallStatus::Unknown, 0),
+            (ToolCallStatus::Running, 0),
+        ] {
+            list.status = Some(status);
+            let page = store
+                .list_failed_command_calls(&list, &command, now)
+                .unwrap();
+            assert_eq!(page.total, total);
+            assert_eq!(page.items.len(), total);
+        }
+        list.status = None;
+        store.0.execute("UPDATE tool_calls SET status='completed',command_failed=NULL WHERE call_uid='old-diff'",[]).unwrap();
         assert_eq!(prior.items[0].call_uid, "old-diff");
         list.window = TimeWindow::All;
         command.previous = false;
@@ -4633,4 +4733,28 @@ mod tests {
                 .unwrap()
         );
     }
+}
+
+#[test]
+fn result_batch_is_atomic_reversible_and_never_marks_a_later_arrival() {
+    let mut db = Store::open(Path::new(":memory:")).unwrap();
+    let mut s = Session {
+        source: "test".into(),
+        id: "one".into(),
+        ..Default::default()
+    };
+    s.results.insert("old".into(), false);
+    s.results.insert("next".into(), false);
+    save(&db.0, &s).unwrap();
+    let mut batch = vec![("test".into(), "one".into(), vec!["old".into()])];
+    batch.push(("test".into(), "absent".into(), vec!["bad".into()]));
+    assert!(db.ack_results(&batch, true).is_err());
+    assert!(!db.session("test", "one").unwrap().results["old"]);
+    batch.pop();
+    db.ack_results(&batch, true).unwrap();
+    let after = db.session("test", "one").unwrap();
+    assert!(after.results["old"] && !after.results["next"]);
+    assert!(db.ack_results(&batch, true).is_err());
+    db.ack_results(&batch, false).unwrap();
+    assert_eq!(db.session("test", "one").unwrap().results, s.results);
 }

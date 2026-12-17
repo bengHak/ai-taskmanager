@@ -634,8 +634,20 @@ impl Board {
                     .gap(px(8.))
                     .child(glyph("git-branch", ACCENT, 14.))
                     .child(txt(active.title, 12., TEXT).flex_1().truncate())
-                    .child(txt(active.metric, 11., MUTED))
-                    .child(tag(active.action, ACCENT)),
+                    .child(txt(
+                        if selected == 0 {
+                            format!("{} {}", tr(Msg::CommonContext), active.metric)
+                        } else {
+                            active.metric.to_owned()
+                        },
+                        11.,
+                        SUB,
+                    ))
+                    .child(txt(
+                        fmt(Msg::OnboardingExampleAction, &[("action", active.action)]),
+                        11.,
+                        MUTED,
+                    )),
             )
             .child(
                 txt(active.summary, 12., SUB)
@@ -883,9 +895,20 @@ impl Board {
                                 txt(tr(Msg::OnboardingLocalCodingAgents), 14., TEXT)
                                     .font_weight(FontWeight::SEMIBOLD),
                             )
-                            .child(badge(tr(Msg::OnboardingAutoDiscovered), GREEN)),
+                            .child(badge(tr(Msg::ConnectionsLocalAutoDiscovery), ACCENT)),
                     )
-                    .child(txt(tr(Msg::OnboardingLocalToolsList), 12., SUB))
+                    .child(
+                        txt(
+                            format!(
+                                "{} · {}",
+                                tr(Msg::ConnectionsSupported),
+                                tr(Msg::OnboardingLocalToolsList)
+                            ),
+                            12.,
+                            SUB,
+                        )
+                        .whitespace_normal(),
+                    )
                     .child(txt(tr(Msg::OnboardingLocalAuto8s), 12., MUTED)),
             )
             .child(glyph("circle-check", GREEN, 18.));

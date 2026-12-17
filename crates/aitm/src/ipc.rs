@@ -33,6 +33,10 @@ pub enum Request {
         query: crate::tool_calls::ListQuery,
         command: crate::tool_calls::commands::CommandFilter,
     },
+    FailedCommandCalls {
+        query: crate::tool_calls::ListQuery,
+        command: crate::tool_calls::commands::CommandFilter,
+    },
     ToolCallStats {
         query: crate::tool_calls::StatsQuery,
     },
@@ -99,6 +103,10 @@ pub enum Request {
         source: String,
         session: String,
         result: String,
+        value: bool,
+    },
+    AckResults {
+        targets: Vec<(String, String, Vec<String>)>,
         value: bool,
     },
     AckIssue {

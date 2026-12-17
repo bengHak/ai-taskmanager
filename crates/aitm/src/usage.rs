@@ -323,6 +323,11 @@ impl Default for Collector {
     }
 }
 
+/// The older report needs the Tokscale binary but not the event adapter.
+pub fn legacy_helper_available() -> bool {
+    locate().is_some()
+}
+
 fn locate() -> Option<PathBuf> {
     let binary = match std::env::var_os("AITM_TOKSCALE_BIN") {
         Some(path) => PathBuf::from(path),

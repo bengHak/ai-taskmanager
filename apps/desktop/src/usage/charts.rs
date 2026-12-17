@@ -37,7 +37,7 @@ pub(super) fn cost(v: &Metrics) -> String {
 pub(super) fn measures(v: &Metrics) -> Div {
     let mut bar = strip()
         .bg(rgb(SURFACE))
-        .gap_x(px(22.))
+        .gap_x(px(14.))
         .gap_y(px(4.))
         .py(px(7.));
     for (name, value) in [
@@ -49,17 +49,18 @@ pub(super) fn measures(v: &Metrics) -> Div {
             row()
                 .gap(px(9.))
                 .child(txt(name, 11.5, SUB))
-                .child(mono(value, 17., TEXT).font_weight(FontWeight::SEMIBOLD)),
+                .child(mono(value, 15., TEXT).font_weight(FontWeight::SEMIBOLD)),
         );
     }
     if v.unpriced > 0 || v.partial > 0 {
         bar = bar.child(txt(
-            format!(
-                "{} {} · {} {}",
-                v.estimated + v.reported + v.stale,
-                tr(Msg::UsageChartsPriced),
-                v.unpriced + v.partial,
-                tr(Msg::UsageChartsUnpricedOrPartial)
+            fmt(
+                Msg::UsagePriceRecords,
+                &[
+                    ("full", &(v.estimated + v.reported + v.stale).to_string()),
+                    ("partial", &v.partial.to_string()),
+                    ("missing", &v.unpriced.to_string()),
+                ],
             ),
             11.,
             AMBER,
@@ -142,7 +143,10 @@ impl Board {
         w: &Window,
         c: &Context<Self>,
     ) -> Div {
-        let screen = r.key.screen;
+        let screen = self.usage.location.screen;
+        let pending = self
+            .usage_query_key(c)
+            .is_some_and(|k| k != r.key && r.key.shares_trend(&k, &r.main));
         let scatter = screen == Screen::Projects && r.key.projects_3d;
         let paired = r.paired();
         let split = r.split(width);
@@ -168,6 +172,14 @@ impl Board {
             );
         }
         let mut body = col().w_full().flex_1().child(summary).child(line());
+        if !self.usage_search.read(c).value().trim().is_empty() {
+            body = body.child(
+                txt(tr(Msg::UsageSearchHint), 11.5, SUB)
+                    .px(px(14.))
+                    .py(px(3.))
+                    .whitespace_normal(),
+            );
+        }
         if !split && (screen != Screen::Agents || r.key.report_3d) {
             let mut heading = self.usage_modes(strip(), table_only, c);
             if paired {
@@ -183,7 +195,7 @@ impl Board {
                 .child(self.usage_groups(heading, false, c))
                 .child(line());
         }
-        if let Some(comparison) = &r.comparison {
+        if !pending && let Some(comparison) = &r.comparison {
             body = body.child(comparison.banner(&r.key).flex_none());
         }
         if r.main.unknown_date.tokens.is_some() || r.main.unknown_date.requests.is_some() {
@@ -212,7 +224,17 @@ impl Board {
             .min_h_0()
             .min_w_0();
         if scatter || paired && !table_only {
-            let chart = self.usage_plot(r, chart_width, w, c);
+            let chart = if pending && let Some(chart) = &r.chart {
+                col().w_full().min_h_full().child(self.usage_chart(
+                    chart,
+                    screen,
+                    chart_width,
+                    w,
+                    c,
+                ))
+            } else {
+                self.usage_plot(r, chart_width, w, c)
+            };
             panes = panes.child(
                 div()
                     .id("usage-plot-pane")
@@ -229,11 +251,14 @@ impl Board {
             panes = panes.child(div().flex_none().w(px(1.)).bg(rgb(LINE)));
         }
         if !scatter && (!paired || split || table_only) {
-            panes = panes.child(
+            let table = if pending {
+                col()
+                    .p(px(12.))
+                    .child(txt(tr(Msg::UsageCalculating), 12., SUB))
+            } else {
                 self.usage_table(r, table_width, w, c)
-                    .w(px(table_width))
-                    .flex_none(),
-            );
+            };
+            panes = panes.child(table.w(px(table_width)).flex_none());
         }
         if split {
             panes = self.usage.split.finish_panes(panes, chart_width, w, c);
@@ -1322,6 +1347,11 @@ mod tests {
                     });
                     draw_virtual(&mut cx);
                     draw_virtual(&mut cx);
+                    let options = cx.debug_bounds("skyline-camera-options").unwrap();
+                    assert!(cx.debug_bounds("skyline-cam-Front").is_none());
+                    assert!(cx.debug_bounds("skyline-cam-reset").is_some());
+                    cx.simulate_click(options.center(), Modifiers::default());
+                    draw_virtual(&mut cx);
                     check_controls(
                         &mut cx,
                         &[
@@ -1359,6 +1389,10 @@ mod tests {
                         });
                     });
                     draw_virtual(&mut cx);
+                    draw_virtual(&mut cx);
+                    assert!(cx.debug_bounds("quota-bg-track-Codex").is_none());
+                    let options = cx.debug_bounds("quota-options-Codex").unwrap();
+                    cx.simulate_click(options.center(), Modifiers::default());
                     draw_virtual(&mut cx);
                     check_controls(
                         &mut cx,
@@ -1427,6 +1461,11 @@ mod tests {
                         loc,
                         "projects_header",
                     );
+                    let options = cx.debug_bounds("scatter-camera-options").unwrap();
+                    assert!(cx.debug_bounds("scatter-cam-Front").is_none());
+                    assert!(cx.debug_bounds("scatter-cam-reset").is_some());
+                    cx.simulate_click(options.center(), Modifiers::default());
+                    draw_virtual(&mut cx);
                     check_controls(
                         &mut cx,
                         &[

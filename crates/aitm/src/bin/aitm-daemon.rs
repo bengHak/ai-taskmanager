@@ -219,6 +219,16 @@ fn main() -> Result<()> {
                         tool_calls_page = Some(page);
                         return Ok(None);
                     }
+                    Request::FailedCommandCalls { query, command } => {
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        let page = db
+                            .lock()
+                            .unwrap()
+                            .list_failed_command_calls(&query, &command, now_ms)?;
+                        tool_calls_revision = Some(page.revision);
+                        tool_calls_page = Some(page);
+                        return Ok(None);
+                    }
                     Request::CommandToolCalls { query, command } => {
                         let now_ms = chrono::Utc::now().timestamp_millis();
                         let store = db.lock().unwrap();
@@ -467,6 +477,7 @@ fn main() -> Result<()> {
                         | Request::Usage { .. }
                         | Request::ToolCalls { .. }
                         | Request::CommandToolCalls { .. }
+                        | Request::FailedCommandCalls { .. }
                         | Request::ToolCallStats { .. }
                         | Request::CommandStats { .. }
                         | Request::RecordToolCalls { .. }
@@ -609,6 +620,10 @@ fn main() -> Result<()> {
                             value,
                         } => {
                             db.ack(&source, &session, &result, value)?;
+                            Ok(None)
+                        }
+                        Request::AckResults { targets, value } => {
+                            db.ack_results(&targets, value)?;
                             Ok(None)
                         }
                         Request::AckIssue {

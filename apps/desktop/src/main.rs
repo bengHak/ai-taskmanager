@@ -128,11 +128,18 @@ struct Board {
     connection_source: Option<String>,
     doctor: doctor::Doctor,
     setup: Option<connections::SetupFiles>,
+    host_review: Option<(uuid::Uuid, aitm::setup::ChromeHostStatus)>,
     chrome_host: aitm::setup::ChromeHostStatus,
     chrome_check: connections::ChromeCheck,
     onboarding: onboarding::State,
     notice: String,
+    result_undo: monitor::ResultBatch,
+    result_batch_error: bool,
+    show_collector_error: bool,
     collector_notice_active: bool,
+    short_search: bool,
+    return_generation: u64,
+    return_notice: Option<(Key, String)>,
     fallback: bool,
     rescanning: bool,
     browser_syncing: Option<Key>,
@@ -186,6 +193,9 @@ impl Board {
                 b.prompts = feed.prompts.clone();
                 b.tool_calls_revision = feed.tool_calls_revision;
                 b.status = feed.status.clone();
+                if b.status.is_none() {
+                    b.show_collector_error = false;
+                }
                 b.received = feed.received;
                 if reconnected {
                     b.tool_calls.on_collector_reconnected();
@@ -203,6 +213,7 @@ impl Board {
             }),
             c.subscribe(&search, |b, _, e: &InputEvent, c| {
                 if matches!(e, InputEvent::Change) {
+                    b.clear_return_notice();
                     b.detail = false;
                     if !matches!(b.page, Page::History | Page::Performance) {
                         b.page = Page::Monitor;
@@ -298,11 +309,18 @@ impl Board {
             connection_source: None,
             doctor: Default::default(),
             setup: connections::SetupFiles::locate(),
+            host_review: None,
             chrome_host: aitm::setup::chrome_host_status(),
             chrome_check: connections::ChromeCheck::default(),
             onboarding: onboarding::State::new(),
             notice: String::new(),
+            result_undo: Vec::new(),
+            result_batch_error: false,
+            show_collector_error: false,
             collector_notice_active: false,
+            short_search: false,
+            return_generation: 0,
+            return_notice: None,
             fallback: false,
             rescanning: false,
             browser_syncing: None,
@@ -544,17 +562,24 @@ impl Board {
         }
     }
     fn refresh_localized_placeholders(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        let placeholder = |full| {
+            tr(if self.short_search {
+                Msg::ToolCallsSearch
+            } else {
+                full
+            })
+        };
         self.search.update(c, |input, c| {
-            input.set_placeholder(tr(Msg::NavSearchSessions), w, c);
+            input.set_placeholder(placeholder(Msg::NavSearchSessions), w, c);
         });
         self.rename.update(c, |input, c| {
             input.set_placeholder(tr(Msg::MainPlaceholderSessionName), w, c);
         });
         self.usage_search.update(c, |input, c| {
-            input.set_placeholder(tr(Msg::NavSearchUsage), w, c);
+            input.set_placeholder(placeholder(Msg::NavSearchUsage), w, c);
         });
         self.tool_calls_search.update(c, |input, c| {
-            input.set_placeholder(tr(Msg::NavSearchToolCalls), w, c);
+            input.set_placeholder(placeholder(Msg::NavSearchToolCalls), w, c);
         });
         self.session_tool_calls_search.update(c, |input, c| {
             input.set_placeholder(tr(Msg::MainPlaceholderFilterToolTarget), w, c);
@@ -711,7 +736,7 @@ impl Board {
             return;
         }
         self.browser_syncing = Some(key.clone());
-        self.fallback = false;
+        self.clear_return_notice();
         self.notice = tr(Msg::MainNoticeRequestingChromeSnapshot).into();
         c.notify();
         let request_key = key.clone();
@@ -795,27 +820,35 @@ impl Board {
         })
         .detach();
     }
-    fn repair_chrome_host(&mut self) {
+    fn review_chrome_host(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        self.refresh_chrome_host();
+        if self.chrome_host.extension_id().is_some() && !self.chrome_host.is_ready() {
+            self.host_review = Some((uuid::Uuid::new_v4(), self.chrome_host.clone()));
+            self.root.focus(w, c);
+        }
+    }
+    fn confirm_chrome_host(&mut self, review: uuid::Uuid) {
+        if self
+            .host_review
+            .as_ref()
+            .is_none_or(|(id, _)| *id != review)
+        {
+            return;
+        }
+        let Some((_, host)) = self.host_review.take() else {
+            return;
+        };
+        self.refresh_chrome_host();
+        if self.chrome_host != host {
+            self.notice = tr(Msg::ConnectionsCheckChromeBridge).into();
+            return;
+        }
+
         let Some(binary) = self.aitm_binary_path() else {
             self.notice = tr(Msg::MainNoticeBinaryNotFound).into();
             return;
         };
         if let Some(ext_id) = self.chrome_host.extension_id().map(str::to_owned) {
-            #[cfg(target_os = "macos")]
-            if self.chrome_host.is_ready() {
-                match aitm::setup::refresh_staged_chrome_host(&binary) {
-                    Ok(()) => {
-                        self.refresh_chrome_host();
-                        self.notice = tr(Msg::MainNoticeChromeBridgeRefreshed).into();
-                    }
-                    Err(err) => {
-                        let err_s = err.to_string();
-                        self.notice =
-                            fmt(Msg::MainNoticeChromeBridgeRefreshFailed, &[("err", &err_s)]);
-                    }
-                }
-                return;
-            }
             match aitm::setup::register_chrome_host(&binary, &ext_id) {
                 Ok(_) => {
                     self.refresh_chrome_host();
@@ -852,7 +885,14 @@ impl Board {
         }
         self.prompts.get(&s.source)?.get(&s.id)
     }
+    fn clear_return_notice(&mut self) {
+        self.return_generation += 1;
+        self.return_notice = None;
+        self.fallback = false;
+    }
     fn select(&mut self, key: Key) {
+        self.host_review = None;
+        self.clear_return_notice();
         if self.page == Page::Usage {
             self.usage.detail = None;
         }
@@ -878,7 +918,6 @@ impl Board {
         self.inspector_scroll.set_offset(Point::default());
         self.editing = false;
         self.notice.clear();
-        self.fallback = false;
     }
     pub(crate) fn open_session_detail_from_usage(&mut self, key: Key) {
         if self.data.get_session(&key.0, &key.1).is_some() {
@@ -887,6 +926,8 @@ impl Board {
         }
     }
     fn go(&mut self, page: Page) {
+        self.host_review = None;
+        self.clear_return_notice();
         if self.page == Page::Usage && page != Page::Usage {
             self.usage.cancel_resize();
             self.dismiss_usage_dates();
@@ -902,6 +943,7 @@ impl Board {
         self.notice.clear();
     }
     fn close_detail(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        self.clear_return_notice();
         self.detail = false;
         self.show_all_events = false;
         self.editing = false;
@@ -1005,6 +1047,13 @@ impl Board {
             },
             &ok,
         ) {
+            if self
+                .result_undo
+                .iter()
+                .any(|(src, sid, ids)| src == &key.0 && sid == &key.1 && ids.contains(&id))
+            {
+                self.result_undo.clear();
+            }
             let mut remaining = 0;
             self.edit_feed_session(c, &key.0, &key.1, |s| {
                 s.results.insert(id, value);
@@ -1048,6 +1097,7 @@ impl Board {
             self.go(Page::Monitor);
         }
         if self.detail_expanded || f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
+            self.clear_return_notice();
             self.detail = false;
         }
         self.active_search().update(c, |s, c| s.focus(w, c));
@@ -1062,6 +1112,21 @@ impl Board {
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, c: &mut Context<Self>) {
         let k = &e.keystroke;
         let key = k.key.as_str();
+        if self.host_review.is_some() {
+            if key == "escape" {
+                self.host_review = None;
+                self.root.focus(w, c);
+                c.stop_propagation();
+                c.notify();
+            }
+            return;
+        }
+        if key == "escape" && self.doctor.cancel_review() {
+            self.root.focus(w, c);
+            c.stop_propagation();
+            c.notify();
+            return;
+        }
         let source_search = self.page == Page::Settings
             && self.settings_section == SettingsSection::Observation
             && self.connection_source.is_none()
@@ -1079,6 +1144,13 @@ impl Board {
             self.focus_search(w, c);
         } else if self.page == Page::Usage && self.usage_key(e, search, w, c) {
             // Handled by the dashboard.
+        } else if self.page == Page::ToolCalls
+            && !self.detail
+            && !search
+            && ((k.modifiers.alt && key == "left") || (k.modifiers.platform && key == "["))
+            && self.tool_calls.global.back_from_command()
+        {
+            self.root.focus(w, c);
         } else if key == "escape" {
             if search || source_search || session_tool_search || extension_focused {
                 self.root.focus(w, c);
@@ -1174,7 +1246,9 @@ impl Board {
     fn zoom(&mut self, inside: bool) {
         self.span = if inside { self.span / 2 } else { self.span * 2 }.clamp(60_000, 3_600_000);
     }
-    fn top(&self, compact: bool, c: &Context<Self>) -> Div {
+    fn top(&self, width: f32, c: &Context<Self>) -> Div {
+        let compact = width < 1260.;
+        let narrow = width < COMPACT_BREAKPOINT;
         let mut bar = row()
             .h(px(density::TOP_BAR_H))
             .px(px(if compact {
@@ -1188,11 +1262,13 @@ impl Board {
             .border_b_1()
             .border_color(rgb(LINE))
             .child(aitm_logo(if compact { 20. } else { 22. }))
-            .child(
-                txt("AITM", if compact { 14.5 } else { 15.5 }, TEXT)
-                    .font_weight(FontWeight::BOLD)
-                    .mr(px(if compact { 4. } else { 10. })),
-            );
+            .when(!narrow, |bar| {
+                bar.child(
+                    txt("AITM", if compact { 14.5 } else { 15.5 }, TEXT)
+                        .font_weight(FontWeight::BOLD)
+                        .mr(px(if compact { 4. } else { 10. })),
+                )
+            });
         for (page, name, debug_id) in [
             (Page::Monitor, "activity", "nav-tab-monitor"),
             (Page::Performance, "gauge", "nav-tab-performance"),
@@ -1209,14 +1285,20 @@ impl Board {
                     b.go(page);
                     if page == Page::Settings && b.settings_section == SettingsSection::Observation
                     {
-                        b.run_doctor(None, c);
+                        b.check_doctor(c);
                     }
                 })
                 .debug_selector(move || debug_id.into())
                 .aria_selected(active)
                 .h(px(28.))
                 .rounded(px(7.))
-                .px(px(if compact { 6. } else { 10. }))
+                .px(px(if narrow {
+                    4.
+                } else if compact {
+                    6.
+                } else {
+                    10.
+                }))
                 .gap(px(if compact { 4. } else { 6. }))
                 .bg(if active {
                     rgb(SELECTED)
@@ -1242,7 +1324,7 @@ impl Board {
                         s.bg(rgb(RAISED)).text_color(rgb(TEXT))
                     }
                 })
-                .when(!compact || page == Page::Monitor, |tab| {
+                .when(!compact || (!narrow && page == Page::Monitor), |tab| {
                     tab.child(glyph(name, if active { ACCENT } else { MUTED }, 13.5))
                 })
                 .child(if page == Page::Monitor {
@@ -1254,8 +1336,6 @@ impl Board {
             );
         }
         let search_empty = self.active_search().read(c).value().is_empty();
-        let loc = locale();
-        let compact_latin_euro = compact && matches!(loc, Locale::Es | Locale::De | Locale::Fr);
         // Search stays last so Cmd/Ctrl+K followed by Tab reaches the first page control.
         bar.child(div().flex_1())
             .child(self.doctor_status_button(compact, c))
@@ -1269,13 +1349,7 @@ impl Board {
                         | Page::Performance
                 ),
                 |bar| {
-                    let search_w = match (compact, loc.is_cjk(), compact_latin_euro, self.page) {
-                        (false, _, _, _) => 204.,
-                        (true, true, _, _) => 148.,
-                        (true, false, true, _) => 152.,
-                        (true, false, false, Page::Monitor | Page::ToolCalls | Page::Usage) => 140.,
-                        (true, false, false, _) => 124.,
-                    };
+                    let search_w = if narrow { 144. } else { 214. };
                     let mut input = Input::new(self.active_search())
                         .small()
                         .appearance(false)
@@ -1303,6 +1377,7 @@ impl Board {
                             .debug_selector(|| "nav-search-box".into())
                             .h(px(28.))
                             .w(px(search_w))
+                            .flex_none()
                             .px(px(7.))
                             .rounded(px(7.))
                             .bg(rgb(BG))
@@ -1325,9 +1400,71 @@ impl Render for Board {
         if self.detail {
             self.ensure_terminal_origin(c);
         }
+        if let Some((id, host)) = &self.host_review {
+            let id = *id;
+            return with_font_fallbacks(
+                col()
+                    .size_full()
+                    .bg(rgb(BG))
+                    .font_family(".SystemUIFont")
+                    .items_center()
+                    .justify_center(),
+                locale(),
+            )
+            .track_focus(&self.root)
+            .capture_key_down(c.listener(|b, e, w, c| b.key(e, w, c)))
+            .child(
+                col()
+                    .w_full()
+                    .max_w(px(510.))
+                    .p(px(20.))
+                    .gap(px(12.))
+                    .bg(rgb(SURFACE))
+                    .rounded(px(10.))
+                    .child(title(tr(Msg::DoctorReview)))
+                    .child(txt(tr(Msg::DoctorHostImpact), 13., SUB).whitespace_normal())
+                    .child(mono(
+                        format!(
+                            "{} · {}",
+                            tr(Msg::ConnectionsExtId),
+                            host.extension_id().unwrap_or_default()
+                        ),
+                        12.,
+                        TEXT,
+                    ))
+                    .child(
+                        row()
+                            .justify_end()
+                            .child(button(
+                                "chrome-cancel",
+                                tr(Msg::CommonCancel),
+                                false,
+                                c,
+                                |b, w, c| {
+                                    b.host_review = None;
+                                    b.root.focus(w, c);
+                                },
+                            ))
+                            .child(button(
+                                "chrome-confirm",
+                                tr(Msg::DoctorConfirm),
+                                true,
+                                c,
+                                move |b, w, c| {
+                                    b.confirm_chrome_host(id);
+                                    b.root.focus(w, c);
+                                },
+                            )),
+                    ),
+            );
+        }
         let viewport_width = f32::from(w.viewport_size().width);
         let viewport_height = f32::from(w.viewport_size().height);
         let compact = viewport_width < COMPACT_BREAKPOINT;
+        if self.short_search != compact {
+            self.short_search = compact;
+            self.refresh_localized_placeholders(w, c);
+        }
         let full_detail = self.detail && (compact || self.detail_expanded);
         if full_detail && self.row_focus.values().any(|f| f.is_focused(w)) {
             self.root.focus(w, c);
@@ -1377,7 +1514,7 @@ impl Render for Board {
         .child(if self.page == Page::Onboarding {
             self.onboarding_top(compact, c)
         } else {
-            self.top(compact, c)
+            self.top(viewport_width, c)
         });
         if let Some(e) = &self.status
             && !matches!(self.page, Page::Settings | Page::Onboarding)
@@ -1391,10 +1528,34 @@ impl Render for Board {
                     .border_b_1()
                     .border_color(rgb(BORDER_SUBTLE))
                     .child(
-                        txt(e.clone(), 11.5, AMBER)
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_normal(),
+                        txt(
+                            self.received.map_or_else(
+                                || tr(Msg::CollectorConnecting).to_owned(),
+                                |at| {
+                                    format!(
+                                        "{} · {} {}",
+                                        tr(Msg::CollectorOffline),
+                                        tr(Msg::MonitorLastSeen),
+                                        clock(at)
+                                    )
+                                },
+                            ),
+                            11.5,
+                            AMBER,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal(),
+                    )
+                    .child(
+                        button(
+                            "collector-details",
+                            tr(Msg::CommonDetails),
+                            self.show_collector_error,
+                            c,
+                            |b, _, _| b.show_collector_error ^= true,
+                        )
+                        .aria_expanded(self.show_collector_error),
                     )
                     .child(button(
                         "banner-restart-collector",
@@ -1404,6 +1565,15 @@ impl Render for Board {
                         |b, _, c| b.restart_collector(c),
                     )),
             );
+            if self.show_collector_error {
+                root = root.child(
+                    txt(e.clone(), 11.5, SUB)
+                        .w_full()
+                        .px(px(density::PAGE_PAD_X))
+                        .py(px(4.))
+                        .whitespace_normal(),
+                );
+            }
         }
         if self.page == Page::Monitor
             && !full_detail

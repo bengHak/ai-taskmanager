@@ -300,6 +300,8 @@ def main():
             absent(registered)
             capture("chrome-getting-started-invalid")
             button(repair)
+            wait(tr("변경 내용 확인", "Review changes"))
+            button(tr("변경 적용", "Apply changes"))
             assert_repaired()
             capture("chrome-getting-started-repaired")
             button(tr("가이드 닫기", "Close guide"))
@@ -313,6 +315,8 @@ def main():
             wait(invalid)
             absent(registered)
             button(repair)
+            wait(tr("변경 내용 확인", "Review changes"))
+            button(tr("변경 적용", "Apply changes"))
             assert_repaired()
             capture("chrome-connections-repaired")
             print("Passed Chrome host transport controls, Doctor, and re-registration from both desktop surfaces.")
@@ -446,7 +450,7 @@ def main():
             wait("button Codex")
             wait("button Antigravity")
             # Tree List still shows all sessions, while Timeline defaults to Running and shows 0-running empty state with reset CTA.
-            button("모니터")
+            button("세션 탐색기")
             wait("도구 / 브랜치")
             wait("Example Codex")
             wait(antigravity_label)
@@ -495,8 +499,8 @@ def main():
             def issue_count(count):
                 return tr("관측 문제", "Observation Issues") + f"   {count}"
 
-            english_connected = "Connected" if env.get("AITM_QA_WINDOW") == "compact" else "Local connected"
-            wait(tr("로컬 연결 정상", english_connected))
+            english_connected = "Collector connected"
+            wait(tr("수집기 연결됨", english_connected))
             target, other = str(uuid.uuid4()), str(uuid.uuid4())
             rollout, turn = start_rollout(Path(env["CODEX_HOME"]), target)
             for session in (target, other):
@@ -520,13 +524,15 @@ def main():
             assert {s["id"]: s for s in json.loads(cli("snapshot"))["sessions"]} == before
             capture("codex-doctor-ready")
             button(tr("이 세션 복구", "Repair this session"))
+            wait(tr("변경 내용 확인", "Review changes"))
+            button(tr("변경 적용", "Apply changes"))
             wait(tr("세션 종료 상태 확인", "Verified terminal state for this session"))
             capture("codex-doctor-repaired")
             after = {s["id"]: s for s in json.loads(cli("snapshot"))["sessions"]}
             assert after[other] == before[other]
             assert list(after[target]["runs"]) == list(before[target]["runs"])
             assert [m["phase"] for m in after[target]["marks"]] == ["Generating", "Gap", "Completed"]
-            button(tr("‹  모니터", "‹  Explorer"))
+            button(tr("‹  세션 탐색기", "‹  Session Explorer"))
             if env.get("AITM_QA_WINDOW") == "compact":
                 wait("text " + target)
                 wait(tr("관측 공백", "Observation gap"))
@@ -556,8 +562,8 @@ def main():
             agy_dir = Path(env["GEMINI_CLI_HOME"]) / "antigravity-cli"
             agy_dir.mkdir(parents=True, exist_ok=True)
 
-            english_connected = "Connected" if env.get("AITM_QA_WINDOW") == "compact" else "Local connected"
-            wait(tr("로컬 연결 정상", english_connected))
+            english_connected = "Collector connected"
+            wait(tr("수집기 연결됨", english_connected))
 
             # 1. Direct Settings -> Observation open auto-runs read-only Doctor immediately.
             button(tr("설정", "Settings"))
@@ -605,11 +611,11 @@ def main():
             before = {s["id"]: s for s in json.loads(cli("snapshot"))["sessions"]}
 
             # 3. Monitor Observation Issues strip shows Doctor entry button beside Ack all.
-            button(tr("모니터", "Explorer"))
+            button(tr("세션 탐색기", "Session Explorer"))
             wait(issue_count(3))
             click(r"button .*" + re.escape(issue_count(3)))
             wait("button " + tr("진단 실행 · Doctor", "Run Doctor"))
-            wait("button " + tr("모두 확인함", "Acknowledge all"))
+            wait("button " + tr("관측 문제 3건 확인", "Acknowledge issues (3)"))
             capture(f"doctor-monitor-issues-{loc_tag}")
 
             # 4. Clicking Run Doctor opens Observation Doctor with live batch summary & Doctor Fix CTA.
@@ -624,6 +630,12 @@ def main():
 
             # 5. Execute global Doctor Fix from GUI and verify UI + persisted DB state.
             button(tr("자동 복구 (Doctor Fix)", "Doctor Fix"))
+            wait(tr("변경 내용 확인", "Review changes"))
+            button(tr("취소", "Cancel"))
+            assert {s["id"]: s for s in json.loads(cli("snapshot"))["sessions"]} == before
+            button(tr("자동 복구 (Doctor Fix)", "Doctor Fix"))
+            wait(tr("변경 내용 확인", "Review changes"))
+            button(tr("변경 적용", "Apply changes"))
             wait(tr("일부 항목 자동 복구 확인", "Verified partial repairs"))
             wait(tr("복구 2/2건", "Fixed 2 of 2"))
             wait(tr("남은 관측 문제 1건", "1 remaining"))
@@ -639,7 +651,7 @@ def main():
             assert after[codex_unfixable] == before[codex_unfixable]
 
             # 6. Monitor Observation Issues count updates from 3 to 1; healthy/completed Session Detail has Doctor button.
-            button(tr("모니터", "Explorer"))
+            button(tr("세션 탐색기", "Session Explorer"))
             wait(issue_count(1))
             click(r"button .*" + re.escape(issue_count(1)))
             click(r"button .*" + codex_ok[:8] + r".*" + tr("완료", "Completed"))
@@ -652,7 +664,7 @@ def main():
             # 7. Single-session Doctor Fix flow from GUI.
             agy_single = str(uuid.uuid4())
             seed_idle(agy_single, 2)
-            button(tr("모니터", "Explorer"))
+            button(tr("세션 탐색기", "Session Explorer"))
             wait(issue_count(2))
             click(r"button .*" + re.escape(issue_count(2)))
             click(r"button .*" + agy_single[:8])
@@ -660,6 +672,8 @@ def main():
             button(tr("연결 확인", "Check connection"))
             wait(tr("이 세션 복구 (Doctor Fix)", "Repair this session (Doctor Fix)"))
             button(tr("이 세션 복구 (Doctor Fix)", "Repair this session (Doctor Fix)"))
+            wait(tr("변경 내용 확인", "Review changes"))
+            button(tr("변경 적용", "Apply changes"))
             wait(tr("유휴 상태 복원 확인", "Verified idle state and cleared observation issue"))
             single_saved = next(
                 s for s in json.loads(cli("snapshot"))["sessions"] if s["id"] == agy_single
@@ -671,7 +685,7 @@ def main():
             # exclude the unrelated Codex issue throughout the repair.
             agy_scoped = str(uuid.uuid4())
             seed_idle(agy_scoped, 3)
-            button(tr("모니터", "Explorer"))
+            button(tr("세션 탐색기", "Session Explorer"))
             wait(issue_count(2))
             button(tr("타임라인", "Timeline"))
             click(r"button .*" + re.escape(issue_count(2)))
@@ -679,13 +693,15 @@ def main():
             capture(f"doctor-timeline-issues-{loc_tag}")
             button(tr("진단 실행 · Doctor", "Run Doctor"))
             wait(tr("관측 문제 2건", "2 observation issues"))
-            button("Antigravity · Doctor")
+            button(tr("Antigravity · 소스 진단", "Antigravity · Inspect source"))
             wait(tr("관측 문제 1건", "1 observation issue"))
             wait(tr("자동 복구 가능 1건", "1 fixable"))
             button(tr("진단 실행", "Run Doctor"))
             wait("button " + tr("자동 복구 (Doctor Fix)", "Doctor Fix"))
             capture(f"doctor-source-before-{loc_tag}")
             button(tr("자동 복구 (Doctor Fix)", "Doctor Fix"))
+            wait(tr("변경 내용 확인", "Review changes"))
+            button(tr("변경 적용", "Apply changes"))
             wait(tr("복구 1/1건", "Fixed 1 of 1"))
             wait(tr("남은 관측 문제 0건", "0 remaining"))
             capture(f"doctor-source-after-{loc_tag}")
@@ -694,16 +710,16 @@ def main():
             assert saved[codex_unfixable] == before[codex_unfixable]
             button(tr("모든 소스 보기", "Show all sources"))
             wait(tr("수동 확인 1건", "1 manual"))
-            button(tr("모니터", "Explorer"))
+            button(tr("세션 탐색기", "Session Explorer"))
             button(tr("설정", "Settings"))
             wait(tr("수동 확인 1건", "1 manual"))
-            button(tr("모니터", "Explorer"))
-            button(tr("로컬 연결 정상", english_connected) + " · Doctor")
+            button(tr("세션 탐색기", "Session Explorer"))
+            button(tr("수집기 연결됨", english_connected) + " · Doctor")
             wait(tr("전체 소스", "All sources"))
             wait(tr("수동 확인 1건", "1 manual"))
-            button(tr("세션 진단", "Inspect"))
+            button(tr("세션 진단", "Inspect session"))
             wait(tr("세션 · 진행 중 작업의 관측 연결 끊김", "Session · Observer disconnected"))
-            button(tr("‹  모니터", "‹  Explorer"))
+            button(tr("‹  세션 탐색기", "‹  Session Explorer"))
             wait(tr("세션 상세", "Session Detail"))
             wait("text " + codex_unfixable)
             print(f"Passed desktop Doctor Fix GUI in {loc_tag} with auto-diagnosis, Explorer and Timeline, "
@@ -713,9 +729,8 @@ def main():
             def tr(ko, en):
                 return en if env.get("AITM_LOCALE") == "en" else ko
 
-            def log(count, scoped=True):
-                prefix = "" if scoped else "전체 "
-                wait(tr(f"text {prefix}툴콜 로그 ({count}건)", f"Tool Call Log ({count})"))
+            def log(count):
+                wait(tr(f"text 툴콜 로그 ({count}건)", f"Tool Call Log ({count})"))
 
             stats = tr("통계", "Stats")
             command_tab = tr("명령어별", "By Command")
@@ -754,12 +769,12 @@ def main():
             capture("04-originating-session")
             button(tr("닫기", "Close"))
             button(f"{command_pill}: git status ✕")
-            log(2, scoped=False)
+            log(2)
             wait("argument-only")
             absent("qa-older")
             wait("Value: exec")
             button(tr("초기화", "Reset"))
-            log(5, scoped=False)
+            log(5)
             button(stats)
             wait("button git diff")
             button("git diff")
@@ -861,6 +876,10 @@ def main():
             wait(tr("명령어: git status ✕", "Command: git status ✕"))
             wait(tr("소스: Codex ▾", "Source: Codex ▾"))
             wait("command-model ✕")
+            wait(tr("툴콜 로그 (1건)", "Tool Call Log (1)"))
+            wait("git status qa-timed")
+            absent("qa-untimed")
+            press("tc-command-outcome")
             wait(tr("툴콜 로그 (2건)", "Tool Call Log (2)"))
             wait("git status qa-untimed")
             wait("git status qa-timed")
@@ -942,6 +961,11 @@ def main():
             wait("git diff qa-prior-failure · QA Command Session · " + tr("중단", "Interrupted"))
             capture("05-prior-only-log")
             press("tc-log-status-failed")
+            wait(tr("현재 필터와 일치하는 툴콜이 없습니다.", "No tool calls match the active filters."))
+            press("tc-log-status-interrupted")
+            wait(tr("text 툴콜 로그 (1건)", "Tool Call Log (1)"))
+            wait("git diff qa-prior-failure · QA Command Session · " + tr("중단", "Interrupted"))
+            press("tc-log-status-unknown")
             wait(tr("현재 필터와 일치하는 툴콜이 없습니다.", "No tool calls match the active filters."))
             press("tc-log-reset")
             press("tc-layout-stats")
@@ -1059,8 +1083,8 @@ def main():
             def tr(ko, en):
                 return en if english else ko
 
-            def log(count, command=True):
-                title = "툴콜 로그" if command else "전체 툴콜 로그"
+            def log(count, filtered=True):
+                title = "툴콜 로그" if filtered else "전체 툴콜 로그"
                 wait(tr(f"text {title} ({count}건)", f"Tool Call Log ({count})"))
 
             def top(*markers):
@@ -1076,16 +1100,16 @@ def main():
             press(tr("툴콜", "Tool Calls"))
             press("tc-win-1h")
             press("tc-layout-log")
-            log(214, command=False)
+            log(214)
             top("qa-control")
             press("tc-log-sort-slowest")
             top("qa-other-client", "qa-other-model", "qa-control", "qa-rank-slowest")
             search = tr("툴콜 검색", "Search tool calls")
             set_field(search, "qa-rank-tie")
-            log(2, command=False)
+            log(2)
             top("qa-rank-tie-new", "qa-rank-tie-old")
             set_field(search, "")
-            log(214, command=False)
+            log(214)
             press("tc-log-sort-newest")
             top("qa-control")
             press("tc-layout-stats")
@@ -1150,10 +1174,10 @@ def main():
             wait(tr("이름 편집", "Edit name"))
             press("session-tool-calls-toggle")
             press("session-tool-calls-open-global")
-            log(216, command=False)
+            log(216)
             top("qa-control", "qa-prior-status", "qa-prior-slow", "qa-rank-slowest", "qa-rank-promoted")
             press("tc-log-reset")
-            log(218, command=False)
+            log(218, filtered=False)
             top("qa-control")
             press("tc-win-1h")
             press("tc-layout-stats")
@@ -1295,7 +1319,7 @@ def main():
                     return en if env["AITM_LOCALE"] == "en" else ko
 
                 compact = env.get("AITM_QA_WINDOW") == "compact"
-                wait(tr("로컬 연결 정상", "Connected" if compact else "Local connected"))
+                wait(tr("수집기 연결됨", "Collector connected"))
                 issues = tr("관측 문제", "Observation Issues")
                 repair = tr("이 세션 복구 (Doctor Fix)", "Repair this session (Doctor Fix)")
                 sid = "1567b53e-591b-43bd-9949-46e42b549867"
@@ -1319,19 +1343,21 @@ def main():
                     db.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, status TEXT, killed INTEGER, last_modified_time TEXT)")
                     db.execute("INSERT INTO conversation_summaries VALUES (?, 'CASCADE_RUN_STATUS_IDLE', 0, ?)", (sid,dt.datetime.now(dt.timezone.utc).isoformat()))
                 button(repair)
+                wait(tr("변경 내용 확인", "Review changes"))
+                button(tr("변경 적용", "Apply changes"))
                 wait(tr("유휴 상태 복원 확인", "Verified idle state and cleared observation issue"))
                 capture("idle-doctor-repaired")
                 saved = json.loads(cli("snapshot"))["sessions"][0]
                 assert saved["agent_state"]=="done" and saved["marks"][-1]["phase"]=="Inactive"
                 assert any(m["phase"]=="Gap" for m in saved["marks"]) and not saved.get("acknowledged_issue")
-                button(tr("‹  모니터", "‹  Explorer"))
+                button(tr("‹  세션 탐색기", "‹  Session Explorer"))
                 if compact:
                     wait("text " + sid)
                     button(tr("닫기", "Close"))
                 wait(issues + "   0")
                 print("Passed desktop Doctor entry, scoped idle repair, and issue-list refresh.")
                 return
-            wait("로컬 연결 정상")
+            wait("수집기 연결됨")
             if args.local_only:
                 wait("관측된 세션이 없습니다")
                 local_journey()
@@ -1356,10 +1382,11 @@ def main():
             wait("마우스 호버로 펼치기")
             capture("00-onboarding-4-finish")
             button("끔")
-            button("모니터 시작하기")
+            button("세션 탐색기 열기")
             assert (Path(env["AITM_HOME"]) / "onboarding").is_file()
             wait("관측된 세션이 없습니다")
-            wait("도구 / 브랜치")
+            wait("button 연결 상태 보기")
+            absent("도구 / 브랜치")
             absent("button 지금")
             capture("00-empty-monitor")
             if args.onboarding_only:
@@ -1371,10 +1398,11 @@ def main():
             wait("아직 감지된 소스가 없습니다")
             button("연결 설정 열기")
             wait("Chrome 연결 방법")
-            button("모니터")
+            button("세션 탐색기")
             button("연결 상태 보기")
             button("Chrome 연결 방법")
-            wait("등록 명령 복사")
+            wait("등록하려면 확장 ID 32자를 입력하세요.")
+            wait("바로 등록")
             assert "button 등록 명령 복사" not in tree()
             set_field("Chrome 확장 ID", "invalid")
             wait("소문자 32자")
@@ -1386,7 +1414,7 @@ def main():
             wait("아직 기록된 이벤트가 없습니다")
             capture("02-empty-history")
             cli("demo")
-            button("모니터")
+            button("세션 탐색기")
             wait("9개 세션")
             for label in ["응답 필요   2","실행 중   4","미확인 결과   2","관측 문제   1"]: wait(label)
             button("응답 필요   2")
@@ -1400,9 +1428,9 @@ def main():
             capture("03-monitor-list")
             button("설정")
             button("일반")
-            click(r"checkbox .*타임라인 표시")
-            assert re.search(r"타임라인 표시, Value: 1", tree())
-            button("모니터")
+            click(r"checkbox .*타임라인")
+            assert re.search(r"타임라인, Value: 1", tree())
+            button("세션 탐색기")
             wait("button 지금")
             absent("도구 / 브랜치")
             # Timeline defaults to Running (실행 중) active on open.
@@ -1491,7 +1519,7 @@ def main():
             hotkey("cmd+k")
             type_text("NoSuchSession")
             wait("검색과 일치하는 실행 중인 세션이 없습니다")
-            button("모니터")
+            button("세션 탐색기")
             wait("일치하는 세션이 없습니다")
             button("필터 해제")
             wait("문서 초안")
@@ -1611,7 +1639,7 @@ def main():
             button("닫기")
 
             # Tool Calls: per-session reusable component in Detail sidebar + global Tool Calls tab (51 demo calls).
-            button("모니터")
+            button("세션 탐색기")
             wait("도구 / 브랜치")
             button("테스트 보강")
             wait("툴콜 18")
@@ -1639,13 +1667,13 @@ def main():
             button("툴콜 18")
             absent("cargo test -p aitm --test lifecycle")
             button("전체 보기 ↗")
-            wait("전체 툴콜 로그 (18건)")
+            wait("툴콜 로그 (18건)")
             click(r"button 세션: [^\n]+ ✕")
             wait("전체 툴콜 로그 (51건)")
             wait("총 호출")
             # Time window pills (1시간 / 24시간 / 7일 / 전체) all work cleanly.
             button("1시간")
-            wait("전체 툴콜 로그 (51건)")
+            wait("툴콜 로그 (51건)")
             button("24시간")
             button("7일")
             button("전체")
@@ -1658,7 +1686,7 @@ def main():
             # Click a tool row in By Tool stats to cross-filter the log below immediately.
             click(r"button Bash · 4")
             wait("도구: Bash ✕")
-            wait("전체 툴콜 로그 (4건)")
+            wait("툴콜 로그 (4건)")
             wait("cargo test oauth_callback")
             # Check By Source and By Model stats tabs.
             click(r"button 소스별 \(\d+\)")
@@ -1673,14 +1701,14 @@ def main():
             # Cmd+K / search on Tool Calls tab filters matching calls (4 oauth_callback calls: Read, Edit, 2x Bash).
             hotkey("cmd+k")
             set_field("툴콜 검색", "oauth_callback")
-            wait("전체 툴콜 로그 (4건)")
+            wait("툴콜 로그 (4건)")
             wait("cargo test oauth_callback")
             set_field("툴콜 검색", "")
             wait("전체 툴콜 로그 (51건)")
             capture("14-tool-calls")
             # Keep the target in the virtual viewport so its absence tests privacy.
             set_field("툴콜 검색", "oauth_callback")
-            wait("전체 툴콜 로그 (4건)")
+            wait("툴콜 로그 (4건)")
             wait("cargo test oauth_callback")
             # Settings privacy toggle hides tool argument summaries across Tool Calls tab & Detail sidebar.
             button("설정")
@@ -1688,7 +1716,7 @@ def main():
             click(r"checkbox .*도구 인자 요약 표시")
             assert (Path(env["AITM_HOME"]) / "hide-tool-targets").is_file()
             button("툴콜")
-            wait("전체 툴콜 로그 (4건)")
+            wait("툴콜 로그 (4건)")
             wait("Bash")
             absent("cargo test oauth_callback")
             set_field("툴콜 검색", "")
@@ -1696,7 +1724,7 @@ def main():
             wait("exec_command")
             absent("cargo test oauth_callback")
             set_field("툴콜 검색", "oauth_callback")
-            wait("전체 툴콜 로그 (4건)")
+            wait("툴콜 로그 (4건)")
             button("설정")
             button("일반")
             click(r"checkbox .*도구 인자 요약 표시")
@@ -1707,7 +1735,7 @@ def main():
             set_field("툴콜 검색", "")
             wait("전체 툴콜 로그 (51건)")
 
-            button("모니터")
+            button("세션 탐색기")
             button("경쟁 제품 조사")
             wait("관측 연결 끊김")
             wait("마지막 작업 상태")
@@ -1730,7 +1758,7 @@ def main():
             absent("표시 위치")
             absent("관측 문제 인디케이터 표시")
             click(r"checkbox .*움직임 줄이기")
-            click(r"checkbox .*타임라인 표시")
+            click(r"checkbox .*타임라인")
             capture("07-recovery")
             button("상단 바")
             wait("상단 바 미리보기")
@@ -1770,16 +1798,22 @@ def main():
             absent("button 문서 초안 ·")
             button("설정")
             assert re.search(r"움직임 줄이기, Value: 1", tree())
-            assert re.search(r"타임라인 표시, Value: 1", tree())
+            assert re.search(r"타임라인, Value: 1", tree())
             button("상단 바")
             wait("상단 바 미리보기")
+            wait("상단 바를 켜면 아래에 저장된 설정을 변경할 수 있습니다.")
+            for label in ["관측 문제 인디케이터 표시", "실시간 속도·컨텍스트 표시", "마우스 호버로 펼치기"]:
+                assert not re.search(r"checkbox .*" + re.escape(label), tree())
+            button("자동")
+            wait("최대 6개 표시")
             top_bar_tree = tree()
             assert re.search(r"관측 문제 인디케이터 표시, Value: 0", top_bar_tree), top_bar_tree
             assert re.search(r"실시간 속도·컨텍스트 표시, Value: 0", top_bar_tree), top_bar_tree
             assert re.search(r"마우스 호버로 펼치기, Value: 1", top_bar_tree), top_bar_tree
+            button("끔")
             button("일반")
-            click(r"checkbox .*타임라인 표시")
-            button("모니터")
+            click(r"checkbox .*타임라인")
+            button("세션 탐색기")
             wait("도구 / 브랜치")
             absent("button 지금")
             button("설정")

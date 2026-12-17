@@ -269,7 +269,7 @@ mod tests {
 
         for loc in Locale::ALL {
             aitm::locale::with_thread_locale(loc, || {
-                for (vw, vh) in [(1440., 900.), (820., 540.)] {
+                for (vw, vh) in [(1440., 900.), (1060., 760.), (820., 540.)] {
                     let mut app = TestAppContext::single();
                     app.update(gpui::init);
                     let window = app.open_window(size(px(vw), px(vh)), |w, c| {
@@ -279,36 +279,65 @@ mod tests {
                         board.page = Page::Monitor;
                         board
                     });
+                    let board = window.root(&mut app).unwrap();
                     let mut cx = VisualTestContext::from_window(window.into(), &app);
-                    cx.update(|w, c| w.draw(c).clear(c));
+                    for (idx, page) in [
+                        Page::Monitor,
+                        Page::Monitor,
+                        Page::Performance,
+                        Page::Usage,
+                        Page::ToolCalls,
+                        Page::History,
+                        Page::Settings,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        cx.update(|w, c| {
+                            board.update(c, |b, c| {
+                                b.page = page;
+                                b.status = (idx != 0).then(|| "offline".to_owned());
+                                c.notify();
+                            });
+                            w.draw(c).clear(c)
+                        });
+                        let mut items = Vec::new();
+                        for id in tab_ids {
+                            if id == "nav-search-box" && page == Page::Settings {
+                                continue;
+                            }
+                            let b = cx.debug_bounds(id).unwrap_or_else(|| {
+                                panic!("missing {id:?} for {loc:?} at {vw}x{vh}")
+                            });
+                            if id == "nav-search-box" {
+                                assert!(
+                                    b.size.width >= px(if vw == 820. { 128. } else { 190. }),
+                                    "search squeezed {loc:?} {vw}: {b:?}"
+                                );
+                            }
+                            items.push((id, b));
+                        }
 
-                    let mut items = Vec::new();
-                    for id in tab_ids {
-                        let b = cx
-                            .debug_bounds(id)
-                            .unwrap_or_else(|| panic!("missing {id:?} for {loc:?} at {vw}x{vh}"));
-                        items.push((id, b));
-                    }
-
-                    let mut prev_right = px(0.);
-                    for (name, b) in &items {
-                        assert!(
-                            b.size.width > px(0.) && b.size.height > px(0.),
-                            "collapsed nav element {name} for {loc:?} at {vw}x{vh}: {b:?}"
-                        );
-                        assert!(
-                            b.left() >= px(0.) && b.right() <= px(vw + 0.5),
-                            "nav element {name} overflowed {vw}px for {loc:?}: {b:?}"
-                        );
-                        assert!(
-                            b.bottom() <= px(density::TOP_BAR_H + 1.0),
-                            "nav element {name} wrapped below top bar for {loc:?} at {vw}x{vh}: {b:?}"
-                        );
-                        assert!(
-                            prev_right <= b.left() + px(0.5),
-                            "nav element {name} overlapped previous item for {loc:?} at {vw}x{vh}: prev_right={prev_right:?}, cur={b:?}"
-                        );
-                        prev_right = b.right();
+                        let mut prev_right = px(0.);
+                        for (name, b) in &items {
+                            assert!(
+                                b.size.width > px(0.) && b.size.height > px(0.),
+                                "collapsed nav element {name} for {loc:?} at {vw}x{vh}: {b:?}"
+                            );
+                            assert!(
+                                b.left() >= px(0.) && b.right() <= px(vw + 0.5),
+                                "nav element {name} overflowed {vw}px for {loc:?}: {b:?}"
+                            );
+                            assert!(
+                                b.bottom() <= px(density::TOP_BAR_H + 1.0),
+                                "nav element {name} wrapped below top bar for {loc:?} at {vw}x{vh}: {b:?}"
+                            );
+                            assert!(
+                                prev_right <= b.left() + px(0.5),
+                                "nav element {name} overlapped previous item for {loc:?} at {vw}x{vh}: prev_right={prev_right:?}, cur={b:?}"
+                            );
+                            prev_right = b.right();
+                        }
                     }
                 }
             });

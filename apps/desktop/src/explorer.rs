@@ -435,7 +435,10 @@ impl Board {
                     bar.child(
                         button(
                             "explorer-ack-all-issues",
-                            tr(Msg::CommonAcknowledgeAll),
+                            fmt(
+                                Msg::MonitorAckIssues,
+                                &[("count", &issue_keys.len().to_string())],
+                            ),
                             false,
                             c,
                             move |b, _, c| b.ack_all_issues(issue_keys.clone(), c),
@@ -687,8 +690,20 @@ impl Board {
                     )
                     .when(!columns.show_metrics && ctx_warn, |p| {
                         p.child(
-                            mono(format!("{} {ctx}", tr(Msg::CommonContext)), 10.5, AMBER)
-                                .pl(px(3.)),
+                            mono(
+                                format!(
+                                    "! {}",
+                                    fmt(
+                                        Msg::AttentionCtxPct,
+                                        &[("pct", ctx.trim_end_matches('%'))]
+                                    )
+                                ),
+                                11.,
+                                AMBER_SOFT,
+                            )
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .whitespace_nowrap()
+                            .pl(px(3.)),
                         )
                     }),
             );

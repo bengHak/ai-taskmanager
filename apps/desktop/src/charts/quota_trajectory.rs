@@ -27,6 +27,7 @@ use std::{cell::Cell, rc::Rc, time::Instant};
 pub struct QuotaChartState {
     pub selected_window: Option<String>,
     pub choice: (aitm::usage::quota_attribution::WindowFilter, Option<String>),
+    pub options_open: bool,
     pub show_local_overlay: bool,
     pub bg_auto_track: bool,
     pub hovered_point: Option<usize>,
@@ -239,31 +240,51 @@ pub fn render_quota_trajectory(
     header = header.child(div().flex_1());
 
     let overlay_on = state.show_local_overlay;
-    header = header.child(chart_pill(
-        format!("quota-local-overlay-{provider:?}"),
-        copy::trajectory_local_overlay(),
-        overlay_on,
-        c,
-        move |b, _, _| {
-            b.usage.quota_chart_mut(provider).show_local_overlay ^= true;
-        },
-    ));
+    let active_options = overlay_on || state.bg_auto_track;
+    let options_label = format!(
+        "{} · {}",
+        aitm::usage::quota_attribution::provider_label(provider),
+        tr(Msg::CommonDetails)
+    );
+    header = header.child(
+        chart_pill(
+            format!("quota-options-{provider:?}"),
+            tr(Msg::CommonDetails),
+            state.options_open || active_options,
+            c,
+            move |b, _, _| b.usage.quota_chart_mut(provider).options_open ^= true,
+        )
+        .aria_expanded(state.options_open)
+        .aria_label(options_label),
+    );
+    if state.options_open {
+        header = header.child(chart_pill(
+            format!("quota-local-overlay-{provider:?}"),
+            copy::trajectory_local_overlay(),
+            overlay_on,
+            c,
+            move |b, _, _| {
+                b.usage.quota_chart_mut(provider).show_local_overlay ^= true;
+            },
+        ));
 
-    let bg_on = state.bg_auto_track;
-    header = header.child(chart_pill(
-        format!("quota-bg-track-{provider:?}"),
-        if bg_on {
-            copy::trajectory_bg_refresh_on()
-        } else {
-            copy::trajectory_bg_refresh_off()
-        },
-        bg_on,
-        c,
-        move |b, _, _| {
-            b.usage.quota_chart_mut(provider).bg_auto_track ^= true;
-        },
-    ));
-
+        let bg_on = state.bg_auto_track;
+        header = header.child(chart_pill(
+            format!("quota-bg-track-{provider:?}"),
+            if bg_on {
+                copy::trajectory_bg_refresh_on()
+            } else {
+                copy::trajectory_bg_refresh_off()
+            },
+            bg_on,
+            c,
+            move |b, _, _| {
+                b.usage.quota_chart_mut(provider).bg_auto_track ^= true;
+            },
+        ));
+    } else if state.bg_auto_track {
+        header = header.child(tag(copy::trajectory_bg_refresh_on(), ACCENT));
+    }
     let Some(traj) = trajectory else {
         state.morph = ParticleMorphEngine::default();
         return col()
@@ -355,7 +376,14 @@ pub fn render_quota_trajectory(
         .child(status_pill(proj_label, proj_color, true));
 
     // Immutable canvas payload (compact height on <960px keeps layout crisp without crushing plot)
-    let plot_h = if width < 960. { 118.0_f32 } else { 152.0_f32 };
+    let short = f32::from(w.viewport_size().height) <= 620.;
+    let plot_h = if short {
+        110.0_f32
+    } else if width < 960. {
+        118.0
+    } else {
+        152.0
+    };
     let points_draw = traj.points.clone();
     let points_hover = traj.points.clone();
     let elapsed_frac = traj.elapsed_fraction as f32;
@@ -733,8 +761,8 @@ pub fn render_quota_trajectory(
     let mut card = col()
         .mx(px(14.))
         .my(px(6.))
-        .p(px(10.))
-        .gap(px(7.))
+        .p(px(if short { 6. } else { 10. }))
+        .gap(px(if short { 4. } else { 7. }))
         .rounded(px(8.))
         .bg(rgb(SURFACE))
         .border_1()

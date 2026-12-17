@@ -1,5 +1,5 @@
 use super::*;
-use aitm::doctor::{Action, Finding, RepairStatus, Report, Scope, Target};
+use aitm::doctor::{Action, DesktopPlan, Finding, RepairStatus, Report, Scope, Target};
 
 #[derive(Default)]
 pub(super) struct Doctor {
@@ -7,8 +7,56 @@ pub(super) struct Doctor {
     pub(super) scroll: ScrollHandle,
     generation: u64,
     busy: bool,
+    plans: Vec<DesktopPlan>,
+    review: Option<Action>,
+    repairing: bool,
+    details: bool,
     report: Option<Report>,
     status: Option<Msg>,
+}
+
+impl Doctor {
+    pub(super) fn in_review(&self) -> bool {
+        self.review.is_some()
+    }
+
+    fn begin_review(&mut self, generation: u64, action: Action) {
+        if self.busy
+            || self.repairing
+            || self.generation != generation
+            || !self
+                .plans
+                .iter()
+                .any(|p| p.target == self.target && p.action == action)
+        {
+            return;
+        }
+        self.generation += 1;
+        self.review = Some(action);
+        self.scroll.set_offset(Point::default());
+    }
+
+    pub(super) fn cancel_review(&mut self) -> bool {
+        if self.review.take().is_none() {
+            return false;
+        }
+        self.generation += 1;
+        true
+    }
+
+    fn take_review(&mut self, generation: u64) -> Option<DesktopPlan> {
+        if self.busy || self.repairing || self.generation != generation {
+            return None;
+        }
+        let action = self.review.take()?;
+        let plan = self
+            .plans
+            .iter()
+            .find(|p| p.action == action && p.target == self.target)?
+            .clone();
+        self.repairing = true;
+        Some(plan)
+    }
 }
 
 fn check_tone(finding: Finding) -> u32 {
@@ -47,6 +95,20 @@ fn check_tone(finding: Finding) -> u32 {
         | Finding::IssuesDetected => RED,
         _ => AMBER,
     }
+}
+
+fn optional_chrome_setup(checks: &[aitm::doctor::Check], expected: bool) -> bool {
+    !expected
+        && checks
+            .iter()
+            .any(|c| c.component == "Chrome host" && c.finding == Finding::Missing)
+        && checks
+            .iter()
+            .any(|c| c.component == "Chrome bridge" && c.finding == Finding::NoProfile)
+        && !checks.iter().any(|c| {
+            c.component == "Chrome tab"
+                || (c.component == "Chrome bridge" && c.finding != Finding::NoProfile)
+        })
 }
 
 fn component_label(component: &'static str, loc: Locale) -> &'static str {
@@ -107,19 +169,13 @@ impl Board {
 
     pub(super) fn doctor_status_button(&self, compact: bool, c: &Context<Self>) -> Control {
         let loc = locale();
-        let compact_latin_euro = compact && matches!(loc, Locale::Es | Locale::De | Locale::Fr);
+
         let status_label = if self.status.is_none() {
-            if compact {
-                tr_for(loc, Msg::NavStatusConnectedCompact)
-            } else {
-                tr_for(loc, Msg::NavStatusConnected)
-            }
-        } else if compact {
-            tr_for(loc, Msg::NavStatusWaitingCompact)
+            tr_for(loc, Msg::NavStatusConnected)
         } else {
             tr_for(loc, Msg::NavStatusWaiting)
         };
-        let tooltip_text = if compact_latin_euro {
+        let tooltip_text = if compact {
             format!("{status_label} · {}", tr_for(loc, Msg::DoctorHeaderTooltip))
         } else {
             tr_for(loc, Msg::DoctorHeaderTooltip).to_owned()
@@ -134,8 +190,8 @@ impl Board {
         .debug_selector(|| "nav-doctor-status".into())
         .mr(px(if compact { 4. } else { 6. }))
         .h(px(26.))
-        .px(px(if compact_latin_euro { 6. } else { 7. }))
-        .gap(px(if compact_latin_euro { 5. } else { 6. }))
+        .px(px(if compact { 6. } else { 7. }))
+        .gap(px(if compact { 5. } else { 6. }))
         .bg(gpui::transparent_black())
         .border_color(gpui::transparent_black())
         .hover(|s| s.bg(rgb(RAISED)).border_color(rgb(LINE)))
@@ -147,7 +203,7 @@ impl Board {
                 .rounded_full()
                 .bg(rgb(if self.status.is_none() { GREEN } else { AMBER })),
         );
-        if !compact_latin_euro {
+        if !compact {
             ctrl = ctrl.child(
                 txt(status_label, if compact { 11. } else { 12. }, SUB)
                     .font_weight(FontWeight::MEDIUM),
@@ -171,7 +227,13 @@ impl Board {
         .tooltip(tip(tr(Msg::DoctorIssueCtaTooltip)))
     }
 
-    pub(super) fn run_doctor(&mut self, action: Option<Action>, c: &mut Context<Self>) {
+    pub(super) fn check_doctor(&mut self, c: &mut Context<Self>) {
+        self.doctor.cancel_review();
+        self.run_doctor(None, c);
+    }
+
+    fn run_doctor(&mut self, plan: Option<DesktopPlan>, c: &mut Context<Self>) {
+        let action = plan.as_ref().map(|p| p.action);
         if self.doctor.busy {
             return;
         }
@@ -190,26 +252,37 @@ impl Board {
             let result = c
                 .background_executor()
                 .spawn(async move {
-                    if let Some(a) = action {
-                        aitm::doctor::repair(target, a)
+                    if let Some(plan) = plan {
+                        aitm::doctor::desktop_repair(plan)
                     } else {
-                        aitm::doctor::diagnose(target)
+                        aitm::doctor::desktop_diagnose(target)
                     }
                 })
                 .await;
             let _ = this.update(c, |b, c| {
                 if action.is_some() {
+                    b.doctor.repairing = false;
                     b.poll_collector(c);
                     b.refresh_chrome_host();
                 }
                 if generation != b.doctor.generation {
+                    if action.is_some()
+                        && b.page == Page::Settings
+                        && b.settings_section == SettingsSection::Observation
+                    {
+                        b.check_doctor(c);
+                    }
                     return;
                 }
                 b.doctor.busy = false;
                 b.doctor.status = None;
                 match result {
-                    Ok(r) => b.doctor.report = Some(r),
+                    Ok((r, plans)) => {
+                        b.doctor.report = Some(r);
+                        b.doctor.plans = plans;
+                    }
                     Err(_) => {
+                        b.doctor.plans.clear();
                         b.doctor.report = None;
                         b.doctor.status = Some(Msg::DoctorStatusUnavailable);
                     }
@@ -223,6 +296,7 @@ impl Board {
     pub(super) fn clear_doctor(&mut self) {
         self.doctor = Doctor {
             generation: self.doctor.generation + 1,
+            repairing: self.doctor.repairing,
             ..Default::default()
         };
     }
@@ -247,12 +321,35 @@ impl Board {
             .report
             .as_ref()
             .is_some_and(|r| r.actions.contains(&Action::Fix));
+        let expected_chrome = d.target.source.is_some()
+            || self
+                .data
+                .sessions
+                .iter()
+                .any(|s| s.browser_site().is_some())
+            || self.data.services.iter().any(|service| {
+                matches!(
+                    service.source_name().split(" · ").next(),
+                    Some("Chrome" | "ChatGPT" | "Grok" | "Claude" | "Gemini")
+                )
+            });
+        let optional_chrome = d
+            .report
+            .as_ref()
+            .is_some_and(|r| optional_chrome_setup(&r.checks, expected_chrome));
+        let optional_check = |check: &aitm::doctor::Check| {
+            optional_chrome
+                && matches!(check.component, "Chrome host" | "Chrome bridge")
+                && matches!(check.finding, Finding::Missing | Finding::NoProfile)
+        };
         let badge_color = match d.report.as_ref() {
             None => ACCENT,
             Some(r) if r.actions.contains(&Action::Fix) => ACCENT,
             Some(r)
                 if r.summary.as_ref().is_some_and(|s| s.issue_sessions > 0)
-                    || r.checks.iter().any(|chk| check_tone(chk.finding) == RED) =>
+                    || r.checks
+                        .iter()
+                        .any(|chk| !optional_check(chk) && check_tone(chk.finding) == RED) =>
             {
                 AMBER
             }
@@ -283,29 +380,45 @@ impl Board {
             .and_then(|(s, id)| self.data.get_session(s, id))
         {
             title_group = title_group.child(
-                tag(session.name().to_owned(), VIOLET)
-                    .max_w_full()
-                    .truncate(),
+                tag(
+                    format!(
+                        "{} · {} · {}",
+                        tr(Msg::CommonSession),
+                        display_service_name(source_label(session)),
+                        session.name()
+                    ),
+                    VIOLET,
+                )
+                .max_w_full()
+                .truncate(),
             );
         } else if let Some(source) = &d.target.source {
             title_group = title_group.child(
-                tag(display_service_name_for(source, loc).into_owned(), BLUE)
-                    .max_w_full()
-                    .truncate(),
+                tag(
+                    format!(
+                        "{} · {}",
+                        tr(Msg::CommonSource),
+                        display_service_name_for(source, loc)
+                    ),
+                    BLUE,
+                )
+                .max_w_full()
+                .truncate(),
             );
         } else {
             title_group = title_group.child(tag(tr_for(loc, Msg::DoctorScopeAllSources), SUB));
         }
 
+        let generation = d.generation;
         let mut top_actions = row().flex_none().gap(px(6.)).flex_wrap();
-        if !d.busy {
+        if !d.busy && !d.repairing && d.review.is_none() {
             if has_fix {
                 top_actions = top_actions.child(primary_cta(
                     "doctor-fix",
                     Action::Fix.label_for_scope(scope, loc),
                     Some("check"),
                     c,
-                    |b, _, c| b.run_doctor(Some(Action::Fix), c),
+                    move |b, _, _| b.doctor.begin_review(generation, Action::Fix),
                 ));
             }
             top_actions = top_actions.child(button(
@@ -340,6 +453,112 @@ impl Board {
                 .child(top_actions),
         );
 
+        if let Some(action) = d.review
+            && let Some(plan) = d
+                .plans
+                .iter()
+                .find(|p| p.action == action && p.target == d.target)
+        {
+            let web = plan.web_count();
+            let local = plan.sessions().count() - web;
+            let impact = match action {
+                Action::Restart => tr(Msg::DoctorRestartImpact).into(),
+                Action::Resume => tr(Msg::DoctorResumeImpact).into(),
+                Action::Rescan => tr(Msg::DoctorRescanImpact).into(),
+                Action::RegisterHost => tr(Msg::DoctorHostImpact).into(),
+                Action::Fix if web == 0 => {
+                    fmt(Msg::DoctorLocalImpact, &[("count", &local.to_string())])
+                }
+                Action::Fix | Action::Resync if local == 0 => {
+                    fmt(Msg::DoctorWebImpact, &[("count", &web.to_string())])
+                }
+                Action::Fix | Action::Resync => fmt(
+                    Msg::DoctorSessionImpact,
+                    &[("local", &local.to_string()), ("web", &web.to_string())],
+                ),
+            };
+            let scope_label = match action {
+                Action::Rescan | Action::Restart => tr(Msg::DoctorScopeAllSources).to_owned(),
+                Action::RegisterHost => tr(Msg::DoctorComponentChromeHost).to_owned(),
+                _ => match (&plan.target.source, &plan.target.session) {
+                    (Some(source), Some(id)) => {
+                        format!("{} · {source} · {id}", tr(Msg::CommonSession))
+                    }
+                    (Some(source), None) => format!("{} · {source}", tr(Msg::CommonSource)),
+                    _ => tr(Msg::DoctorScopeAllSources).to_owned(),
+                },
+            };
+            let mut review = col()
+                .w_full()
+                .gap(px(7.))
+                .p(px(10.))
+                .bg(tint(AMBER, 0.07))
+                .rounded(px(7.))
+                .child(
+                    txt(
+                        format!(
+                            "{} · {}",
+                            tr(Msg::DoctorReview),
+                            action.label_for_scope(scope, loc)
+                        ),
+                        13.,
+                        AMBER_SOFT,
+                    )
+                    .whitespace_normal(),
+                )
+                .child(txt(scope_label, 12., TEXT).w_full().whitespace_normal())
+                .child(txt(impact, 12., SUB).w_full().whitespace_normal());
+            for (source, id) in plan.sessions().filter(|_| plan.target.session.is_none()) {
+                let name = self
+                    .data
+                    .get_session(source, id)
+                    .map(session_label)
+                    .unwrap_or_default();
+                review = review.child(
+                    txt(
+                        if name.is_empty() || name == id {
+                            format!("{source} · {id}")
+                        } else {
+                            format!("{source} · {name} · {id}")
+                        },
+                        11.5,
+                        SUB,
+                    )
+                    .w_full()
+                    .whitespace_normal(),
+                );
+            }
+            return panel.child(
+                review.child(
+                    row()
+                        .flex_wrap()
+                        .child(button(
+                            "doctor-cancel",
+                            tr(Msg::CommonCancel),
+                            false,
+                            c,
+                            move |b, w, c| {
+                                if b.doctor.generation == generation {
+                                    b.doctor.cancel_review();
+                                    b.root.focus(w, c);
+                                }
+                            },
+                        ))
+                        .child(primary_cta(
+                            "doctor-confirm",
+                            tr(Msg::DoctorConfirm),
+                            Some("check"),
+                            c,
+                            move |b, w, c| {
+                                if let Some(plan) = b.doctor.take_review(generation) {
+                                    b.root.focus(w, c);
+                                    b.run_doctor(Some(plan), c);
+                                }
+                            },
+                        )),
+                ),
+            );
+        }
         if let Some(status) = d.status {
             panel = panel.child(row().gap(px(6.)).child(dot(ACCENT)).child(txt(
                 tr_for(loc, status),
@@ -453,7 +672,10 @@ impl Board {
             && summary.scope != Scope::Session
         {
             let mut pills = row().gap(px(6.)).flex_wrap();
-            if summary.issue_sessions == 0 && summary.fixable_total == 0 {
+            if summary.issue_sessions == 0
+                && summary.fixable_total == 0
+                && summary.paused_sessions == 0
+            {
                 pills = pills.child(status_pill(
                     tr_for(loc, Msg::DoctorSummaryNoIssues),
                     GREEN,
@@ -514,6 +736,12 @@ impl Board {
                     .px(px(9.))
                     .py(px(7.));
                 for item in &summary.items {
+                    let name = display_service_name_for(
+                        item.display_source
+                            .as_deref()
+                            .unwrap_or_else(|| component_label(item.component, loc)),
+                        loc,
+                    );
                     let count_s = item.count.to_string();
                     let mut line_row = row()
                         .gap(px(6.))
@@ -525,7 +753,7 @@ impl Board {
                                     loc,
                                     Msg::DoctorBreakdownItem,
                                     &[
-                                        ("component", component_label(item.component, loc)),
+                                        ("component", name.as_ref()),
                                         ("finding", item.finding.label(loc)),
                                         ("count", &count_s),
                                     ],
@@ -563,6 +791,7 @@ impl Board {
                 .map(Rc::as_ref)
                 .filter(|s| {
                     s.has_unacknowledged_issue()
+                        && !(self.data.is_paused(&s.source) && aitm::doctor::pause_only(s))
                         && match d.target.source.as_deref() {
                             None => true,
                             Some("Chrome") => s.browser_site().is_some(),
@@ -585,9 +814,7 @@ impl Board {
                     );
                 for s in scoped_issues.iter().take(6) {
                     let paused = self.data.is_paused(&s.source);
-                    let (state_label, state_color) = if paused {
-                        (tr_for(loc, Msg::DoctorTagPaused), AMBER)
-                    } else if s.phase() == Phase::Failed {
+                    let (state_label, state_color) = if s.phase() == Phase::Failed {
                         (tr_for(loc, Msg::DoctorTagFailed), RED)
                     } else {
                         (tr_for(loc, Msg::DoctorSessionsDisconnected), RED_SOFT)
@@ -610,8 +837,9 @@ impl Board {
                                     button(
                                         format!("doctor-source-{}-{}", s.source, s.id),
                                         format!(
-                                            "{} · Doctor",
-                                            display_service_name_for(&s.source, loc)
+                                            "{} · {}",
+                                            display_service_name_for(&s.source, loc),
+                                            tr(Msg::ConnectionsInspectSource)
                                         ),
                                         false,
                                         c,
@@ -624,6 +852,7 @@ impl Board {
                                     .truncate(),
                                 )
                             })
+                            .when(paused, |r| r.child(tag(tr(Msg::DoctorTagPaused), AMBER)))
                             .child(tag(state_label, state_color))
                             .child(
                                 button(
@@ -674,13 +903,56 @@ impl Board {
             r.collector_version.as_deref().unwrap_or("—"),
             r.collector_build.as_deref().map_or("—", |v| &v[..8])
         );
-        panel = panel.child(txt(meta, 11., MUTED).whitespace_normal());
+        if optional_chrome {
+            panel = panel.child(txt(tr(Msg::DoctorOptionalChrome), 12., SUB));
+        }
+        if r.guidance.contains(&Finding::SetupChrome) {
+            panel = panel.child(row().child(button(
+                "doctor-chrome-settings",
+                tr(Msg::SettingsViewConnGuide),
+                false,
+                c,
+                |b, _, _| {
+                    b.open_settings(SettingsSection::Connections);
+                    b.expanded.insert("chrome".into());
+                },
+            )));
+        }
 
         let mut checks_col = col().gap(px(3.));
+        let no_sources = scope == Scope::Global
+            && self.data.sessions.is_empty()
+            && self.data.services.is_empty()
+            && self.data.paused.is_empty();
+        let mut hidden_missing = false;
         for check in &r.checks {
-            let label = component_label(check.component, loc);
+            if !d.details
+                && no_sources
+                && check.finding == Finding::Missing
+                && !matches!(check.component, "History" | "Chrome host")
+            {
+                hidden_missing = true;
+                continue;
+            }
+            if optional_check(check)
+                || (!d.details
+                    && matches!(check.component, "Build" | "IPC")
+                    && check_tone(check.finding) == GREEN)
+            {
+                continue;
+            }
+            let label = if check.component == "Source" {
+                check
+                    .display_source
+                    .as_deref()
+                    .or(d.target.source.as_deref())
+                    .unwrap_or_else(|| component_label(check.component, loc))
+            } else {
+                component_label(check.component, loc)
+            };
             let value = format!(
-                "{label} · {}{}",
+                "{} · {}{}",
+                display_service_name_for(label, loc),
                 check.label(loc),
                 check
                     .at
@@ -694,13 +966,38 @@ impl Board {
                     .child(txt(value, 12., TEXT).flex_1().min_w_0().whitespace_normal()),
             );
         }
-        panel = panel.child(checks_col);
+        panel = panel
+            .child(checks_col)
+            .child(
+                row().child(
+                    button(
+                        "doctor-details",
+                        tr(Msg::CommonDetails),
+                        d.details,
+                        c,
+                        |b, _, _| b.doctor.details = !b.doctor.details,
+                    )
+                    .aria_expanded(d.details),
+                ),
+            )
+            .when(d.details, |panel| {
+                panel.child(txt(meta, 11., MUTED).whitespace_normal())
+            });
 
         for hint in &r.guidance {
-            panel = panel.child(txt(hint.label(loc), 12., SUB).whitespace_normal());
+            if *hint != Finding::SetupChrome
+                && !(*hint == Finding::CheckAccess
+                    && hidden_missing
+                    && !r
+                        .checks
+                        .iter()
+                        .any(|c| check_tone(c.finding) == RED && !optional_check(c)))
+            {
+                panel = panel.child(txt(hint.label(loc), 12., SUB).whitespace_normal());
+            }
         }
 
-        if !d.busy {
+        if !d.busy && !d.repairing && d.review.is_none() {
             let secondary: Vec<Action> = r
                 .actions
                 .iter()
@@ -715,7 +1012,7 @@ impl Board {
                         a.label_for_scope(scope, loc),
                         false,
                         c,
-                        move |b, _, c| b.run_doctor(Some(a), c),
+                        move |b, _, _| b.doctor.begin_review(generation, a),
                     ));
                 }
                 panel = panel.child(actions);
@@ -774,6 +1071,97 @@ mod tests {
         assert!(!has_hangul(de) && !has_hangul(ja) && !has_hangul(fr));
     }
 
+    #[test]
+    fn only_unused_chrome_with_no_listener_is_optional() {
+        use super::optional_chrome_setup;
+        use aitm::doctor::{Check, Finding};
+        let checks = |host, bridge| {
+            [
+                Check::new("Chrome host", host, None),
+                Check::new("Chrome bridge", bridge, None),
+            ]
+        };
+        let unconfigured = checks(Finding::Missing, Finding::NoProfile);
+        assert!(optional_chrome_setup(&unconfigured, false));
+        assert!(!optional_chrome_setup(&unconfigured, true));
+        for (host, bridge) in [
+            (Finding::Missing, Finding::NoBridge),
+            (Finding::Registered, Finding::NoProfile),
+            (Finding::Missing, Finding::Bridge),
+        ] {
+            assert!(!optional_chrome_setup(&checks(host, bridge), false));
+        }
+    }
+
+    #[test]
+    fn preflight_cancel_escape_stale_target_and_single_dispatch() {
+        use aitm::doctor::{Action, Target};
+        // Run the read-only offline probe in a child with an empty home and
+        // an isolated IPC namespace. Never submit the resulting restart plan.
+        const CHILD: &str = "AITM_TEST_OFFLINE_REVIEW";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            std::fs::create_dir(&dir).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("doctor::tests::preflight_cancel_escape_stale_target_and_single_dispatch")
+                .env(CHILD, "1")
+                .env("HOME", &dir)
+                .env("USERPROFILE", &dir)
+                .env("AITM_HOME", &dir)
+                .env("AITM_AUTO_DISCOVERY", "0")
+                .env("AITM_DISABLE_UPDATE_CHECK", "1")
+                .env("GEMINI_CLI_HOME", &dir)
+                .env("CODEX_HOME", &dir)
+                .env("ORCA_DATA_DIR", &dir)
+                .status()
+                .unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(status.success());
+            return;
+        }
+        let (report, plans) = aitm::doctor::desktop_diagnose(Target::default()).unwrap();
+        let mut doctor = Doctor {
+            report: Some(report),
+            plans,
+            ..Default::default()
+        };
+        doctor.begin_review(0, Action::Restart);
+        assert!(doctor.cancel_review());
+        assert!(doctor.take_review(1).is_none());
+        doctor.begin_review(2, Action::Restart);
+        doctor.target.source = Some("changed".into());
+        assert!(doctor.take_review(3).is_none());
+        doctor.target = Target::default();
+        doctor.begin_review(3, Action::Restart);
+        assert!(doctor.take_review(1).is_none());
+        assert!(doctor.take_review(4).is_some());
+        assert!(doctor.take_review(4).is_none());
+        doctor.repairing = false;
+        doctor.begin_review(4, Action::Restart);
+        use crate::{Board, feed::Feed, settings::SettingsSection, update};
+        use gpui::{AppContext as _, TestAppContext, VisualTestContext, px, size};
+        let mut app = TestAppContext::single();
+        app.update(gpui::init);
+        let window = app.open_window(size(px(820.), px(540.)), |w, c| {
+            let feed = c.new(|_| Feed::new());
+            let updater = c.new(|_| update::Updater::new());
+            let mut board = Board::new(w, c, &feed, &updater);
+            board.open_settings(SettingsSection::Observation);
+            board.doctor = doctor;
+            board.root.focus(w, c);
+            board
+        });
+        let board = window.root(&mut app).unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), &app);
+        cx.update(|w, c| w.draw(c).clear(c));
+        cx.simulate_keystrokes("escape");
+        app.read(|c| {
+            let d = &board.read(c).doctor;
+            assert!(d.review.is_none() && !d.busy && !d.repairing);
+        });
+    }
+
     #[cfg(debug_assertions)]
     #[test]
     fn observation_doctor_panel_fits_without_overflow_across_all_eight_locales() {
@@ -808,18 +1196,21 @@ mod tests {
                 manual_sessions: 1,
                 items: vec![
                     IssueGroup {
+                        display_source: None,
                         component: "Codex",
                         finding: Finding::Completed,
                         count: 1,
                         fixable: 1,
                     },
                     IssueGroup {
+                        display_source: None,
                         component: "Antigravity",
                         finding: Finding::SessionIdle,
                         count: 1,
                         fixable: 1,
                     },
                     IssueGroup {
+                        display_source: None,
                         component: "Codex",
                         finding: Finding::Disconnected,
                         count: 1,

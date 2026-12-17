@@ -98,7 +98,12 @@ fn rect(origin: Point<Pixels>, x: f32, y: f32, width: f32, height: f32) -> Bound
     Bounds::new(origin + point(px(x), px(y)), size(px(width), px(height)))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[cfg(all(test, debug_assertions))]
+thread_local! {
+    pub(super) static PAINTED_BARS: std::cell::RefCell<Vec<Bounds<Pixels>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn paint_mark(
     w: &mut Window,
     origin: Point<Pixels>,
@@ -107,18 +112,14 @@ fn paint_mark(
     bar: f32,
     mark: Mark,
     color: u32,
-    opacity: f32,
 ) {
-    if opacity <= 0.01 {
-        return;
-    }
     let marker = bar.clamp(2., 6.);
-    let rgba_col = |hex: u32| crate::charts::morph::rgba_with_alpha(hex, opacity);
+
     match mark {
         Mark::NoRecords => {
             w.paint_quad(fill(
                 rect(origin, x - marker / 2., base + 4., marker, 1.),
-                rgba_col(MUTED),
+                rgb(MUTED),
             ));
         }
         Mark::Unavailable => {
@@ -129,26 +130,26 @@ fn paint_mark(
             path.move_to(origin + point(px(x + r), px(base + 2.)));
             path.line_to(origin + point(px(x - r), px(base + 2. + marker)));
             if let Ok(path) = path.build() {
-                w.paint_path(path, rgba_col(SUB));
+                w.paint_path(path, rgb(SUB));
             }
         }
         Mark::Zero => {
             w.paint_quad(quad(
                 rect(origin, x - marker / 2., base - marker / 2., marker, marker),
                 px(marker / 2.),
-                rgba_col(SURFACE),
+                rgb(SURFACE),
                 px(1.),
-                rgba_col(color),
+                rgb(color),
                 BorderStyle::default(),
             ));
         }
         Mark::Value(ratio) => {
             let h = ratio * base;
             if h > 0. {
-                w.paint_quad(fill(
-                    rect(origin, x - bar / 2., base - h, bar, h),
-                    rgba_col(color),
-                ));
+                let bounds = rect(origin, x - bar / 2., base - h, bar, h);
+                w.paint_quad(fill(bounds, rgb(color)));
+                #[cfg(all(test, debug_assertions))]
+                PAINTED_BARS.with_borrow_mut(|bars| bars.push(bounds));
             }
             if h < 1. {
                 // The separate marker stays below zero. The bar above zero
@@ -159,7 +160,7 @@ fn paint_mark(
                 path.line_to(origin + point(px(x - marker / 2.), px(base + 7.)));
                 path.close();
                 if let Ok(path) = path.build() {
-                    w.paint_path(path, rgba_col(color));
+                    w.paint_path(path, rgb(color));
                 }
             }
         }
@@ -168,7 +169,7 @@ fn paint_mark(
 
 fn tick_label(value: f64, metric: Metric) -> String {
     match metric {
-        Metric::Tokens if value >= 100_000. => tokens(value as u64),
+        Metric::Tokens if value >= 1_000. => tokens(value as u64),
         Metric::Tokens => exact_tokens(value as u64),
         Metric::Cost => usd(value),
     }
@@ -292,7 +293,7 @@ impl Board {
             self.usage.location.query.group
         };
         self.usage.trend_morph.sync(
-            (screen, group, metric),
+            (group, metric),
             morph_key.finish(),
             |out| {
                 for (i, p) in positions.iter().enumerate() {
@@ -335,7 +336,8 @@ impl Board {
         if mframe.needs_frame {
             w.request_animation_frame();
         }
-        let target_opacity = mframe.target_opacity;
+        // Paint data and labels atomically, even on the first frame. The
+        // particle overlay has its own envelope and never erases the plot.
         let morph_payload = self.usage.trend_morph.paint_payload(mframe);
 
         let graph = canvas(
@@ -361,6 +363,8 @@ impl Board {
                     ));
                 }
                 let bar = bar_width(cadence, budget, width, compressed);
+                #[cfg(all(test, debug_assertions))]
+                PAINTED_BARS.with_borrow_mut(Vec::clear);
                 for (i, p) in bars.iter().enumerate() {
                     let x = p.x * width;
                     let previous = bars
@@ -376,7 +380,6 @@ impl Board {
                         bar.min(gap * 0.8),
                         p.mark,
                         color,
-                        target_opacity,
                     );
                 }
                 morph_payload.paint(bounds, w);
@@ -732,6 +735,7 @@ mod tests {
         assert_eq!(tick_label(0.000002, Metric::Cost), "$0.00");
         assert_eq!(tick_label(535.024872299998, Metric::Cost), "$535.02");
         assert_eq!(tick_label(100_000., Metric::Cost), "$100000.00");
+        assert_eq!(tick_label(50_000., Metric::Tokens), "50k");
         assert_eq!(tick_label(100_000., Metric::Tokens), "100k");
     }
 

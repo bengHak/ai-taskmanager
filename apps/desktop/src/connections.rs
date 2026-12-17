@@ -258,6 +258,15 @@ impl Board {
             ),
         ] {
             let open = self.expanded.contains(id);
+            let state = if id == "chrome" {
+                match &self.chrome_host {
+                    ChromeHostStatus::NotRegistered => tr(Msg::DoctorOptionalChrome),
+                    host if host.is_ready() => tr(Msg::ConnectionsChromeBridgeRegistered),
+                    _ => tr(Msg::ConnectionsCheckChromeBridge),
+                }
+            } else {
+                tr(Msg::ConnectionsOptional)
+            };
             let mut guide = col()
                 .border_1()
                 .border_color(rgb(LINE))
@@ -271,7 +280,7 @@ impl Board {
                         b.notice.clear();
                     })
                     .aria_expanded(open)
-                    .aria_description(hint)
+                    .aria_description(format!("{hint} · {state}"))
                     .h(px(density::SETTINGS_ACCORDION_H))
                     .w_full()
                     .px(px(12.))
@@ -283,8 +292,9 @@ impl Board {
                             .flex_1()
                             .gap(px(1.5))
                             .child(txt(name, 13., TEXT).font_weight(FontWeight::SEMIBOLD))
-                            .child(txt(hint, 11.5, SUB)),
+                            .child(txt(hint, 11.5, SUB).min_w_0().truncate()),
                     )
+                    .child(tag(state, SUB).max_w(px(245.)).truncate())
                     .child(glyph(
                         if open {
                             "chevron-down"
@@ -447,7 +457,7 @@ impl Board {
                             tr(Msg::ConnectionsReregisterNow),
                             true,
                             c,
-                            |b, _, _| b.repair_chrome_host(),
+                            |b, w, c| b.review_chrome_host(w, c),
                         ))
                     })
                     .child(button(
@@ -633,23 +643,25 @@ impl Board {
                             tr(Msg::ConnectionsRegisterNow),
                             true,
                             c,
-                            move |b, _, _| match aitm::setup::register_chrome_host(
-                                &binary,
-                                &register_id,
-                            ) {
-                                Ok(_) => {
-                                    b.refresh_chrome_host();
-                                    b.notice = tr(Msg::ConnectionsRegisteredVerify).into();
+                            move |b, _, c| {
+                                if b.extension.read(c).value().trim() != register_id {
+                                    return;
                                 }
-                                Err(err) => {
-                                    let err_s = err
-                                        .downcast_ref::<aitm::setup::ChromeHostError>()
-                                        .map(|e| e.message_for(locale()).to_owned())
-                                        .unwrap_or_else(|| err.to_string());
-                                    b.notice = fmt(
-                                        Msg::ConnectionsRegisterBridgeFailed,
-                                        &[("err", &err_s)],
-                                    );
+                                match aitm::setup::register_chrome_host(&binary, &register_id) {
+                                    Ok(_) => {
+                                        b.refresh_chrome_host();
+                                        b.notice = tr(Msg::ConnectionsRegisteredVerify).into();
+                                    }
+                                    Err(err) => {
+                                        let err_s = err
+                                            .downcast_ref::<aitm::setup::ChromeHostError>()
+                                            .map(|e| e.message_for(locale()).to_owned())
+                                            .unwrap_or_else(|| err.to_string());
+                                        b.notice = fmt(
+                                            Msg::ConnectionsRegisterBridgeFailed,
+                                            &[("err", &err_s)],
+                                        );
+                                    }
                                 }
                             },
                         )
@@ -678,17 +690,39 @@ impl Board {
                     }),
             );
         } else {
-            form = form.child(txt(
-                if id.is_empty() && script.is_some() {
-                    tr(Msg::ConnectionsEnterExtIdOrCopy)
-                } else if id.is_empty() {
-                    tr(Msg::ConnectionsEnterExtIdRegister)
-                } else {
-                    tr(Msg::ConnectionsExtIdRule)
-                },
-                12.,
-                if id.is_empty() { SUB } else { AMBER },
-            ));
+            let reason = if id.is_empty() {
+                tr(Msg::ConnectionsEnterExtIdRegister)
+            } else {
+                tr(Msg::ConnectionsExtIdRule)
+            };
+            form = form.child(
+                row()
+                    .flex_wrap()
+                    .gap(px(7.))
+                    .child(
+                        gpui::base::Button::new("register-direct")
+                            .accessibility_id("register-direct")
+                            .accessibility_label(format!(
+                                "{} · {reason}",
+                                tr(Msg::ConnectionsRegisterNow)
+                            ))
+                            .disabled(true)
+                            .h(px(density::CONTROL_H))
+                            .px(px(10.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(BORDER_NODE))
+                            .bg(rgb(SURFACE_DIM))
+                            .text_color(rgb(MUTED))
+                            .child(tr(Msg::ConnectionsRegisterNow)),
+                    )
+                    .child(
+                        txt(reason, 12., if id.is_empty() { SUB } else { AMBER })
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal(),
+                    ),
+            );
         }
         details.child(form)
     }
@@ -749,6 +783,9 @@ impl Board {
 
     pub(super) fn observation_settings(&self, mut body: Div, c: &Context<Self>) -> Div {
         body = body.child(self.doctor_panel(c));
+        if self.doctor.in_review() {
+            return body;
+        }
         let scoped = self.connection_source.as_deref();
         let offline = self.status.is_some();
         let mut sources = BTreeMap::<&str, ObservedSource>::new();
@@ -875,7 +912,18 @@ impl Board {
                 .iter()
                 .any(|(_, info)| info.sessions.iter().any(|s| s.browser_site().is_some()));
             if scoped_browser && !self.chrome_host.is_ready() {
-                body = body.child(self.chrome_host_banner(c));
+                body = body
+                    .child(self.chrome_host_banner(c))
+                    .child(row().child(button(
+                        "observation-connect-chrome",
+                        tr(Msg::ConnectionsHowToChrome),
+                        false,
+                        c,
+                        |b, _, _| {
+                            b.open_settings(SettingsSection::Connections);
+                            b.expanded.insert("chrome".into());
+                        },
+                    )));
             } else if !scoped_browser && self.doctor.target.session.is_none() {
                 body = body.child(row().child(button(
                     "observation-rescan",
@@ -1030,7 +1078,7 @@ impl Board {
                             b.set_feed_paused(c, &source, !paused);
                             b.notice = format!("{source} · {}", b.notice);
                             b.poll_collector(c);
-                            b.run_doctor(None, c);
+                            b.check_doctor(c);
                         }
                     }
                 })

@@ -299,19 +299,24 @@ impl Board {
         open: impl FnOnce() -> Result<(), String> + Send + 'static,
         c: &mut Context<Self>,
     ) {
-        self.fallback = false;
-        self.notice = if browser {
+        self.clear_return_notice();
+        let generation = self.return_generation;
+        let pending = if browser {
             tr(Msg::DetailOpeningChromeTab)
         } else {
             tr(Msg::DetailOpeningTerminal)
-        }
-        .into();
+        };
+        self.return_notice = Some((key.clone(), pending.to_owned()));
         c.spawn(async move |this, c| {
             let result = c.background_executor().spawn(async move { open() }).await;
             let _ = this.update(c, |b, c| {
-                if b.selected.as_ref() == Some(&key) {
+                if b.selected.as_ref() == Some(&key) && b.return_generation == generation {
+                    if result.is_err() {
+                        b.detail = true;
+                        b.inspector_scroll.set_offset(Point::default());
+                    }
                     b.fallback = browser && result.is_err();
-                    b.notice = result.err().unwrap_or_else(|| {
+                    let message = result.err().unwrap_or_else(|| {
                         if browser {
                             tr(Msg::DetailSwitchedChromeTab)
                         } else {
@@ -319,6 +324,7 @@ impl Board {
                         }
                         .into()
                     });
+                    b.return_notice = Some((key, message));
                     c.notify();
                 }
             });
@@ -398,7 +404,11 @@ impl Board {
             c,
             move |b, _, _| {
                 if let Err(e) = open::that(&url) {
-                    b.notice = e.to_string();
+                    if let Some((_, message)) = &mut b.return_notice {
+                        *message = e.to_string();
+                    } else {
+                        b.notice = e.to_string();
+                    }
                 }
             },
         ))
@@ -725,7 +735,7 @@ impl Board {
                                 tr(Msg::DetailReregisterBridge),
                                 true,
                                 c,
-                                |b, _, _| b.repair_chrome_host(),
+                                |b, w, c| b.review_chrome_host(w, c),
                             ));
                         } else {
                             actions = actions.child(button(
@@ -861,6 +871,25 @@ impl Board {
             )));
         }
         card
+    }
+
+    fn response_instruction(s: &Session, loc: Locale) -> Option<String> {
+        if s.phase() != Phase::Waiting {
+            return None;
+        }
+        let msg = match s.current()?.waiting_reason.as_deref()?.trim() {
+            "approval" => Msg::DetailApprovalAt,
+            "user_input" => Msg::DetailInputAt,
+            _ => return None,
+        };
+        Some(fmt_for(
+            loc,
+            msg,
+            &[(
+                "source",
+                display_service_name_for(source_label(s), loc).as_ref(),
+            )],
+        ))
     }
 
     pub(super) fn inspector(
@@ -1080,6 +1109,18 @@ impl Board {
                             .when(wide, |r| r.children(actions.take())),
                     )
                     .child(chips)
+                    .when_some(
+                        Self::response_instruction(s, locale())
+                            .filter(|_| !lost && !paused && !offline),
+                        |p, line| {
+                            p.child(
+                                txt(line, 12.5, AMBER_SOFT)
+                                    .w_full()
+                                    .whitespace_normal()
+                                    .font_weight(FontWeight::MEDIUM),
+                            )
+                        },
+                    )
                     .children(actions),
             );
         }
@@ -1091,20 +1132,35 @@ impl Board {
             .px(px(pad))
             .pt(px(if wide { 22. } else { 10. }))
             .pb(px(6.));
-        if !self.notice.is_empty() {
+        let jump = self
+            .return_notice
+            .as_ref()
+            .filter(|((source, id), _)| source == &s.source && id == &s.id)
+            .map(|(_, message)| message);
+        for message in jump
+            .into_iter()
+            .chain((!self.notice.is_empty()).then_some(&self.notice))
+        {
             body = body.child(
-                row()
+                col()
+                    .w_full()
+                    .flex_none()
                     .px(px(10.))
                     .py(px(7.))
                     .rounded(px(8.))
                     .bg(tint(AMBER, 0.12))
                     .border_1()
                     .border_color(tint(AMBER, 0.35))
-                    .child(txt(self.notice.clone(), 11.5, AMBER_SOFT).whitespace_normal()),
+                    .child(
+                        txt(message.clone(), 12., AMBER_SOFT)
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal(),
+                    ),
             );
         }
         if let Some(fb) = self.browser_fallback(s, c) {
-            body = body.child(row().child(fb));
+            body = body.child(row().flex_wrap().flex_none().child(fb));
         }
 
         // Contextual diagnostic / result review card when attention, recovery,
@@ -1320,5 +1376,97 @@ mod tests {
             super::event_timing_for(&recovered, Some(&finished), true, aitm::locale::Locale::En),
             "After reconnect 10s"
         );
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+    #[core::prelude::v1::test]
+    fn jump_feedback_is_scoped_and_late_errors_cannot_reopen_details() {
+        use super::super::{feed::Feed, update};
+        use gpui::{AppContext as _, TestAppContext, size};
+        let mut app = TestAppContext::single();
+        app.update(gpui::init);
+        let window = app.open_window(size(px(820.), px(540.)), |w, c| {
+            let feed = c.new(|_| Feed::new());
+            let updater = c.new(|_| update::Updater::new());
+            Board::new(w, c, &feed, &updater)
+        });
+        let key = ("ChatGPT".to_owned(), "example".to_owned());
+        let start = |b: &mut Board, c: &mut Context<Board>| {
+            b.set_return_selection(&key);
+            b.return_to_source(
+                key.clone(),
+                true,
+                || Err("synthetic jump failure".to_owned()),
+                c,
+            );
+        };
+        window
+            .update(&mut app, |b, _, c| {
+                b.detail = false;
+                start(b, c);
+                b.notice = "unrelated".into();
+                b.result_undo = vec![("agent".into(), "session".into(), vec!["result".into()])];
+            })
+            .unwrap();
+        app.run_until_parked();
+        window
+            .update(&mut app, |b, w, c| {
+                assert!(b.detail && b.fallback);
+                assert_eq!(
+                    b.return_notice.as_ref().unwrap().1,
+                    "synthetic jump failure"
+                );
+                b.close_detail(w, c);
+                assert!(b.return_notice.is_none() && !b.fallback);
+                assert_eq!(b.notice, "unrelated");
+                assert_eq!(b.result_undo.len(), 1);
+                start(b, c);
+                b.close_detail(w, c);
+            })
+            .unwrap();
+        app.run_until_parked();
+        window
+            .update(&mut app, |b, _, c| {
+                assert!(!b.detail && !b.fallback && b.return_notice.is_none());
+                start(b, c);
+                b.select(("Codex".into(), "second".into()));
+            })
+            .unwrap();
+        app.run_until_parked();
+        window
+            .update(&mut app, |b, _, _| {
+                assert!(b.detail && !b.fallback && b.return_notice.is_none());
+                assert_eq!(b.selected.as_ref().unwrap().1, "second");
+            })
+            .unwrap();
+    }
+
+    #[core::prelude::v1::test]
+    fn original_session_instructions_distinguish_input_and_approval_in_every_locale() {
+        let mut s = Session {
+            source: "Codex".into(),
+            runs: [(
+                "run".into(),
+                aitm::Run {
+                    phase: Phase::Waiting,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        for locale in Locale::ALL {
+            s.runs.get_mut("run").unwrap().waiting_reason = Some("approval".into());
+            let approval = Board::response_instruction(&s, locale).unwrap();
+            s.runs.get_mut("run").unwrap().waiting_reason = Some("user_input".into());
+            let input = Board::response_instruction(&s, locale).unwrap();
+            assert_ne!(approval, input);
+            assert!(approval.contains("Codex") && input.contains("Codex"));
+            s.runs.get_mut("run").unwrap().waiting_reason = Some("unknown".into());
+            assert!(Board::response_instruction(&s, locale).is_none());
+        }
     }
 }

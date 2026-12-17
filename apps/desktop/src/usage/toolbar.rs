@@ -8,6 +8,7 @@ pub(super) enum Filter {
 }
 
 pub(super) enum Menu {
+    Export,
     Filter(Filter),
     Dates(DateEditor),
 }
@@ -236,14 +237,24 @@ impl Board {
             _ => &[],
         };
         heading = heading.child(div().flex_1());
+        if !choices.is_empty() {
+            heading = heading.child(txt(tr(Msg::UsageToolbarGroup), 11., MUTED));
+        }
         for g in choices.iter().copied() {
-            heading = heading.child(compact_button(
-                format!("usage-group-{g:?}"),
-                group_name(g),
-                self.usage.location.query.group == g,
-                c,
-                move |b, _, _| b.set_usage_group(g),
-            ));
+            heading = heading.child(
+                compact_button(
+                    format!("usage-group-{g:?}"),
+                    group_name(g),
+                    self.usage.location.query.group == g,
+                    c,
+                    move |b, _, _| b.set_usage_group(g),
+                )
+                .aria_label(format!(
+                    "{} · {}",
+                    tr(Msg::UsageToolbarGroup),
+                    group_name(g)
+                )),
+            );
         }
         if split {
             heading = heading.child(
@@ -258,10 +269,12 @@ impl Board {
                 )
                 .debug_selector(|| "usage-jump-table".into())
                 .h(px(24.))
-                .w(px(28.))
+                .px(px(7.))
+                .gap(px(5.))
                 .justify_center()
                 .tooltip(tip(tr(Msg::UsageChartsJumpToTable)))
-                .child(glyph("table", SUB, 14.)),
+                .child(glyph("table", SUB, 14.))
+                .child(tr(Msg::UsageChartsJumpToTable)),
             );
         }
         heading
@@ -300,8 +313,19 @@ impl Board {
                 density::ICON_BADGE_ROW,
                 density::ICON_GLYPH_ROW,
             ))
-            .child(title(tr(Msg::UsageToolbarLocalUsage)));
-        if v.location.screen != Screen::Subscriptions {
+            .child(title(tr(if v.location.screen == Screen::Subscriptions {
+                Msg::UsageSubTitle
+            } else {
+                Msg::UsageToolbarLocalUsage
+            })));
+        if v.location.screen == Screen::Subscriptions {
+            header = header.child(
+                txt(tr(Msg::UsageQuotaSubtitle), 11.5, SUB)
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_normal(),
+            );
+        } else {
             if let Some((revision, index)) = &v.index {
                 header = header.child(mono(
                     format!("{}  ·  {}", clock(*revision), index.timezone),
@@ -314,22 +338,26 @@ impl Board {
                 .usage_query_key(c)
                 .is_some_and(|key| v.results.as_ref().is_some_and(|r| r.key == key))
             {
-                for (id, csv) in [("CSV", true), ("JSON", false)] {
-                    header = header.child(compact_button(
-                        format!("usage-export-{id}"),
-                        id,
-                        false,
+                let exporting = matches!(v.menu, Some(Menu::Export));
+                header = header.child(
+                    compact_button(
+                        "usage-export",
+                        tr(Msg::UsageToolbarExport),
+                        exporting,
                         c,
-                        move |b, _, c| b.export_usage(csv, c),
-                    ));
-                }
+                        move |b, _, _| {
+                            b.usage.menu = (!exporting).then_some(Menu::Export);
+                        },
+                    )
+                    .aria_expanded(exporting),
+                );
             }
             let recollect = tr(Msg::UsageLegacyRecollect);
             header = header.child(
                 gpui::base::Button::new("usage-refresh")
                     .accessibility_id("usage-refresh")
                     .accessibility_label(recollect)
-                    .disabled(self.status.is_some())
+                    .disabled(!self.can_recollect())
                     .h(px(24.))
                     .px(px(8.))
                     .flex_none()
@@ -340,13 +368,13 @@ impl Board {
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(TEXT_SOFT))
-                    .when(self.status.is_none(), |button| button.cursor_pointer())
+                    .when(self.can_recollect(), |button| button.cursor_pointer())
                     .focus_visible(|s| s.border_color(rgb(ACCENT)))
                     .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
                     .styles(|s| s.disabled(|s| s.bg(rgb(SURFACE_DIM)).text_color(rgb(MUTED))))
                     .child(recollect)
                     .on_click(c.listener(|b, _, _, c| {
-                        if b.status.is_none() {
+                        if b.can_recollect() {
                             b.usage.refresh = true;
                             c.notify();
                         }
@@ -412,6 +440,16 @@ impl Board {
                 |b, w, c| b.usage_dates(w, c),
             ))
             .child(div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(LINE)));
+        if self.usage.location.screen == Screen::Activity {
+            bar = bar.child(compact_button(
+                "usage-year",
+                tr(Msg::UsageToolbarYear),
+                q.period == Period::Year,
+                c,
+                |b, _, _| b.usage_period(Period::Year),
+            ));
+        }
+        bar = bar.child(txt(tr(Msg::UsageToolbarFilter), 11., MUTED));
         for (menu, name, count) in [
             (Filter::Clients, tr(Msg::UsageLegacyClient), q.clients.len()),
             (Filter::Models, tr(Msg::CommonModel), q.models.len()),
@@ -429,7 +467,7 @@ impl Board {
             bar = bar.child(
                 compact_button(
                     format!("usage-filter-{menu:?}"),
-                    name,
+                    name.clone(),
                     count > 0 || matches!(&self.usage.menu, Some(Menu::Filter(f)) if *f == menu),
                     c,
                     move |b, _, _| {
@@ -440,6 +478,7 @@ impl Board {
                         };
                     },
                 )
+                .aria_label(format!("{} · {name}",tr(Msg::UsageToolbarFilter)))
                 .gap(px(5.))
                 .child(glyph("chevron-down", SUB, 10.)),
             );
@@ -580,6 +619,20 @@ impl Board {
                     }
                 },
             ));
+        } else if matches!(menu, Menu::Export) {
+            bar = bar.child(txt(tr(Msg::UsageExportScope), 11.5, SUB));
+            for (id, csv) in [("CSV", true), ("JSON", false)] {
+                bar = bar.child(compact_button(
+                    format!("usage-export-{id}"),
+                    id,
+                    false,
+                    c,
+                    move |b, _, c| {
+                        b.usage.menu = None;
+                        b.export_usage(csv, c);
+                    },
+                ));
+            }
         } else if let Menu::Filter(filter) = menu
             && let Some((_, idx)) = &self.usage.index
         {
@@ -625,9 +678,9 @@ impl Board {
             false,
             c,
             |b, w, c| {
-                if matches!(b.usage.menu.take(), Some(Menu::Dates(_))) {
-                    b.root.focus(w, c);
-                }
+                b.usage.menu = None;
+                // Done removes the focused button. Keep keyboard shortcuts routed to the board.
+                b.root.focus(w, c);
             },
         ));
         let mut content = col().bg(rgb(RAISED)).child(bar);

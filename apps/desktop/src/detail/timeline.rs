@@ -401,9 +401,25 @@ impl<'a> Chart<'a> {
             );
         }
         let mut focused_step = None;
+        let mut seen = std::collections::BTreeMap::new();
         for (lane, Lane { name, items }) in lanes.into_iter().enumerate() {
+            // Concurrent intervals share a kind but occupy distinct tracks.
+            let ordinal = seen.entry(name).or_insert(0);
+            *ordinal += 1;
+            let label = if *ordinal > 1 {
+                format!("{name} {ordinal}")
+            } else {
+                name.to_owned()
+            };
             let top = lane as f32 * lane_height;
-            labels = labels.child(txt(name, 11.5, SUB).absolute().left_0().top(px(top + 7.)));
+            labels = labels.child(
+                txt(label, 11.5, SUB)
+                    .w(px(LABEL - 4.))
+                    .truncate()
+                    .absolute()
+                    .left_0()
+                    .top(px(top + 7.)),
+            );
             grid = grid.child(
                 div()
                     .absolute()

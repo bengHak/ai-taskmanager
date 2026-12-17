@@ -8,9 +8,9 @@ AITM brings Chrome chats, terminal agents, local models, and bots into one deskt
 
 ![AITM desktop displaying 9 sample sessions in timeline view](docs/screens/gpui/monitor.png)
 
-**Explorer** groups sessions by status. Select a session to open **Session Detail** on the right and inspect tool calls, approval waits, and completed responses. The collector keeps monitoring in the background after you close the window.
+**Session Explorer** groups sessions by status. Approval and input requests are handled in the original session. AITM shows where to respond and offers a shortcut when it has a supported target. **Mark matching results as read** affects the current unread-results group after search and source filters. Undo restores that batch. **Acknowledge issues** is separate and leaves results untouched. Select a session to open **Session Detail** on the right and inspect tool calls, approval waits, and completed responses. The collector keeps monitoring in the background after you close the window.
 
-Switch from **Tree List** to **Timeline** in the Explorer toolbar to compare sessions on a shared time axis. You can also enable **Settings → General → Show Timeline**. AITM remembers your choice across restarts. [Session Detail](docs/screens/gpui/inspector.png) · [Performance](docs/screens/gpui/performance.png)
+Switch from **Tree List** to **Timeline** in the Explorer toolbar to compare sessions on a shared time axis. You can also enable **Settings → General → Timeline**. AITM remembers your choice across restarts. [Session Detail](docs/screens/gpui/inspector.png) · [Performance](docs/screens/gpui/performance.png)
 
 > **Language:** AITM supports 8 languages (`English`, `Korean`, `Japanese`, `Simplified Chinese`, `Traditional Chinese`, `Spanish`, `German`, and `French`) and automatically detects your OS language on startup (falling back to English). Switch anytime in **Settings → General → Language**, or launch with `AITM_LOCALE=<code|auto>` (e.g., `AITM_LOCALE=en`, `ja`, `de`, `fr`, `zh-TW`), which also localizes the built-in `aitm demo` fixture.
 
@@ -54,7 +54,7 @@ Compare the result with the **SHA-256** in the `AITM-windows-x64.zip` row on tha
 
 Once the values match, extract the entire ZIP into one folder and run `Start AITM.cmd` from that folder. The package includes AITM, local observation and usage collection tools, the Chrome extension, the Hermes plugin, and the connection configuration helper.
 
-To try Monitor with sample data, run `Preview AITM Monitor.cmd` from the extracted folder, then select **Explorer** to see nine sample sessions. The preview runs directly from the ZIP bundle without a source checkout, Rust, or Python. Close the AITM window to stop the preview and remove its temporary profile.
+To try Monitor with sample data, run `Preview AITM Monitor.cmd` from the extracted folder, then select **Session Explorer** to see nine sample sessions. The preview runs directly from the ZIP bundle without a source checkout, Rust, or Python. Close the AITM window to stop the preview and remove its temporary profile.
 
 ### Update AITM
 
@@ -117,7 +117,9 @@ Append the options below to the command for your installation. For example, in t
 
 Use the exact source from the app, including the eight-character profile suffix for a Chrome source. Plain diagnosis leaves preferences and history untouched and can read saved history with the collector offline.
 
-Choose **Doctor Fix** (`--fix`) to apply eligible repairs in the displayed scope. Doctor checks local sessions against saved provider records and requests snapshots from matching Chrome tabs that are already open. Global and source checks can also restart an offline or replaceable collector and re-register the Chrome host when a relevant extension ID is known. The repair summary shows verified results, unchanged or failed attempts, and remaining session issues. A batch exits with status 0 if at least one repair was verified, even when other issues remain. It exits with status 2 if none were verified.
+In the desktop app, review the target, changes and impact before choosing **Apply changes**. Cancel or press Esc to keep the current state. The app rechecks the plan before applying it. A changed plan requires another diagnosis. Collector restart and Chrome registration are separate global actions. A desktop batch only touches the listed sessions.
+
+The CLI runs **Doctor Fix** (`--fix`) directly in the requested scope. Doctor checks local sessions against saved provider records and requests snapshots from matching Chrome tabs that are already open. Global and source checks can also restart an offline or replaceable collector and re-register the Chrome host when a relevant extension ID is known. The repair summary shows verified results, unchanged or failed attempts, and remaining session issues. A batch exits with status 0 if at least one repair was verified, even when other issues remain. It exits with status 2 if none were verified.
 
 Doctor Fix never resumes paused sources, clears failed runs, or opens browser tabs. A newer, authoritative idle record can move a session out of Observation Issues while keeping its Gap marks. A confirmed completion or failure keeps its own outcome. Missing tabs, quiet hooks, and missing files cannot establish what happened during a gap.
 
@@ -146,6 +148,8 @@ Browser chat observations and other sources that only report session activity or
 **Timed** shows how many calls have a usable observed start/result span. Total elapsed sums those samples and mean elapsed uses the same sample set. Observed elapsed can include queueing, approval, or response delivery and parallel spans can overlap. **Failed** displays failures among known outcomes, with **—** when there are no outcome samples. The **Coverage** control explains gaps for the selected scope.
 
 #### Command statistics from the CLI
+
+In the desktop app, **Commands with failures** matches command outcomes in either comparison period. Opening a command keeps the matching period and failed command outcomes. An interrupted call can have a failed command outcome. Use **Interrupted** to see these calls. **Failed** matches only the call status. The failure denominator in command statistics excludes unknown command outcomes. Use **Back**, Alt+Left, or ⌘[ to return to the command list with its filters and sort order.
 
 With the matching collector running, use `aitm tool-calls --stats --by-command` to compare shell commands across the full filtered set. For example, these commands show the last 24 hours for Codex in text and JSON.
 
@@ -178,7 +182,9 @@ In **3D Skyline**, the nearest corner marks today's current hour in the report's
 
 For longer periods, **Zoom recent range** opens the latest segment. Use the overview strip or the older and newer range buttons to move through the timeline on the same scale. **Full trend** restores the overview. Dense overviews show the peak observation in each displayed interval.
 
-Client, model and provider filters apply across views. Search narrows the current table and the corresponding 3D view. CSV and JSON include every matching row and preserve the reporting zone and cost coverage. Session detail shows the selected period's model breakdown and opens Session Explorer when the source and native ID match. Press **T** for today, **⌘K / Ctrl+K** to search, **↑ / ↓** to select a row, **Enter** to open it and **Esc** to return.
+The heatmap marks a positive peak with a filled diamond, an observed zero with a ring, and a missing observation with an empty cell. A cross marks an unavailable value. Series numbers identify chart entries across table sorts. Cost coverage counts usage records by pricing status. Usage totals cover the selected period, while Session Explorer shows the collector’s current snapshot.
+
+Client, model and provider filters apply across views. Search narrows the current table and the corresponding 3D view. Choose **Export report** for CSV or JSON. Both formats include every matching row and preserve the reporting zone and cost coverage. Session detail shows the selected period's model breakdown and opens Session Explorer when the source and native ID match. Press **T** for today, **⌘K / Ctrl+K** to search, **↑ / ↓** to select a row, **Enter** to open it and **Esc** to return.
 
 Choose **Recollect** to include existing Antigravity CLI conversations stored in Orca’s per-session folders. **Models** groups responses by provider and model ID, so Gemini 4 Neon High and XHigh appear together as `gemini-4-neon` when both report that ID.
 
@@ -270,7 +276,7 @@ Write one [session event](protocol/event-v1.schema.json) per line. The `--client
 {"schema_version":1,"event_id":"example-1","session_id":"example-session","request_id":"example-request","run_id":"example-run","observer_id":"example-observer","epoch":1,"seq":1,"observed_at":"2026-12-14T00:00:00Z","evidence":"local observer","kind":"generation.started"}
 ```
 
-After replaying, look for the session under **Cline** in Monitor's **Explorer**. Replace `cline` with another listed client ID to use that client's display name. Sources that only provide usage summaries require separate session events to appear in Monitor.
+After replaying, look for the session under **Cline** in Monitor's **Session Explorer**. Replace `cline` with another listed client ID to use that client's display name. Sources that only provide usage summaries require separate session events to appear in Monitor.
 
 ## Connecting Live Sources
 
@@ -297,7 +303,7 @@ In the commands above, `aitm` refers to the compiled `target/debug/aitm` binary 
 1. Keep the `extension/` folder from the ZIP that matches the version of AITM you're running. On macOS, keep `AITM/extension/` from the extracted ZIP after moving `AITM.app` to Applications, then open the app. On Windows, extract the entire ZIP, keep `extension/` beside `Start AITM.cmd`, and run that launcher. If **Getting Started** appears, click **Skip for now**.
 2. In Chrome, open `chrome://extensions`, turn on **Developer mode**, and click **Load unpacked**. Select the extracted `extension/` folder and copy the 32-character ID from the AITM extension card.
 3. In AITM, go to **Settings → Connections → How to Connect Chrome**. Paste the ID into **Chrome extension ID (32 chars)** and click **Register now**.
-4. Open or reload a ChatGPT conversation in Chrome. Return to AITM's **Explorer** in the Monitor window and look for the conversation title.
+4. Open or reload a ChatGPT conversation in Chrome. Return to AITM's **Session Explorer** and look for the conversation title.
 
 The extension also attaches to already-open conversation tabs. Historical responses discovered on initial attach are recorded as already acknowledged. The Chrome guide shows **ChatGPT tab detected** when it finds a conversation. Click **Test opening original tab** to verify that Chrome focuses the tab. **Open Chrome tab** in Session Detail activates the tab in the observed profile. If the tab cannot be found, an option appears to open the URL in your default browser.
 
@@ -335,7 +341,7 @@ The setup helper prints the manifest path. On macOS, it installs the bridge exec
 
 1. On macOS, extract `AITM-macos-arm64.zip`, move `AITM.app` from the extracted `AITM` folder to `/Applications` or `~/Applications`, and open it from there. On Windows, extract all of `AITM-windows-x64.zip` into one folder and run `Start AITM.cmd` from that folder. If **Getting Started** appears, click **Skip for now**.
 2. In a local terminal on the same machine, run `claude` in your project. Send a message in the interactive Claude Code session and leave it open.
-3. Give AITM about eight seconds for a discovery scan, then look for the **Claude Code** session in **Explorer**. AITM looks for a running `claude` process (`claude.exe` on Windows) and session metadata it can match to that process. The release bundle handles discovery without Python, Rust, a source checkout, or Claude Code hooks.
+3. Give AITM about eight seconds for a discovery scan, then look for the **Claude Code** session in **Session Explorer**. AITM looks for a running `claude` process (`claude.exe` on Windows) and session metadata it can match to that process. The release bundle handles discovery without Python, Rust, a source checkout, or Claude Code hooks.
 
 #### Optional hooks from a release ZIP
 

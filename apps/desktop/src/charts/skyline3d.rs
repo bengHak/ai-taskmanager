@@ -90,6 +90,7 @@ pub(crate) enum SkylineView {
 pub struct SkylineState {
     pub horizon: SkylineHorizon,
     pub metric: SkylineMetric,
+    pub camera_options: bool,
     pub camera: Camera3D,
     pub last_frame: Instant,
     clock_tick: Option<Task<()>>,
@@ -116,6 +117,7 @@ impl Default for SkylineState {
         Self {
             horizon: SkylineHorizon::Days30,
             metric: SkylineMetric::Tokens,
+            camera_options: false,
             camera,
             clock_tick: None,
             last_frame: Instant::now(),
@@ -657,8 +659,16 @@ pub fn render_skyline3d(
         .flex_grow_1()
         .flex_shrink_0()
         .px(px(14.))
-        .py(px(9.))
-        .gap(px(8.))
+        .py(px(if w.viewport_size().height < px(650.) {
+            4.
+        } else {
+            9.
+        }))
+        .gap(px(if w.viewport_size().height < px(650.) {
+            4.
+        } else {
+            8.
+        }))
         .child(top_bar);
     if let Some(days) = grid.truncated_from_days {
         let page = grid.page;
@@ -699,7 +709,7 @@ pub fn render_skyline3d(
         card = card.child(paging);
     }
     if w.viewport_size().height < px(650.) {
-        card = card.child(stage).child(cam_bar).child(stats);
+        card = card.child(cam_bar).child(stage).child(stats);
     } else {
         card = card.child(cam_bar).child(stats).child(stage);
     }
@@ -775,41 +785,53 @@ fn camera_controls(
     let long_z = layout.days < u16::from(layout.rows);
     let mut cam_bar = row().flex_none().flex_wrap().gap(px(4.));
 
-    for (mode, label) in [
-        (ProjectionMode::Isometric, copy::projection_iso()),
-        (ProjectionMode::Perspective, copy::projection_persp()),
-    ] {
-        let on = state.camera.mode == mode;
-        cam_bar = cam_bar.child(chart_pill(
-            format!("skyline-proj-{mode:?}"),
-            label,
-            on,
+    cam_bar = cam_bar.child(
+        chart_pill(
+            "skyline-camera-options",
+            tr(Msg::ChartsCamera),
+            state.camera_options,
             c,
-            move |b, _, _| {
-                b.usage.skyline.camera.set_mode(mode, b.reduced);
-            },
-        ));
-    }
-    cam_bar = cam_bar.child(div().h(px(14.)).w(px(1.)).mx(px(4.)).bg(rgb(LINE)));
-    for (preset, label) in [
-        (CameraPreset::Iso, copy::cam_iso()),
-        (CameraPreset::Top, copy::cam_top()),
-        (CameraPreset::Front, copy::cam_front()),
-        (CameraPreset::Side, side),
-    ] {
-        let mut target = state.camera.clone();
-        grid::preset(&mut target, preset, long_z, false);
-        let selected = target.target_yaw == state.camera.target_yaw
-            && target.target_pitch == state.camera.target_pitch;
-        cam_bar = cam_bar.child(chart_pill(
-            format!("skyline-cam-{preset:?}"),
-            label,
-            selected,
-            c,
-            move |b, _, _| {
-                grid::preset(&mut b.usage.skyline.camera, preset, long_z, b.reduced);
-            },
-        ));
+            |b, _, _| b.usage.skyline.camera_options ^= true,
+        )
+        .aria_expanded(state.camera_options),
+    );
+    if state.camera_options {
+        for (mode, label) in [
+            (ProjectionMode::Isometric, copy::projection_iso()),
+            (ProjectionMode::Perspective, copy::projection_persp()),
+        ] {
+            let on = state.camera.mode == mode;
+            cam_bar = cam_bar.child(chart_pill(
+                format!("skyline-proj-{mode:?}"),
+                label,
+                on,
+                c,
+                move |b, _, _| {
+                    b.usage.skyline.camera.set_mode(mode, b.reduced);
+                },
+            ));
+        }
+        cam_bar = cam_bar.child(div().h(px(14.)).w(px(1.)).mx(px(4.)).bg(rgb(LINE)));
+        for (preset, label) in [
+            (CameraPreset::Iso, copy::cam_iso()),
+            (CameraPreset::Top, copy::cam_top()),
+            (CameraPreset::Front, copy::cam_front()),
+            (CameraPreset::Side, side),
+        ] {
+            let mut target = state.camera.clone();
+            grid::preset(&mut target, preset, long_z, false);
+            let selected = target.target_yaw == state.camera.target_yaw
+                && target.target_pitch == state.camera.target_pitch;
+            cam_bar = cam_bar.child(chart_pill(
+                format!("skyline-cam-{preset:?}"),
+                label,
+                selected,
+                c,
+                move |b, _, _| {
+                    grid::preset(&mut b.usage.skyline.camera, preset, long_z, b.reduced);
+                },
+            ));
+        }
     }
     cam_bar = cam_bar.child(chart_pill(
         "skyline-cam-reset",

@@ -261,6 +261,13 @@ fn metric_heading(value: impl Into<SharedString>, width: Pixels) -> Div {
         .truncate()
 }
 
+fn peak_speed(sessions: &[&Session], at: i64) -> Option<(f64, bool)> {
+    sessions
+        .iter()
+        .filter_map(|s| monitor::live_speed(s, at))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+}
+
 fn metric_cell(width: Pixels, value: String, color: u32, chart: Option<Div>) -> Div {
     col()
         .w(width)
@@ -553,7 +560,8 @@ impl Board {
         let loc = locale();
         let offline = self.status.is_some();
         let query = self.query(c);
-        let filtered = filter_performance(&self.data, &query, self.perf_running_only, offline, loc);
+        let running_only = self.perf_running_only && !self.data.sessions.is_empty();
+        let filtered = filter_performance(&self.data, &query, running_only, offline, loc);
         let resource_map: std::collections::HashMap<&str, &Resource> = self
             .data
             .resources
@@ -583,7 +591,6 @@ impl Board {
             density::PAGE_PAD_X
         };
 
-        let running_only = self.perf_running_only;
         let has_running = filtered.running_sessions > 0;
         let all_label = format!("{} {}", tr(Msg::CommonAll), filtered.total_sessions);
         let running_label = format!("{} {}", tr(Msg::CommonRunning), filtered.running_sessions);
@@ -792,9 +799,32 @@ impl Board {
         toolbar = toolbar
             .child(div().flex_1())
             .children(scope_badge)
-            .child(filter_control);
+            .when(filtered.total_sessions > 0, |t| t.child(filter_control));
 
         let mut p = panel().flex_1().child(toolbar);
+        let attention = self
+            .data
+            .sessions
+            .iter()
+            .filter(|s| matches!(self.session_group(s), 0 | 2 | 3))
+            .count();
+        if running_only && attention > 0 {
+            p = p.child(
+                row().px(px(pad_x)).py(px(4.)).child(
+                    button(
+                        "perf-attention",
+                        fmt(
+                            Msg::MonitorHiddenAttention,
+                            &[("count", &attention.to_string())],
+                        ),
+                        false,
+                        c,
+                        |b, _, c| b.set_perf_running_only(false, c),
+                    )
+                    .text_color(rgb(AMBER_SOFT)),
+                ),
+            );
+        }
         if !inline_summary {
             p = p.child(
                 row()
@@ -841,7 +871,23 @@ impl Board {
         let mut list = col().w_full().gap_0();
         let at = now();
         if filtered.sources.is_empty() {
-            if running_only {
+            if filtered.total_sessions == 0 && self.data.resources.is_empty() {
+                list = list.child(
+                    col()
+                        .items_center()
+                        .gap(px(12.))
+                        .mt(px(42.))
+                        .child(title(tr(Msg::MonitorNoObservedSessions)))
+                        .child(txt(tr(Msg::MonitorOpenTerminalOrChrome), 12., SUB))
+                        .child(button(
+                            "perf-connections",
+                            tr(Msg::MonitorViewConnections),
+                            true,
+                            c,
+                            |b, _, _| b.open_settings(SettingsSection::Connections),
+                        )),
+                );
+            } else if running_only {
                 let (icon_name, heading, detail_copy) = if query.is_empty() {
                     let subtitle = if offline {
                         tr(Msg::MonitorCollectorOfflineRunningUnverified).to_owned()
@@ -939,6 +985,7 @@ impl Board {
                 source_count_label(&display_src, ss.len(), group.total_in_source, running_only);
             let src = src.to_owned();
             let expanded = self.expanded.contains(&src);
+            let selected = self.resource.as_deref() == Some(src.as_str());
             let toggle = src.clone();
             let show = src.clone();
             let mut r = row()
@@ -948,7 +995,7 @@ impl Board {
                 .gap(px(8.))
                 .border_b_1()
                 .border_color(rgb(BORDER_SUBTLE))
-                .bg(rgb(if expanded { SELECTED } else { SURFACE }));
+                .bg(rgb(if selected { SELECTED } else { SURFACE }));
             if ss.is_empty() {
                 r = r.child(div().w(px(20.)).flex_none());
             } else {
@@ -985,7 +1032,7 @@ impl Board {
                 control(
                     format!("usage-{src}"),
                     display_src.clone(),
-                    false,
+                    selected,
                     c,
                     move |b, _, _| {
                         if b.data.resources.iter().any(|r| r.name == show) {
@@ -997,6 +1044,7 @@ impl Board {
                         }
                     },
                 )
+                .aria_selected(selected)
                 .border_0()
                 .bg(gpui::transparent_black())
                 .px(px(4.))
@@ -1048,10 +1096,7 @@ impl Board {
                 .filter(|s| s.connected() && !s.phase().ended())
                 .filter_map(|s| monitor::percent(s))
                 .reduce(f64::max);
-            let peak = ss
-                .iter()
-                .filter_map(|s| monitor::live_speed(s, at))
-                .max_by(|a, b| a.0.total_cmp(&b.0));
+            let peak = peak_speed(&ss, at);
             list = list.child(
                 r.children(resource_cells(
                     usage,
@@ -1098,7 +1143,7 @@ impl Board {
                     let mut child_row = raw_control(
                         format!("perf-{}-{}", s.source, s.id),
                         format!(
-                            "{name} · CPU {cpu} · RAM {ram} · {} {rate} · {} {context}",
+                            "{name} · {display_src} · CPU {cpu} · RAM {ram} · {} {rate} · {} {context}",
                             tr(Msg::PerfSessionTps),
                             tr(Msg::CommonContext),
                         ),
@@ -1186,6 +1231,11 @@ impl Board {
                                 |b, _, _| b.resource = None,
                             )),
                     )
+                    .child(
+                        txt(tr(Msg::PerfMetricScope), 11.5, SUB)
+                            .w_full()
+                            .whitespace_normal(),
+                    )
                     .child(resource_charts(r)),
             );
             layout = layout.child(if compact {
@@ -1228,6 +1278,23 @@ mod tests {
             observers: BTreeMap::from([("fixture".into(), connected)]),
             ..Session::default()
         }
+    }
+
+    #[test]
+    fn parent_speed_only_includes_fresh_live_samples() {
+        let mut s = run_session("Codex", "one", "Sample", Phase::Generating, true);
+        s.since = 1_000;
+        s.runs.get_mut("r1").unwrap().samples.push(aitm::Sample {
+            at: 10_000,
+            tokens: 86,
+            estimated: true,
+            call: "c".into(),
+        });
+        let rows = [&s];
+        assert_eq!(super::peak_speed(&rows, 9_999), None);
+        assert_eq!(super::peak_speed(&rows, 10_000), Some((17.2, true)));
+        assert_eq!(super::peak_speed(&rows, 14_999), Some((17.2, true)));
+        assert_eq!(super::peak_speed(&rows, 15_000), None);
     }
 
     fn state_session(

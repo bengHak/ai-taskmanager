@@ -140,6 +140,48 @@ struct QueryKey {
     horizon_page: usize,
 }
 
+impl QueryKey {
+    fn trend_group(&self, report: &Report) -> Option<Group> {
+        if self.report_3d {
+            return None;
+        }
+        match self.screen {
+            Screen::Models => Some(Group::Day),
+            Screen::Overview if self.query.group == Group::Day => {
+                let wide = self
+                    .query
+                    .period
+                    .dates(self.today)
+                    .is_some_and(|(a, b)| (b - a).num_days() > 90)
+                    || (self.query.period == Period::All
+                        && report
+                            .first_day
+                            .zip(report.last_day)
+                            .is_some_and(|(a, b)| (b - a).num_days() >= 90));
+                Some(if wide { Group::Week } else { Group::Day })
+            }
+            Screen::Overview => Some(self.query.group),
+            Screen::Time if self.time_view == TimeView::Trend => Some(self.query.group),
+            _ => None,
+        }
+    }
+
+    // A new table query can share the last complete time series. Never carry
+    // a plot across different data filters or a date or drill-down boundary.
+    fn shares_trend(&self, next: &Self, report: &Report) -> bool {
+        let (a, b) = (&self.query, &next.query);
+        self.trend_group(report)
+            .is_some_and(|group| Some(group) == next.trend_group(report))
+            && self.today == next.today
+            && self.detail == next.detail
+            && a.period == b.period
+            && a.scope == b.scope
+            && a.models == b.models
+            && a.providers == b.providers
+            && a.clients == b.clients
+    }
+}
+
 struct Results {
     key: QueryKey,
     main: Report,
@@ -215,7 +257,7 @@ pub(super) struct View {
     pub(crate) heatmap: crate::charts::heatmap::HeatmapState,
     pub(crate) skyline: crate::charts::skyline3d::SkylineState,
     pub(crate) scatter: crate::charts::session_scatter3d::SessionScatterState,
-    trend_morph: crate::charts::morph::ParticleMorphEngine<(Screen, Group, timeline::Metric)>,
+    trend_morph: crate::charts::morph::ParticleMorphEngine<(Group, timeline::Metric)>,
     pub(crate) quota_charts: [crate::charts::quota_trajectory::QuotaChartState; 5],
     tool_rollups: Option<Arc<SessionToolRollupsReply>>,
     tool_rollups_rev: Option<u64>,
@@ -278,6 +320,13 @@ impl Board {
         self.usage.location.series_page = 0;
         self.usage.location.selected = None;
     }
+    fn can_recollect(&self) -> bool {
+        self.status.is_none()
+            && !self.usage.refresh
+            && self.usage.scan.is_none()
+            && self.usage.status != Some(Status::Scanning)
+    }
+
     fn poll_dashboard(&mut self, c: &mut Context<Self>) {
         if self.status.is_some() {
             return;
@@ -327,7 +376,7 @@ impl Board {
                                 index.with_workspace_lookup(b.usage.workspace_lookup.clone()),
                             );
                             b.usage.index = Some((rev, bound));
-                            b.usage.results = None;
+                            // Keep the last complete plot until the new revision is ready.
                             // Refresh workspace catalog after a new event scan syncs the sidecar.
                             b.usage.workspace_polled = None;
                         }
@@ -372,7 +421,7 @@ impl Board {
                     if let Some((idx_rev, idx)) = &b.usage.index {
                         b.usage.index =
                             Some((*idx_rev, Arc::new(idx.with_workspace_lookup(lookup))));
-                        b.usage.results = None;
+                        // The lookup revision already invalidates the report key.
                     }
                     c.notify();
                 }
@@ -459,17 +508,18 @@ impl Board {
             .results
             .as_ref()
             .filter(|r| {
-                r.key.revision == key.revision
-                    && r.key.screen == key.screen
-                    && r.key.today == key.today
-                    && r.key.query == key.query
-                    && r.key.compare == key.compare
-                    && r.key.time_view == key.time_view
-                    && r.key.activity_3d == key.activity_3d
-                    && r.key.report_3d == key.report_3d
-                    && r.key.projects_3d == key.projects_3d
-                    && r.key.skyline_horizon == key.skyline_horizon
-                    && r.key.horizon_page == key.horizon_page
+                (r.chart.is_some() && r.key.shares_trend(&key, &r.main))
+                    || r.key.revision == key.revision
+                        && r.key.screen == key.screen
+                        && r.key.today == key.today
+                        && r.key.query == key.query
+                        && r.key.compare == key.compare
+                        && r.key.time_view == key.time_view
+                        && r.key.activity_3d == key.activity_3d
+                        && r.key.report_3d == key.report_3d
+                        && r.key.projects_3d == key.projects_3d
+                        && r.key.skyline_horizon == key.skyline_horizon
+                        && r.key.horizon_page == key.horizon_page
             })
             .cloned();
         if self.usage.calculation.is_none() {
@@ -484,22 +534,8 @@ impl Board {
                             .then(|| comparison::State::calculate(&index, &key, &main));
                         let mut trend = key.query.clone();
                         trend.search.clear();
-                        if key.screen == Screen::Models {
-                            trend.group = Group::Day;
-                        }
-                        if key.screen == Screen::Overview && trend.group == Group::Day {
-                            let wide = trend
-                                .period
-                                .dates(key.today)
-                                .is_some_and(|(a, b)| (b - a).num_days() > 90)
-                                || (trend.period == Period::All
-                                    && main
-                                        .first_day
-                                        .zip(main.last_day)
-                                        .is_some_and(|(a, b)| (b - a).num_days() >= 90));
-                            if wide {
-                                trend.group = Group::Week;
-                            }
+                        if let Some(group) = key.trend_group(&main) {
+                            trend.group = group;
                         }
                         let timeline = if !key.report_3d
                             && matches!(
@@ -602,7 +638,9 @@ impl Board {
                     .await;
                 let _ = this.update(c, |b, c| {
                     b.usage.calculation = None;
-                    b.usage.results = Some(results);
+                    if b.usage_query_key(c).as_ref() == Some(&results.key) {
+                        b.usage.results = Some(results);
+                    }
                     c.notify();
                 });
             }));
@@ -1126,7 +1164,24 @@ impl Board {
                                 .whitespace_normal(),
                         )
                         .when(
-                            self.usage.fallback || self.usage.status == Some(Status::Unavailable),
+                            self.usage.status == Some(Status::Failed) && self.can_recollect(),
+                            |r| {
+                                r.child(toolbar::compact_button(
+                                    "usage-retry",
+                                    tr(Msg::CommonRetry),
+                                    false,
+                                    c,
+                                    |b, _, _| {
+                                        if b.can_recollect() {
+                                            b.usage.refresh = true;
+                                        }
+                                    },
+                                ))
+                            },
+                        )
+                        .when(
+                            (self.usage.fallback || self.usage.status == Some(Status::Unavailable))
+                                && aitm::usage::legacy_helper_available(),
                             |r| {
                                 r.child(button(
                                     "usage-legacy",

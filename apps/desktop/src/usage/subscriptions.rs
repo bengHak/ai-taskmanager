@@ -42,6 +42,7 @@ pub(super) struct Pair {
     pub list_width: f32,
     pub chart_width: Option<f32>,
     pub chart: Option<Div>,
+    pub compact_meta: Option<Div>,
 }
 
 #[derive(PartialEq)]
@@ -745,15 +746,16 @@ impl Board {
                 list_width,
                 chart_width,
                 chart: None,
+                compact_meta: None,
             };
             let active = selected == Some(provider);
             let mut content = col().min_w_0().w_full();
             let provider_header = |plot: bool| {
-                let target = if plot {
-                    tr(Msg::UsageSubTitle)
+                let target = tr(if plot {
+                    Msg::UsageQuotaLimits
                 } else {
-                    crate::charts::copy::trajectory_title()
-                };
+                    Msg::UsageQuotaTrajectory
+                });
                 let label = format!("{name} · {target}");
                 let mut heading = strip()
                     .bg(rgb(if active && chart_width.is_some() && !untouched {
@@ -793,6 +795,7 @@ impl Board {
                             txt(name, 13., if active { ACCENT } else { TEXT })
                                 .font_weight(FontWeight::SEMIBOLD),
                         )
+                        .child(txt(target, 11., SUB))
                         .child(glyph(
                             if plot { "arrow-right" } else { "arrow-left" },
                             SUB,
@@ -948,11 +951,6 @@ impl Board {
             .child(self.usage_header(false, c))
             .child(self.quota_controls(c))
             .child(line())
-            .child(
-                strip()
-                    .child(title(tr(Msg::UsageSubTitle)))
-                    .child(txt(tr(Msg::UsageQuotaSubtitle), 11.5, SUB).whitespace_normal()),
-            )
             .child(panes)
     }
 
@@ -1099,6 +1097,13 @@ impl Board {
                     .py(px(6.)),
             );
         } else {
+            if pair.chart_width.is_none()
+                && f32::from(w.viewport_size().height) <= 620.
+                && !expanded
+            {
+                pair.compact_meta = Some(out);
+                return self.quota_windows_and_breakdown(p, s, now, pair, w, c);
+            }
             out = out.child(self.quota_windows_and_breakdown(p, s, now, pair, w, c));
         }
         out

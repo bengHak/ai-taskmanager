@@ -252,6 +252,7 @@ pub(crate) fn render_categories(
         .flex_none()
         .flex_wrap()
         .child(txt(heading, 12., TEXT).font_weight(FontWeight::SEMIBOLD))
+        .child(txt(tr(Msg::ChartsSeriesKey), 11., SUB))
         .child(mono(
             if n == 0 {
                 "0".into()
@@ -408,7 +409,7 @@ pub(crate) fn render_categories(
         let mut entry = row().w_full().gap(px(6.));
         for (col, item) in chunk.iter().enumerate() {
             let i = line * columns + col;
-            let rank = start + i + 1;
+            let series_id = start + i + 1;
             let title = name(&item.row.key);
             let total = reading(metric, &item.row.values);
             let key_width = if compact {
@@ -422,7 +423,7 @@ pub(crate) fn render_categories(
                 w,
             );
             let tip_text = format!(
-                "#{rank} · {title} · {} {total} · {}",
+                "#{series_id} · {title} · {} {total} · {}",
                 metric.label(),
                 tr(Msg::UsageChartsJumpToTable)
             );
@@ -447,7 +448,7 @@ pub(crate) fn render_categories(
                 .h(px(25.))
                 .gap(px(6.))
                 .child(dot(COLORS[i]))
-                .child(mono(format!("#{rank}"), 10.5, COLORS[i]))
+                .child(mono(format!("#{series_id}"), 10.5, COLORS[i]))
                 .child(txt(display, 11.5, TEXT).flex_1().min_w_0().truncate())
                 .child(mono(total, 11., SUB)),
             );

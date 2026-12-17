@@ -593,4 +593,13 @@ fn aggregate_tables_virtualize_all_rows_and_command_drilldown_uses_sorted_index(
     cx.simulate_keystrokes("escape");
     cx.simulate_keystrokes("home");
     assert_eq!(log.offset(), Point::default());
+    cx.simulate_keystrokes("alt-left");
+    app.read(|c| {
+        let state = &board.read(c).tool_calls.global;
+        assert_eq!(state.layout, LayoutMode::Stats);
+        assert_eq!(state.stats_tab, StatsTab::Command);
+        assert!(state.selected_command.is_none());
+        assert!(state.command_failures_only);
+        assert_eq!(state.command_rows.len(), COUNT.div_ceil(2));
+    });
 }

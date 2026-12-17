@@ -1,4 +1,51 @@
 use super::*;
+pub(super) type ResultBatch = Vec<(String, String, Vec<String>)>;
+
+fn unread_batch(group: &[&Session]) -> ResultBatch {
+    group
+        .iter()
+        .filter_map(|s| {
+            let ids: Vec<_> = s
+                .results
+                .iter()
+                .filter(|(_, read)| !**read)
+                .map(|(id, _)| id.clone())
+                .collect();
+            (!ids.is_empty()).then(|| (s.source.clone(), s.id.clone(), ids))
+        })
+        .collect()
+}
+
+impl Board {
+    fn mark_results(&mut self, targets: &ResultBatch, read: bool, c: &mut Context<Self>) {
+        if targets.is_empty() || self.status.is_some() {
+            return;
+        }
+        self.result_batch_error = send(Request::AckResults {
+            targets: targets.clone(),
+            value: read,
+        })
+        .is_err();
+        if !self.result_batch_error {
+            let keys = targets
+                .iter()
+                .map(|(source, id, _)| (source.clone(), id.clone()))
+                .collect::<Vec<_>>();
+            let results: BTreeMap<_, _> = keys.iter().zip(targets.iter().map(|t| &t.2)).collect();
+            self.edit_feed_sessions(c, &keys, |s| {
+                for id in results[&(s.source.clone(), s.id.clone())] {
+                    if let Some(v) = s.results.get_mut(id) {
+                        *v = read;
+                    }
+                }
+            });
+            self.result_undo = if read { targets.clone() } else { Vec::new() };
+            self.reveal_selected_row(c);
+        }
+        self.poll_collector(c);
+    }
+}
+
 pub fn percent(s: &Session) -> Option<f64> {
     let current = s.current().and_then(|r| Some((r.context?, r.limit?)));
     let (n, limit) = current.or_else(|| {
@@ -1086,7 +1133,103 @@ impl Board {
                     ),
             );
         }
+        if width < 960. {
+            let warnings = groups
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| self.enabled(*i))
+                .flat_map(|(_, sessions)| sessions)
+                .filter(|s| percent(s).is_some_and(|p| p >= 80.))
+                .count();
+            if warnings > 0 {
+                top = top.child(tag(
+                    fmt(Msg::PerfContextWarning, &[("count", &warnings.to_string())]),
+                    AMBER_SOFT,
+                ));
+            }
+        }
+        let hidden = groups[0].len() + groups[2].len() + groups[3].len();
+        if self.group_filters.is_running_only(self.timeline) && hidden > 0 {
+            top = top.child(
+                button(
+                    "show-attention",
+                    fmt(
+                        Msg::MonitorHiddenAttention,
+                        &[("count", &hidden.to_string())],
+                    ),
+                    false,
+                    c,
+                    |b, _, c| {
+                        b.group_filters.clear_view(b.timeline);
+                        b.reveal_selected_row(c);
+                    },
+                )
+                .text_color(rgb(AMBER_SOFT)),
+            );
+        }
         let mut board = panel().flex_1().child(top);
+        let batch = if self.enabled(2) {
+            unread_batch(&groups[2])
+        } else {
+            Vec::new()
+        };
+        if self.status.is_none()
+            && (!batch.is_empty() || !self.result_undo.is_empty() || self.result_batch_error)
+        {
+            let mut bar = row()
+                .flex_none()
+                .flex_wrap()
+                .gap(px(6.))
+                .px(px(12.))
+                .py(px(4.))
+                .bg(tint(BLUE, 0.06));
+            for (read, targets) in [(true, batch), (false, self.result_undo.clone())] {
+                if targets.is_empty() {
+                    continue;
+                }
+                let count = targets.iter().map(|t| t.2.len()).sum::<usize>().to_string();
+                let label = fmt(
+                    if read {
+                        Msg::MonitorReadBatch
+                    } else {
+                        Msg::MonitorUndoBatch
+                    },
+                    &[("count", &count)],
+                );
+                bar = bar.child(
+                    button(
+                        if read { "read-results" } else { "undo-results" },
+                        label,
+                        false,
+                        c,
+                        move |b, _, c| b.mark_results(&targets, read, c),
+                    )
+                    .text_color(rgb(BLUE))
+                    .h(px(22.))
+                    .text_size(px(11.5)),
+                );
+            }
+            if self.result_batch_error {
+                bar = bar
+                    .child(
+                        txt(tr(Msg::MonitorBatchFailed), 11.5, RED_SOFT)
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal(),
+                    )
+                    .child(button(
+                        "results-refresh",
+                        tr(Msg::CommonRefresh),
+                        false,
+                        c,
+                        |b, _, c| {
+                            b.result_batch_error = false;
+                            b.poll_collector(c);
+                        },
+                    ));
+            }
+            board = board.child(bar);
+        }
         if self.display {
             let mut display = row()
                 .flex_wrap()
@@ -1139,21 +1282,31 @@ impl Board {
             }
             board = board.child(display);
         }
-        board = board.when(!self.detail && !self.notice.is_empty(), |b| {
-            b.child(
-                row()
-                    .px(px(if narrow_board {
-                        density::PAGE_PAD_X_COMPACT
-                    } else {
-                        density::PAGE_PAD_X
-                    }))
-                    .py(px(5.))
-                    .bg(rgb(SURFACE_DIM))
-                    .border_b_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .child(txt(self.notice.clone(), 11.5, ACCENT).whitespace_normal()),
-            )
-        });
+        let returned = self
+            .return_notice
+            .as_ref()
+            .filter(|(key, _)| self.selected.as_ref() == Some(key))
+            .map(|(_, message)| message);
+        if !self.detail {
+            for message in returned
+                .into_iter()
+                .chain((!self.notice.is_empty()).then_some(&self.notice))
+            {
+                board = board.child(
+                    row()
+                        .px(px(if narrow_board {
+                            density::PAGE_PAD_X_COMPACT
+                        } else {
+                            density::PAGE_PAD_X
+                        }))
+                        .py(px(5.))
+                        .bg(rgb(SURFACE_DIM))
+                        .border_b_1()
+                        .border_color(rgb(BORDER_SUBTLE))
+                        .child(txt(message.clone(), 11.5, ACCENT).whitespace_normal()),
+                );
+            }
+        }
         let has_rows = groups
             .iter()
             .enumerate()
@@ -1281,7 +1434,9 @@ impl Board {
                     .tooltip(tip(tr(Msg::MonitorTpsTooltip)))
                     .child(txt(tr(Msg::MonitorAction), 11., DIM)),
             );
-        board = if self.timeline {
+        board = if self.data.sessions.is_empty() {
+            board
+        } else if self.timeline {
             board.child(timeline_heading)
         } else {
             board.child(explorer::explorer_heading(width, self.detail))
@@ -1503,7 +1658,10 @@ impl Board {
                 header = header.child(
                     button(
                         "timeline-ack-all-issues",
-                        tr(Msg::CommonAcknowledgeAll),
+                        fmt(
+                            Msg::MonitorAckIssues,
+                            &[("count", &issue_keys.len().to_string())],
+                        ),
                         false,
                         c,
                         move |b, _, c| b.ack_all_issues(issue_keys.clone(), c),

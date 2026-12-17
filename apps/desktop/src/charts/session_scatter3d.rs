@@ -40,6 +40,7 @@ pub struct SessionScatterState {
     pub axes: [ClusterAxis; 3],
     pub log_scale: bool,
     pub color_by_status: bool,
+    pub camera_options: bool,
     pub camera: Camera3D,
     pub last_frame: Instant,
     pub dragging: Option<Point<Pixels>>,
@@ -63,6 +64,7 @@ impl Default for SessionScatterState {
             axes: ClusterPreset::ContextToolsTokens.axes(),
             log_scale: true,
             color_by_status: false,
+            camera_options: false,
             camera,
             last_frame: Instant::now(),
             dragging: None,
@@ -457,32 +459,44 @@ pub fn render_session_scatter3d(
         ))
         .child(div().flex_1());
 
-    for (mode, label) in [
-        (ProjectionMode::Isometric, copy::projection_iso()),
-        (ProjectionMode::Perspective, copy::projection_persp()),
-    ] {
-        header2 = header2.child(chart_pill(
-            format!("scatter-proj-{mode:?}"),
-            label,
-            state.camera.mode == mode,
+    header2 = header2.child(
+        chart_pill(
+            "scatter-camera-options",
+            tr(Msg::ChartsCamera),
+            state.camera_options,
             c,
-            move |b, _, _| b.usage.scatter.camera.set_mode(mode, b.reduced),
-        ));
-    }
-    header2 = header2.child(div().w(px(1.)).h(px(14.)).bg(rgb(LINE)));
-    for (preset, label) in [
-        (CameraPreset::Iso, copy::cam_iso()),
-        (CameraPreset::Top, copy::cam_top()),
-        (CameraPreset::Front, copy::cam_front()),
-        (CameraPreset::Side, copy::cam_side()),
-    ] {
-        header2 = header2.child(chart_pill(
-            format!("scatter-cam-{preset:?}"),
-            label,
-            false,
-            c,
-            move |b, _, _| b.usage.scatter.camera.apply_preset(preset, b.reduced),
-        ));
+            |b, _, _| b.usage.scatter.camera_options ^= true,
+        )
+        .aria_expanded(state.camera_options),
+    );
+    if state.camera_options {
+        for (mode, label) in [
+            (ProjectionMode::Isometric, copy::projection_iso()),
+            (ProjectionMode::Perspective, copy::projection_persp()),
+        ] {
+            header2 = header2.child(chart_pill(
+                format!("scatter-proj-{mode:?}"),
+                label,
+                state.camera.mode == mode,
+                c,
+                move |b, _, _| b.usage.scatter.camera.set_mode(mode, b.reduced),
+            ));
+        }
+        header2 = header2.child(div().w(px(1.)).h(px(14.)).bg(rgb(LINE)));
+        for (preset, label) in [
+            (CameraPreset::Iso, copy::cam_iso()),
+            (CameraPreset::Top, copy::cam_top()),
+            (CameraPreset::Front, copy::cam_front()),
+            (CameraPreset::Side, copy::cam_side()),
+        ] {
+            header2 = header2.child(chart_pill(
+                format!("scatter-cam-{preset:?}"),
+                label,
+                false,
+                c,
+                move |b, _, _| b.usage.scatter.camera.apply_preset(preset, b.reduced),
+            ));
+        }
     }
     header2 = header2.child(chart_pill(
         "scatter-cam-reset",

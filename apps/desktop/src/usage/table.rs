@@ -155,7 +155,8 @@ impl Board {
         }
         out = out.child(head);
         let trend_col = r.key.screen == Screen::Models;
-        let actions = if trend_col { 54. } else { 24. };
+        let copy_width = if width >= 600. { 36. } else { 24. };
+        let actions = copy_width + if trend_col { 30. } else { 0. };
         let mut style = w.text_style();
         style.font_weight = FontWeight::SEMIBOLD;
         let measure = |text: &str| {
@@ -301,7 +302,18 @@ impl Board {
             .pl(px(13.))
             .pr(px(13. + actions + GAP))
             .py(px(2.))
-            .child(labels);
+            .child(labels)
+            .relative()
+            .when(copy_width > 24., |h| {
+                h.child(
+                    txt("JSON", 11., SUB)
+                        .absolute()
+                        .right(px(12.))
+                        .top(px(5.))
+                        .w(px(copy_width))
+                        .text_center(),
+                )
+            });
         if stacked {
             header = header.child(numbers);
         }
@@ -456,12 +468,13 @@ impl Board {
                 .min_w_0()
                 .map(|line| {
                     if r.key.report_3d
-                        && let Some((rank, color)) = r.categories.as_ref().and_then(|grid| {
+                        && let Some((series_id, color)) = r.categories.as_ref().and_then(|grid| {
                             crate::charts::skyline3d::lane_color(grid, loc.series_page, idx)
                         })
                     {
                         line.child(
-                            mono(format!("#{rank}"), 11., color).font_weight(FontWeight::SEMIBOLD),
+                            mono(format!("#{series_id}"), 11., color)
+                                .font_weight(FontWeight::SEMIBOLD),
                         )
                     } else {
                         line.child(icon(&item.key))
@@ -561,7 +574,7 @@ impl Board {
                     .child(
                         control(
                             format!("copy-usage-{idx}"),
-                            tr(Msg::CommonCopy),
+                            tr(Msg::UsageTableCopyRow),
                             false,
                             c,
                             move |_, _, c| {
@@ -569,12 +582,13 @@ impl Board {
                             },
                         )
                         .debug_selector(move || format!("copy-usage-{idx}"))
-                        .size(px(24.))
+                        .w(px(copy_width))
+                        .h(px(24.))
                         .justify_center()
                         .bg(transparent_black())
                         .border_color(transparent_black())
                         .child(glyph("copy", SUB, 13.))
-                        .tooltip(tip(tr(Msg::CommonCopy))),
+                        .tooltip(tip(tr(Msg::UsageTableCopyRow))),
                     ),
             );
             if loc.breakdown {

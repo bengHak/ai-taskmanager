@@ -88,22 +88,28 @@ pub(super) enum StatusFilter {
     Running,
     WaitingApproval,
     Failed,
+    Interrupted,
+    Unknown,
 }
 
 impl StatusFilter {
-    const ALL_GLOBAL: [Self; 4] = [
+    const ALL_GLOBAL: [Self; 6] = [
         Self::All,
         Self::Running,
         Self::WaitingApproval,
         Self::Failed,
+        Self::Interrupted,
+        Self::Unknown,
     ];
-    const ALL_SESSION: [Self; 2] = [Self::All, Self::Failed];
+    const ALL_SESSION: [Self; 6] = Self::ALL_GLOBAL;
 
     fn as_status(self) -> Option<ToolCallStatus> {
         match self {
             Self::All => None,
             Self::Running => Some(ToolCallStatus::Running),
             Self::WaitingApproval => Some(ToolCallStatus::WaitingApproval),
+            Self::Interrupted => Some(ToolCallStatus::Interrupted),
+            Self::Unknown => Some(ToolCallStatus::Unknown),
             Self::Failed => Some(ToolCallStatus::Failed),
         }
     }
@@ -113,6 +119,8 @@ impl StatusFilter {
             Self::All => "all",
             Self::Running => "running",
             Self::WaitingApproval => "waiting",
+            Self::Interrupted => "interrupted",
+            Self::Unknown => "unknown",
             Self::Failed => "failed",
         }
     }
@@ -122,6 +130,8 @@ impl StatusFilter {
             Self::All => tr_for(loc, Msg::CommonAll),
             Self::Running => tr_for(loc, Msg::CommonRunningShort),
             Self::WaitingApproval => tr_for(loc, Msg::CommonWaiting),
+            Self::Interrupted => tr_for(loc, Msg::CommonInterrupted),
+            Self::Unknown => tr_for(loc, Msg::CommonUnknown),
             Self::Failed => tr_for(loc, Msg::CommonFailedErr),
         }
     }
@@ -133,6 +143,7 @@ struct ListScope {
     session_id: Option<String>,
     tool_name: Option<String>,
     canonical_name: Option<String>,
+    command_failures: bool,
     command: Option<CommandFilter>,
     status: Option<ToolCallStatus>,
     model: Option<String>,
@@ -178,6 +189,7 @@ fn classify_ipc_error(err: &anyhow::Error) -> FetchError {
 pub(super) fn is_unsupported_daemon_error(msg: &str) -> bool {
     msg.contains("unknown variant `tool_calls`")
         || msg.contains("unknown variant `command_tool_calls`")
+        || msg.contains("unknown variant `failed_command_calls`")
         || msg.contains("unknown variant `tool_call_stats`")
         || msg.contains("missing tool_calls")
         || msg.contains("missing tool_call_stats")
@@ -622,6 +634,8 @@ pub(super) struct GlobalState {
     command_sort: commands::Sort,
     command_rows: Vec<usize>,
     stats_scroll: [ScrollHandle; 4],
+    command_return: Option<(LayoutMode, StatusFilter)>,
+    log_command_failures: bool,
     command_failures_only: bool,
     show_command_coverage: bool,
     loaded_command_query: Option<StatsQuery>,
@@ -671,6 +685,8 @@ impl GlobalState {
         self.selected_tool = None;
         self.selected_canonical = None;
         self.selected_command = None;
+        self.command_return = None;
+        self.log_command_failures = false;
         self.command_failures_only = false;
         self.index_commands();
         self.selected_source_cross = None;
@@ -729,6 +745,9 @@ impl GlobalState {
     fn select_command(&mut self, name: &str, previous: bool) {
         self.selected_tool = None;
         self.selected_canonical = None;
+        self.command_return = Some((self.layout, self.status_filter));
+        self.log_command_failures = self.command_failures_only;
+        self.status_filter = StatusFilter::All;
         self.selected_command = Some(CommandFilter {
             name: name.to_owned(),
             previous,
@@ -737,7 +756,23 @@ impl GlobalState {
         self.layout = LayoutMode::Log;
     }
 
+    pub(super) fn back_from_command(&mut self) -> bool {
+        if self.layout != LayoutMode::Log || self.selected_command.is_none() {
+            return false;
+        }
+        let Some((layout, status)) = self.command_return.take() else {
+            return false;
+        };
+        self.clear_command();
+        self.layout = layout;
+        self.stats_tab = StatsTab::Command;
+        self.status_filter = status;
+        true
+    }
+
     fn clear_command(&mut self) {
+        self.command_return = None;
+        self.log_command_failures = false;
         if self.selected_command.take().is_some() {
             self.list.drawer = None;
         }
@@ -822,6 +857,7 @@ impl GlobalState {
             session_id: self.session_filter.as_ref().map(|((_, id), _)| id.clone()),
             tool_name: self.selected_tool.clone(),
             canonical_name: self.selected_canonical.clone(),
+            command_failures: self.log_command_failures,
             command: self.selected_command.clone(),
             status: self.status_filter.as_status(),
             model: self.selected_model.clone(),
@@ -889,6 +925,7 @@ impl SessionState {
             session_id: Some(key.1.clone()),
             tool_name: self.tool_filter.clone(),
             canonical_name: None,
+            command_failures: false,
             command: None,
             status: self.status_filter.as_status(),
             model: None,
@@ -1280,11 +1317,16 @@ impl Board {
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
+        let status = self.tool_calls.session.status_filter;
+        let tool = self.tool_calls.session.tool_filter.clone();
+        let search = self.session_tool_calls_search.read(c).value().to_string();
         self.go(Page::ToolCalls);
         let compact = f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT;
         self.tool_calls.global.jump_to_session(key, label, compact);
+        self.tool_calls.global.status_filter = status;
+        self.tool_calls.global.selected_tool = tool;
         self.tool_calls_search
-            .update(c, |input, c| input.set_value("", w, c));
+            .update(c, |input, c| input.set_value(search, w, c));
         c.notify();
     }
 
@@ -1533,6 +1575,10 @@ impl Board {
                 .spawn(async move {
                     request.fetch(&key, |query| {
                         let request = match &key.command {
+                            Some(command) if key.command_failures => Request::FailedCommandCalls {
+                                query,
+                                command: command.clone(),
+                            },
                             Some(command) => Request::CommandToolCalls {
                                 query,
                                 command: command.clone(),
@@ -1858,7 +1904,7 @@ impl Board {
                 .prefix(glyph("search", MUTED, 11.5))
                 .cleanable(true);
 
-            let mut toolbar = row().gap(px(4.)).items_center().child(
+            let mut toolbar = row().flex_wrap().gap(px(4.)).items_center().child(
                 row()
                     .h(px(24.))
                     .flex_1()
@@ -1913,7 +1959,17 @@ impl Board {
                 .px(px(6.))
                 .text_size(px(11.)),
             );
-            card = card.child(toolbar);
+            card = card.child(toolbar).when(has_filters, |card| {
+                card.child(txt(
+                    fmt_for(
+                        loc,
+                        Msg::ToolCallsLogTitleFiltered,
+                        &[("count", &exact_tokens(state.list.total as u64))],
+                    ),
+                    11.,
+                    SUB,
+                ))
+            });
         }
 
         let list = isolate_tool_call_scroll(
@@ -2258,6 +2314,24 @@ impl Board {
             .text_size(px(11.5)),
         );
 
+        if command_log && self.tool_calls.global.command_return.is_some() {
+            subheader = subheader.child(
+                button(
+                    "tc-command-back",
+                    tr_for(loc, Msg::CommonBackAlt),
+                    false,
+                    c,
+                    |b, w, c| {
+                        if b.tool_calls.global.back_from_command() {
+                            b.root.focus(w, c);
+                        }
+                    },
+                )
+                .h(px(24.))
+                .text_size(px(11.5)),
+            );
+        }
+
         if !showing_commands && !command_log {
             // Canonical groups toggle
             let canonical_on = self.tool_calls.global.group_by_canonical;
@@ -2436,6 +2510,40 @@ impl Board {
                             |b, _, c| b.restart_collector(c),
                         ))
                     }),
+            );
+        }
+
+        // Only simplify a confirmed, unfiltered, all-time empty database.
+        if state.window == TimeWindow::All
+            && !state.has_active_filters(&search_val)
+            && state.error.is_none()
+            && list_error.is_none()
+            && self.status.is_none()
+            && state.stats_task.is_none()
+            && state
+                .stats
+                .as_ref()
+                .is_some_and(|s| s.summary.total_calls == 0)
+            && state.list.items.is_empty()
+            && state.list.task.is_none()
+            && !showing_commands
+            && !state.source_picker_open
+        {
+            return page.child(
+                col()
+                    .mt(px(44.))
+                    .gap(px(12.))
+                    .items_center()
+                    .child(icon_badge("wrench", MUTED, 42., 22.))
+                    .child(title(tr(Msg::ToolCallsNoCallsYet)))
+                    .child(txt(tr(Msg::MonitorOpenTerminalOrChrome), 12., SUB))
+                    .child(button(
+                        "tool-calls-connections",
+                        tr(Msg::MonitorViewConnections),
+                        true,
+                        c,
+                        |b, _, _| b.open_settings(SettingsSection::Connections),
+                    )),
             );
         }
 
@@ -3452,7 +3560,7 @@ impl Board {
         let count = exact_tokens(list.total as u64);
         let log_title = fmt_for(
             loc,
-            if state.selected_command.is_some() {
+            if has_filters || state.window != TimeWindow::All {
                 Msg::ToolCallsLogTitleFiltered
             } else {
                 Msg::ToolCallsLogTitleAll
@@ -3500,6 +3608,34 @@ impl Board {
 
         toolbar = toolbar.child(div().flex_1());
 
+        if state.selected_command.is_some() {
+            toolbar = toolbar
+                .child(
+                    button(
+                        "tc-command-outcome",
+                        tr(Msg::ToolCallsCommandFailures),
+                        state.log_command_failures,
+                        c,
+                        |b, _, _| {
+                            let g = &mut b.tool_calls.global;
+                            g.log_command_failures = !g.log_command_failures;
+                            g.list.drawer = None;
+                        },
+                    )
+                    .aria_selected(state.log_command_failures)
+                    .h(px(22.))
+                    .px(px(7.))
+                    .text_size(px(11.)),
+                )
+                .child(
+                    div()
+                        .w(px(1.))
+                        .h(px(16.))
+                        .mx(px(3.))
+                        .bg(rgb(CONTROL_BORDER)),
+                )
+                .child(txt(tr(Msg::CommonStatus), 11., SUB));
+        }
         for status_f in StatusFilter::ALL_GLOBAL {
             let active = self.tool_calls.global.status_filter == status_f;
             toolbar = toolbar.child(
@@ -3553,7 +3689,6 @@ impl Board {
             );
         }
         toolbar = toolbar.child(sort);
-
         if has_filters || state.command_failures_only || state.order != SortOrder::NewestFirst {
             toolbar = toolbar.child(
                 button(
@@ -3563,9 +3698,19 @@ impl Board {
                     c,
                     |b, w, c| b.reset_global_tool_calls(w, c),
                 )
+                .aria_description(tr(Msg::ToolCallsResetScope))
+                .tooltip(tip(tr(Msg::ToolCallsResetScope)))
                 .h(px(22.))
                 .px(px(7.))
                 .text_size(px(11.)),
+            );
+        }
+
+        if state.selected_command.is_some() {
+            toolbar = toolbar.child(
+                txt(tr(Msg::ToolCallsCommandOutcomeNote), 11.5, SUB)
+                    .w_full()
+                    .whitespace_normal(),
             );
         }
 
@@ -3640,7 +3785,7 @@ impl Board {
             return col()
                 .min_w_0()
                 .child(toolbar)
-                .child(header)
+                .when(has_filters, |r| r.child(header))
                 .child(tool_calls_scroll(
                     "tool-calls-log-scroll",
                     row()
@@ -3845,6 +3990,16 @@ impl Board {
                     .right(px(session_right))
                     .child(session_control),
             )
+    }
+
+    pub(super) fn open_failed_calls(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        self.go(Page::ToolCalls);
+        self.reset_global_tool_calls(w, c);
+        let state = &mut self.tool_calls.global;
+        state.window = TimeWindow::All;
+        state.layout = LayoutMode::Log;
+        state.status_filter = StatusFilter::Failed;
+        state.force_refresh = true;
     }
 
     fn reset_global_tool_calls(&mut self, w: &mut Window, c: &mut Context<Self>) {
@@ -4307,6 +4462,32 @@ mod tests {
         assert_eq!(g.selected_tool, None);
         assert_eq!(g.selected_source_cross, None);
         assert_eq!(g.selected_model, None);
+    }
+
+    #[core::prelude::v1::test]
+    fn command_outcome_period_and_call_status_are_independent_and_resettable() {
+        let mut g = GlobalState {
+            window: TimeWindow::Hour1,
+            command_failures_only: true,
+            status_filter: StatusFilter::Running,
+            ..Default::default()
+        };
+        g.select_command("git diff", true);
+        let scope = g.list_scope("exec");
+        assert!(scope.command_failures && scope.command.unwrap().previous);
+        assert_eq!(scope.status, None);
+        for filter in StatusFilter::ALL_SESSION {
+            g.status_filter = filter;
+            assert_eq!(g.list_scope("exec").status, filter.as_status());
+            assert!(g.list_scope("exec").command_failures);
+        }
+        assert!(g.back_from_command());
+        assert_eq!(g.status_filter, StatusFilter::Running);
+        assert!(!g.back_from_command());
+        assert!(!g.list_scope("exec").command_failures);
+        g.reset_filters();
+        assert!(!g.has_active_filters("") && !g.command_failures_only);
+        assert_eq!(g.window, TimeWindow::Hour1);
     }
 
     #[core::prelude::v1::test]

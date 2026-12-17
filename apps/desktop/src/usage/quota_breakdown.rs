@@ -519,6 +519,7 @@ impl Board {
         let mut out = col().w_full().min_w_0();
 
         if matching.is_empty() {
+            out = out.children(pair.compact_meta.take());
             if !sample.windows.is_empty() {
                 out = out.child(
                     strip()
@@ -758,7 +759,7 @@ impl Board {
         if split {
             pair.chart = Some(chart);
         } else {
-            out = out.child(chart);
+            out = out.child(chart).children(pair.compact_meta.take());
         }
 
         // ── Section B: Strictly separated local activity during this window ──
