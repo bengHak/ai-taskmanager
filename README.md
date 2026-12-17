@@ -211,16 +211,22 @@ Sessions from Codex, OpenCode, or Hermes whose local metadata includes a parent 
 
 The collector re-scans roughly every 8 seconds. Local counter-based tok/s measures the actual output token increase between two observations. For finer-grained tool and approval events, combine auto-discovery with the hooks or streams below. Demo mode shows only sample sessions from a separate DB.
 
-### Running models from the CLI
+### Running and waiting sessions from the CLI
 
-With the collector running, check how many sessions are running now and which models they use.
+With the collector running, check which sessions need a response and which are working.
 
 ```sh
+aitm snapshot --waiting-models
+aitm snapshot --waiting-models --json
 aitm snapshot --running-models
 aitm snapshot --running-models --json
 ```
 
-Each invocation counts each observed Running session once, grouped by provider and current model. For example, `2  Codex  model="alpha"` means two Codex sessions are using alpha. A missing model appears as `unreported` in text and `null` in JSON. An empty snapshot reports zero. If the snapshot is unavailable, the command exits nonzero and prints a diagnostic to stderr. Plain `aitm snapshot` still returns the full JSON snapshot.
+Choose one summary per command. Each counts live, unpaused sessions **now**, once per session even when runs overlap, grouped by provider and current model. A missing model appears as `unreported` in text and `null` in JSON.
+
+`--waiting-models` follows Monitor’s Needs Response group. For example, `2  Codex  model="alpha"  approval=1 input=1 other=0 unreported=0` means one session needs approval and another needs input. Only the current run’s explicit `approval`, `input` or `user_input` reason identifies the request. Other nonempty reasons count as `other` without revealing their text. Missing or blank reasons and blocked agents count as `unreported`. Idle agents and resolved waits are excluded.
+
+`--running-models` counts Monitor’s Running sessions. Both summaries report zero when no sessions match. If the snapshot is unavailable, they exit nonzero with a diagnostic on stderr and no counts. Plain `aitm snapshot` still returns the full JSON snapshot.
 
 ### Connecting External Client Session State
 
