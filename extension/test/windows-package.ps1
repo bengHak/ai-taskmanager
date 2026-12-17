@@ -214,7 +214,8 @@ public static class WindowClick {
 }
 '@
 
-function Wait-UI([string]$Label, [switch]$Prefix, [switch]$Editable, [string]$AutomationId, [string]$AutomationIdPrefix) {
+function Wait-UI([string]$Label, [switch]$Prefix, [switch]$Editable, [string]$AutomationId, [string]$AutomationIdPrefix,
+                 [switch]$ExactButton) {
     $condition = if ($Prefix) {
         [System.Windows.Automation.PropertyCondition]::new(
             [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
@@ -224,6 +225,13 @@ function Wait-UI([string]$Label, [switch]$Prefix, [switch]$Editable, [string]$Au
             [System.Windows.Automation.AutomationElement]::NameProperty, $Label)
     } else {
         [System.Windows.Automation.Condition]::TrueCondition
+    }
+    if ($ExactButton) {
+        $buttonCondition = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::Button)
+        $condition = [System.Windows.Automation.AndCondition]::new(
+            [System.Windows.Automation.Condition[]]@($condition, $buttonCondition))
     }
     if ($Editable) {
         $valueCondition = [System.Windows.Automation.PropertyCondition]::new(
@@ -323,22 +331,55 @@ if ($Action -eq 'CommandDrilldown') {
 }
 
 if ($Action -eq 'SlowestToolCalls') {
+    . (Join-Path $PSScriptRoot 'windows-command-qa.ps1')
     $dot = [char]0x00B7
     $arrow = [char]0x25BE
     $clear = [char]0x2715
 
-    function Send-LogKey([int]$Code, [int]$Count = 1) {
+    function Send-LogKey([int]$Code) {
         # Post to the isolated test window only. Never send global input.
         $process = Get-TestDesktop | Select-Object -First 1
         if (!$process -or $process.MainWindowHandle -eq [IntPtr]::Zero) { throw 'Missing desktop window.' }
-        [WindowClick]::Key($process.MainWindowHandle, 0x1B) # Escape from search
-        for ($i = 0; $i -lt $Count; $i++) {
-            [WindowClick]::Key($process.MainWindowHandle, $Code)
+        [WindowClick]::Key($process.MainWindowHandle, $Code)
+    }
+
+    $logCache = [System.Windows.Automation.CacheRequest]::new()
+    $logCache.Add([System.Windows.Automation.AutomationElement]::AutomationIdProperty)
+    $logCache.Add([System.Windows.Automation.AutomationElement]::NameProperty)
+    $logCache.Add([System.Windows.Automation.AutomationElement]::HasKeyboardFocusProperty)
+    function Get-LogViewport {
+        $process = Get-TestDesktop | Select-Object -First 1
+        if (!$process -or $process.MainWindowHandle -eq [IntPtr]::Zero) { throw 'Missing desktop window.' }
+        try {
+            $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+            $request = $logCache.Activate()
+            try {
+                $elements = @($window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+                    [System.Windows.Automation.Condition]::TrueCondition))
+            } finally {
+                $request.Dispose()
+            }
+            Read-LogViewport $elements
+        } catch [System.Windows.Automation.ElementNotAvailableException] {
+            return @{ Problem = 'UI Automation invalidated the log during capture.' }
         }
     }
 
-    function Wait-LogRow([int]$Index, [string]$Target, [string]$Tool = 'exec_command') {
-        $null = Wait-UI "$Tool $dot $Target" -AutomationId "tc-log-row-$Index" -Prefix
+    function Move-LogTo([int]$Through) {
+        Send-LogKey 0x1B # Leave the search field if it was editing.
+        Move-LogViewport -Through $Through -ReadSample { Get-LogViewport } -SendKey { param($key) Send-LogKey $key }
+    }
+
+    function Wait-LogRow([int]$Index, [string]$Target, [string]$Tool = 'exec_command', [string]$Status) {
+        $label = "$Tool $dot $Target $dot "
+        if ($Status) { $label += "QA Command Session $dot $Status" }
+        try {
+            $null = Wait-UI $label -AutomationId "tc-log-row-$Index" -Prefix:(!$Status) -ExactButton:([bool]$Status)
+        } catch {
+            $sample = Get-LogViewport
+            $actual = if ($sample.Labels) { $sample.Labels[$Index] }
+            throw "$($_.Exception.Message) $($sample.Summary) $($sample.Problem) Actual row $Index [$actual]."
+        }
     }
 
     Click-Button -AutomationId 'Tool Calls'
@@ -356,9 +397,11 @@ if ($Action -eq 'SlowestToolCalls') {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
         Start-Sleep -Milliseconds 100
-        $first = Wait-UI -AutomationIdPrefix 'tc-log-row-'
-        if ($first.Current.AutomationId -match '^tc-log-row-[1-9][0-9]*$') { break }
-        if ($timer.Elapsed.TotalSeconds -gt 10) { throw 'Wheel did not advance the virtual log viewport.' }
+        $sample = Get-LogViewport
+        if (!$sample.Problem -and $sample.First -gt 0) { break }
+        if ($timer.Elapsed.TotalSeconds -gt 10) {
+            throw "Wheel did not advance the virtual log viewport. $($sample.Summary) $($sample.Problem)"
+        }
     } while ($true)
     Send-LogKey 0x24 # Home
     Wait-LogRow 0 'echo git status qa-control'
@@ -389,12 +432,14 @@ if ($Action -eq 'SlowestToolCalls') {
     $null = Wait-UI "Command: git status $clear" -AutomationId 'tc-log-pill-command'
     $null = Wait-UI 'Tool Call Log (211)'
     Wait-LogRow 0 'git status qa-rank-untimed'
-    Send-LogKey 0x28 99 # Down one row at a time
-    Wait-LogRow 99 'git status qa-rank-099'
+    Move-LogTo 100
+    Wait-LogRow 99 'git status qa-rank-099' -Status Completed
+    Wait-LogRow 100 'git status qa-rank-promoted' -Status Completed
     Click-Button -AutomationId 'tc-log-sort-oldest'
     Wait-LogRow 0 'git status qa-rank-210'
-    Send-LogKey 0x28 99 # Down one row at a time
-    Wait-LogRow 99 'git status qa-rank-111'
+    Move-LogTo 100
+    Wait-LogRow 99 'git status qa-rank-111' -Status Completed
+    Wait-LogRow 100 'git status qa-rank-110' -Status Completed
     Click-Button -AutomationId 'tc-log-sort-slowest'
     Wait-LogRow 0 'git status qa-rank-slowest'
     Click-Button -AutomationId 'tc-log-row-0'
@@ -418,24 +463,24 @@ if ($Action -eq 'SlowestToolCalls') {
     Click-Button -AutomationId 'tc-log-status-all'
     $null = Wait-UI 'Tool Call Log (211)'
     Wait-LogRow 0 'git status qa-rank-slowest'
-    Send-LogKey 0x28 99
-    Wait-LogRow 99 'git status qa-rank-084'
-    Wait-LogRow 100 'git status qa-rank-097'
-    Send-LogKey 0x28 100
-    Wait-LogRow 199 'git status qa-rank-promoted'
-    Wait-LogRow 200 'git status qa-rank-190'
+    Move-LogTo 100
+    Wait-LogRow 99 'git status qa-rank-084' -Status Completed
+    Wait-LogRow 100 'git status qa-rank-097' -Status Completed
+    Move-LogTo 201
+    Wait-LogRow 199 'git status qa-rank-promoted' -Status Completed
+    Wait-LogRow 200 'git status qa-rank-190' -Status Completed
     $updateFile = Join-Path $env:AITM_HOME 'slowest-update.jsonl'
     $ingest = Start-Process -FilePath (Join-Path $Package 'aitm.exe') -ArgumentList 'tool-calls', '--ingest' `
         -RedirectStandardInput $updateFile -NoNewWindow -Wait -PassThru
     if ($ingest.ExitCode -ne 0) { throw "Could not ingest the updated duration and new call (exit $($ingest.ExitCode))." }
     $null = Wait-UI 'Tool Call Log (212)'
-    Wait-LogRow 201 'git status qa-rank-190'
+    Wait-LogRow 201 'git status qa-rank-190' -Status Completed
     Send-LogKey 0x24 # Home
     Wait-LogRow 0 'git status qa-rank-slowest'
     Wait-LogRow 1 'git status qa-rank-promoted'
     Wait-LogRow 2 'git status qa-rank-added'
     Send-LogKey 0x23 # End
-    Wait-LogRow 211 'git status qa-rank-invalid'
+    Wait-LogRow 211 'git status qa-rank-invalid' -Status Failed
     Send-LogKey 0x24
     Wait-LogRow 0 'git status qa-rank-slowest'
 

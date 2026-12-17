@@ -164,6 +164,16 @@ impl Board {
         let observation_search =
             c.new(|c| InputState::new(w, c).placeholder(tr(Msg::ConnectionsSearchSources)));
         let watches = vec![
+            c.on_focus_lost(w, |b, w, c| {
+                // Drilling into a command or scrolling a focused row out of
+                // the viewport removes its key dispatch path. Restore only
+                // the surviving board ancestor, never a still-focused input.
+                if b.page == Page::ToolCalls
+                    && w.focus_lost_restore_target(c).as_ref() == Some(&b.root)
+                {
+                    b.root.focus(w, c);
+                }
+            }),
             c.observe_window_activation(w, |b, w, c| {
                 if !w.is_window_active() && b.usage.cancel_resize() {
                     c.notify();

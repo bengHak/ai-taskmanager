@@ -1,3 +1,56 @@
+function Read-LogViewport([object[]]$Elements) {
+    $focus = '<none>'
+    $labels = @{}
+    foreach ($element in $Elements) {
+        $cached = $element.Cached
+        $id = $cached.AutomationId
+        if ($cached.HasKeyboardFocus) { $focus = $id }
+        if ($id -cnotmatch '^tc-log-row-([0-9]+)$') { continue }
+        $index = [int]$Matches[1]
+        if ($labels.ContainsKey($index)) { return @{ Problem = "Duplicate $id" } }
+        $labels[$index] = $cached.Name
+    }
+    if (!$labels.Count) { return @{ Problem = "No log rows mounted, focus '$focus'" } }
+    $indices = @($labels.Keys | Sort-Object)
+    $first = $indices[0]
+    $last = $indices[-1]
+    if ($last - $first + 1 -ne $indices.Count) { return @{ Problem = "Incomplete log range $first..$last" } }
+    return @{ First = $first; Last = $last; Labels = $labels; Summary = "mounted $first..$last, focus '$focus'" }
+}
+
+function Move-LogViewport([int]$Through, [scriptblock]$ReadSample, [scriptblock]$SendKey,
+                          [int]$TimeoutMilliseconds = 15000, [int]$PollMilliseconds = 60) {
+    # One movement per observed advance. A pending fetch or stale UIA tree must
+    # never cause another key to be posted. Leave two adjacent rows for checks.
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $last = -1
+    $summary = '<none>'
+    $problem = '<none>'
+    $sent = 0
+    do {
+        $sample = & $ReadSample
+        if ($sample.Problem) {
+            $problem = $sample.Problem
+        } else {
+            $summary = $sample.Summary
+            if ($sample.First -gt $Through - 1 -or ($last -ge 0 -and $sample.First -gt $last + 1)) {
+                throw "Skipped rows on the way to $Through after $last ($summary)."
+            }
+            if ($sample.Last -ge $Through) { return }
+            if ($sample.Last -gt $last) {
+                $last = $sample.Last
+                # Near a page boundary, the mounted range can be truncated at
+                # the end of the current fetch. Advance one row in that case.
+                $key = if ($Through - $last -le 3) { 0x28 } else { 0x22 } # Down / Page Down
+                & $SendKey $key
+                $sent++
+            }
+        }
+        if ($PollMilliseconds) { Start-Sleep -Milliseconds $PollMilliseconds }
+    } while ($timer.ElapsedMilliseconds -lt $TimeoutMilliseconds)
+    throw "Log did not reach $Through. Sent $sent navigation events. Last viewport [$summary]. Last incomplete sample [$problem]."
+}
+
 function Read-CommandOrderSample([object[]]$Elements, [string[]]$CommandIds) {
     $seenIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $seenY = [System.Collections.Generic.HashSet[double]]::new()

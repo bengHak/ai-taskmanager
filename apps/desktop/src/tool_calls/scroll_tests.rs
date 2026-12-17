@@ -556,4 +556,41 @@ fn aggregate_tables_virtualize_all_rows_and_command_drilldown_uses_sorted_index(
         assert_eq!(state.layout, LayoutMode::Log);
         assert_eq!(state.selected_command.as_ref().unwrap().name, name);
     });
+
+    // The clicked command disappears on drilldown. Exercise real GPUI key
+    // dispatch after that frame, with just the first collector page resident.
+    let log = board.update(&mut app, |b, c| {
+        let list = &mut b.tool_calls.global.list;
+        list.items = (0..100).map(record).collect();
+        list.total = 211;
+        list.has_more = true;
+        c.notify();
+        list.scroll.clone()
+    });
+    cx.run_until_parked();
+    cx.update(|w, c| w.draw(c).clear(c));
+    assert!(log.max_offset().y > px(3168.));
+    cx.simulate_keystrokes("escape");
+    for _ in 0..99 {
+        cx.simulate_keystrokes("down");
+    }
+    cx.update(|w, c| w.draw(c).clear(c));
+    assert_eq!(log.offset().y, px(-99. * 32.));
+    #[cfg(debug_assertions)]
+    assert!(cx.debug_bounds("tc-log-row-99").is_some());
+    app.read(|c| {
+        let state = &board.read(c).tool_calls.global;
+        assert_eq!(state.list.first_visible(Log::Global), 99);
+        let request = state
+            .list
+            .request(Log::Global, &state.list_scope(""), false)
+            .unwrap();
+        assert_eq!(request.offset, 100);
+    });
+    cx.simulate_keystrokes("ctrl-k");
+    cx.simulate_keystrokes("home");
+    assert_eq!(log.offset().y, px(-99. * 32.));
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("home");
+    assert_eq!(log.offset(), Point::default());
 }

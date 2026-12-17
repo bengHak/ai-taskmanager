@@ -67,3 +67,47 @@ Assert-OrderFailure { throw [InvalidOperationException]::new('UI Automation retu
     'UI Automation returned a permanent error'
 
 Write-Output 'Passed Windows Command snapshot checks for single reads, ID loss, incomplete snapshots, recovery, wrong order, and permanent errors.'
+
+function New-LogSample([int[]]$Indices) {
+    $elements = foreach ($index in $Indices) {
+        [pscustomobject]@{ Cached = [pscustomobject]@{
+            AutomationId = "tc-log-row-$index"; Name = "target $index"; HasKeyboardFocus = $false
+        } }
+    }
+    Read-LogViewport $elements
+}
+
+$viewport = New-LogSample @(100, 98, 99)
+if ($viewport.First -ne 98 -or $viewport.Last -ne 100 -or $viewport.Labels[99] -cne 'target 99') {
+    throw 'Incorrect virtual row IDs or cached labels.'
+}
+if (!(New-LogSample @(98, 100)).Problem -or !(New-LogSample @(99, 99)).Problem) {
+    throw 'Gaps and duplicate rows must not be accepted as a complete viewport.'
+}
+
+# A stale frame, an incomplete refresh and an outstanding fetch must not
+# each trigger another movement while the original input is in flight.
+$script:sampleIndex = 0
+$script:keys = @()
+Move-LogViewport -Through 100 -PollMilliseconds 0 -SendKey { param($key) $script:keys += $key } -ReadSample {
+    switch (++$script:sampleIndex) {
+        1 { New-LogSample (68..86) }
+        2 { New-LogSample (68..86) }
+        3 { New-LogSample @(84, 86) }
+        4 { New-LogSample (84..99) }
+        5 { New-LogSample (85..99) }
+        default { New-LogSample (85..103) }
+    }
+}
+if (($script:keys -join ',') -ne '34,40') { throw "Unexpected log navigation keys $script:keys." }
+
+$caught = $null
+try {
+    Move-LogViewport -Through 201 -TimeoutMilliseconds 0 -PollMilliseconds 0 -SendKey {} -ReadSample {
+        New-LogSample (177..194)
+    }
+} catch { $caught = $_.Exception.Message }
+if (!$caught -or !$caught.Contains('201. Sent 1 ') -or !$caught.Contains('mounted 177..194')) {
+    throw "Stalled navigation did not report the target, key count and last mounted range. Got '$caught'."
+}
+Write-Output 'Passed virtual log cache, page advancement, in-flight input and bounded stall diagnostics.'
