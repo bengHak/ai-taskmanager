@@ -87,7 +87,7 @@ impl HeatmapMetric {
 pub struct HeatmapState {
     pub metric: HeatmapMetric,
     pub hovered: Option<(u8, u8)>,
-    pub morph: ParticleMorphEngine,
+    pub morph: ParticleMorphEngine<HeatmapMetric>,
     pub peak_tween: NumberTween,
     pub active_tween: NumberTween,
     pub pill_glider: SegmentedPillGlider,
@@ -296,7 +296,7 @@ pub fn render_heatmap(
     let metric = state.metric;
     let accent = metric.accent();
     let ramp = metric.ramp();
-    let budget = ParticleMorphEngine::budget_for_width(width);
+    let budget = crate::charts::morph::budget_for_width(width);
 
     let key = state_hash(grid, metric, revision);
     struct HeatmapEmitter<'a> {
@@ -308,9 +308,14 @@ pub fn render_heatmap(
             emit_heatmap_samples(self.grid, self.metric, budget, out);
         }
     }
-    state
-        .morph
-        .sync_emitter(key, &HeatmapEmitter { grid, metric }, budget, now, reduced);
+    state.morph.sync_emitter(
+        metric,
+        key,
+        &HeatmapEmitter { grid, metric },
+        budget,
+        now,
+        reduced,
+    );
     let mframe = state.morph.frame(now, reduced);
 
     // Peak and active slot KPIs with tabular NumberTween.

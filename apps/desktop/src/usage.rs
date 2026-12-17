@@ -215,7 +215,7 @@ pub(super) struct View {
     pub(crate) heatmap: crate::charts::heatmap::HeatmapState,
     pub(crate) skyline: crate::charts::skyline3d::SkylineState,
     pub(crate) scatter: crate::charts::session_scatter3d::SessionScatterState,
-    pub(crate) trend_morph: crate::charts::morph::ParticleMorphEngine,
+    trend_morph: crate::charts::morph::ParticleMorphEngine<(Screen, Group, timeline::Metric)>,
     pub(crate) quota_charts: [crate::charts::quota_trajectory::QuotaChartState; 5],
     tool_rollups: Option<Arc<SessionToolRollupsReply>>,
     tool_rollups_rev: Option<u64>,

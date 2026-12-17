@@ -5,7 +5,7 @@
 //! - Dashed diagonal ideal-pace reference line & dashed projected-exhaustion ray.
 //! - Glowing white-ringed active endpoint halo (`0%` idle CPU at rest + finite settle ripple).
 //! - Particle-Morph transition when switching quota windows (`5h ↔ Weekly ↔ Model`)
-//!   or recording a fresh check. Numeric labels always show the selected reading.
+//!   on explicit selection. Numeric labels always show the selected reading.
 //! - Strict Product Goal #4 compliance: optional local-activity timing overlay is
 //!   OFF by default, sits in a separate bottom strip, and never maps onto quota %.
 use super::{
@@ -26,10 +26,11 @@ use std::{cell::Cell, rc::Rc, time::Instant};
 #[derive(Default)]
 pub struct QuotaChartState {
     pub selected_window: Option<String>,
+    pub choice: (aitm::usage::quota_attribution::WindowFilter, Option<String>),
     pub show_local_overlay: bool,
     pub bg_auto_track: bool,
     pub hovered_point: Option<usize>,
-    pub morph: ParticleMorphEngine,
+    pub morph: ParticleMorphEngine<()>,
     pub plot_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
@@ -264,6 +265,7 @@ pub fn render_quota_trajectory(
     ));
 
     let Some(traj) = trajectory else {
+        state.morph = ParticleMorphEngine::default();
         return col()
             .mx(px(14.))
             .my(px(6.))
@@ -278,9 +280,10 @@ pub fn render_quota_trajectory(
     };
 
     let line_color = curve_tone(traj);
-    let budget = ParticleMorphEngine::budget_for_width(width);
+    let budget = crate::charts::morph::budget_for_width(width);
     let key = traj_hash(provider, active_key, traj);
     state.morph.sync(
+        (),
         key,
         |out| emit_trajectory_samples(traj, line_color, budget, out),
         budget,

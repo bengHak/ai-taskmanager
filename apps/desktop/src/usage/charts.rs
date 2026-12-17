@@ -930,6 +930,51 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[core::prelude::v1::test]
+    fn same_chart_live_scatter_and_loading_keep_the_camera_and_hits() {
+        let mut app = TestAppContext::single();
+        app.update(gpui::init);
+        let window = app.open_window(size(px(1280.), px(900.)), cluster_board);
+        let board = window.root(&mut app).unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), &app);
+        draw_virtual(&mut cx);
+        draw_virtual(&mut cx);
+        let saved = app.read(|c| board.read(c).usage.index.clone());
+        let stage = cx.debug_bounds("usage-scatter-3d").unwrap().center();
+        cx.simulate_event(ScrollEvent {
+            position: stage,
+            delta: ScrollDelta::Lines(point(0., 1.)),
+            ..Default::default()
+        });
+        draw_virtual(&mut cx);
+        for step in 0..4 {
+            cx.update(|_, c| {
+                board.update(c, |b, c| {
+                    b.reduced = false;
+                    match step {
+                        0 => Rc::make_mut(&mut b.data).sessions_rev += 1,
+                        1 => b.usage.tool_rollups_rev = Some(2),
+                        2 => {
+                            b.usage.index = None;
+                            b.usage.results = None;
+                        }
+                        _ => b.usage.index = saved.clone(),
+                    }
+                    c.notify();
+                })
+            });
+            draw_virtual(&mut cx);
+            draw_virtual(&mut cx);
+            app.read(|c| {
+                let scatter = &board.read(c).usage.scatter;
+                assert!(!scatter.morph.is_active(), "step {step}");
+                assert_eq!(scatter.camera.zoom, 1.08);
+                assert_eq!(scatter.hits.borrow().len(), 1);
+            });
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[core::prelude::v1::test]
     fn drag_moves_front_marks_with_pointer_in_both_3d_charts() {
         for (screen, stage) in [
             (Screen::Activity, "usage-skyline-3d"),

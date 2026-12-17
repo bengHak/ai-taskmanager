@@ -216,11 +216,12 @@ pub(crate) fn render_categories(
     }
     let key = hash.finish();
     state.change_scene(key);
-    let budget = ParticleMorphEngine::budget_for_width(width);
+    let budget = crate::charts::morph::budget_for_width(width);
     let bounds = state.canvas_bounds.get();
     let sw = f32::from(bounds.size.width).max(360.);
     let sh = f32::from(bounds.size.height).max(220.);
     state.morph.sync(
+        SkylineView::Categories(metric, grid.group),
         key,
         |out| {
             let camera = layout.fitted(&state.camera, sw, sh);

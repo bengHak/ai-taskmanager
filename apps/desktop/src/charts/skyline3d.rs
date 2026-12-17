@@ -81,6 +81,12 @@ pub struct SkylineHit {
     pub faces: [[(f32, f32); 4]; 3],
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) enum SkylineView {
+    Hours(SkylineMetric, SkylineHorizon),
+    Categories(SkylineMetric, aitm::usage::dashboard::Group),
+}
+
 pub struct SkylineState {
     pub horizon: SkylineHorizon,
     pub metric: SkylineMetric,
@@ -94,7 +100,7 @@ pub struct SkylineState {
     pub hovered: Option<usize>,
     pub hits: Rc<RefCell<Vec<SkylineHit>>>,
     pub canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub morph: ParticleMorphEngine,
+    pub morph: ParticleMorphEngine<SkylineView>,
     pub peak_tween: NumberTween,
     pub total_tween: NumberTween,
 }
@@ -405,7 +411,7 @@ pub fn render_skyline3d(
     );
     let metric = state.metric;
     let max_val = metric.max_in(grid);
-    let budget = ParticleMorphEngine::budget_for_width(width);
+    let budget = crate::charts::morph::budget_for_width(width);
     let stage_h = 286.;
     let prev_bounds = state.canvas_bounds.get();
     let stage_size =
@@ -422,6 +428,7 @@ pub fn render_skyline3d(
     state.change_scene(key);
     let cam_snapshot = state.camera.clone();
     state.morph.sync(
+        SkylineView::Hours(metric, state.horizon),
         key,
         |out| emit_skyline_samples(grid, metric, &cam_snapshot, stage_size, budget, out),
         budget,

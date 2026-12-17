@@ -47,7 +47,7 @@ pub struct SessionScatterState {
     pub hovered: Option<usize>,
     pub hits: Rc<RefCell<Vec<ScatterHit>>>,
     pub canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub morph: ParticleMorphEngine,
+    pub morph: ParticleMorphEngine<([ClusterAxis; 3], bool, bool)>,
     pub plotted_tween: NumberTween,
 }
 
@@ -315,7 +315,7 @@ pub fn render_session_scatter3d(
         }
     }
 
-    let budget = ParticleMorphEngine::budget_for_width(width);
+    let budget = crate::charts::morph::budget_for_width(width);
     let stage_h = if width < 900.0 { 264.0 } else { 368.0 };
     let prev_bounds = state.canvas_bounds.get();
     let stage_size =
@@ -338,6 +338,7 @@ pub fn render_session_scatter3d(
     let log_scale = state.log_scale;
     let color_by_status = state.color_by_status;
     state.morph.sync(
+        (axes, log_scale, color_by_status),
         key,
         |out| {
             emit_scatter_samples(

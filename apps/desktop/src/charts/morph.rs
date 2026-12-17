@@ -118,9 +118,10 @@ pub struct MorphFrame {
     pub needs_frame: bool,
 }
 
-pub struct ParticleMorphEngine {
-    key: u64,
-    initialized: bool,
+/// Only a change of the user-selected view can start motion. Data and layout
+/// invalidate the sampled geometry independently, even while a morph is running.
+pub struct ParticleMorphEngine<V> {
+    key: Option<(V, u64, usize)>,
     current_target: Vec<MorphSample>,
     pairs: Vec<MorphPair>,
     started_at: Option<Instant>,
@@ -130,11 +131,10 @@ pub struct ParticleMorphEngine {
     settled: bool,
 }
 
-impl Default for ParticleMorphEngine {
+impl<V> Default for ParticleMorphEngine<V> {
     fn default() -> Self {
         Self {
-            key: 0,
-            initialized: false,
+            key: None,
             current_target: Vec::new(),
             pairs: Vec::new(),
             started_at: None,
@@ -146,7 +146,18 @@ impl Default for ParticleMorphEngine {
     }
 }
 
-impl ParticleMorphEngine {
+/// Optimal adaptive particle budget by plot width (locked 60-120fps on Retina & Windows).
+pub fn budget_for_width(plot_width: f32) -> usize {
+    if plot_width < 520.0 {
+        300
+    } else if plot_width < 900.0 {
+        420
+    } else {
+        520
+    }
+}
+
+impl<V: Eq> ParticleMorphEngine<V> {
     #[cfg(test)]
     pub fn with_clock(mut self, clock: MorphClock) -> Self {
         self.clock = clock;
@@ -171,14 +182,16 @@ impl ParticleMorphEngine {
     /// Sync via any [`MorphEmitter`] implementation.
     pub fn sync_emitter<E: MorphEmitter>(
         &mut self,
-        key: u64,
+        view: V,
+        geometry: u64,
         emitter: &E,
         budget: usize,
         now: Instant,
         reduced: bool,
     ) {
         self.sync(
-            key,
+            view,
+            geometry,
             |out| emitter.emit_morph_samples(budget, out),
             budget,
             now,
@@ -186,49 +199,41 @@ impl ParticleMorphEngine {
         );
     }
 
+    /// A user action changed charts without changing the renderer's view type.
+    pub fn request_transition(&mut self) {
+        self.key = None;
+    }
+
     /// Seed the outgoing sample cloud right before switching between two views
     /// (e.g. `2D Heatmap / 2D Activity <-> 3D Skyline`) so the next `sync()` morphs
     /// seamlessly from the previous view's exact geometry into the new view.
     pub fn seed_outgoing(&mut self, samples: Vec<MorphSample>) {
-        if samples.is_empty() {
-            return;
-        }
-        self.initialized = true;
-        self.key = self.key.wrapping_add(1).max(1);
+        self.request_transition();
         self.current_target = samples;
         self.pairs.clear();
         self.started_at = None;
         self.settled = true;
     }
 
-    /// Optimal adaptive particle budget by plot width (locked 60-120fps on Retina & Windows).
-    pub fn budget_for_width(plot_width: f32) -> usize {
-        if plot_width < 520.0 {
-            300
-        } else if plot_width < 900.0 {
-            420
-        } else {
-            520
-        }
-    }
-
-    /// Sync the engine with the latest semantic state `key` and target samples.
+    /// Sync the selected view and its independently changing geometry.
     ///
     /// - First render initializes cleanly at rest (`t = 1.0`) unless `env_morph_override()`
     ///   requests a deterministic mid-morph QA frame.
-    /// - Subsequent key changes trigger a smooth 720ms morph (with interruptible mid-flight
+    /// - Subsequent view changes trigger a smooth 720ms morph (with interruptible mid-flight
     ///   retargeting if a previous morph is still running).
     /// - Under `reduced == true`, snaps immediately to `t = 1.0` with 0 scheduled frames.
     pub fn sync(
         &mut self,
-        key: u64,
+        view: V,
+        geometry: u64,
         build_target: impl FnOnce(&mut Vec<MorphSample>),
         budget: usize,
         now: Instant,
         reduced: bool,
     ) {
         let fixed_override = (!reduced).then(env_morph_override).flatten();
-        if self.initialized && self.key == key {
+        let key = (view, geometry, budget);
+        if self.key.as_ref() == Some(&key) {
             if let Some(t) = fixed_override {
                 self.clock = MorphClock::Fixed(t);
                 if self.pairs.is_empty() && !self.current_target.is_empty() {
@@ -243,9 +248,11 @@ impl ParticleMorphEngine {
         let mut next = Vec::with_capacity(budget);
         build_target(&mut next);
 
-        if !self.initialized || reduced {
-            self.key = key;
-            self.initialized = true;
+        let same_view = self.key.as_ref().is_some_and(|old| old.0 == key.0);
+        self.key = Some(key);
+        if same_view || self.current_target.is_empty() || reduced || next.is_empty() {
+            // Refresh the crisp plot's ripple anchors and next outgoing cloud.
+            // A live transition keeps its original path and deadline.
             self.current_target = next;
             if let Some(t) = fixed_override
                 && !self.current_target.is_empty()
@@ -255,7 +262,7 @@ impl ParticleMorphEngine {
                 self.clock = MorphClock::Fixed(t);
                 self.started_at = Some(now);
                 self.settled = true;
-            } else {
+            } else if reduced || self.current_target.is_empty() {
                 self.pairs.clear();
                 self.started_at = None;
                 self.settled = true;
@@ -271,28 +278,7 @@ impl ParticleMorphEngine {
             self.current_target.clone()
         };
 
-        self.key = key;
         self.current_target = next;
-
-        if self.current_target.is_empty() {
-            self.pairs.clear();
-            self.started_at = None;
-            self.settled = true;
-            return;
-        }
-
-        let from_cloud = if from_cloud.is_empty() {
-            if fixed_override.is_some() {
-                synthesize_qa_source(&self.current_target)
-            } else {
-                self.pairs.clear();
-                self.started_at = None;
-                self.settled = true;
-                return;
-            }
-        } else {
-            from_cloud
-        };
 
         self.pairs = build_pairs(&from_cloud, &self.current_target, budget);
         self.started_at = Some(now);
@@ -320,6 +306,7 @@ impl ParticleMorphEngine {
     /// Evaluate current morph frame state and update settled flag.
     pub fn frame(&mut self, now: Instant, reduced: bool) -> MorphFrame {
         if reduced {
+            self.started_at = None;
             self.settled = true;
             self.pairs.clear();
             return MorphFrame {
@@ -805,6 +792,7 @@ mod tests {
         // 1. Initial sync settles cleanly at rest (0 frames requested).
         engine.sync(
             1,
+            0,
             |out| out.extend(sample_cloud(0.0, 0x78ddd1)),
             240,
             t0,
@@ -819,6 +807,7 @@ mod tests {
         // 2. Switching state triggers dissolve -> swarm -> coalesce.
         engine.sync(
             2,
+            0,
             |out| out.extend(sample_cloud(0.3, 0xb3b8f9)),
             240,
             t0,
@@ -836,6 +825,7 @@ mod tests {
         let t_retarget = t0 + Duration::from_millis(360);
         engine.sync(
             3,
+            0,
             |out| out.extend(sample_cloud(0.15, 0x57d49a)),
             240,
             t_retarget,
@@ -862,6 +852,7 @@ mod tests {
         // 5. Reduced motion snaps instantaneously to rest with 0 frames.
         engine.sync(
             4,
+            0,
             |out| out.extend(sample_cloud(0.05, 0xef7379)),
             240,
             t_retarget + Duration::from_millis(1600),
@@ -873,12 +864,57 @@ mod tests {
     }
 
     #[test]
+    fn same_chart_samples_refresh_without_starting_or_extending_motion() {
+        let mut engine = ParticleMorphEngine::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let update = |engine: &mut ParticleMorphEngine<u8>, view, revision, ms| {
+            engine.sync(
+                view,
+                revision,
+                |out| out.extend(sample_cloud(0.1, revision as u32)),
+                240,
+                at(ms),
+                false,
+            );
+        };
+
+        update(&mut engine, 1, 1, 0);
+        update(&mut engine, 1, 2, 10);
+        assert_eq!(engine.current_target[0].color, 2);
+        assert!(!engine.frame(at(10), false).needs_frame);
+        update(&mut engine, 2, 3, 20);
+        update(&mut engine, 2, 4, 380);
+        let mid = engine.frame(at(380), false);
+        assert_eq!(mid.progress, 0.5);
+        assert!(mid.needs_frame && mid.particle_opacity > 0.);
+        update(&mut engine, 2, 5, 900);
+        assert!(engine.frame(at(900), false).settle_ripple.is_some());
+        update(&mut engine, 2, 6, 1300);
+        let done = engine.frame(at(1300), false);
+        assert!(!done.needs_frame && engine.paint_payload(done).is_empty());
+        assert_eq!(done.target_opacity, 1.);
+        assert_eq!(engine.current_target[0].color, 6);
+
+        // Lost and restored data, including a change in particle budget.
+        engine.sync(2, 7, |_| {}, 300, at(1400), false);
+        update(&mut engine, 2, 8, 1500);
+        assert!(!engine.frame(at(1500), false).needs_frame);
+        engine.seed_outgoing(sample_cloud(0.2, 1));
+        update(&mut engine, 2, 8, 1600);
+        assert!(engine.frame(at(1610), false).needs_frame);
+        assert!(!engine.frame(at(1620), true).needs_frame);
+        assert!(!engine.frame(at(1630), false).needs_frame);
+    }
+
+    #[test]
     fn fixed_clock_freezes_deterministically_for_visual_qa() {
         let mut engine = ParticleMorphEngine::default().with_clock(MorphClock::Fixed(0.25));
         engine.set_clock(MorphClock::Fixed(0.45));
         let now = Instant::now();
         engine.sync(
             1,
+            0,
             |out| out.extend(sample_cloud(0.0, 0x78ddd1)),
             200,
             now,
@@ -886,6 +922,7 @@ mod tests {
         );
         engine.sync(
             2,
+            0,
             |out| out.extend(sample_cloud(0.35, 0xb3b8f9)),
             200,
             now,

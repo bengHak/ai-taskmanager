@@ -640,9 +640,24 @@ impl Board {
             Vec::new()
         };
         let reduced = self.reduced;
+        // A provider can reorder or temporarily omit windows during a check.
+        // Animate only when a changed user choice actually changes the displayed window.
+        let choice = (
+            self.usage.quota.window_filter,
+            self.usage
+                .quota
+                .selected_window(provider)
+                .map(str::to_owned),
+        );
+        let chart = self.usage.quota_chart_mut(provider);
+        if chart.choice != choice && chart.selected_window.as_ref() != Some(&active_key) {
+            chart.morph.request_transition();
+        }
+        chart.choice = choice;
+        chart.selected_window = Some(active_key.clone());
         crate::charts::quota_trajectory::render_quota_trajectory(
             provider,
-            self.usage.quota_chart_mut(provider),
+            chart,
             &[],
             Some(active_window_label),
             &active_key,

@@ -273,17 +273,26 @@ impl Board {
 
         // Phase 4: Reusable Particle-Morph transitions on Tokens <-> Cost & Daily/Hourly/Monthly switches.
         let now_morph = Instant::now();
-        let morph_budget = crate::charts::morph::ParticleMorphEngine::budget_for_width(plot_width);
+        let morph_budget = crate::charts::morph::budget_for_width(plot_width);
         let mut morph_key = crate::charts::KeyHasher::default();
-        morph_key.push_u64(screen as u64);
-        morph_key.push_u64(chart.group as u64);
-        morph_key.push_u64(u64::from(metric == Metric::Cost));
-        morph_key.push_u64(shown.start as u64);
-        morph_key.push_u64(shown.end as u64);
-        morph_key.push_u64(max.to_bits());
-        morph_key.push_u64(positions.len() as u64);
         let peak_x = peak.map(|p| chart.center(&shown, p.at));
+        // A non-peak bucket can change without moving the range or maximum.
+        for p in &positions {
+            if let Mark::Value(ratio) = p.mark {
+                morph_key.push_u64(u64::from(p.x.to_bits()));
+                morph_key.push_u64(u64::from(ratio.to_bits()));
+            }
+        }
+        morph_key.push_u64(u64::from(peak_x.unwrap_or(-1.).to_bits()));
+        // Overview may aggregate a longer history into weeks automatically.
+        // Only the requested time grouping is a chart choice.
+        let group = if screen == Screen::Models {
+            Group::Day
+        } else {
+            self.usage.location.query.group
+        };
         self.usage.trend_morph.sync(
+            (screen, group, metric),
             morph_key.finish(),
             |out| {
                 for (i, p) in positions.iter().enumerate() {

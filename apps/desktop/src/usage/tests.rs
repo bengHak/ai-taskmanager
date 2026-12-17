@@ -639,3 +639,165 @@ fn category_controls_are_localized_and_bounded_in_both_layouts() {
         });
     }
 }
+
+#[core::prelude::v1::test]
+fn same_chart_refreshes_keep_the_plot_and_picking_live() {
+    let (app, mut cx, board) = fixture();
+    let mut restarted = Vec::new();
+    for (screen, three, time_view) in [
+        (Screen::Overview, false, TimeView::Trend),
+        (Screen::Overview, true, TimeView::Trend),
+        (Screen::Models, false, TimeView::Trend),
+        (Screen::Models, true, TimeView::Trend),
+        (Screen::Agents, true, TimeView::Trend),
+        (Screen::Time, false, TimeView::Trend),
+        (Screen::Time, false, TimeView::Heatmap),
+        (Screen::Time, false, TimeView::Skyline),
+        (Screen::Activity, true, TimeView::Trend),
+    ] {
+        cx.update(|_, c| {
+            board.update(c, |b, c| {
+                b.reduced = true;
+                b.usage.location.screen = screen;
+                b.usage.location.report_3d = three && screen != Screen::Activity;
+                b.usage.location.activity_3d = screen == Screen::Activity;
+                b.usage.location.time_view = time_view;
+                b.set_usage_group(screen.group());
+                c.notify();
+            })
+        });
+        draw(&mut cx);
+        let sky = three || time_view == TimeView::Skyline;
+        for changed in [false, true] {
+            cx.update(|_, c| {
+                board.update(c, |b, c| {
+                    b.reduced = false;
+                    let (rev, index) = b.usage.index.as_mut().unwrap();
+                    *rev += 1;
+                    if changed {
+                        let day = chrono::Utc::now().date_naive();
+                        b.usage.location.query.period = Period::Custom(day - Days::new(6), day);
+                        *index = Arc::new(Index::new(
+                            vec![events::Record {
+                                at: Some(
+                                    day.and_hms_opt(1, 0, 0)
+                                        .unwrap()
+                                        .and_utc()
+                                        .timestamp_millis(),
+                                ),
+                                client: "codex".into(),
+                                provider: "openai".into(),
+                                model: "sample-model".into(),
+                                input: *rev * 100_000,
+                                messages: 1,
+                                ..Default::default()
+                            }],
+                            chrono_tz::UTC,
+                        ));
+                    }
+                    b.usage.results = None;
+                    c.notify();
+                })
+            });
+            draw(&mut cx);
+            app.read(|c| {
+                let v = &board.read(c).usage;
+                let r = v.results.as_ref().unwrap();
+                if changed {
+                    assert_eq!(r.main.summary.tokens, Some(r.key.revision * 100_000));
+                }
+                let moving = if sky {
+                    v.skyline.morph.is_active()
+                } else if time_view == TimeView::Heatmap {
+                    v.heatmap.morph.is_active()
+                } else {
+                    assert!(r.chart.is_some());
+                    v.trend_morph.is_active()
+                };
+                if moving {
+                    restarted.push((screen, three, time_view, changed));
+                } else if sky {
+                    assert!(!v.skyline.hits.borrow().is_empty());
+                }
+            });
+        }
+    }
+    assert!(
+        restarted.is_empty(),
+        "passive redraws started particles: {restarted:?}"
+    );
+}
+
+#[core::prelude::v1::test]
+fn same_chart_overview_can_change_its_automatic_bucket_size() {
+    let (app, mut cx, board) = fixture();
+    let first = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    for (days, expected) in [(10, Group::Day), (95, Group::Week), (10, Group::Day)] {
+        let records = [first, first + Days::new(days)].map(|date| events::Record {
+            at: Some(
+                date.and_hms_opt(12, 0, 0)
+                    .unwrap()
+                    .and_utc()
+                    .timestamp_millis(),
+            ),
+            input: 1400,
+            client: "codex".into(),
+            ..Default::default()
+        });
+        cx.update(|_, c| {
+            board.update(c, |b, c| {
+                b.reduced = false;
+                b.usage.location.query.period = Period::All;
+                b.usage.index = Some((
+                    days as i64,
+                    Arc::new(Index::new(records.into(), chrono_tz::UTC)),
+                ));
+                b.usage.results = None;
+                c.notify();
+            })
+        });
+        draw(&mut cx);
+        app.read(|c| {
+            let v = &board.read(c).usage;
+            assert_eq!(
+                v.results.as_ref().unwrap().chart.as_ref().unwrap().group,
+                expected
+            );
+            assert!(!v.trend_morph.is_active());
+        });
+    }
+}
+
+#[core::prelude::v1::test]
+fn same_chart_resize_and_divider_drag_do_not_morph_compressed_hours() {
+    let (app, mut cx, board) = fixture();
+    click(&mut cx, "usage-Time");
+    cx.update(|_, c| board.update(c, |b, _| b.reduced = false));
+    let count = || app.read(|c| board.read(c).usage.trend_morph.target_samples().len());
+    let narrow = count();
+    cx.simulate_resize(size(px(1850.), px(890.)));
+    draw(&mut cx);
+    let wide = count();
+    assert_ne!(narrow, wide);
+    assert!(!app.read(|c| board.read(c).usage.trend_morph.is_active()));
+    let from = cx.debug_bounds("usage-divider").unwrap().center();
+    let to = point(px(490.), from.y);
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+    draw(&mut cx);
+    assert_ne!(wide, count());
+    assert!(!app.read(|c| board.read(c).usage.trend_morph.is_active()));
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    let plot = cx.debug_bounds("usage-trend-plot").unwrap();
+    cx.simulate_mouse_move(plot.center(), None, Modifiers::default());
+    cx.simulate_event(ScrollEvent {
+        position: plot.center(),
+        delta: ScrollDelta::Lines(point(0., -1.)),
+        ..Default::default()
+    });
+    draw(&mut cx);
+    click(&mut cx, "usage-group-Hour");
+    assert!(!app.read(|c| board.read(c).usage.trend_morph.is_active()));
+    click(&mut cx, "usage-group-Day");
+    assert!(app.read(|c| board.read(c).usage.trend_morph.is_active()));
+}

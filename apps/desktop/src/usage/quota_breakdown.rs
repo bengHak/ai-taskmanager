@@ -2409,6 +2409,47 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
+    fn same_chart_quota_refresh_stays_still_and_only_a_new_window_morphs() {
+        let mut app = TestAppContext::single();
+        app.update(gpui::init);
+        let now = chrono::Utc::now().timestamp();
+        let window = app.open_window(size(px(1280.), px(800.)), |w, c| {
+            let feed = c.new(|_| Feed::new());
+            let updater = c.new(|_| update::Updater::new());
+            let mut b = Board::new(w, c, &feed, &updater);
+            seed_board(&mut b);
+            b.usage.quota.seed_codex_for_test(now);
+            b.reduced = false;
+            b
+        });
+        let board = window.root(&mut app).unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), &app);
+        draw(&mut cx);
+        let active = || app.read(|c| board.read(c).usage.quota_charts[0].morph.is_active());
+        for offset in [0, 1, 2] {
+            cx.update(|_, c| {
+                board.update(c, |b, c| {
+                    b.usage.quota.seed_codex_for_test(now + offset);
+                    c.notify();
+                })
+            });
+            draw(&mut cx);
+            assert!(!active(), "refresh {offset}");
+        }
+        for (button, moving) in [("quota-win-Codex-0", false), ("quota-win-Codex-1", true)] {
+            let pos = cx.debug_bounds(button).unwrap().center();
+            cx.simulate_click(pos, Modifiers::default());
+            draw(&mut cx);
+            assert_eq!(active(), moving);
+            app.read(|c| {
+                let charts = &board.read(c).usage.quota_charts;
+                assert!(!charts[1].morph.target_samples().is_empty());
+                assert!(charts[1..].iter().all(|chart| !chart.morph.is_active()));
+            });
+        }
+    }
+
+    #[core::prelude::v1::test]
     fn quota_window_values_switch_on_the_first_frame_while_the_curve_morphs() {
         use crate::charts::morph::MorphClock;
         for (width, height) in [(820., 540.), (1280., 800.)] {
