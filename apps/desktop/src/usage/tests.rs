@@ -1,0 +1,331 @@
+// All pointer and keyboard events in these tests go to GPUI's in-memory platform.
+use super::*;
+
+fn fixture() -> (TestAppContext, VisualTestContext, Entity<Board>) {
+    let mut app = TestAppContext::single();
+    app.update(gpui::init);
+    let window = app.open_window(size(px(1280.), px(800.)), |w, c| {
+        let feed = c.new(|_| Feed::new());
+        let updater = c.new(|_| update::Updater::new());
+        let mut b = Board::new(w, c, &feed, &updater);
+        b.page = Page::Usage;
+        b.reduced = true;
+        let first = NaiveDate::from_ymd_opt(2026, 11, 5).unwrap();
+        let records = (0..168)
+            .map(|hour| events::Record {
+                at: Some(
+                    (first.and_hms_opt(0, 0, 0).unwrap().and_utc() + chrono::Duration::hours(hour))
+                        .timestamp_millis(),
+                ),
+                client: "codex".into(),
+                provider: "openai".into(),
+                model: "sample-model".into(),
+                session: Some(format!("session-{hour}")),
+                input: 2_000 + hour * 567,
+                messages: 20,
+                cost: Some(0.127 * hour as f64),
+                price: "estimated".into(),
+                ..Default::default()
+            })
+            .collect();
+        b.usage.index = Some((1, Arc::new(Index::new(records, chrono_tz::UTC))));
+        b.usage.status = Some(Status::Ready);
+        b.usage.polled = Some(Instant::now());
+        b.usage.location.query.period = Period::Custom(first, first + Days::new(6));
+        b
+    });
+    let board = window.root(&mut app).unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), &app);
+    draw(&mut cx);
+    (app, cx, board)
+}
+
+fn draw(cx: &mut VisualTestContext) {
+    for _ in 0..2 {
+        cx.run_until_parked();
+        cx.update(|w, c| w.draw(c).clear(c));
+    }
+}
+
+fn click(cx: &mut VisualTestContext, id: &'static str) {
+    let target = cx
+        .debug_bounds(id)
+        .unwrap_or_else(|| panic!("missing {id}"));
+    cx.simulate_click(target.center(), Modifiers::default());
+    draw(cx);
+}
+
+#[core::prelude::v1::test]
+fn usage_plot_and_rows_resize_independently_and_keep_headers_fixed() {
+    let (app, mut cx, board) = fixture();
+    let plot = cx.debug_bounds("usage-trend-plot").unwrap();
+    let rows = cx.debug_bounds("usage-rows").unwrap();
+    assert!(plot.size.height > px(200.) && plot.right() < rows.left());
+    assert!(rows.size.width >= px(550.));
+    assert!(cx.debug_bounds("usage-row-0").unwrap().top() < plot.top() + px(60.));
+    cx.simulate_resize(size(px(1650.), px(1020.)));
+    draw(&mut cx);
+    assert!(cx.debug_bounds("usage-trend-plot").unwrap().size.height > plot.size.height + px(160.));
+    click(&mut cx, "usage-Time");
+    click(&mut cx, "usage-time-view-Skyline");
+    let sky = cx.debug_bounds("usage-skyline-3d").unwrap();
+    let heading = cx.debug_bounds("sort-Cost").unwrap();
+    let rows = cx.debug_bounds("usage-rows").unwrap();
+    assert!(sky.size.height > px(400.) && sky.right() < rows.left());
+    assert!(heading.bottom() <= rows.top());
+    assert_eq!(
+        app.read(|c| board.read(c).usage.results.as_ref().unwrap().table_len()),
+        168
+    );
+    cx.simulate_event(ScrollEvent {
+        position: rows.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
+        ..Default::default()
+    });
+    draw(&mut cx);
+    assert_eq!(cx.debug_bounds("sort-Cost").unwrap(), heading);
+    assert_eq!(cx.debug_bounds("usage-skyline-3d").unwrap(), sky);
+    app.read(|c| {
+        let v = &board.read(c).usage;
+        assert!(v.scroll.offset().y < px(0.));
+        assert_eq!(v.chart_scroll.offset(), Point::default());
+        assert_eq!(v.skyline.camera.zoom, 1.);
+    });
+    click(&mut cx, "usage-next");
+    assert_eq!(
+        app.read(|c| board.read(c).usage.scroll.offset()),
+        Point::default()
+    );
+    assert!(cx.debug_bounds("usage-row-40").is_some());
+    click(&mut cx, "sort-Cost");
+    assert!(cx.debug_bounds("usage-row-0").is_some());
+    click(&mut cx, "usage-jump-table");
+    cx.update(|w, c| {
+        assert!(
+            board
+                .read(c)
+                .usage
+                .table_focus
+                .as_ref()
+                .unwrap()
+                .is_focused(w)
+        )
+    });
+    cx.simulate_resize(size(px(820.), px(540.)));
+    draw(&mut cx);
+    assert!(cx.debug_bounds("usage-skyline-3d").is_some());
+    assert!(cx.debug_bounds("usage-rows").is_none());
+    click(&mut cx, "usage-show-table");
+    assert!(cx.debug_bounds("usage-skyline-3d").is_none());
+    assert!(cx.debug_bounds("usage-rows").unwrap().size.width >= px(810.));
+    click(&mut cx, "usage-time-view-Skyline");
+    cx.simulate_resize(size(px(1280.), px(800.)));
+    draw(&mut cx);
+    assert!(
+        cx.debug_bounds("usage-skyline-3d").unwrap().right()
+            < cx.debug_bounds("usage-rows").unwrap().left()
+    );
+}
+
+#[core::prelude::v1::test]
+fn usage_back_restores_filtered_pages_chart_and_detail_without_tab_loops() {
+    use crate::charts::skyline3d::SkylineMetric;
+    let (app, mut cx, board) = fixture();
+    assert!(cx.debug_bounds("usage-back").is_none());
+    click(&mut cx, "usage-Overview");
+    click(&mut cx, "usage-chart-true");
+    click(&mut cx, "usage-Time");
+    assert!(
+        cx.debug_bounds("usage-back").unwrap().bottom()
+            < cx.debug_bounds("usage-Overview").unwrap().top()
+    );
+    click(&mut cx, "usage-Agents");
+    click(&mut cx, "usage-Overview");
+    assert!(cx.debug_bounds("usage-back").is_none());
+    assert!(app.read(|c| board.read(c).usage.location.cost_chart));
+    click(&mut cx, "usage-Time");
+    click(&mut cx, "usage-time-view-Skyline");
+    click(&mut cx, "skyline-horizon-60d");
+    click(&mut cx, "skyline-metric-Cost");
+    click(&mut cx, "skyline-cam-Front");
+    click(&mut cx, "sort-Cost");
+    cx.update(|w, c| {
+        board.update(c, |b, c| {
+            b.usage.location.query.clients.insert("codex".into());
+            b.usage_search.update(c, |s, c| s.set_value("2026", w, c));
+            c.notify();
+        })
+    });
+    draw(&mut cx);
+    click(&mut cx, "usage-next");
+    let rows = cx.debug_bounds("usage-rows").unwrap();
+    cx.simulate_event(ScrollEvent {
+        position: rows.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-200.))),
+        ..Default::default()
+    });
+    draw(&mut cx);
+    let (query, offset, yaw) = app.read(|c| {
+        let v = &board.read(c).usage;
+        (
+            v.results.as_ref().unwrap().key.query.clone(),
+            v.scroll.offset(),
+            v.skyline.camera.yaw,
+        )
+    });
+    assert_eq!(query.search, "2026");
+    assert!(offset.y < px(0.));
+    click(&mut cx, "usage-row-48");
+    click(&mut cx, "usage-row-0");
+    click(&mut cx, "usage-row-0");
+    assert!(app.read(|c| board.read(c).usage.detail.is_some()));
+    click(&mut cx, "usage-close-detail");
+    assert!(app.read(|c| board.read(c).usage.detail.is_none()));
+    click(&mut cx, "usage-back");
+    assert_eq!(
+        app.read(|c| board.read(c).usage.location.screen),
+        Screen::Models
+    );
+    click(&mut cx, "usage-back");
+    app.read(|c| {
+        let v = &board.read(c).usage;
+        assert_eq!(v.location.query, query);
+        assert_eq!(v.location.time_view, TimeView::Skyline);
+        assert_eq!(v.location.selected, Some(48));
+        assert_eq!(v.location.page, 1);
+        assert_eq!(v.scroll.offset(), offset);
+        assert_eq!(v.skyline.camera.yaw, yaw);
+        assert_eq!(v.skyline.horizon, SkylineHorizon::Days60);
+        assert_eq!(v.skyline.metric, SkylineMetric::Cost);
+    });
+    click(&mut cx, "usage-back");
+    assert!(cx.debug_bounds("usage-back").is_none());
+    cx.simulate_keystrokes("escape");
+    draw(&mut cx);
+    assert_eq!(
+        app.read(|c| board.read(c).usage.location.screen),
+        Screen::Overview
+    );
+}
+
+#[core::prelude::v1::test]
+fn usage_table_controls_fit_the_smallest_split_in_every_locale() {
+    for locale in aitm::locale::Locale::ALL {
+        aitm::locale::with_thread_locale(locale, || {
+            let (_app, mut cx, _board) = fixture();
+            cx.simulate_resize(size(px(1080.), px(760.)));
+            draw(&mut cx);
+            click(&mut cx, "usage-Time");
+            click(&mut cx, "usage-time-view-Skyline");
+            click(&mut cx, "usage-breakdown");
+            let rows = cx.debug_bounds("usage-rows").unwrap();
+            let stage = cx.debug_bounds("usage-skyline-3d").unwrap();
+            assert!(stage.right() < rows.left() && rows.right() <= px(1080.));
+            assert!(stage.size.height >= px(220.) && rows.size.height >= px(190.));
+            let mut right = rows.left();
+            for id in [
+                "sort-Tokens",
+                "sort-Messages",
+                "sort-Cost",
+                "sort-Sessions",
+                "sort-CacheHit",
+            ] {
+                let b = cx.debug_bounds(id).unwrap();
+                assert!(
+                    b.left() >= right && b.right() < rows.right() && b.bottom() <= rows.top(),
+                    "{locale:?}: {id} at {b:?} outside table or overlaps adjacent column"
+                );
+                right = b.right();
+            }
+            for id in [
+                "usage-prev",
+                "usage-next",
+                "usage-breakdown",
+                "copy-usage-0",
+            ] {
+                let b = cx.debug_bounds(id).unwrap();
+                assert!(
+                    b.left() > rows.left()
+                        && b.right() <= rows.right()
+                        && b.bottom() < rows.bottom(),
+                    "{locale:?}: {id} outside table"
+                );
+            }
+        });
+    }
+}
+
+#[core::prelude::v1::test]
+fn divider_routes_drags_outside_the_grip_and_preserves_preference() {
+    let (app, mut cx, board) = fixture();
+    let handle = |cx: &mut VisualTestContext| cx.debug_bounds("usage-divider").unwrap().center();
+    let drag = |cx: &mut VisualTestContext, end: Point<Pixels>| {
+        let from = handle(cx);
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+        draw(cx);
+    };
+    let release = |cx: &mut VisualTestContext, end: Point<Pixels>| {
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        draw(cx);
+    };
+    let initial = handle(&mut cx);
+    let right = point(px(1200.), px(350.));
+    drag(&mut cx, right);
+    assert!(handle(&mut cx).x > initial.x);
+    assert_eq!(cx.debug_bounds("usage-rows").unwrap().size.width, px(520.));
+    release(&mut cx, right);
+    let preferred = handle(&mut cx).x;
+    cx.simulate_mouse_move(initial, None, Modifiers::default());
+    draw(&mut cx);
+    assert_eq!(handle(&mut cx).x, preferred);
+    cx.simulate_resize(size(px(1080.), px(710.)));
+    draw(&mut cx);
+    assert_eq!(cx.debug_bounds("usage-rows").unwrap().size.width, px(520.));
+    cx.simulate_resize(size(px(820.), px(540.)));
+    draw(&mut cx);
+    assert!(cx.debug_bounds("usage-divider").is_none());
+    cx.simulate_resize(size(px(1280.), px(800.)));
+    draw(&mut cx);
+    assert_eq!(handle(&mut cx).x, preferred);
+    click(&mut cx, "usage-Time");
+    click(&mut cx, "usage-time-view-Skyline");
+    assert_eq!(handle(&mut cx).x, preferred);
+    let yaw = app.read(|c| board.read(c).usage.skyline.camera.yaw);
+    let left = point(px(110.), px(460.));
+    drag(&mut cx, left);
+    assert_eq!(
+        cx.debug_bounds("usage-plot-pane").unwrap().size.width,
+        px(484.)
+    );
+    cx.simulate_keystrokes("escape");
+    draw(&mut cx);
+    release(&mut cx, left);
+    assert_eq!(handle(&mut cx).x, preferred);
+    drag(&mut cx, left);
+    release(&mut cx, left);
+    app.read(|c| {
+        let v = &board.read(c).usage;
+        assert_eq!(v.location.screen, Screen::Time);
+        assert!(v.location.selected.is_none() && v.location.query.scope.is_empty());
+        assert!(v.skyline.dragging.is_none());
+        assert_eq!(v.skyline.camera.yaw, yaw);
+    });
+    let low = handle(&mut cx);
+    cx.simulate_keystrokes("right");
+    draw(&mut cx);
+    assert_eq!(handle(&mut cx).x, low.x + px(24.));
+    cx.simulate_keystrokes("left");
+    draw(&mut cx);
+    assert_eq!(handle(&mut cx).x, low.x);
+    cx.simulate_event(MouseDownEvent {
+        position: low,
+        click_count: 2,
+        button: MouseButton::Left,
+        ..Default::default()
+    });
+    release(&mut cx, low);
+    assert_eq!(handle(&mut cx).x, initial.x);
+    click(&mut cx, "usage-back");
+    assert_eq!(handle(&mut cx).x, initial.x);
+}

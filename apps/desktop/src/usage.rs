@@ -17,8 +17,11 @@ mod charts;
 mod comparison;
 mod legacy;
 mod quota_breakdown;
+mod split;
 mod subscriptions;
 mod table;
+#[cfg(all(test, debug_assertions))]
+mod tests;
 mod timeline;
 mod toolbar;
 mod trend;
@@ -77,6 +80,42 @@ struct Location {
     time_view: TimeView,
     activity_3d: bool,
     projects_3d: bool,
+    compact_table: bool,
+}
+
+struct HistoryEntry {
+    location: Location,
+    detail: Option<Bucket>,
+    focus: Option<FocusHandle>,
+    return_focus: Option<FocusHandle>,
+    rows: Point<Pixels>,
+    chart: Point<Pixels>,
+    subscriptions: Point<Pixels>,
+    heatmap_metric: crate::charts::heatmap::HeatmapMetric,
+    skyline_metric: crate::charts::skyline3d::SkylineMetric,
+    horizon: SkylineHorizon,
+    camera: crate::charts::projection3d::Camera3D,
+    tab_switch: bool,
+}
+
+impl HistoryEntry {
+    fn target(&self) -> &'static str {
+        if self.detail.is_some() {
+            tr(Msg::UsageTableSessionDetailLower)
+        } else {
+            match self.location.screen {
+                Screen::Time => match self.location.time_view {
+                    TimeView::Trend => toolbar::group_name(self.location.query.group),
+                    TimeView::Skyline => crate::charts::copy::view_skyline(),
+                    TimeView::Heatmap => crate::charts::copy::view_heatmap(),
+                },
+                Screen::Projects if !self.location.projects_3d => {
+                    toolbar::group_name(self.location.query.group)
+                }
+                screen => screen.name(),
+            }
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -141,10 +180,12 @@ pub(super) struct View {
     local: events::Collector,
     fallback: bool,
     location: Location,
-    history: Vec<(Location, Point<Pixels>, Option<FocusHandle>)>,
+    history: Vec<HistoryEntry>,
     pub(crate) detail: Option<Bucket>,
     return_focus: Option<FocusHandle>,
     scroll: ScrollHandle,
+    chart_scroll: ScrollHandle,
+    split: split::Split,
     sub_scroll: ScrollHandle,
     table_focus: Option<FocusHandle>,
     chart_focus: std::cell::RefCell<Vec<FocusHandle>>,
@@ -175,6 +216,10 @@ pub(super) struct View {
 }
 
 impl View {
+    pub(super) fn cancel_resize(&mut self) -> bool {
+        self.split.cancel()
+    }
+
     pub(super) fn on_collector_reconnected(&mut self) {
         self.polled = None;
         self.workspace_polled = None;
@@ -211,8 +256,12 @@ impl Board {
             return;
         }
         self.dismiss_usage_dates();
+        if !value.trim().is_empty() {
+            self.usage.location.compact_table = true;
+        }
         self.usage.location.query.search = value;
         self.usage.legacy.page = 0;
+        self.usage.scroll.set_offset(Point::default());
         self.usage.location.page = 0;
         self.usage.location.selected = None;
     }
@@ -521,14 +570,50 @@ impl Board {
         prior
     }
 
-    fn save_usage_location(&mut self, w: &Window, c: &Context<Self>) {
+    fn save_usage_location(&mut self, tab_switch: bool, w: &Window, c: &Context<Self>) {
         self.usage.location.query.search = self.usage_search.read(c).value().to_string();
-        self.usage.history.push((
-            self.usage.location.clone(),
-            self.usage.scroll.offset(),
-            w.focused(c),
-        ));
+        let v = &mut self.usage;
+        v.history.push(HistoryEntry {
+            location: v.location.clone(),
+            detail: v.detail.take(),
+            return_focus: v.return_focus.take(),
+            focus: w.focused(c),
+            rows: v.scroll.offset(),
+            chart: v.chart_scroll.offset(),
+            subscriptions: v.sub_scroll.offset(),
+            heatmap_metric: v.heatmap.metric,
+            skyline_metric: v.skyline.metric,
+            horizon: v.skyline.horizon,
+            camera: v.skyline.camera.clone(),
+            tab_switch,
+        });
     }
+
+    fn restore_usage_location(
+        &mut self,
+        entry: HistoryEntry,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        let v = &mut self.usage;
+        v.location = entry.location;
+        v.detail = entry.detail;
+        v.return_focus = entry.return_focus;
+        v.scroll.set_offset(entry.rows);
+        v.chart_scroll.set_offset(entry.chart);
+        v.sub_scroll.set_offset(entry.subscriptions);
+        v.heatmap.metric = entry.heatmap_metric;
+        v.skyline.metric = entry.skyline_metric;
+        v.skyline.horizon = entry.horizon;
+        v.skyline.camera = entry.camera;
+        v.skyline.hovered = None;
+        v.heatmap.hovered = None;
+        v.chart_hover = None;
+        self.usage_search
+            .update(c, |s, c| s.set_value(v.location.query.search.clone(), w, c));
+        entry.focus.unwrap_or_else(|| self.root.clone()).focus(w, c);
+    }
+
     fn set_usage_group(&mut self, group: Group) {
         let v = &mut self.usage.location;
         v.query.group = group;
@@ -542,20 +627,40 @@ impl Board {
         v.selected = None;
         v.chart_zoom = None;
         self.usage.chart_hover = None;
+        self.usage.chart_scroll.set_offset(Point::default());
         self.usage.scroll.set_offset(Point::default());
     }
     fn usage_screen(&mut self, screen: Screen, w: &mut Window, c: &mut Context<Self>) {
+        self.usage.menu = None;
+        if screen == self.usage.location.screen {
+            return;
+        }
         if self.usage.location.screen == Screen::Subscriptions {
             self.stop_usage_subscriptions();
         }
-        self.save_usage_location(w, c);
+        // Retracing tabs restores the original page instead of making A → B → A
+        // into a loop. Never skip across an actual drill-down.
+        if let Some(index) = self
+            .usage
+            .history
+            .iter()
+            .enumerate()
+            .rev()
+            .take_while(|(_, entry)| entry.tab_switch)
+            .find_map(|(i, entry)| (entry.location.screen == screen).then_some(i))
+        {
+            self.usage.history.truncate(index + 1);
+            let entry = self.usage.history.pop().unwrap();
+            self.restore_usage_location(entry, w, c);
+            return;
+        }
+        self.save_usage_location(true, w, c);
         self.usage.location.screen = screen;
+        self.usage.location.compact_table = false;
         if screen == Screen::Activity {
             self.usage.location.query.period = Period::Year;
         }
         self.set_usage_group(screen.group());
-        self.usage.menu = None;
-        self.usage.detail = None;
         self.usage_search.update(c, |s, c| s.set_value("", w, c));
     }
     pub(crate) fn open_usage_bucket(&mut self, key: Bucket, w: &mut Window, c: &mut Context<Self>) {
@@ -567,7 +672,7 @@ impl Board {
             self.root.focus(w, c);
             return;
         }
-        self.save_usage_location(w, c);
+        self.save_usage_location(false, w, c);
         let (screen, group) = match &key {
             Bucket::Week(_) | Bucket::Month(_) => (Screen::Time, Group::Day),
             Bucket::Day(_) => (Screen::Time, Group::Hour),
@@ -598,14 +703,13 @@ impl Board {
         }
         self.usage.location.query.scope.push(key);
         self.usage.location.screen = screen;
+        self.usage.location.compact_table = true;
+        self.usage.location.projects_3d = false;
         self.set_usage_group(group);
         self.usage_search.update(c, |s, c| s.set_value("", w, c));
         self.root.focus(w, c);
     }
     fn back_usage(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        if self.usage.location.screen == Screen::Subscriptions {
-            self.stop_usage_subscriptions();
-        }
         if self.usage.menu.take().is_some() {
             self.root.focus(w, c);
             return;
@@ -616,12 +720,11 @@ impl Board {
                 .take()
                 .unwrap_or_else(|| self.root.clone())
                 .focus(w, c);
-        } else if let Some((loc, offset, focus)) = self.usage.history.pop() {
-            self.usage_search
-                .update(c, |s, c| s.set_value(loc.query.search.clone(), w, c));
-            self.usage.location = loc;
-            self.usage.scroll.set_offset(offset);
-            focus.unwrap_or_else(|| self.root.clone()).focus(w, c);
+        } else if let Some(entry) = self.usage.history.pop() {
+            if self.usage.location.screen == Screen::Subscriptions {
+                self.stop_usage_subscriptions();
+            }
+            self.restore_usage_location(entry, w, c);
         }
     }
     fn open_usage_table_row(
@@ -633,9 +736,11 @@ impl Board {
         c: &mut Context<Self>,
     ) {
         if trend {
-            self.save_usage_location(w, c);
+            self.save_usage_location(false, w, c);
             self.usage.location.query.scope.push(key);
             self.usage.location.screen = Screen::Time;
+            self.usage.location.time_view = TimeView::Trend;
+            self.usage.location.compact_table = false;
             self.set_usage_group(Group::Day);
             self.usage_search.update(c, |s, c| s.set_value("", w, c));
         } else {
@@ -667,6 +772,7 @@ impl Board {
         self.usage.location.page = 0;
         self.usage.location.chart_zoom = None;
         self.usage.chart_hover = None;
+        self.usage.chart_scroll.set_offset(Point::default());
         self.usage.scroll.set_offset(Point::default());
         self.usage.location.selected = None;
         self.usage.menu = None;
@@ -676,6 +782,7 @@ impl Board {
 
     fn toggle_usage_comparison(&mut self) {
         self.usage.location.compare ^= true;
+        self.usage.location.compact_table = self.usage.location.compare;
         self.usage.location.page = 0;
         self.usage.location.selected = None;
         self.usage.scroll.set_offset(Point::default());
@@ -712,6 +819,15 @@ impl Board {
             return false;
         }
         let k = e.keystroke.key.as_str();
+        if !search
+            && !e.keystroke.modifiers.platform
+            && !e.keystroke.modifiers.alt
+            && !e.keystroke.modifiers.control
+            && self.usage.split.key(k, w)
+        {
+            c.stop_propagation();
+            return true;
+        }
         let editing_dates = matches!(self.usage.menu, Some(toolbar::Menu::Dates(_)));
         if k == "escape" && (!search || editing_dates || self.usage.detail.is_some()) {
             self.back_usage(w, c);
@@ -784,11 +900,17 @@ impl Board {
             return false;
         };
         let count = results.table_len();
-        if count == 0 {
+        if count == 0 || (results.key.screen == Screen::Projects && results.key.projects_3d) {
             return false;
         }
         let loc = &mut self.usage.location;
         if k == "enter" {
+            if results.paired()
+                && !results.split(w.viewport_size().width.into())
+                && !loc.compact_table
+            {
+                return false;
+            }
             // Let focused chart/header controls receive their own Enter activation.
             if !self.root.is_focused(w) {
                 return false;
@@ -801,17 +923,19 @@ impl Board {
             }
         } else {
             let max = count - 1;
-            let idx = loc.selected.map_or(0, |i| {
+            let page_start = loc.page.min(max / table::PAGE) * table::PAGE;
+            let idx = loc.selected.map_or(page_start, |i| {
                 if k == "down" {
                     i.saturating_add(1).min(max)
                 } else {
                     i.saturating_sub(1)
                 }
             });
+            loc.compact_table = true;
             loc.selected = Some(idx);
             loc.page = idx / table::PAGE;
             self.root.focus(w, c);
-            self.usage.scroll.scroll_to_item(2 + idx % table::PAGE);
+            self.usage.scroll.scroll_to_item(idx % table::PAGE);
         }
         true
     }
@@ -824,6 +948,12 @@ impl Board {
         c: &mut Context<Self>,
     ) -> Div {
         self.usage.chart_count.set(0);
+        if self.usage.show_legacy
+            || self.usage.location.screen == Screen::Subscriptions
+            || self.usage.detail.is_some() && compact
+        {
+            self.usage.split.hide();
+        }
         if self.usage.show_legacy {
             let body = self.legacy_usage_page(width, compact, c);
             return col()
@@ -847,7 +977,7 @@ impl Board {
         }
         let results = self.update_usage_report(c);
         let detail = self.usage.detail.is_some();
-        let mut layout = row().items_stretch().flex_1().min_w_0().min_h_0();
+        let mut layout = row().gap_0().items_stretch().flex_1().min_w_0().min_h_0();
         if !detail || !compact {
             let remaining = width
                 - if detail {
@@ -855,12 +985,16 @@ impl Board {
                 } else {
                     0.
                 };
+            let split = results.as_ref().is_some_and(|r| r.split(remaining));
+            if !split {
+                self.usage.split.hide();
+            }
             let mut panel = col()
                 .flex_1()
                 .min_h_0()
                 .bg(rgb(BG))
-                .child(self.usage_header(c))
-                .child(self.usage_controls(c))
+                .child(self.usage_header(split, c))
+                .child(self.usage_controls(split, c))
                 .child(line());
             if let Some((message, color)) = self.usage_status() {
                 panel = panel.child(
@@ -895,16 +1029,7 @@ impl Board {
                 self.usage
                     .table_focus
                     .get_or_insert_with(|| c.focus_handle().tab_stop(true));
-                let body = self.usage_body(results, remaining, w, c);
-                panel = panel.child(
-                    div()
-                        .id("usage-content")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.usage.scroll)
-                        .children(body),
-                );
+                panel = panel.child(self.usage_body(results, remaining, w, c));
             } else if self.usage.location.screen == Screen::Projects
                 && self.usage.location.projects_3d
             {

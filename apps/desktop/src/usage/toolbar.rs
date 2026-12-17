@@ -136,11 +136,137 @@ pub(super) fn compact_button(
 }
 
 impl Board {
-    pub(super) fn usage_header(&self, c: &Context<Self>) -> Div {
+    pub(super) fn usage_modes(&self, mut heading: Div, table_only: bool, c: &Context<Self>) -> Div {
+        let screen = self.usage.location.screen;
+        if screen == Screen::Time {
+            let cur_view = self.usage.location.time_view;
+            for (view, label) in [
+                (TimeView::Trend, crate::charts::copy::view_trend()),
+                (TimeView::Heatmap, crate::charts::copy::view_heatmap()),
+                (TimeView::Skyline, crate::charts::copy::view_skyline()),
+            ] {
+                heading = heading.child(compact_button(
+                    format!("usage-time-view-{view:?}"),
+                    label,
+                    cur_view == view && !table_only,
+                    c,
+                    move |b, _, _| b.switch_time_view(view),
+                ));
+            }
+        } else if screen == Screen::Activity {
+            let is_3d = self.usage.location.activity_3d;
+            heading = heading
+                .child(compact_button(
+                    "usage-activity-2d",
+                    crate::charts::copy::view_activity_2d(),
+                    !is_3d && !table_only,
+                    c,
+                    |b, _, _| b.switch_activity_3d(false),
+                ))
+                .child(compact_button(
+                    "usage-activity-3d",
+                    crate::charts::copy::view_skyline(),
+                    is_3d && !table_only,
+                    c,
+                    |b, _, _| b.switch_activity_3d(true),
+                ));
+        } else if screen == Screen::Projects {
+            let is_3d = self.usage.location.projects_3d;
+            heading = heading
+                .child(compact_button(
+                    "usage-projects-table",
+                    crate::charts::copy::view_table(),
+                    !is_3d,
+                    c,
+                    |b, _, _| b.usage.location.projects_3d = false,
+                ))
+                .child(compact_button(
+                    "usage-projects-3d",
+                    crate::charts::copy::view_cluster_3d(),
+                    is_3d,
+                    c,
+                    |b, _, _| b.usage.location.projects_3d = true,
+                ));
+        }
+        heading
+    }
+
+    pub(super) fn usage_groups(&self, mut heading: Div, split: bool, c: &Context<Self>) -> Div {
+        let screen = self.usage.location.screen;
+        let scoped_repo = self
+            .usage
+            .location
+            .query
+            .scope
+            .iter()
+            .any(|k| matches!(k, Bucket::Repo(_)));
+        let choices: &[Group] = match screen {
+            Screen::Overview => &[Group::Hour, Group::Day, Group::Month],
+            Screen::Time => &[Group::Hour, Group::Profile, Group::Day, Group::Month],
+            Screen::Models => &[Group::Model, Group::Provider, Group::ClientModel],
+            Screen::Projects if scoped_repo => &[Group::Worktree, Group::Folder, Group::Session],
+            Screen::Projects => &[Group::Repo, Group::Folder, Group::Session],
+            _ => &[],
+        };
+        heading = heading.child(div().flex_1());
+        for g in choices.iter().copied() {
+            heading = heading.child(compact_button(
+                format!("usage-group-{g:?}"),
+                group_name(g),
+                self.usage.location.query.group == g,
+                c,
+                move |b, _, _| b.set_usage_group(g),
+            ));
+        }
+        if split {
+            heading = heading.child(
+                control(
+                    "usage-jump-table",
+                    tr(Msg::UsageChartsJumpToTable),
+                    false,
+                    c,
+                    |b, w, c| {
+                        b.usage.table_focus.as_ref().unwrap_or(&b.root).focus(w, c);
+                    },
+                )
+                .debug_selector(|| "usage-jump-table".into())
+                .h(px(24.))
+                .w(px(28.))
+                .justify_center()
+                .tooltip(tip(tr(Msg::UsageChartsJumpToTable)))
+                .child(glyph("table", SUB, 14.)),
+            );
+        }
+        heading
+    }
+
+    pub(super) fn usage_header(&self, split: bool, c: &Context<Self>) -> Div {
         let v = &self.usage;
-        let mut header = strip()
-            .bg(rgb(SURFACE_DIM))
-            .gap(px(8.))
+        let mut header = strip().bg(rgb(SURFACE_DIM)).gap(px(8.));
+        if let Some(entry) = v.history.last().filter(|_| v.detail.is_none()) {
+            let back = tr(Msg::CommonBackAlt);
+            let target = entry.target();
+            header = header
+                .child(
+                    control("usage-back", back, false, c, |b, w, c| {
+                        b.usage.menu = None;
+                        b.back_usage(w, c);
+                    })
+                    .debug_selector(|| "usage-back".into())
+                    .aria_description(target)
+                    .aria_keyshortcuts("Escape")
+                    .tooltip(tip(format!("{back} · {target}  (Esc)")))
+                    .h(px(24.))
+                    .px(px(6.))
+                    .gap(px(5.))
+                    .bg(rgb(SURFACE_DIM))
+                    .border_color(rgb(SURFACE_DIM))
+                    .child(glyph("arrow-left", TEXT, 15.))
+                    .child(target),
+                )
+                .child(div().w(px(1.)).h(px(16.)).bg(rgb(LINE)));
+        }
+        header = header
             .child(icon_badge(
                 "database",
                 VIOLET,
@@ -201,15 +327,6 @@ impl Board {
             );
         }
         let mut nav = strip().bg(rgb(SURFACE)).gap(px(5.));
-        if !self.usage.history.is_empty() {
-            nav = nav.child(compact_button(
-                "usage-back",
-                tr(Msg::CommonBackAlt),
-                false,
-                c,
-                |b, w, c| b.back_usage(w, c),
-            ));
-        }
         for screen in [
             Screen::Overview,
             Screen::Time,
@@ -219,18 +336,29 @@ impl Board {
             Screen::Activity,
             Screen::Subscriptions,
         ] {
-            nav = nav.child(compact_button(
-                format!("usage-{screen:?}"),
-                screen.name(),
-                v.location.screen == screen,
-                c,
-                move |b, w, c| b.usage_screen(screen, w, c),
-            ));
+            nav = nav.child(
+                compact_button(
+                    format!("usage-{screen:?}"),
+                    screen.name(),
+                    v.location.screen == screen,
+                    c,
+                    move |b, w, c| b.usage_screen(screen, w, c),
+                )
+                .when(v.location.screen != screen, |button| {
+                    button
+                        .bg(rgb(SURFACE))
+                        .border_color(rgb(SURFACE))
+                        .text_color(rgb(SUB))
+                }),
+            );
+        }
+        if split {
+            nav = self.usage_modes(nav.child(div().flex_1()), false, c);
         }
         col().flex_none().child(header).child(line()).child(nav)
     }
 
-    pub(super) fn usage_controls(&self, c: &Context<Self>) -> Div {
+    pub(super) fn usage_controls(&self, split: bool, c: &Context<Self>) -> Div {
         let q = &self.usage.location.query;
         let mut bar = strip().bg(rgb(SURFACE_DIM));
         for (p, name) in [
@@ -307,14 +435,14 @@ impl Board {
                 .tooltip(tip(tr(Msg::UsageToolbarShortcutC))),
             );
         }
+        if split {
+            bar = self.usage_groups(bar, true, c);
+        }
         let mut result = col().flex_none().child(bar);
         if let Some(menu) = &self.usage.menu {
             result = result.child(self.usage_menu(menu, c));
         }
         let mut chips = strip();
-        if let Period::Custom(a, b) = q.period {
-            chips = chips.child(mono(format!("{a} – {b}"), 11.5, SUB));
-        }
         for (i, k) in q.scope.iter().enumerate() {
             chips = chips.child(compact_button(
                 format!("scope-{i}"),
@@ -324,6 +452,7 @@ impl Board {
                 move |b, _, _| {
                     b.dismiss_usage_dates();
                     b.usage.location.query.scope.remove(i);
+                    b.usage.scroll.set_offset(Point::default());
                     b.usage.location.page = 0;
                     b.usage.location.chart_zoom = None;
                     b.usage.location.selected = None;
@@ -356,9 +485,14 @@ impl Board {
             || !q.clients.is_empty()
             || !q.models.is_empty()
             || !q.providers.is_empty()
-            || matches!(q.period, Period::Custom(..))
         {
-            result = result.child(chips);
+            result = result.child(
+                div()
+                    .id("usage-applied-filters")
+                    .max_h(px(68.))
+                    .overflow_y_scroll()
+                    .child(chips),
+            );
         }
         if !self.usage.hint.is_empty() {
             result = result.child(txt(self.usage.hint.clone(), 11.5, AMBER).px(px(14.)));
@@ -374,6 +508,7 @@ impl Board {
             Bucket::Provider(p) => toggle(&mut q.providers, p),
             _ => return,
         }
+        self.usage.scroll.set_offset(Point::default());
         self.usage.location.page = 0;
         self.usage.location.chart_zoom = None;
         self.usage.location.selected = None;

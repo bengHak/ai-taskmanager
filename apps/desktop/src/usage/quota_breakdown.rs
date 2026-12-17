@@ -1554,7 +1554,7 @@ impl Board {
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
-        self.save_usage_location(w, c);
+        self.save_usage_location(false, w, c);
         let mut query = Query {
             group: next_group,
             sort: Sort::Tokens,
@@ -1590,6 +1590,7 @@ impl Board {
         }
         query.scope.push(target);
         self.usage.location.screen = Screen::Projects;
+        self.usage.location.projects_3d = false;
         self.usage.location.query = query;
         self.usage.location.page = 0;
         self.usage.location.selected = None;

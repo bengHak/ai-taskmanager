@@ -162,6 +162,11 @@ impl Board {
         let observation_search =
             c.new(|c| InputState::new(w, c).placeholder(tr(Msg::ConnectionsSearchSources)));
         let watches = vec![
+            c.observe_window_activation(w, |b, w, c| {
+                if !w.is_window_active() && b.usage.cancel_resize() {
+                    c.notify();
+                }
+            }),
             c.observe_in(feed, w, |b, feed, _, c| {
                 let feed = feed.read(c);
                 let reconnected = b.status.is_some() && feed.status.is_none();
@@ -870,6 +875,7 @@ impl Board {
     }
     fn go(&mut self, page: Page) {
         if self.page == Page::Usage && page != Page::Usage {
+            self.usage.cancel_resize();
             self.dismiss_usage_dates();
             self.stop_usage_subscriptions();
         }

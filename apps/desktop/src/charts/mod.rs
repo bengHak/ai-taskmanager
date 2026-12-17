@@ -12,10 +12,6 @@ pub mod skyline3d;
 use crate::style::*;
 use gpui::{prelude::*, *};
 
-/// Shared callback type for chart view switches.
-pub(crate) type ChartAction =
-    Box<dyn Fn(&mut crate::Board, &mut Window, &mut Context<crate::Board>) + 'static>;
-
 /// Compact chart-toolbar pill button matching AITM's high-density Usage controls.
 pub(crate) fn chart_pill(
     id: impl Into<SharedString>,

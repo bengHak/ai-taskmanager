@@ -1,7 +1,7 @@
 //! Chart 1-2: Weekday × Local Hour (7×24) Heatmap with Particle-Morph transitions,
 //! DST-honest cell states, zero-jitter reading bar, and click-to-drill-down.
 use super::{
-    ChartAction, KeyHasher, chart_pill, copy,
+    KeyHasher, chart_pill, copy,
     kpi_tween::{NumberTween, SegmentedPillGlider},
     morph::{
         MorphEmitter, MorphSample, ParticleMorphEngine, paint_circle_quad,
@@ -283,7 +283,6 @@ fn format_cell_reading(cell: &WeekdayHourCell, tz: &str, metric: HeatmapMetric) 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn render_heatmap(
     state: &mut HeatmapState,
     grid: &WeekdayHourGrid,
@@ -292,7 +291,6 @@ pub fn render_heatmap(
     reduced: bool,
     w: &Window,
     c: &Context<Board>,
-    on_switch_skyline: Option<ChartAction>,
 ) -> Div {
     let now = Instant::now();
     let metric = state.metric;
@@ -359,8 +357,8 @@ pub fn render_heatmap(
         w.request_animation_frame();
     }
 
-    // Header row: title + timezone + metric segmented switcher + optional 3D toggle.
-    let switcher_w = if width < 960.0 { 384.0 } else { 420.0 };
+    // Leave room for the longest localized metric label in each equal slot.
+    let switcher_w = (width - 28.).min(480.);
     let mut switcher = row()
         .relative()
         .w(px(switcher_w))
@@ -406,23 +404,7 @@ pub fn render_heatmap(
         );
     }
 
-    let mut header = row()
-        .gap(px(8.))
-        .flex_wrap()
-        .child(txt(copy::heatmap_title(), 12.5, TEXT).font_weight(FontWeight::SEMIBOLD))
-        .child(mono(grid.timezone_name.clone(), 10.5, MUTED))
-        .child(div().flex_1())
-        .child(switcher);
-
-    if let Some(switch_fn) = on_switch_skyline {
-        header = header.child(chart_pill(
-            "heatmap-to-skyline",
-            copy::view_skyline(),
-            false,
-            c,
-            move |b, w, c| switch_fn(b, w, c),
-        ));
-    }
+    let header = row().flex_none().gap(px(8.)).flex_wrap().child(switcher);
 
     // KPI strip
     let peak_text = match (peak_cell, peak_anim) {
@@ -485,8 +467,6 @@ pub fn render_heatmap(
     let bounds_cell = state.grid_bounds.clone();
     let bounds_move = state.grid_bounds.clone();
     let bounds_click = state.grid_bounds.clone();
-
-    let plot_h = if width < 900.0 { 154.0 } else { 176.0 };
 
     let matrix_canvas = canvas(
         move |bounds, _, _| {
@@ -669,6 +649,8 @@ pub fn render_heatmap(
             morph_payload.paint(bounds, w);
         },
     )
+    .absolute()
+    .inset_0()
     .size_full();
 
     let cell_at = |pos: Point<Pixels>, bounds: Bounds<Pixels>| -> Option<(u8, u8)> {
@@ -690,11 +672,11 @@ pub fn render_heatmap(
     let interactive_plot = div()
         .id("usage-heatmap-grid")
         .accessibility_id("usage-heatmap-grid")
+        .aria_label(copy::heatmap_title())
         .debug_selector(|| "usage-heatmap-grid".into())
         .relative()
         .flex_1()
         .min_w_0()
-        .h(px(plot_h))
         .cursor_pointer()
         .on_mouse_move(c.listener(move |b, e: &MouseMoveEvent, _, c| {
             let next = cell_at(e.position, bounds_move.get());
@@ -734,12 +716,7 @@ pub fn render_heatmap(
     }
 
     // Weekday Y-axis column
-    let mut weekday_col = col()
-        .w(px(36.))
-        .h(px(plot_h))
-        .flex_none()
-        .justify_around()
-        .pr(px(5.));
+    let mut weekday_col = col().w(px(36.)).flex_none().justify_around().pr(px(5.));
     for wd in 0..7u8 {
         weekday_col =
             weekday_col.child(txt(copy::weekday_name(wd), 10.5, SUB).w_full().text_right());
@@ -798,14 +775,11 @@ pub fn render_heatmap(
     };
 
     let mut card = col()
-        .mx(px(14.))
-        .mb(px(6.))
-        .p(px(10.))
-        .gap(px(7.))
-        .rounded(px(8.))
-        .bg(rgb(SURFACE))
-        .border_1()
-        .border_color(rgb(BORDER_SUBTLE))
+        .flex_grow_1()
+        .flex_shrink_0()
+        .px(px(14.))
+        .py(px(8.))
+        .gap(px(8.))
         .child(header)
         .child(kpi_bar)
         .child(
@@ -817,7 +791,9 @@ pub fn render_heatmap(
         .child(
             row()
                 .gap_0()
-                .items_start()
+                .items_stretch()
+                .flex_1()
+                .min_h(px(154.))
                 .child(weekday_col)
                 .child(interactive_plot),
         )

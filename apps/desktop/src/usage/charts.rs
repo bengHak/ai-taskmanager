@@ -1,4 +1,4 @@
-use super::toolbar::{compact_button, group_name, label, strip};
+use super::toolbar::{compact_button, label, strip};
 use super::*;
 use std::collections::BTreeMap;
 
@@ -35,7 +35,11 @@ pub(super) fn cost(v: &Metrics) -> String {
     }
 }
 pub(super) fn measures(v: &Metrics) -> Div {
-    let mut bar = strip().bg(rgb(SURFACE)).gap(px(24.)).py(px(9.));
+    let mut bar = strip()
+        .bg(rgb(SURFACE))
+        .gap_x(px(22.))
+        .gap_y(px(4.))
+        .py(px(7.));
     for (name, value) in [
         (tr(Msg::UsageChartsTotalTokens), exact_amount(v.tokens)),
         (tr(Msg::UsageChartsEstimatedCost), cost(v)),
@@ -66,6 +70,21 @@ pub(super) fn measures(v: &Metrics) -> Div {
     }
     bar
 }
+
+impl Results {
+    pub(super) fn paired(&self) -> bool {
+        self.key.screen == Screen::Activity
+            || self.heatmap.is_some()
+            || self.skyline.is_some()
+            || self.chart.is_some()
+    }
+
+    pub(super) fn split(&self, width: f32) -> bool {
+        self.paired() && width >= split::MIN_WIDTH
+    }
+}
+
+const WEEKS_PER_BAND: i64 = 27;
 
 impl Board {
     pub(super) fn usage_scatter_only(&mut self, width: f32, w: &Window, c: &Context<Self>) -> Div {
@@ -121,114 +140,121 @@ impl Board {
         width: f32,
         w: &Window,
         c: &Context<Self>,
-    ) -> Vec<Div> {
+    ) -> Div {
         let screen = r.key.screen;
-        let mut body = col()
-            .w_full()
-            .child(measures(&r.main.summary))
-            .child(line());
-        let scoped_repo = r
-            .key
-            .query
-            .scope
-            .iter()
-            .any(|k| matches!(k, Bucket::Repo(_)));
-        let choices: &[Group] = match screen {
-            Screen::Overview => &[Group::Hour, Group::Day, Group::Month],
-            Screen::Time => &[Group::Hour, Group::Profile, Group::Day, Group::Month],
-            Screen::Models => &[Group::Model, Group::Provider, Group::ClientModel],
-            Screen::Projects if scoped_repo => &[Group::Worktree, Group::Folder, Group::Session],
-            Screen::Projects => &[Group::Repo, Group::Folder, Group::Session],
-            _ => &[],
+        let scatter = screen == Screen::Projects && r.key.projects_3d;
+        let paired = r.paired();
+        let split = r.split(width);
+        let table_only = !split && self.usage.location.compact_table;
+        let (chart_width, table_width) = if split {
+            let chart = self.usage.split.chart_width(width);
+            (chart, width - 1. - chart)
+        } else {
+            (width, width)
         };
-        let compare = r
-            .comparison
+        let mut summary = measures(&r.main.summary);
+        if r.comparison
             .as_ref()
-            .is_some_and(|state| state.report().is_some());
-        let mut heading = strip().py(px(8.)).gap(px(8.)).child(title(screen.name()));
-        if !compare {
-            if let Some((a, b)) = r.key.query.period.dates(r.key.today) {
-                heading = heading.child(mono(format!("{a} – {b}"), 11., SUB));
-            } else {
-                heading = heading.child(txt(tr(Msg::UsageChartsAllTime), 11., SUB));
-            }
+            .and_then(comparison::State::report)
+            .is_none()
+        {
+            summary = summary.child(div().flex_1()).child(
+                if let Some((a, b)) = r.key.query.period.dates(r.key.today) {
+                    mono(format!("{a} – {b}"), 11., SUB)
+                } else {
+                    txt(tr(Msg::UsageChartsAllTime), 11., SUB)
+                },
+            );
         }
-        heading = heading.child(div().flex_1());
-        if screen == Screen::Time {
-            let cur_view = self.usage.location.time_view;
-            for (view, label) in [
-                (TimeView::Trend, crate::charts::copy::view_trend()),
-                (TimeView::Heatmap, crate::charts::copy::view_heatmap()),
-                (TimeView::Skyline, crate::charts::copy::view_skyline()),
-            ] {
+        let mut body = col().w_full().flex_1().child(summary).child(line());
+        if !split && screen != Screen::Agents {
+            let mut heading = self.usage_modes(strip(), table_only, c);
+            if paired {
+                if !matches!(screen, Screen::Time | Screen::Activity) {
+                    heading = heading.child(compact_button(
+                        "usage-show-chart",
+                        crate::charts::copy::view_trend(),
+                        !table_only,
+                        c,
+                        |b, _, _| b.usage.location.compact_table = false,
+                    ));
+                }
                 heading = heading.child(compact_button(
-                    format!("usage-time-view-{view:?}"),
-                    label,
-                    cur_view == view,
+                    "usage-show-table",
+                    crate::charts::copy::view_table(),
+                    table_only,
                     c,
-                    move |b, _, _| b.switch_time_view(view),
+                    |b, _, _| b.usage.location.compact_table = true,
                 ));
             }
-            heading = heading.child(div().w(px(1.)).h(px(14.)).bg(rgb(LINE)));
-        } else if screen == Screen::Activity {
-            let is_3d = self.usage.location.activity_3d;
-            heading = heading
-                .child(compact_button(
-                    "usage-activity-2d",
-                    crate::charts::copy::view_activity_2d(),
-                    !is_3d,
-                    c,
-                    |b, _, _| b.switch_activity_3d(false),
-                ))
-                .child(compact_button(
-                    "usage-activity-3d",
-                    crate::charts::copy::view_skyline(),
-                    is_3d,
-                    c,
-                    |b, _, _| b.switch_activity_3d(true),
-                ));
-        } else if screen == Screen::Projects {
-            let is_3d = self.usage.location.projects_3d;
-            heading = heading
-                .child(compact_button(
-                    "usage-projects-table",
-                    crate::charts::copy::view_table(),
-                    !is_3d,
-                    c,
-                    |b, _, _| b.usage.location.projects_3d = false,
-                ))
-                .child(compact_button(
-                    "usage-projects-3d",
-                    crate::charts::copy::view_cluster_3d(),
-                    is_3d,
-                    c,
-                    |b, _, _| b.usage.location.projects_3d = true,
-                ))
-                .child(div().w(px(1.)).h(px(14.)).bg(rgb(LINE)));
+            body = body
+                .child(self.usage_groups(heading, false, c))
+                .child(line());
         }
-        for g in choices.iter().copied() {
-            heading = heading.child(compact_button(
-                format!("usage-group-{g:?}"),
-                group_name(g),
-                r.key.query.group == g,
-                c,
-                move |b, _, _| b.set_usage_group(g),
-            ));
-        }
-        heading = heading.child(compact_button(
-            "usage-jump-table",
-            tr(Msg::UsageChartsJumpToTable),
-            false,
-            c,
-            |b, w, c| {
-                b.usage.scroll.scroll_to_top_of_item(1);
-                b.usage.table_focus.as_ref().unwrap_or(&b.root).focus(w, c);
-            },
-        ));
-        body = body.child(heading);
         if let Some(comparison) = &r.comparison {
-            body = body.child(comparison.banner(&r.key));
+            body = body.child(comparison.banner(&r.key).flex_none());
         }
+        if r.main.unknown_date.tokens.is_some() || r.main.unknown_date.requests.is_some() {
+            body = body.child(
+                txt(
+                    format!(
+                        "{}  {} · {} · {} {}",
+                        tr(Msg::UsageChartsUnknownDate),
+                        amount(r.main.unknown_date.tokens),
+                        cost(&r.main.unknown_date),
+                        r.main.unknown_date.requests.unwrap_or(0),
+                        tr(Msg::UsageChartsRequests)
+                    ),
+                    11.5,
+                    AMBER,
+                )
+                .px(px(14.)),
+            );
+        }
+
+        let mut panes = row()
+            .relative()
+            .items_stretch()
+            .gap_0()
+            .flex_1()
+            .min_h_0()
+            .min_w_0();
+        if scatter || paired && !table_only {
+            let chart = self.usage_plot(r, chart_width, w, c);
+            panes = panes.child(
+                div()
+                    .id("usage-plot-pane")
+                    .debug_selector(|| "usage-plot-pane".into())
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.usage.chart_scroll)
+                    .child(chart),
+            );
+        }
+        if split {
+            panes = panes.child(div().flex_none().w(px(1.)).bg(rgb(LINE)));
+        }
+        if !scatter && (!paired || split || table_only) {
+            panes = panes.child(
+                self.usage_table(r, table_width, w, c)
+                    .w(px(table_width))
+                    .flex_none(),
+            );
+        }
+        if split {
+            panes = panes.child(self.usage.split.handle(chart_width, w, c));
+            if self.usage.split.dragging() {
+                panes = panes.child(div().absolute().inset_0().occlude().cursor_col_resize());
+            }
+        }
+        body.child(panes)
+    }
+
+    fn usage_plot(&mut self, r: &Results, width: f32, w: &Window, c: &Context<Self>) -> Div {
+        let screen = r.key.screen;
+        let mut body = col().w_full().min_h_full();
         let reduced = self.reduced;
         if screen == Screen::Activity {
             if r.key.activity_3d
@@ -242,10 +268,6 @@ impl Board {
                     reduced,
                     w,
                     c,
-                    Some((
-                        crate::charts::copy::view_activity_2d(),
-                        Box::new(|b, _, _| b.switch_activity_3d(false)),
-                    )),
                 ));
             } else {
                 body = body.child(self.usage_activity(r, c));
@@ -260,7 +282,6 @@ impl Board {
                     reduced,
                     w,
                     c,
-                    Some(Box::new(|b, _, _| b.switch_time_view(TimeView::Skyline))),
                 ));
             }
         } else if screen == Screen::Time && r.key.time_view == TimeView::Skyline {
@@ -273,10 +294,6 @@ impl Board {
                     reduced,
                     w,
                     c,
-                    Some((
-                        crate::charts::copy::view_heatmap(),
-                        Box::new(|b, _, _| b.switch_time_view(TimeView::Heatmap)),
-                    )),
                 ));
             }
         } else if screen == Screen::Projects && r.key.projects_3d {
@@ -303,12 +320,10 @@ impl Board {
                 w,
                 c,
             ));
-        } else if let Some(chart) = &r.chart
-            && !compare
-        {
+        } else if let Some(chart) = &r.chart {
             body = body.child(self.usage_chart(chart, screen, width, w, c));
         }
-        if screen == Screen::Overview {
+        if screen == Screen::Overview && !(r.main.models.is_empty() && r.main.agents.is_empty()) {
             let a = self.usage_ranking(
                 &r.main.models,
                 tr(Msg::UsageChartsTopModels),
@@ -323,52 +338,23 @@ impl Board {
                 r,
                 c,
             );
-            body = body.child(if width >= 740. {
+            body = body.child(
                 row()
+                    .flex_none()
                     .items_start()
                     .gap(px(16.))
                     .px(px(14.))
+                    .pb(px(12.))
                     .child(a)
-                    .child(b)
-            } else {
-                col().px(px(14.)).child(a).child(b)
-            });
-        }
-        if r.main.unknown_date.tokens.is_some() || r.main.unknown_date.requests.is_some() {
-            body = body.child(
-                txt(
-                    format!(
-                        "{}  {} · {} · {} {}",
-                        tr(Msg::UsageChartsUnknownDate),
-                        amount(r.main.unknown_date.tokens),
-                        cost(&r.main.unknown_date),
-                        r.main.unknown_date.requests.unwrap_or(0),
-                        tr(Msg::UsageChartsRequests)
-                    ),
-                    11.5,
-                    AMBER,
-                )
-                .px(px(14.)),
+                    .child(b),
             );
         }
-        let mut items = vec![body];
-        if !(screen == Screen::Projects && r.key.projects_3d) {
-            items.extend(self.usage_table(r, width, c));
-        }
-        if let Some(chart) = &r.chart
-            && compare
-        {
-            items.push(self.usage_chart(chart, screen, width, w, c));
-        }
-        items.push(
-            txt(tr(Msg::UsageChartsTokscaleFooter), 11., MUTED)
-                .px(px(14.))
-                .py(px(8.)),
-        );
-        items
+        body
     }
 
-    fn switch_time_view(&mut self, next: TimeView) {
+    pub(super) fn switch_time_view(&mut self, next: TimeView) {
+        self.usage.location.compact_table = false;
+        self.usage.chart_scroll.set_offset(Point::default());
         let prev = self.usage.location.time_view;
         if prev == next {
             return;
@@ -414,7 +400,9 @@ impl Board {
         self.usage.location.time_view = next;
     }
 
-    fn switch_activity_3d(&mut self, to_3d: bool) {
+    pub(super) fn switch_activity_3d(&mut self, to_3d: bool) {
+        self.usage.location.compact_table = false;
+        self.usage.chart_scroll.set_offset(Point::default());
         if self.usage.location.activity_3d == to_3d {
             return;
         }
@@ -424,7 +412,8 @@ impl Board {
             let (start, end) = Period::Year
                 .dates(res.key.today)
                 .unwrap_or((res.key.today, res.key.today));
-            let total_days = ((end - start).num_days() + 1).max(1) as f32;
+            let monday = start - Days::new(u64::from(start.weekday().num_days_from_monday()));
+            let total_weeks = (end - monday).num_days() / 7 + 1;
             let max_tok = res
                 .timeline
                 .iter()
@@ -438,8 +427,16 @@ impl Board {
                     && d <= end
                     && row.values.tokens.unwrap_or(0) > 0
                 {
-                    let fx = ((d - start).num_days() as f32 / total_days).clamp(0.02, 0.98);
-                    let fy = (f32::from(d.weekday().num_days_from_monday() as u8) + 0.5) / 7.0;
+                    let week = (d - monday).num_days() / 7;
+                    let band = week / WEEKS_PER_BAND;
+                    let columns = if band == 0 {
+                        WEEKS_PER_BAND
+                    } else {
+                        total_weeks - WEEKS_PER_BAND
+                    };
+                    let fx = ((week % WEEKS_PER_BAND) as f32 + 0.5) / columns as f32;
+                    let fy =
+                        (band as f32 * 7. + d.weekday().num_days_from_monday() as f32 + 0.5) / 14.;
                     let ratio = (row.values.tokens.unwrap_or(0) as f64 / max_tok).sqrt();
                     let col = [0x244746, 0x32736c, 0x469c90, ACCENT]
                         [(ratio * 3.0).round().min(3.0) as usize];
@@ -474,16 +471,18 @@ impl Board {
                     c,
                     move |b, w, c| b.open_usage_bucket(key.clone(), w, c),
                 )
-                .bg(rgb(SURFACE))
-                .border_color(rgb(BORDER_SUBTLE))
-                .rounded(px(0.))
-                .h(px(29.))
+                .tooltip(tip(title.clone()))
+                .bg(rgb(BG))
+                .border_color(rgb(BG))
+                .hover(|s| s.bg(rgb(HOVER)))
+                .rounded(px(4.))
+                .h(px(27.))
                 .gap(px(8.))
-                .px(px(8.))
+                .px(px(3.))
                 .child(super::table::icon(&item.key))
                 .child(txt(title, 12., TEXT).flex_1().min_w_0().truncate())
                 .child(
-                    div().w(px(55.)).h(px(4.)).bg(rgb(RAISED)).child(
+                    div().w(relative(0.14)).h(px(4.)).bg(rgb(RAISED)).child(
                         div()
                             .w(relative(frac.clamp(0., 1.)))
                             .h_full()
@@ -519,14 +518,19 @@ impl Board {
             .unwrap_or(1)
             .max(1) as f64;
         let mut date = start - Days::new(u64::from(start.weekday().num_days_from_monday()));
-        let mut grid = row().gap(px(2.)).items_start();
+        // Two bands keep the calendar readable in a half-width plot. Keep
+        // buckets in chronological order so left/right still move by a week.
+        let mut calendar = col().flex_1().min_h(px(246.)).gap(px(8.));
+        let mut grid = row().gap(px(2.)).items_stretch().flex_1().min_h_0();
+        let mut band_start = start;
+        let mut weeks = 0;
         while date <= end {
             let mut week = col().flex_1().gap(px(2.));
             for _ in 0..7 {
                 let d = date;
                 date = date.succ_opt().unwrap();
                 if d < start || d > end {
-                    week = week.child(div().h(px(11.)));
+                    week = week.child(div().flex_1());
                     continue;
                 }
                 let value = days.get(&d);
@@ -547,7 +551,7 @@ impl Board {
                         c,
                         move |b, w, c| b.open_usage_bucket(Bucket::Day(d), w, c),
                     )
-                    .h(px(11.))
+                    .flex_1()
                     .w_full()
                     .rounded(px(2.))
                     .bg(rgb(color))
@@ -557,6 +561,20 @@ impl Board {
                 );
             }
             grid = grid.child(week);
+            weeks += 1;
+            if weeks == WEEKS_PER_BAND || date > end {
+                let last = end.min(date.pred_opt().unwrap());
+                calendar = calendar
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(mono(band_start.to_string(), 11., SUB))
+                            .child(mono(last.to_string(), 11., SUB)),
+                    )
+                    .child(grid);
+                grid = row().gap(px(2.)).items_stretch().flex_1().min_h_0();
+                band_start = date;
+            }
         }
         let mut stats = row().gap(px(15.)).flex_wrap();
         for (name, val) in [
@@ -589,18 +607,13 @@ impl Board {
             );
         }
         col()
-            .mx(px(14.))
+            .flex_1()
+            .min_h(px(328.))
+            .p(px(14.))
             .gap(px(8.))
             .child(stats)
-            .child(grid)
-            .child(
-                row()
-                    .child(mono(start.to_string(), 11., SUB))
-                    .child(div().flex_1())
-                    .child(txt(tr(Msg::UsageChartsEmptyCell), 11., SUB))
-                    .child(div().flex_1())
-                    .child(mono(end.to_string(), 11., SUB)),
-            )
+            .child(calendar)
+            .child(txt(tr(Msg::UsageChartsEmptyCell), 11., SUB))
     }
 }
 
@@ -1230,7 +1243,7 @@ mod tests {
                             "heatmap-metric-Cost",
                             "heatmap-metric-Messages",
                             "heatmap-metric-Sessions",
-                            "heatmap-to-skyline",
+                            "usage-time-view-Skyline",
                         ],
                         vw,
                         loc,
@@ -1261,7 +1274,7 @@ mod tests {
                             "skyline-metric-Tokens",
                             "skyline-metric-Cost",
                             "skyline-metric-Messages",
-                            "skyline-to-2d",
+                            "usage-time-view-Heatmap",
                             "skyline-proj-Isometric",
                             "skyline-proj-Perspective",
                             "skyline-cam-Iso",
@@ -1351,7 +1364,6 @@ mod tests {
                             "usage-group-Repo",
                             "usage-group-Folder",
                             "usage-group-Session",
-                            "usage-jump-table",
                         ],
                         vw,
                         loc,

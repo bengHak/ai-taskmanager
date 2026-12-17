@@ -87,6 +87,7 @@ pub struct Camera3D {
     pub mode: ProjectionMode,
     pub center: Vec3,
     pub distance: f32,
+    pub screen_offset: (f32, f32),
 }
 
 impl Default for Camera3D {
@@ -103,6 +104,7 @@ impl Default for Camera3D {
             mode: ProjectionMode::Isometric,
             center: Vec3::new(0.0, 0.24, 0.0),
             distance: 4.2,
+            screen_offset: (0., 0.),
         }
     }
 }
@@ -217,8 +219,8 @@ impl Camera3D {
         let scale_factor = ortho_scale + (persp_scale - ortho_scale) * self.persp_blend;
 
         let unit = width.min(height * 1.38) * 0.88 * self.zoom;
-        let sx = width * 0.5 + cx * scale_factor * unit;
-        let sy = height * 0.54 - cy * scale_factor * unit;
+        let sx = width * 0.5 + cx * scale_factor * unit + self.screen_offset.0;
+        let sy = height * 0.54 - cy * scale_factor * unit + self.screen_offset.1;
         ((sx, sy), cz)
     }
 

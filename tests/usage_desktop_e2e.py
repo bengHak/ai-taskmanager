@@ -584,9 +584,12 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
                 click("Done")
                 click("Overview")
             button("CSV")
+            back = loc("Back", "뒤로")
+            assert f"button {back}\n" not in tree()
             capture("overview")
             click(spike+" · ",False)
             find("button "+re.escape(loc("24-hour profile","24시간 프로필")))
+            button(back)
             capture("hourly")
             click(spike+" 16:00",False)
             click("gpt-5 · openai · codex")
@@ -607,6 +610,7 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
             for _ in range(3):
                 click(loc("Back","뒤로"))
             button(spike+" · ",False)
+            assert f"button {back}\n" not in tree()
             if size=="wide":
                 click("Claude Code")
                 click("design-review · claude")
@@ -620,9 +624,9 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
             button("CSV")
             capture("activity")
             click(loc("Subscriptions","구독"))
-            click(loc("Check OpenAI · Codex","확인 OpenAI · Codex"))
+            click(loc("Check OpenAI · Codex","OpenAI · Codex 확인"))
             click(loc("Details (2)","상세 (2)"))
-            click(loc("Check Claude","확인 Claude"))
+            click(loc("Check Claude","Claude 확인"))
             ui("wait","--text","Opus")
             capture("subscriptions")
         finally:

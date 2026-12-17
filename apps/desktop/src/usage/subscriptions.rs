@@ -587,7 +587,7 @@ impl Board {
             .min_w_0()
             .min_h_0()
             .bg(rgb(BG))
-            .child(self.usage_header(c))
+            .child(self.usage_header(false, c))
             .child(self.quota_controls(c))
             .child(line())
             .child(scroll("usage-subscriptions", content).track_scroll(&self.usage.sub_scroll))

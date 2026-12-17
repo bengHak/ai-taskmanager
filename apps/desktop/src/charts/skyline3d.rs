@@ -2,17 +2,21 @@
 //! with pure-Rust isometric/perspective projection, drag orbit, scroll zoom,
 //! exact O(N) quadrant painter's order, front-to-back polygon picking,
 //! multi-provider tooltip disclosure, and shared 2D ↔ 3D Particle-Morph.
+mod grid;
 use super::{
-    ChartAction, KeyHasher,
+    KeyHasher,
     axes3d::Axes3D,
     chart_pill, copy,
     kpi_tween::NumberTween,
     morph::{MorphSample, ParticleMorphEngine, paint_static_endpoint_halo, rgba_with_alpha},
     projection3d::{Camera3D, CameraPreset, ProjectionMode, Vec3, point_in_convex_quad, shade_rgb},
 };
+use crate::i18n::{Msg, tr};
 use crate::{Board, provider_icon, style::*};
 use aitm::usage::dashboard::{Key as Bucket, SkylineCell, SkylineGrid, SkylineHorizon};
+use chrono::{Timelike, Utc};
 use gpui::{prelude::*, *};
+use grid::Grid;
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -76,6 +80,7 @@ pub struct SkylineState {
     pub metric: SkylineMetric,
     pub camera: Camera3D,
     pub last_frame: Instant,
+    clock_tick: Option<Task<()>>,
     pub dragging: Option<Point<Pixels>>,
     pub drag_moved: bool,
     pub hovered: Option<usize>,
@@ -88,14 +93,17 @@ pub struct SkylineState {
 
 impl Default for SkylineState {
     fn default() -> Self {
+        let mut camera = Camera3D {
+            center: Vec3::new(0.0, MAX_BAR_HEIGHT / 2., 0.0),
+            distance: 4.1,
+            ..Camera3D::default()
+        };
+        grid::preset(&mut camera, CameraPreset::Iso, 0, true);
         Self {
             horizon: SkylineHorizon::Days30,
             metric: SkylineMetric::Tokens,
-            camera: Camera3D {
-                center: Vec3::new(0.0, 0.42, 0.0),
-                distance: 4.1,
-                ..Camera3D::default()
-            },
+            camera,
+            clock_tick: None,
             last_frame: Instant::now(),
             dragging: None,
             drag_moved: false,
@@ -119,16 +127,14 @@ pub fn provider_bar_color(provider: Option<&str>) -> u32 {
         .unwrap_or(ACCENT)
 }
 
-fn world_coord(day_index: u16, horizon_days: u16, hour: u8) -> (f32, f32) {
-    let nx = f32::from(horizon_days.max(1));
-    let wx = ((f32::from(day_index) + 0.5) / nx) * 2.15 - 1.075;
-    let wz = ((f32::from(hour) + 0.5) / 24.0) * 1.68 - 0.84;
-    (wx, wz)
-}
-
 const MAX_BAR_HEIGHT: f32 = 0.94;
 
-fn skyline_axes(grid: &SkylineGrid, metric: SkylineMetric, has_values: bool) -> Axes3D {
+fn skyline_axes(
+    grid: &SkylineGrid,
+    layout: Grid,
+    metric: SkylineMetric,
+    has_values: bool,
+) -> Axes3D {
     let range = if has_values {
         format!(
             "{} – {}",
@@ -139,19 +145,20 @@ fn skyline_axes(grid: &SkylineGrid, metric: SkylineMetric, has_values: bool) -> 
         "—".into()
     };
     Axes3D {
-        min: Vec3::new(-1.075, 0., -0.84),
-        max: Vec3::new(1.075, MAX_BAR_HEIGHT, 0.84),
+        min: Vec3::new(-layout.x, 0., -layout.z),
+        max: Vec3::new(layout.x, MAX_BAR_HEIGHT, layout.z),
         labels: [
             (
                 copy::skyline_date_axis(),
                 format!(
                     "{} → {}",
-                    grid.start.format("%m-%d"),
-                    grid.end.format("%m-%d")
+                    (grid.start + chrono::Days::new(((layout.day + 1) % layout.days).into()))
+                        .format("%m-%d"),
+                    layout.front_date(grid.start).format("%m-%d")
                 ),
             ),
             (metric.label(), range),
-            (copy::skyline_hour_axis(), grid.timezone_name.clone()),
+            (copy::skyline_hour_axis(), layout.hour_labels()),
         ],
     }
 }
@@ -176,8 +183,10 @@ pub fn emit_skyline_samples(
     if max_val <= 0.0 || grid.cells.is_empty() {
         return;
     }
+    let layout = Grid::new(grid, Utc::now());
     let ref_w = stage_size.0.max(200.0);
     let ref_h = stage_size.1.max(160.0);
+    let camera = layout.fitted(camera, ref_w, ref_h);
     let mut peak_idx = None;
     let mut peak_v = 0.0_f64;
 
@@ -194,7 +203,7 @@ pub fn emit_skyline_samples(
         let Some(v) = metric.value(cell).filter(|&v| v > 0.0) else {
             continue;
         };
-        let (wx, wz) = world_coord(cell.day_index, grid.horizon_days, cell.hour);
+        let (wx, wz) = layout.center(cell.day_index, cell.hour);
         let h = bar_height(v, max_val);
         let color = provider_bar_color(cell.dominant_provider.as_deref());
         let is_peak = peak_idx == Some(i);
@@ -237,9 +246,11 @@ pub fn pick_skyline_hit(hits: &[SkylineHit], local_pt: (f32, f32)) -> Option<usi
     None
 }
 
-fn skyline_hash(grid: &SkylineGrid, metric: SkylineMetric, revision: i64) -> u64 {
+fn skyline_hash(grid: &SkylineGrid, layout: Grid, metric: SkylineMetric, revision: i64) -> u64 {
     let mut h = KeyHasher::default();
     h.push_u64(revision as u64);
+    h.push_u64(layout.day.into());
+    h.push_u64(layout.hour.into());
     h.push_u64(u64::from(grid.horizon_days));
     h.push_u64(metric as u64);
     h.push_str(&grid.start.to_string());
@@ -295,7 +306,70 @@ fn format_skyline_reading(cell: &SkylineCell, tz: &str) -> String {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+// The front slot has a solid elbow leader and a square endpoint. The peak
+// retains its circular halo. Keep both out of the input and picking paths.
+fn paint_slot_label(
+    layout: Grid,
+    camera: &Camera3D,
+    bounds: Bounds<Pixels>,
+    label: &str,
+    w: &mut Window,
+    c: &mut App,
+) -> Option<Bounds<f32>> {
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    let (x, z) = layout.center(layout.day, layout.hour);
+    let side = layout.half_side();
+    let ((x, y), _) = camera.project_local(Vec3::new(x + side, 0., z + side), width, height);
+    if x < 4. || y < 4. || x > width - 4. || y > height - 4. {
+        return None;
+    }
+
+    let mut run = w.text_style().to_run(label.len());
+    run.font.weight = FontWeight::SEMIBOLD;
+    run.color = rgb(ACCENT).into();
+    let text = w
+        .text_system()
+        .shape_line(label.to_owned().into(), px(11.5), &[run], None);
+    let len = f32::from(text.width()).ceil();
+    let right = x < width * 0.5;
+    let start = if right { x + 24. } else { x - 24. - len };
+    let start = start.clamp(6., (width - len - 6.).max(6.));
+    let base = [-layout.x, layout.x]
+        .into_iter()
+        .flat_map(|u| {
+            [-layout.z, layout.z]
+                .into_iter()
+                .map(move |v| camera.project_local(Vec3::new(u, 0., v), width, height).0.1)
+        })
+        .fold(y, f32::max);
+    let mid = (base + 13.).min(height - 12.);
+    let end = if right { start - 5. } else { start + len + 5. };
+    let screen = |u, v| bounds.origin + point(px(u), px(v));
+    let mut leader = PathBuilder::stroke(px(1.25));
+    leader.move_to(screen(x, y));
+    leader.line_to(screen(x + if right { 10. } else { -10. }, mid));
+    leader.line_to(screen(end, mid));
+    if let Ok(path) = leader.build() {
+        w.paint_path(path, rgb(ACCENT));
+    }
+    w.paint_quad(fill(
+        Bounds::new(screen(x - 3.5, y - 3.5), size(px(7.), px(7.))),
+        rgb(BG),
+    ));
+    w.paint_quad(fill(
+        Bounds::new(screen(x - 2.5, y - 2.5), size(px(5.), px(5.))),
+        rgb(ACCENT),
+    ));
+    let origin = screen(start, mid - 8.);
+    w.paint_quad(fill(
+        Bounds::new(origin, size(px(len), px(16.))).dilate(px(2.)),
+        rgba_with_alpha(BG, 0.94),
+    ));
+    let _ = text.paint(origin, px(16.), TextAlign::Left, None, w, c);
+    Some(Bounds::new(point(start, mid - 8.), size(len, 16.)).dilate(5.))
+}
+
 pub fn render_skyline3d(
     state: &mut SkylineState,
     grid: &SkylineGrid,
@@ -304,7 +378,6 @@ pub fn render_skyline3d(
     reduced: bool,
     w: &Window,
     c: &Context<Board>,
-    switch_2d: Option<(&'static str, ChartAction)>,
 ) -> Div {
     let now = Instant::now();
     let dt = now
@@ -316,7 +389,7 @@ pub fn render_skyline3d(
     let metric = state.metric;
     let max_val = metric.max_in(grid);
     let budget = ParticleMorphEngine::budget_for_width(width);
-    let stage_h = if width < 900.0 { 232.0 } else { 286.0 };
+    let stage_h = 286.;
     let prev_bounds = state.canvas_bounds.get();
     let stage_size =
         if f32::from(prev_bounds.size.width) > 20.0 && f32::from(prev_bounds.size.height) > 20.0 {
@@ -327,7 +400,23 @@ pub fn render_skyline3d(
         } else {
             ((width - 48.0).max(260.0), stage_h)
         };
-    let key = skyline_hash(grid, metric, revision);
+    let instant = Utc::now();
+    let layout = Grid::new(grid, instant);
+    if state.clock_tick.is_none() && !cfg!(test) {
+        let zone = grid.timezone_name.parse().unwrap_or(chrono_tz::UTC);
+        let local = instant.with_timezone(&zone);
+        let seconds = 3600 - local.minute() * 60 - local.second();
+        state.clock_tick = Some(c.spawn(async move |this, c| {
+            c.background_executor()
+                .timer(std::time::Duration::from_secs(seconds.into()))
+                .await;
+            let _ = this.update(c, |b, c| {
+                b.usage.skyline.clock_tick = None;
+                c.notify();
+            });
+        }));
+    }
+    let key = skyline_hash(grid, layout, metric, revision);
     let cam_snapshot = state.camera.clone();
     state.morph.sync(
         key,
@@ -367,18 +456,12 @@ pub fn render_skyline3d(
         w.request_animation_frame();
     }
 
-    // Header row 1: Title + Horizon + Metric + optional 2D switcher
-    let mut top_bar = row()
-        .gap(px(6.))
-        .flex_wrap()
-        .child(txt(copy::skyline_title(), 12.5, TEXT).font_weight(FontWeight::SEMIBOLD))
-        .child(mono(
-            format!("{} – {} · {}", grid.start, grid.end, grid.timezone_name),
-            10.5,
-            MUTED,
-        ))
-        .child(div().flex_1());
-
+    let mut top_bar =
+        row()
+            .flex_none()
+            .gap(px(4.))
+            .flex_wrap()
+            .child(txt(tr(Msg::UsageSkylineLimit), 11., SUB));
     for h in SkylineHorizon::ALL {
         let active = state.horizon == h;
         top_bar = top_bar.child(chart_pill(
@@ -392,7 +475,7 @@ pub fn render_skyline3d(
             },
         ));
     }
-    top_bar = top_bar.child(div().w(px(1.)).h(px(14.)).bg(rgb(LINE)));
+    top_bar = top_bar.child(div().flex_1());
     for m in SkylineMetric::ALL {
         let active = state.metric == m;
         top_bar = top_bar.child(chart_pill(
@@ -405,21 +488,11 @@ pub fn render_skyline3d(
             },
         ));
     }
-    if let Some((btn_label, switch_fn)) = switch_2d {
-        top_bar = top_bar.child(chart_pill(
-            "skyline-to-2d",
-            btn_label,
-            false,
-            c,
-            move |b, w, c| switch_fn(b, w, c),
-        ));
-    }
-
-    // Header row 2: KPIs + Provider legend + Camera presets & Iso/Persp
     let mut providers_sorted: Vec<(String, i64)> = provider_totals.into_iter().collect();
     providers_sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
 
-    let mut cam_bar = row()
+    let mut stats = row()
+        .flex_none()
         .gap(px(6.))
         .flex_wrap()
         .child(
@@ -457,13 +530,13 @@ pub fn render_skyline3d(
         );
     for (prov, _) in providers_sorted.iter().take(4) {
         let col_hex = provider_bar_color(Some(prov));
-        cam_bar = cam_bar.child(row().gap(px(4.)).child(dot(col_hex)).child(txt(
+        stats = stats.child(row().gap(px(4.)).child(dot(col_hex)).child(txt(
             prov.clone(),
             10.5,
             SUB,
         )));
     }
-    cam_bar = cam_bar.child(div().flex_1());
+    let mut cam_bar = row().flex_none().flex_wrap().gap(px(4.));
 
     for (mode, label) in [
         (ProjectionMode::Isometric, copy::projection_iso()),
@@ -480,20 +553,24 @@ pub fn render_skyline3d(
             },
         ));
     }
-    cam_bar = cam_bar.child(div().w(px(1.)).h(px(14.)).bg(rgb(LINE)));
+    cam_bar = cam_bar.child(div().h(px(14.)).w(px(1.)).mx(px(4.)).bg(rgb(LINE)));
     for (preset, label) in [
         (CameraPreset::Iso, copy::cam_iso()),
         (CameraPreset::Top, copy::cam_top()),
         (CameraPreset::Front, copy::cam_front()),
         (CameraPreset::Side, copy::cam_side()),
     ] {
+        let mut target = state.camera.clone();
+        grid::preset(&mut target, preset, layout.days, false);
+        let selected = target.target_yaw == state.camera.target_yaw
+            && target.target_pitch == state.camera.target_pitch;
         cam_bar = cam_bar.child(chart_pill(
             format!("skyline-cam-{preset:?}"),
             label,
-            false,
+            selected,
             c,
             move |b, _, _| {
-                b.usage.skyline.camera.apply_preset(preset, b.reduced);
+                grid::preset(&mut b.usage.skyline.camera, preset, layout.days, b.reduced);
             },
         ));
     }
@@ -507,10 +584,7 @@ pub fn render_skyline3d(
                 .skyline
                 .camera
                 .set_mode(ProjectionMode::Isometric, b.reduced);
-            b.usage
-                .skyline
-                .camera
-                .apply_preset(CameraPreset::Iso, b.reduced);
+            grid::preset(&mut b.usage.skyline.camera, CameraPreset::Iso, 0, b.reduced);
         },
     ));
 
@@ -536,7 +610,7 @@ pub fn render_skyline3d(
             continue;
         }
         bar_lookup.insert(
-            (cell.day_index, cell.hour),
+            layout.slot(cell.day_index, cell.hour),
             DrawBar {
                 cell_index: idx,
                 day_index: cell.day_index,
@@ -550,7 +624,7 @@ pub fn render_skyline3d(
     }
 
     let horizon_days = grid.horizon_days.max(1);
-    let cam = state.camera.clone();
+    let camera = state.camera.clone();
     let hovered_idx = state.hovered;
     let target_opacity = mframe.target_opacity;
     let morph_payload = state.morph.paint_payload(mframe);
@@ -561,8 +635,25 @@ pub fn render_skyline3d(
     let hits_move = state.hits.clone();
     let hits_click = state.hits.clone();
 
-    let guides = skyline_axes(grid, metric, total_val.is_some());
-    let axes_description = guides.description();
+    let guides = skyline_axes(grid, layout, metric, total_val.is_some());
+    let mut front = if layout.current {
+        format!("{} {:02}:00", tr(Msg::UsageToolbarToday), layout.hour)
+    } else {
+        format!("{} {:02}:00", layout.front_date(grid.start), layout.hour)
+    };
+    if !grid
+        .cells
+        .iter()
+        .any(|cell| cell.day_index == layout.day && cell.hour == layout.hour)
+    {
+        front.push_str(" · ");
+        front.push_str(tr(Msg::UsageTrendNoRecords));
+    }
+    let axes_description = format!(
+        "{} · {} · {front}",
+        guides.description(),
+        grid.timezone_name
+    );
     let stage_canvas = canvas(
         move |bounds, _, _| {
             bounds_paint.set(bounds);
@@ -573,6 +664,7 @@ pub fn render_skyline3d(
             if bw <= 8.0 || bh <= 8.0 {
                 return;
             }
+            let cam = layout.fitted(&camera, bw, bh);
             let origin = bounds.origin;
             let mut hit_buf = hits_paint.borrow_mut();
             hit_buf.clear();
@@ -580,18 +672,17 @@ pub fn render_skyline3d(
             // 1. Floor grid & bounding axes (single batched PathBuilder::stroke for crisp speed)
             if target_opacity > 0.02 {
                 let mut floor = PathBuilder::stroke(px(0.8));
-                let x_steps = horizon_days.clamp(2, 15);
-                for i in 0..=x_steps {
-                    let fx = (f32::from(i) / f32::from(x_steps)) * 2.15 - 1.075;
-                    let (a, _) = cam.project_px(Vec3::new(fx, 0.0, -0.84), origin, bw, bh);
-                    let (b, _) = cam.project_px(Vec3::new(fx, 0.0, 0.84), origin, bw, bh);
+                for i in 0..=layout.days {
+                    let fx = f32::from(i) * layout.pitch - layout.x;
+                    let (a, _) = cam.project_px(Vec3::new(fx, 0., -layout.z), origin, bw, bh);
+                    let (b, _) = cam.project_px(Vec3::new(fx, 0., layout.z), origin, bw, bh);
                     floor.move_to(a);
                     floor.line_to(b);
                 }
-                for h_step in [0u8, 6, 12, 18, 24] {
-                    let fz = (f32::from(h_step) / 24.0) * 1.68 - 0.84;
-                    let (a, _) = cam.project_px(Vec3::new(-1.075, 0.0, fz), origin, bw, bh);
-                    let (b, _) = cam.project_px(Vec3::new(1.075, 0.0, fz), origin, bw, bh);
+                for i in 0..=24 {
+                    let fz = i as f32 * layout.pitch - layout.z;
+                    let (a, _) = cam.project_px(Vec3::new(-layout.x, 0., fz), origin, bw, bh);
+                    let (b, _) = cam.project_px(Vec3::new(layout.x, 0., fz), origin, bw, bh);
                     floor.move_to(a);
                     floor.line_to(b);
                 }
@@ -604,8 +695,20 @@ pub fn render_skyline3d(
                 // 2. Exact O(N) Quadrant Painter's Order (no Z-fighting in any yaw quadrant!)
                 let (rev_x, rev_z) = cam.grid_painter_order();
                 let (sx_sign, sz_sign) = cam.visible_face_signs();
-                let hx = (2.15 / f32::from(horizon_days)) * 0.38;
-                let hz = (1.68 / 24.0) * 0.36;
+                let hx = layout.half_side();
+                let hz = hx;
+                // Outline the nearest time slot even when there is no observation.
+                // This is a floor annotation, never a bar or a pick target.
+                let mut outline = PathBuilder::stroke(px(1.6));
+                let (cx, cz) = layout.center(layout.day, layout.hour);
+                let corners = [(-hx, -hz), (hx, -hz), (hx, hz), (-hx, hz)].map(|(dx, dz)| {
+                    cam.project_px(Vec3::new(cx + dx, 0., cz + dz), origin, bw, bh)
+                        .0
+                });
+                outline.add_polygon(&corners, true);
+                if let Ok(path) = outline.build() {
+                    w.paint_path(path, rgba_with_alpha(ACCENT, target_opacity));
+                }
 
                 let days_iter: Vec<u16> = if rev_x {
                     (0..horizon_days).rev().collect()
@@ -625,7 +728,7 @@ pub fn render_skyline3d(
                         let Some(bar) = bar_lookup.get(&(d, hr)) else {
                             continue;
                         };
-                        let (wx, wz) = world_coord(bar.day_index, horizon_days, bar.hour);
+                        let (wx, wz) = layout.center(bar.day_index, bar.hour);
                         let h = bar.height;
                         let hovered = hovered_idx == Some(bar.cell_index);
 
@@ -674,8 +777,13 @@ pub fn render_skyline3d(
                         }
 
                         // Subtle rim highlight on hovered bar or mixed-provider cap indicator
-                        if hovered || bar.mixed {
-                            let mut rim = PathBuilder::stroke(px(if hovered { 1.4 } else { 0.7 }));
+                        let is_front = bar.day_index == layout.day && bar.hour == layout.hour;
+                        if hovered || bar.mixed || is_front {
+                            let mut rim = PathBuilder::stroke(px(if hovered || is_front {
+                                1.6
+                            } else {
+                                0.7
+                            }));
                             rim.move_to(t0.0);
                             rim.line_to(t1.0);
                             rim.line_to(t2.0);
@@ -685,8 +793,8 @@ pub fn render_skyline3d(
                                 w.paint_path(
                                     path,
                                     rgba_with_alpha(
-                                        if hovered { TEXT } else { TEXT_SOFT },
-                                        if hovered {
+                                        if is_front || hovered { TEXT } else { TEXT_SOFT },
+                                        if hovered || is_front {
                                             0.95 * target_opacity
                                         } else {
                                             0.32 * target_opacity
@@ -734,9 +842,12 @@ pub fn render_skyline3d(
                 }
                 area
             });
-            guides.paint_labels(&cam, bounds, marks, w, c);
+            let caption = paint_slot_label(layout, &cam, bounds, &front, w, c);
+            guides.paint_labels(&cam, bounds, marks.chain(caption), w, c);
         },
     )
+    .absolute()
+    .inset_0()
     .size_full();
 
     let cell_drill_targets: Rc<Vec<(chrono::NaiveDate, u8, i32)>> = Rc::new(
@@ -749,11 +860,13 @@ pub fn render_skyline3d(
     let stage = div()
         .id("usage-skyline-3d")
         .accessibility_id("usage-skyline-3d")
+        .aria_label(copy::skyline_title())
         .aria_description(axes_description)
         .debug_selector(|| "usage-skyline-3d".into())
         .relative()
         .w_full()
-        .h(px(stage_h))
+        .flex_1()
+        .min_h(px(204.))
         .rounded(px(6.))
         .bg(rgb(BG))
         .border_1()
@@ -873,18 +986,18 @@ pub fn render_skyline3d(
     };
 
     let mut card = col()
-        .mx(px(14.))
-        .mb(px(6.))
-        .p(px(10.))
-        .gap(px(7.))
-        .rounded(px(8.))
-        .bg(rgb(SURFACE))
-        .border_1()
-        .border_color(rgb(BORDER_SUBTLE))
-        .child(top_bar)
-        .child(cam_bar)
-        .child(stage)
-        .child(reading_bar);
+        .flex_grow_1()
+        .flex_shrink_0()
+        .px(px(14.))
+        .py(px(9.))
+        .gap(px(8.))
+        .child(top_bar);
+    if w.viewport_size().height < px(650.) {
+        card = card.child(stage).child(cam_bar).child(stats);
+    } else {
+        card = card.child(cam_bar).child(stats).child(stage);
+    }
+    card = card.child(reading_bar);
 
     if let Some(orig_days) = grid.truncated_from_days {
         card = card.child(txt(
@@ -917,13 +1030,14 @@ mod tests {
                     (SkylineMetric::Cost, copy::metric_cost()),
                     (SkylineMetric::Messages, copy::metric_messages()),
                 ] {
-                    let axes = skyline_axes(&grid, metric, false);
+                    let layout = Grid::new(&grid, Utc::now());
+                    let axes = skyline_axes(&grid, layout, metric, false);
                     assert_eq!(axes.labels[1].1, "—");
                     assert_eq!(
                         axes.labels.each_ref().map(|l| l.0),
                         [copy::skyline_date_axis(), name, copy::skyline_hour_axis()]
                     );
-                    assert!(axes.description().contains("Asia/Seoul"));
+                    assert!(axes.description().contains(&layout.hour_labels()));
                 }
             });
         }

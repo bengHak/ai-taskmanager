@@ -49,13 +49,25 @@ fn breakdown(v: &Metrics) -> String {
 }
 
 impl Board {
-    pub(super) fn usage_table(&self, r: &Results, width: f32, c: &Context<Self>) -> Vec<Div> {
+    fn usage_page_to(&mut self, page: usize) {
+        self.usage.location.page = page;
+        self.usage.location.selected = None;
+        self.usage.scroll.set_offset(Point::default());
+    }
+
+    pub(super) fn usage_table(
+        &self,
+        r: &Results,
+        width: f32,
+        w: &Window,
+        c: &Context<Self>,
+    ) -> Div {
         let loc = &self.usage.location;
         let q = &r.key.query;
         let count = r.table_len();
         let comparison = r.comparison.as_ref().and_then(comparison::State::report);
         let page = loc.page.min(count.saturating_sub(1) / PAGE);
-        let mut out = col().w_full();
+        let mut out = col().w_full().bg(rgb(SURFACE_DIM));
         let search = if q.search.is_empty() {
             tr(Msg::UsageTableRows)
         } else {
@@ -70,7 +82,8 @@ impl Board {
             )
         };
         let mut head = strip()
-            .py(px(7.))
+            .py(px(8.))
+            .px(px(12.))
             .child(txt(group_name(q.group), 13., TEXT).font_weight(FontWeight::SEMIBOLD))
             .child(txt(meta, 11., SUB))
             .child(div().flex_1())
@@ -91,7 +104,7 @@ impl Board {
                     tr(Msg::CommonPrev),
                     false,
                     c,
-                    move |b, _, _| b.usage.location.page = page.saturating_sub(1),
+                    move |b, _, _| b.usage_page_to(page.saturating_sub(1)),
                 ))
                 .child(mono(
                     format!("{} / {}", page + 1, count.div_ceil(PAGE)),
@@ -103,12 +116,22 @@ impl Board {
                     tr(Msg::CommonNext),
                     false,
                     c,
-                    move |b, _, _| b.usage.location.page = (page + 1).min((count - 1) / PAGE),
+                    move |b, _, _| b.usage_page_to((page + 1).min((count - 1) / PAGE)),
                 ));
         }
         out = out.child(head);
-        let columns = [
-            (Sort::Tokens, tr(Msg::UsageTableTokensCol), 82.),
+        let trend_col = r.key.screen == Screen::Models;
+        let actions = if trend_col { 54. } else { 24. };
+        let mut style = w.text_style();
+        style.font_weight = FontWeight::SEMIBOLD;
+        let measure = |text: &str| {
+            let line =
+                w.text_system()
+                    .layout_line(text, px(11.5), &[style.to_run(text.len())], None);
+            f32::from(line.width).ceil() + 5.
+        };
+        let mut columns = vec![
+            (Sort::Tokens, tr(Msg::UsageTableTokensCol), 62.0_f32),
             (
                 Sort::Messages,
                 if r.main.summary.requests.is_none() {
@@ -116,17 +139,72 @@ impl Board {
                 } else {
                     tr(Msg::UsageTableRecords)
                 },
-                76.,
+                54.,
             ),
-            (Sort::Cost, tr(Msg::CommonCostUsd), 132.),
-            (Sort::Sessions, tr(Msg::CommonSessions), 68.),
-            (Sort::CacheHit, tr(Msg::UsageTableCacheHit), 86.),
+            (Sort::Cost, tr(Msg::CommonCostUsd), 80.),
+            (Sort::Sessions, tr(Msg::CommonSessions), 46.),
         ];
-        let show_col = |sort: Sort| match sort {
-            Sort::CacheHit => r.key.screen == Screen::Models || loc.breakdown,
-            Sort::Sessions => width >= if comparison.is_some() { 940. } else { 740. },
-            _ => true,
-        };
+        if trend_col || loc.breakdown {
+            columns.push((Sort::CacheHit, tr(Msg::UsageTableCacheHit), 54.));
+        }
+        // Reserve the sort arrow even when inactive, so a sort never shifts
+        // the neighbouring columns. Use the same grid for headings and rows.
+        for (_, name, width) in &mut columns {
+            *width = width.max(measure(&format!("{name} ↓")));
+        }
+        let mut change_width = measure(tr(Msg::UsageTableTokenChange)).max(86.);
+        let unobserved = Metrics::default();
+        let visible = r
+            .table_rows()
+            .enumerate()
+            .skip(page * PAGE)
+            .take(PAGE)
+            .map(|(idx, (item, prior))| {
+                let v = if prior.is_some() {
+                    &unobserved
+                } else {
+                    &item.values
+                };
+                let records = match (v.messages, v.requests) {
+                    (Some(n), Some(a)) => format!("{n} + {a}r"),
+                    (Some(n), None) => n.to_string(),
+                    (None, Some(n)) => format!("{n} {}", tr(Msg::UsageTableReqShort)),
+                    _ => "—".into(),
+                };
+                let vals = [
+                    amount(v.tokens),
+                    records,
+                    cost(v),
+                    if v.tokens.is_none() || v.sessions == 0 && v.unidentified_session {
+                        "—".into()
+                    } else {
+                        v.sessions.to_string()
+                    },
+                    rate(v.cache_hit_rate),
+                ];
+                for ((_, _, width), val) in columns.iter_mut().zip(&vals) {
+                    *width = width
+                        .max(measure(val))
+                        .max(7.0 * val.chars().count() as f32 + 3.);
+                }
+                let change = comparison.map(|report| report.change(&item.key, v.tokens));
+                if let Some(delta) = &change {
+                    change_width = change_width.max(delta.len() as f32 * 7. + 4.);
+                }
+                (idx, item, prior, v, vals, change)
+            })
+            .collect::<Vec<_>>();
+        const GAP: f32 = 6.;
+        let numeric_width = columns.iter().map(|(_, _, w)| w + GAP).sum::<f32>();
+        let available = width - 26. - actions - GAP;
+        let stacked = available
+            - numeric_width
+            - if comparison.is_some() {
+                change_width + GAP
+            } else {
+                0.
+            }
+            < if q.group == Group::Hour { 182. } else { 144. };
         let heading = |sort: Sort, text: &'static str| {
             let on = q.sort == sort;
             let name = if on {
@@ -138,49 +216,45 @@ impl Board {
                 let v = &mut b.usage.location;
                 v.query.ascending = v.query.sort == sort && !v.query.ascending;
                 v.query.sort = sort;
-                v.page = 0;
-                v.selected = None;
+                b.usage_page_to(0);
             })
-            .bg(rgb(SURFACE_DIM))
-            .border_color(rgb(SURFACE_DIM))
+            .bg(rgb(BG))
+            .border_color(rgb(BG))
             .px(px(0.))
             .min_w_0()
             .overflow_hidden()
             .tooltip(tip(text))
         };
-        let mut header = row()
-            .h(px(density::TABLE_HEADER_H))
-            .px(px(14.))
-            .gap(px(8.))
-            .bg(rgb(SURFACE_DIM))
+        let mut labels = row()
+            .gap(px(GAP))
+            .min_w_0()
             .child(heading(Sort::Name, tr(Msg::UsageTableNameInterval)).flex_1());
+        let mut numbers = row().flex_none().gap(px(GAP)).justify_end();
         for &(sort, name, width) in &columns {
-            if show_col(sort) {
-                header = header.child(heading(sort, name).w(px(width)).justify_end());
-            }
+            numbers = numbers.child(heading(sort, name).w(px(width)).justify_end());
         }
-        let change_width = px(102.);
+        if !stacked {
+            labels = labels.child(numbers);
+            numbers = row();
+        }
         if comparison.is_some() {
-            header = header.child(
+            labels = labels.child(
                 txt(tr(Msg::UsageTableTokenChange), 11.5, SUB)
-                    .w(change_width)
-                    .text_right()
-                    .truncate()
-                    .id("usage-hdr-token-change")
-                    .tooltip(tip(tr(Msg::UsageTableTokenChange))),
+                    .w(px(change_width))
+                    .text_right(),
             );
         }
-        let trend_col = r.key.screen == Screen::Models;
-        let trend_btn_w = if locale().is_cjk() { 47. } else { 66. };
-        let copy_btn_w = if locale().is_cjk() { 42. } else { 58. };
-        out = out
-            .child(header.child(div().w(px(if trend_col {
-                trend_btn_w + copy_btn_w + 8.
-            } else {
-                copy_btn_w
-            }))))
-            .child(line());
-
+        let mut header = col()
+            .flex_none()
+            .bg(rgb(BG))
+            .pl(px(13.))
+            .pr(px(13. + actions + GAP))
+            .py(px(2.))
+            .child(labels);
+        if stacked {
+            header = header.child(numbers);
+        }
+        out = out.child(header).child(line());
         if count == 0 {
             let filters = !q.scope.is_empty()
                 || !q.models.is_empty()
@@ -202,33 +276,22 @@ impl Board {
                     tr(Msg::UsageTableViewAllTime),
                 )
             };
-            return vec![
-                out.child(
-                    strip()
-                        .py(px(13.))
-                        .child(txt(message, 12., SUB))
-                        .child(compact_button(
-                            "usage-empty-action",
-                            action,
-                            false,
-                            c,
-                            move |b, w, c| {
-                                if !b.usage_search.read(c).value().is_empty() {
-                                    b.usage_search.update(c, |s, c| s.set_value("", w, c));
-                                } else if filters {
-                                    let q = &mut b.usage.location.query;
-                                    q.scope.clear();
-                                    q.models.clear();
-                                    q.clients.clear();
-                                    q.providers.clear();
-                                    b.usage.location.chart_zoom = None;
-                                } else {
-                                    b.usage_period(Period::All);
-                                }
-                            },
-                        )),
-                ),
-            ];
+            return out.child(strip().py(px(13.)).child(txt(message, 12., SUB)).child(
+                compact_button("usage-empty-action", action, false, c, move |b, w, c| {
+                    if !b.usage_search.read(c).value().is_empty() {
+                        b.usage_search.update(c, |s, c| s.set_value("", w, c));
+                    } else if filters {
+                        let q = &mut b.usage.location.query;
+                        q.scope.clear();
+                        q.models.clear();
+                        q.clients.clear();
+                        q.providers.clear();
+                        b.usage.location.chart_zoom = None;
+                    } else {
+                        b.usage_period(Period::All);
+                    }
+                }),
+            ));
         }
         if q.group == Group::Agent {
             out = out.child(
@@ -237,17 +300,16 @@ impl Board {
                     .py(px(4.)),
             );
         }
-        let mut rows = vec![out];
-        let unobserved = Metrics::default();
-        for (idx, (item, prior)) in r.table_rows().enumerate().skip(page * PAGE).take(PAGE) {
+        let mut rows = div()
+            .id("usage-rows")
+            .debug_selector(|| "usage-rows".into())
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.usage.scroll);
+        for (idx, item, prior, v, vals, change) in visible {
             let key = item.key.clone();
             let name = label(&key);
-            let v = if prior.is_some() {
-                &unobserved
-            } else {
-                &item.values
-            };
-            let change = comparison.map(|report| report.change(&key, v.tokens));
             let accessible_name = if let Some(change) = &change {
                 let mut name = name.clone();
                 if prior.is_some() {
@@ -310,6 +372,7 @@ impl Board {
                 .overflow_hidden()
                 .child(
                     txt(display_name, 12., if badge_deleted { SUB } else { TEXT })
+                        .flex_shrink_1()
                         .min_w_0()
                         .truncate(),
                 )
@@ -337,7 +400,36 @@ impl Board {
                 );
             }
             let selected = loc.selected == Some(idx);
-            let mut item_button = raw_control(
+            let mut label_line = row()
+                .gap(px(GAP))
+                .min_w_0()
+                .child(icon(&item.key))
+                .child(name_cell);
+            let mut numbers = row().flex_none().gap(px(GAP)).justify_end();
+            for ((sort, _, width), val) in columns.iter().zip(vals) {
+                numbers = numbers.child(
+                    mono(
+                        val,
+                        11.5,
+                        if *sort == Sort::Cost && v.unpriced + v.partial > 0 {
+                            AMBER
+                        } else {
+                            TEXT_SOFT
+                        },
+                    )
+                    .w(px(*width))
+                    .text_right(),
+                );
+            }
+            if !stacked {
+                label_line = label_line.child(numbers);
+                numbers = row();
+            }
+            if let Some(change) = change {
+                label_line =
+                    label_line.child(mono(change, 11.5, TEXT).w(px(change_width)).text_right());
+            }
+            let item_button = raw_control(
                 format!("usage-row-{idx}"),
                 accessible_name,
                 selected,
@@ -352,84 +444,55 @@ impl Board {
             .bg(rgb(if selected { SELECTED } else { SURFACE }))
             .border_color(rgb(if selected { ACCENT } else { SURFACE }))
             .rounded(px(0.))
-            .h(px(if q.group == Group::Agent { 36. } else { 28. }))
-            .gap(px(8.))
-            .child(icon(&item.key))
-            .child(name_cell)
+            .debug_selector(move || format!("usage-row-{idx}"))
+            .h(px(if q.group == Group::Agent
+                || count <= 10 && width < 800. && w.viewport_size().height >= px(760.)
+            {
+                40.
+            } else {
+                32.
+            } + if stacked { 18. } else { 0. }))
+            .hover(|s| s.bg(rgb(HOVER)))
+            .child(
+                col()
+                    .flex_1()
+                    .child(label_line)
+                    .when(stacked, |col| col.child(numbers)),
+            )
             .when(q.group.time(), |b| b.aria_label(detail.clone()))
             .when(!q.group.time(), |b| b.aria_description(detail.clone()))
             .tooltip(tip(detail));
-            let records = match (v.messages, v.requests) {
-                (Some(n), Some(a)) => format!("{n} + {a}r"),
-                (Some(n), None) => n.to_string(),
-                (None, Some(n)) => format!("{n} {}", tr(Msg::UsageTableReqShort)),
-                _ => "—".into(),
-            };
-            let vals = [
-                amount(v.tokens),
-                records,
-                cost(v),
-                if v.tokens.is_none() || v.sessions == 0 && v.unidentified_session {
-                    "—".into()
-                } else {
-                    v.sessions.to_string()
-                },
-                rate(v.cache_hit_rate),
-            ];
-            for ((s, _, width), val) in columns.iter().zip(vals) {
-                if show_col(*s) {
-                    item_button = item_button.child(
-                        mono(
-                            val,
-                            11.5,
-                            if *s == Sort::Cost && v.unpriced + v.partial > 0 {
-                                AMBER
-                            } else {
-                                SUB
-                            },
-                        )
-                        .w(px(*width))
-                        .text_right()
-                        .truncate(),
-                    );
-                }
-            }
-            if let Some(change) = change {
-                item_button = item_button.child(
-                    mono(change, 11.5, TEXT)
-                        .w(change_width)
-                        .text_right()
-                        .truncate(),
-                );
-            }
             let trend_key = item.key.clone();
             let copy = serde_json::to_string(item).unwrap_or_default();
             let mut table_row = col().child(
                 row()
                     .w_full()
-                    .bg(rgb(SURFACE))
-                    .px(px(14.))
-                    .gap(px(8.))
+                    .bg(rgb(if selected { SELECTED } else { SURFACE }))
+                    .px(px(12.))
+                    .gap(px(GAP))
                     .child(item_button)
                     .when(trend_col, |row| {
                         row.child(
-                            compact_button(
+                            control(
                                 format!("model-trend-{idx}"),
                                 tr(Msg::UsageTableTrend),
                                 false,
                                 c,
                                 move |b, w, c| {
+                                    b.usage.location.selected = Some(idx);
                                     b.open_usage_table_row(trend_key.clone(), prior, true, w, c);
                                 },
                             )
-                            .w(px(trend_btn_w))
-                            .px(px(4.))
-                            .overflow_hidden()
+                            .size(px(24.))
+                            .justify_center()
+                            .bg(transparent_black())
+                            .border_color(transparent_black())
+                            .child(glyph("chart-no-axes-combined", SUB, 14.))
                             .tooltip(tip(tr(Msg::UsageTableTrend))),
                         )
                     })
                     .child(
-                        compact_button(
+                        control(
                             format!("copy-usage-{idx}"),
                             tr(Msg::CommonCopy),
                             false,
@@ -438,18 +501,33 @@ impl Board {
                                 c.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
                             },
                         )
-                        .w(px(copy_btn_w))
-                        .px(px(4.))
-                        .overflow_hidden()
+                        .debug_selector(move || format!("copy-usage-{idx}"))
+                        .size(px(24.))
+                        .justify_center()
+                        .bg(transparent_black())
+                        .border_color(transparent_black())
+                        .child(glyph("copy", SUB, 13.))
                         .tooltip(tip(tr(Msg::CommonCopy))),
                     ),
             );
             if loc.breakdown {
-                table_row = table_row.child(txt(breakdown(v), 11., SUB).px(px(35.)).py(px(3.)));
+                table_row = table_row.child(
+                    txt(breakdown(v), 11., SUB)
+                        .whitespace_normal()
+                        .px(px(16.))
+                        .py(px(4.)),
+                );
             }
-            rows.push(table_row.child(line()));
+            rows = rows.child(table_row.child(line()));
         }
-        rows
+        out.child(
+            rows.child(
+                txt(tr(Msg::UsageChartsTokscaleFooter), 11., MUTED)
+                    .whitespace_normal()
+                    .px(px(12.))
+                    .py(px(8.)),
+            ),
+        )
     }
 
     pub(super) fn usage_detail_view(
@@ -553,7 +631,6 @@ impl Board {
                     false,
                     c,
                     move |b, w, c| {
-                        b.usage.detail = None;
                         b.open_usage_bucket(key.clone(), w, c);
                     },
                 ));

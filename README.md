@@ -166,7 +166,11 @@ Rows are sorted by call count descending, then by command name. Unrecognized she
 
 Hover over a bar or use **Tab** and the arrow keys to read the exact time, tokens, cost and session count. A hollow circle marks an observed zero, a triangle marks a positive bar shorter than one pixel, and a dash or gap means no records. The summary counts sessions observed in the selected period. The footer counts sessions in Monitor.
 
-For longer periods, **Zoom recent range** opens the latest segment. Use the overview strip or the older and newer range buttons to move through the timeline on the same scale. **Full trend** restores the overview. Dense overviews show the peak observation in each displayed interval. **Jump to table** brings the underlying rows into view.
+The chart sits beside a sortable table that scrolls independently. Drag the divider or focus it and press **← / →** to resize the panes. Double-click the divider or press **Enter** while it has focus to reset the split. **Jump to table** moves keyboard focus to the table controls. In a narrow window, select **Table** or a chart view to switch between them. The back arrow above the tabs names the view you will return to.
+
+In **3D Skyline**, the nearest corner marks today's current hour in the report's time zone. Earlier hours recede from that corner, wrapping at midnight within each date. An empty outline means there is no record for that slot. For a past period, the latest recorded slot comes first. **Chart limit** caps the days drawn in the skyline without changing the report or its table. Drag to rotate, scroll to zoom and choose **Reset** to restore the initial view.
+
+For longer periods, **Zoom recent range** opens the latest segment. Use the overview strip or the older and newer range buttons to move through the timeline on the same scale. **Full trend** restores the overview. Dense overviews show the peak observation in each displayed interval.
 
 Client, model and provider filters apply across views. Search narrows the current table. CSV and JSON include every matching row and preserve the reporting zone and cost coverage. Session detail shows the selected period's model breakdown and opens Session Explorer when the source and native ID match. Press **T** for today, **⌘K / Ctrl+K** to search, **↑ / ↓** to select a row, **Enter** to open it and **Esc** to return.
 

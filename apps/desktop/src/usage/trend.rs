@@ -1,12 +1,11 @@
 use super::{
     charts::{cost, exact_amount, sessions},
     timeline::{Metric, Point as Sample, Scale, Timeline},
-    toolbar::{compact_button, group_name},
+    toolbar::compact_button,
     *,
 };
 use std::ops::Range;
 
-const PLOT_HEIGHT: f32 = 90.;
 const AXIS_WIDTH: f32 = 70.;
 const MARKER_GUTTER: f32 = 9.;
 
@@ -175,13 +174,14 @@ fn tick_label(value: f64, metric: Metric) -> String {
     }
 }
 
-fn axis_label(text: String, x: f32, width: f32, top: f32, color: u32) -> Div {
+fn axis_label(text: String, x: f32, width: f32, top: f32, offset: f32, color: u32) -> Div {
     // Anchor short labels to their tick and avoid clipping them at either edge.
     let (left, right) = timeline::label_span(&text, x, width);
     mono(text, 10.5, color)
         .absolute()
         .left(relative(left / width))
-        .top(px(top))
+        .top(relative(top))
+        .mt(px(offset))
         .w(px(right - left))
         .text_center()
         .truncate()
@@ -225,7 +225,7 @@ impl Board {
         } else if chart.group == Group::Week {
             tr(Msg::UsageTrendWeeklyTrend)
         } else {
-            group_name(chart.group)
+            tr(Msg::UsageTableTrend)
         };
         let peak = chart.peak(metric);
         let max = peak
@@ -298,7 +298,7 @@ impl Board {
                         for (l, &y) in layers.iter().enumerate() {
                             let mut s = crate::charts::morph::MorphSample::new(
                                 p.x,
-                                y * (PLOT_HEIGHT / (PLOT_HEIGHT + MARKER_GUTTER + 18.)),
+                                y,
                                 if is_peak && l == 0 {
                                     2.5
                                 } else if l == 0 {
@@ -333,14 +333,15 @@ impl Board {
             |_, _, _| (),
             move |bounds, _, w, _| {
                 let width = f32::from(bounds.size.width);
+                let height = f32::from(bounds.size.height);
                 for x in &midnight {
                     w.paint_quad(fill(
-                        rect(bounds.origin, x * width, 0., 1., PLOT_HEIGHT + 4.),
+                        rect(bounds.origin, x * width, 0., 1., height + 4.),
                         rgb(LINE),
                     ));
                 }
                 for idx in 0..=divisions {
-                    let y = PLOT_HEIGHT * (1. - idx as f32 / divisions as f32);
+                    let y = height * (1. - idx as f32 / divisions as f32);
                     w.paint_quad(fill(
                         rect(bounds.origin, 0., y, width, 1.),
                         rgb(if idx == 0 {
@@ -362,7 +363,7 @@ impl Board {
                         w,
                         bounds.origin,
                         x,
-                        PLOT_HEIGHT,
+                        height,
                         bar.min(gap * 0.8),
                         p.mark,
                         color,
@@ -381,18 +382,19 @@ impl Board {
             .relative()
             .flex_1()
             .min_w_0()
-            .h(px(PLOT_HEIGHT + MARKER_GUTTER + 18.))
+            .debug_selector(|| "usage-trend-plot".into())
             .child(graph);
         for tick in ticks {
             plot = plot.child(axis_label(
                 tick.label,
                 tick.x,
                 plot_width,
-                PLOT_HEIGHT + MARKER_GUTTER + 2.,
+                1.,
+                MARKER_GUTTER + 2.,
                 SUB,
             ));
         }
-        let mut y_axis = div().relative().w(px(axis_width)).h_full().flex_none();
+        let mut y_axis = div().relative().w(px(axis_width)).flex_none();
         let mut previous_tick = None;
         for idx in 0..=divisions {
             let label = tick_label(idx as f64 * scale.step, metric);
@@ -401,11 +403,12 @@ impl Board {
                 continue;
             }
             previous_tick = Some(label.clone());
-            let y = (PLOT_HEIGHT * (1. - idx as f32 / divisions as f32) - 6.).max(-7.);
+            let y = 1. - idx as f32 / divisions as f32;
             y_axis = y_axis.child(
                 mono(label, 10.5, SUB)
                     .absolute()
-                    .top(px(y))
+                    .top(relative(y))
+                    .mt(px(-6.))
                     .right(px(8.))
                     .text_right(),
             );
@@ -455,7 +458,8 @@ impl Board {
                 .left(relative(left))
                 .top_0()
                 .w(relative(right - left))
-                .h(px(PLOT_HEIGHT + MARKER_GUTTER))
+                .bottom(px(-MARKER_GUTTER))
+                .h_auto()
                 .rounded(px(0.))
                 .bg(transparent_black())
                 .border_color(transparent_black())
@@ -479,10 +483,10 @@ impl Board {
                     continue;
                 }
                 let top = match p.mark {
-                    Mark::Value(ratio) => PLOT_HEIGHT * (1. - ratio) - 17.,
-                    _ => PLOT_HEIGHT - 19.,
+                    Mark::Value(ratio) => 1. - ratio,
+                    _ => 1.,
                 };
-                plot = plot.child(axis_label(value, x, plot_width, top, color));
+                plot = plot.child(axis_label(value, x, plot_width, top, -17., color));
             }
         }
 
@@ -490,7 +494,6 @@ impl Board {
             .gap(px(7.))
             .flex_wrap()
             .child(txt(name, 12., TEXT).font_weight(FontWeight::SEMIBOLD))
-            .child(txt(unit_name, 11., color))
             .child(div().flex_1());
         if zoom.is_some() {
             heading = heading.child(compact_button(
@@ -530,13 +533,11 @@ impl Board {
             );
         }
         let mut out = col()
-            .mx(px(14.))
-            .mb(px(6.))
-            .p(px(9.))
+            .flex_grow_1()
+            .flex_shrink_0()
+            .px(px(14.))
+            .py(px(8.))
             .gap(px(6.))
-            .bg(rgb(SURFACE))
-            .border_1()
-            .border_color(rgb(BORDER_SUBTLE))
             .child(heading);
         let range = |title, range| {
             row().gap(px(6.)).child(txt(title, 11., SUB)).child(mono(
@@ -575,13 +576,16 @@ impl Board {
                             c,
                         )),
                 );
-        } else if chart.group == Group::Hour || segments > 1 {
+        } else if segments > 1 {
             out = out.child(range(tr(Msg::UsageTrendFullRange), &shown));
         }
         out = out.child(
             row()
-                .mt(px(12.))
-                .items_start()
+                .mt(px(16.))
+                .mb(px(MARKER_GUTTER + 18.))
+                .flex_1()
+                .min_h(px(104.))
+                .items_stretch()
                 .gap_0()
                 .child(y_axis)
                 .child(plot),
@@ -597,19 +601,20 @@ impl Board {
             });
         // Keep the focused reading in the visible legend row even in a
         // short window. Moving between marks must not move the baseline.
-        let mut notes = if let Some(detail) = focused.or(hovered) {
+        let detail = focused.or(hovered);
+        let mut notes = if let Some(detail) = detail.as_ref() {
             row().flex_wrap().child(
                 div()
                     .id("usage-chart-reading")
                     .role(Role::Tooltip)
                     .debug_selector(|| "usage-chart-reading".into())
-                    .child(txt(detail, 11., TEXT).whitespace_normal()),
+                    .child(txt(detail.clone(), 11., TEXT).whitespace_normal()),
             )
         } else {
             legend
         }
         .child(div().flex_1());
-        if let Some(peak) = peak.filter(|_| max > 0.) {
+        if let Some(peak) = peak.filter(|_| max > 0. && detail.is_none()) {
             let peak_label = format!(
                 "{}  {} · {}",
                 tr(Msg::UsageTrendOverallPeak),
