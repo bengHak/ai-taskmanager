@@ -1,0 +1,128 @@
+"""Exercise subscription text and JSON with a synthetic provider and the running test collector."""
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def provider():
+    response = json.loads(os.environ["TEST_SUBSCRIPTION"])
+    if sys.argv[1:] == ["--version"]:
+        print("tokscale 4.23.1")
+        return
+    if sys.argv[1:] == ["usage", "--json"]:
+        print(json.dumps([response]))
+        return
+    assert sys.argv[-1] == "app-server"
+    for line in sys.stdin:
+        request = json.loads(line)
+        method = request["method"]
+        if method == "initialized":
+            continue
+        if method == "initialize":
+            result = {}
+        elif method == "account/read":
+            assert request["params"] == {"refreshToken": False}
+            switched = request["id"] == 4 and response.get("switch")
+            result = dict(account=dict(type="chatgpt", planType="pro"),
+                          userId="fixture-second" if switched else "fixture-first")
+        else:
+            assert method == "account/rateLimits/read"
+            result = response
+        print(json.dumps(dict(id=request["id"], result=result)), flush=True)
+        if request["id"] == 4:
+            return
+
+
+def exercise_subscription_resets(cli, env):
+    assert env["AITM_AUTO_DISCOVERY"] == "0"
+    with tempfile.TemporaryDirectory(prefix="aitm-resets-") as temp:
+        # Use the same isolated executable for Codex RPC and a cached Grok sample.
+        windows = os.name == "nt"
+        stub = Path(temp) / ("codex.cmd" if windows else "codex")
+        command = f'"{sys.executable}" -u "{Path(__file__).resolve()}"'
+        stub.write_text(f"@{command} %*\n" if windows else f'#!/bin/sh\nexec {command} "$@"\n')
+        stub.chmod(0o755)
+
+        def run(response, *args, provider="codex", zone="Asia/Seoul"):
+            isolated = dict(env, PATH=temp + os.pathsep + env["PATH"], CODEX_HOME=temp,
+                            AITM_TOKSCALE_BIN=str(stub), TEST_SUBSCRIPTION=json.dumps(response), TZ=zone)
+            done = subprocess.run([cli, "usage", "subscriptions", "--provider", provider, *args],
+                                  env=isolated, stdin=subprocess.DEVNULL, capture_output=True,
+                                  check=True, timeout=25)
+            assert b"fixture-" not in done.stdout + done.stderr
+            return done.stdout.decode().replace("\r\n", "\n")
+
+        primary = dict(windowDurationMins=300, usedPercent=40, resetsAt=1797433500)
+        weekly = dict(windowDurationMins=10080, usedPercent=65, resetsAt=1797811200)
+        bank = dict(availableCount=1, credits=[dict(status="available", resetType="normal", expiresAt=1797432900)])
+        response = dict(rateLimits=dict(primary=primary, secondary=weekly, credits=dict(balance="12.34")),
+                        rateLimitResetCredits=bank)
+        text = run(response)
+        assert "== OpenAI · Codex ==" in text and "plan: pro" in text
+        assert re.search(r"account: [0-9a-f]{6} \(this report only\)", text)
+        assert re.search(r"last checked: \d{4}-\d\d-\d\d \d\d:\d\d:\d\d \+09:00", text)
+        assert "extra credits: 12.34" in text and "banked resets: 1 (provider count)" in text
+        assert "type: normal · expiry: 2026-12-16 23:55:00 +09:00" in text
+        assert "[Account · 5h] reported: 40.0% used (60.0% remaining)" in text
+        assert "scheduled reset: 2026-12-17 00:05:00 +09:00" in text
+        assert "[Account · weekly] reported: 65.0% used (35.0% remaining)" in text
+        assert "scheduled reset: 2026-12-21 09:00:00 +09:00" in text
+        assert text.count("local activity:") == 2
+        print("Codex pro, Seoul: normal expiry Dec 16 23:55, 5h 40/60 reset Dec 17 00:05, "
+              "weekly 65/35 reset Dec 21 09:00, reported count 1, extra credits 12.34.", flush=True)
+
+        doc = json.loads(run(response, "--json"))
+        section, = doc["providers"]
+        reported = section["reported"]
+        assert doc["version"] == 1 and section["provider"] == "codex"
+        assert reported["banked_resets"] == 1 and reported["extra_credits"]["balance"] == 12.34
+        assert [w["resets_at"] for w in reported["windows"]] == [1797433500, 1797811200]
+        assert reported["credits"][0]["expires_at"] == 1797432900 and reported["checked_at"] > 0
+        filtered = run(response, "--window", "weekly", zone="America/New_York")
+        assert "2026-12-20 19:00:00 -05:00" in filtered and "2026-12-16 09:55:00 -05:00" in filtered
+        assert "5h" not in filtered and filtered.count("scheduled reset:") == 1
+        assert run(dict(response, switch=True)).splitlines() == ["== OpenAI · Codex ==", "  status: account_changed"]
+
+        now = int(time.time())
+        primary.update(usedPercent=0, resetsAt=now + 7200)
+        bank.update(availableCount=0, credits=[dict(status="available", resetType="normal", expiresAt=now - 60)])
+        rolled = run(response, "--window", "5h")
+        assert "0.0% used (100.0% remaining) (measured)" in rolled and "weekly" not in rolled
+        assert "banked resets: 0 (provider count)" in rolled and "(expired)" in rolled
+        next_reset = datetime.fromtimestamp(now + 7200, timezone(timedelta(hours=9)))
+        assert f"scheduled reset: {next_reset:%Y-%m-%d %H:%M:%S} +09:00" in rolled
+        bank.update(availableCount=1, credits=[])
+        assert "expiry details: unavailable" in run(response)
+        del bank["availableCount"]
+        bank["credits"] = [dict(status="available", resetType="normal", expiresAt=now + 3600),
+                           dict(status="expired", resetType="special"), dict(status="available")]
+        primary.pop("resetsAt")
+        primary.pop("usedPercent")
+        partial = run(response, "--window", "5h")
+        assert "banked resets: unavailable" in partial and "(upcoming)" in partial
+        assert "type: special · expiry: unknown date (expired)" in partial
+        assert "type: unknown · expiry: unknown" in partial
+        assert "reported: unavailable" in partial and "scheduled reset: unavailable" in partial
+        assert "chatgpt.com/codex/settings/usage" in partial
+        assert json.loads(run(response, "--json"))["providers"][0]["reported"]["banked_resets"] is None
+
+        stale = run(dict(provider="Grok", freshness=dict(stale=True, fetched_at=1797432900),
+                         metrics=[dict(label="Session", used_percent=7, resets_at=now + 7200)],
+                         reset_credits=dict(available_count=1, credits=[dict(status="expired", expires_at=now + 3600)])),
+                    provider="grok")
+        assert "last checked: 2026-12-16 23:55:00 +09:00 (stale)" in stale
+        assert "banked resets: 1 (provider count) (stale)" in stale and "(expired)" in stale
+        assert "7.0% used (93.0% remaining) (stale)" in stale and ": available" not in stale
+        assert "Codex" not in stale and "account:" not in stale and "12.34" not in stale
+        print("Subscription checks passed for offsets, rollover, expired and unknown dates, zero and "
+              "missing counts, stale results, account change, window filters and JSON.", flush=True)
+
+
+if __name__ == "__main__":
+    provider()

@@ -684,6 +684,16 @@ else:
         assert deleted_wt["worktree_name"] == "wt-to-delete"
         assert abs(deleted_wt["local_share_percent"] - 25.0) < 0.1, deleted_wt
 
+        text = subprocess.check_output(
+            [bins / ("aitm" + EXE), "usage", "subscriptions", "--provider", "codex",
+             "--window", "5h", "--by", "worktree", "--basis", "tokens"],
+            env=env, timeout=30,
+        ).decode()
+        assert "[codex · 5h] reported: 40.0% used (60.0% remaining)" in text and "weekly" not in text
+        assert "scheduled reset:" in text and "local activity share during window (basis: tokens" in text
+        assert "demo-repo/wt-to-delete [deleted]" in text and "25.0% local" in text
+        assert "secret-owner-repos" not in text and "owner@example.test" not in text
+
         # Step 4: Antigravity (`antigravity` and `agy` alias) with Orca agy-sessions DB!
         for alias in ["antigravity", "agy"]:
             agy_raw = subprocess.check_output(

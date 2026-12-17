@@ -1677,7 +1677,26 @@ fn format_window_name(minutes: Option<i64>) -> String {
     }
 }
 
+fn local_time(seconds: Option<i64>, zone: chrono_tz::Tz) -> Option<String> {
+    let time = chrono::DateTime::from_timestamp(seconds?, 0)?;
+    Some(
+        time.with_timezone(&zone)
+            .format("%Y-%m-%d %H:%M:%S %:z")
+            .to_string(),
+    )
+}
+
+fn credit_expiry(credit: &ReportedCreditSummary, zone: chrono_tz::Tz) -> String {
+    match (local_time(credit.expires_at, zone), credit.expired) {
+        (Some(time), true) => format!("{time} (expired)"),
+        (Some(time), false) => format!("{time} (upcoming)"),
+        (None, true) => "unknown date (expired)".into(),
+        (None, false) => "unknown".into(),
+    }
+}
+
 fn print_human_report(doc: &CliSubscriptionsDocument) {
+    let zone = super::dashboard::system_zone().unwrap_or(chrono_tz::UTC);
     for section in &doc.providers {
         println!("== {} ==", section.label);
         if let Some(fail) = &section.failure {
@@ -1686,20 +1705,60 @@ fn print_human_report(doc: &CliSubscriptionsDocument) {
         let Some(reported) = &section.reported else {
             continue;
         };
+        if let Some(account) = &reported.account_short {
+            println!("  account: {account} (this report only)");
+        }
         if let Some(plan) = &reported.plan {
             println!("  plan: {plan}");
         }
+        let checked = local_time(Some(reported.checked_at), zone);
+        let stale = if reported.stale { " (stale)" } else { "" };
+        println!(
+            "  last checked: {}{stale}",
+            checked.as_deref().unwrap_or("unavailable")
+        );
         if let Some(ec) = &reported.extra_credits {
             if ec.unlimited {
-                println!("  extra credits: unlimited");
+                println!("  extra credits: unlimited{stale}");
             } else if let Some(bal) = ec.balance {
-                println!("  extra credits: {bal:.2}");
+                println!("  extra credits: {bal:.2}{stale}");
+            } else if ec.has_credits && reported.stale {
+                println!("  extra credits: reported (stale)");
             } else if ec.has_credits {
                 println!("  extra credits: available");
             }
         }
         if let Some(banked) = reported.banked_resets {
-            println!("  banked resets: {banked}");
+            println!("  banked resets: {banked} (provider count){stale}");
+        } else {
+            println!("  banked resets: unavailable");
+        }
+        let credits = reported.credits.as_deref().unwrap_or_default();
+        let missing_details = credits.is_empty() && reported.banked_resets.is_some_and(|n| n > 0);
+        if missing_details {
+            println!("    expiry details: unavailable");
+        }
+        for credit in credits {
+            let kind = credit.kind.as_deref().unwrap_or("unknown");
+            println!("    type: {kind} · expiry: {}", credit_expiry(credit, zone));
+        }
+        if reported.banked_resets.is_none()
+            || missing_details
+            || credits
+                .iter()
+                .any(|c| c.expires_at.is_none() || c.kind.is_none())
+        {
+            match section.provider.as_str() {
+                "codex" => println!("    account usage: https://chatgpt.com/codex/settings/usage"),
+                "claude" => println!("    account usage: https://claude.ai/settings/usage"),
+                _ => {}
+            }
+        }
+        if reported.windows.is_empty() {
+            match doc.window_filter {
+                WindowFilter::All => println!("  quota windows: unavailable"),
+                _ => println!("  quota windows: no matching windows"),
+            }
         }
         let activities = section.local_window_activity.as_deref().unwrap_or(&[]);
         for (idx, rwin) in reported.windows.iter().enumerate() {
@@ -1720,6 +1779,11 @@ fn print_human_report(doc: &CliSubscriptionsDocument) {
                 format_window_name(rwin.duration_minutes),
                 used_str,
                 status_str
+            );
+            let reset = local_time(rwin.resets_at, zone);
+            println!(
+                "    scheduled reset: {}",
+                reset.as_deref().unwrap_or("unavailable")
             );
             let Some(act) = activities.get(idx) else {
                 continue;
@@ -2047,6 +2111,75 @@ mod tests {
         assert!(!json.contains("est_quota"));
         assert!(!json.contains("30.0"));
         assert!(!json.contains("/Users/dev"));
+    }
+
+    #[test]
+    fn reset_credit_lapses_before_the_window_rolls_over_in_seoul() {
+        let zone = chrono_tz::Asia::Seoul;
+        let expiry = 1_797_432_900;
+        let reset = 1_797_433_500;
+        let mut sample = Sample {
+            account: None,
+            account_key: None,
+            plan: None,
+            checked_at: expiry - 60,
+            stale: false,
+            banked: Some(1),
+            credits: Some(vec![Credit {
+                kind: Some("normal".into()),
+                expires_at: Some(expiry),
+                expired: false,
+            }]),
+            extra_credits: None,
+            windows: vec![Window {
+                scope: None,
+                duration_minutes: Some(300),
+                used_percent: Some(40.0),
+                resets_at: Some(reset),
+            }],
+        };
+        let read = |sample: &Sample, now| summarize_reported_sample(sample, WindowFilter::All, now);
+        let expiry_text =
+            |s: &ReportedSampleSummary| credit_expiry(&s.credits.as_ref().unwrap()[0], zone);
+        let before = read(&sample, sample.checked_at);
+        assert_eq!(
+            expiry_text(&before),
+            "2026-12-16 23:55:00 +09:00 (upcoming)"
+        );
+        assert_eq!(
+            local_time(before.windows[0].resets_at, zone).unwrap(),
+            "2026-12-17 00:05:00 +09:00"
+        );
+        assert_eq!(
+            expiry_text(&read(&sample, expiry)),
+            "2026-12-16 23:55:00 +09:00 (expired)"
+        );
+
+        sample.checked_at = expiry + 300;
+        let midnight = read(&sample, sample.checked_at);
+        assert_eq!(midnight.banked_resets, Some(1));
+        assert_eq!(
+            expiry_text(&midnight),
+            "2026-12-16 23:55:00 +09:00 (expired)"
+        );
+        assert_eq!(midnight.windows[0].status, ReportedWindowStatus::Measured);
+        assert_eq!(
+            read(&sample, reset).windows[0].status,
+            ReportedWindowStatus::Elapsed
+        );
+
+        sample.checked_at = reset + 60;
+        sample.windows[0].used_percent = Some(0.0);
+        sample.windows[0].resets_at = Some(reset + 5 * 3600);
+        sample.banked = Some(0);
+        let next = read(&sample, sample.checked_at);
+        assert_eq!(next.banked_resets, Some(0));
+        assert_eq!(next.windows[0].status, ReportedWindowStatus::Measured);
+        assert_eq!(next.windows[0].remaining_percent, Some(100.0));
+        assert_eq!(
+            local_time(next.windows[0].resets_at, zone).unwrap(),
+            "2026-12-17 05:05:00 +09:00"
+        );
     }
 
     #[test]

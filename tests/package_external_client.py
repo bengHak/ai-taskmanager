@@ -15,6 +15,7 @@ import zipfile
 
 from command_stats import exercise_command_stats
 from running_models import exercise_running_models
+from subscription_resets import exercise_subscription_resets
 
 
 def check(package, root, version, command, system_install=False):
@@ -94,6 +95,7 @@ def check(package, root, version, command, system_install=False):
                   flush=True)
             if not system_install:
                 exercise_command_stats(cli, env)
+                exercise_subscription_resets(cli, env)
         finally:
             collector.terminate()
             try:

@@ -16,6 +16,7 @@ import time
 from codex_doctor import exercise_repair, exercise_scoped_and_global_fix
 from command_stats import exercise_command_stats
 from running_models import exercise_running_models
+from subscription_resets import exercise_subscription_resets
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "target/debug"
@@ -91,6 +92,7 @@ def exercise(home):
 
     daemon = start()
     try:
+        exercise_subscription_resets(CLI, env)
         e = dict(schema_version=1, event_id="ready", source_id="ChatGPT · fixture", session_id="test-web",
                  observer_id="tab", epoch=1, seq=1, observed_at=dt.datetime.now(dt.timezone.utc).isoformat(),
                  request_id="q", run_id="r", kind="response.ready", evidence="DOM",
