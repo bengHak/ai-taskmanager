@@ -249,6 +249,7 @@ fn main() -> Result<()> {
                         query,
                         failure_streaks,
                         latency,
+                        outcomes,
                     } => {
                         let now_ms = chrono::Utc::now().timestamp_millis();
                         command_stats = Some(db.lock().unwrap().command_stats(
@@ -256,6 +257,7 @@ fn main() -> Result<()> {
                             now_ms,
                             failure_streaks,
                             latency,
+                            outcomes,
                         )?);
                         return Ok(None);
                     }

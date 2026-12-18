@@ -47,6 +47,8 @@ pub enum Request {
         failure_streaks: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         latency: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        outcomes: bool,
     },
     RecordToolCalls {
         records: Vec<crate::tool_calls::ToolCallRecord>,

@@ -410,6 +410,40 @@ pub struct CommandMetrics {
     pub failure_streaks: Option<FailureStreaks>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latency: Option<CommandLatency>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcomes: Option<Box<CommandOutcomes>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandOutcomes {
+    pub succeeded: OutcomeMetrics,
+    pub failed: OutcomeMetrics,
+    pub unknown_calls: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutcomeMetrics {
+    pub calls: u64,
+    pub timed: u64,
+    pub total_elapsed_ms: Option<i64>,
+}
+
+impl CommandOutcomes {
+    fn observe(&mut self, elapsed: Option<i64>, failed: Option<bool>) {
+        let bucket = match failed {
+            Some(false) => &mut self.succeeded,
+            Some(true) => &mut self.failed,
+            None => {
+                self.unknown_calls += 1;
+                return;
+            }
+        };
+        bucket.calls += 1;
+        if let Some(ms) = elapsed {
+            bucket.timed += 1;
+            bucket.total_elapsed_ms = Some(bucket.total_elapsed_ms.unwrap_or(0).saturating_add(ms));
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -485,9 +519,17 @@ pub(crate) struct Observation {
     elapsed_ms: i128,
     known_outcomes: u64,
     failed: u64,
+    outcomes: Option<Box<CommandOutcomes>>,
 }
 
 impl Observation {
+    pub(crate) fn new(outcomes: bool) -> Self {
+        Self {
+            outcomes: outcomes.then(Box::default),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn observe(&mut self, elapsed: Option<i64>, failed: Option<bool>) {
         self.calls += 1;
         if let Some(elapsed) = elapsed {
@@ -497,6 +539,9 @@ impl Observation {
         if let Some(failed) = failed {
             self.known_outcomes += 1;
             self.failed += u64::from(failed);
+        }
+        if let Some(outcomes) = &mut self.outcomes {
+            outcomes.observe(elapsed, failed);
         }
     }
 
@@ -512,6 +557,7 @@ impl Observation {
             failed: self.failed,
             failure_streaks: None,
             latency: None,
+            outcomes: self.outcomes,
         }
     }
 }
@@ -593,6 +639,25 @@ impl CommandAggregation {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn outcome_timing_keeps_unknown_terminal_spans_only_in_the_ordinary_total() {
+        let mut observed = Observation::new(true);
+        observed.observe(Some(350), None);
+        observed.observe(None, Some(true));
+        observed.observe(Some(0), Some(false));
+        let metrics = observed.metrics();
+        assert_eq!(metrics.total_elapsed_ms, Some(350));
+        assert_eq!(metrics.timed, 2);
+        let outcomes = metrics.outcomes.unwrap();
+        assert_eq!(outcomes.unknown_calls, 1);
+        assert_eq!(outcomes.failed.calls, 1);
+        assert_eq!(outcomes.failed.timed, 0);
+        assert_eq!(outcomes.failed.total_elapsed_ms, None);
+        assert_eq!(outcomes.succeeded.calls, 1);
+        assert_eq!(outcomes.succeeded.timed, 1);
+        assert_eq!(outcomes.succeeded.total_elapsed_ms, Some(0));
+    }
 
     #[test]
     fn command_latency_selects_observed_values_at_nearest_ranks() {

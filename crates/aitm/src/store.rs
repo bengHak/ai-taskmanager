@@ -2438,6 +2438,7 @@ impl Store {
         now_ms: i64,
         failure_streaks: bool,
         latency: bool,
+        outcomes: bool,
     ) -> Result<tool_calls::commands::CommandReport> {
         use std::collections::BTreeMap;
         use tool_calls::commands::{CommandLatency, CommandReport, Observation, StreakTracker};
@@ -2461,8 +2462,8 @@ impl Store {
         if !failure_streaks {
             filters.push(&selected);
         }
-        let mut summary = Observation::default();
-        let mut groups = BTreeMap::<_, (Observation, Vec<i64>)>::new();
+        let mut summary = Observation::new(outcomes);
+        let mut groups = BTreeMap::new();
         self.scan_commands(
             &filters,
             &binds,
@@ -2471,7 +2472,9 @@ impl Store {
             tracker.as_mut().map(|tracker| (selected.as_str(), tracker)),
             |command, _, elapsed, failed| {
                 summary.observe(elapsed, failed);
-                let (observed, samples) = groups.entry(command).or_default();
+                let (observed, samples) = groups
+                    .entry(command)
+                    .or_insert_with(|| (Observation::new(outcomes), Vec::new()));
                 observed.observe(elapsed, failed);
                 // Only the opt-in report retains samples, never call payloads.
                 if latency && let Some(ms) = elapsed {
@@ -3825,7 +3828,9 @@ mod tests {
         assert_eq!(find("git diff").current.calls, 0);
         assert_eq!(find("git diff").previous.total_elapsed_ms, Some(125));
         assert_eq!(find("git diff").previous.known_outcomes, 0);
-        let report = store.command_stats(&query, now, false, false).unwrap();
+        let report = store
+            .command_stats(&query, now, false, false, false)
+            .unwrap();
         assert_eq!(report.summary.calls, commands.current.shell_calls);
         assert_eq!(report.by_command.len(), 3);
         assert_eq!(report.by_command[0].0, "git status");

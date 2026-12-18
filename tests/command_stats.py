@@ -32,6 +32,8 @@ def seed(profile, now):
     add("git diff", 10000, True, age=5400)
     add("git diff", 10000, True, age=-3600, model="PRIVATE_FUTURE")
     add("git log", None, None, age=None)
+    add("rg", 350, None, status="failed", session="PRIVATE_LEGACY")
+    add("rg", 450, None, status="failed", session="PRIVATE_LEGACY", source="Claude Code")
 
     def edge(label, elapsed, failed=None, **kwargs):
         add(label, elapsed, failed, session="edges", **kwargs)
@@ -86,9 +88,8 @@ def seed(profile, now):
         )
 
 
-def exercise_command_stats(cli, env):
+def command_checks(cli, env):
     assert env["AITM_AUTO_DISCOVERY"] == "0"
-    seed(Path(env["AITM_HOME"]), int(time.time() * 1000))
 
     def run(*args, check=True):
         result = subprocess.run([cli, "tool-calls", *args], env=env, capture_output=True,
@@ -97,8 +98,64 @@ def exercise_command_stats(cli, env):
             assert b"PRIVATE" not in result.stdout + result.stderr
         return result
 
+    def report(*args):
+        args = ("--by-command", "--stats", *args)
+        data = json.loads(run(*args, "--json").stdout)
+        lines = run(*args).stdout.decode().splitlines()
+        scope = data["scope"]
+        assert lines[0] == (f"By command | Source: {scope['source']} | Session: {scope['session']} | "
+                            f"Search: {scope['search']} | Period: {data['period']}")
+        streaks = "--failure-streaks" in args
+        if streaks:
+            assert "2+ consecutive known failures" in data["streak_definition"]
+            assert data["order"] == "Streak calls descending, then calls descending, then command name"
+            assert lines.pop(1) == f"{data['streak_definition']}. {data['order']}."
+        expected = [data["summary"], *data["by_command"]]
+        outcomes = "--outcomes" in args
+        assert len(lines) == len(expected) * (4 if outcomes else 1) + 1
+        lines = iter(lines[1:])
+        for row in expected:
+            line = next(lines)
+
+            def value(key, unit=""):
+                return "unavailable" if row[key] is None else f"{row[key]}{unit}"
+
+            expected_line = (
+                f"{row.get('command', 'All commands')} calls={row['calls']} known={row['known_outcomes']} "
+                f"failed={value('failed')} timed={row['timed']} total={value('total_elapsed_ms', 'ms')} "
+                f"mean={value('mean_elapsed_ms', 'ms')}")
+            if "--latency" in args and "command" in row:
+                expected_line += f" p50={value('p50_elapsed_ms', 'ms')} p95={value('p95_elapsed_ms', 'ms')}"
+            if streaks:
+                s = row["failure_streaks"]
+                total = "unavailable" if s["total_elapsed_ms"] is None else f"{s['total_elapsed_ms']}ms"
+                expected_line += (f" | runs={s['runs']} streak_calls={s['calls']} "
+                                  f"streak_timed={s['timed']} streak_total={total}")
+            assert " ".join(line.split()) == expected_line, line
+            if outcomes:
+                detail = row["outcomes"]
+                for name in ("succeeded", "failed"):
+                    bucket = detail[name]
+                    total = bucket["total_elapsed_ms"]
+                    display = "unavailable" if total is None else f"{total}ms"
+                    assert " ".join(next(lines).split()) == (
+                        f"{name} calls={bucket['calls']} timed={bucket['timed']} total={display}")
+                assert " ".join(next(lines).split()) == f"unknown calls={detail['unknown_calls']}"
+        return data
+
+    def metrics(calls, known, failed, timed, total, mean):
+        return dict(calls=calls, known_outcomes=known, failed=failed, timed=timed,
+                    total_elapsed_ms=total, mean_elapsed_ms=mean)
+
+    return run, report, metrics
+
+
+def exercise_command_stats(cli, env):
+    run, report, metrics = command_checks(cli, env)
+    seed(Path(env["AITM_HOME"]), int(time.time() * 1000))
     help_text = run("--help").stdout
     assert b"--by-command" in help_text and b"--failure-streaks" in help_text
+    assert b"--outcomes" in help_text
     assert b"--latency" in help_text and b"ceil(p*n/100)" in help_text
     for args, diagnostic in [
         ((), "requires --stats"),
@@ -119,42 +176,6 @@ def exercise_command_stats(cli, env):
             name, 3, 1, 11000), row
         text = run(*args).stdout.decode()
         assert "Total: 3 | Unique: 1" in text and name in text and "By command" not in text
-
-    def report(*args):
-        args = ("--by-command", "--stats", *args)
-        data = json.loads(run(*args, "--json").stdout)
-        lines = run(*args).stdout.decode().splitlines()
-        scope = data["scope"]
-        assert lines[0] == (f"By command | Source: {scope['source']} | Session: {scope['session']} | "
-                            f"Search: {scope['search']} | Period: {data['period']}")
-        streaks = "--failure-streaks" in args
-        if streaks:
-            assert "2+ consecutive known failures" in data["streak_definition"]
-            assert data["order"] == "Streak calls descending, then calls descending, then command name"
-            assert lines.pop(1) == f"{data['streak_definition']}. {data['order']}."
-        expected = [data["summary"], *data["by_command"]]
-        assert len(lines) == len(expected) + 1
-        for line, row in zip(lines[1:], expected):
-            def value(key, unit=""):
-                return "unavailable" if row[key] is None else f"{row[key]}{unit}"
-
-            expected_line = (
-                f"{row.get('command', 'All commands')} calls={row['calls']} known={row['known_outcomes']} "
-                f"failed={value('failed')} timed={row['timed']} total={value('total_elapsed_ms', 'ms')} "
-                f"mean={value('mean_elapsed_ms', 'ms')}")
-            if "--latency" in args and "command" in row:
-                expected_line += f" p50={value('p50_elapsed_ms', 'ms')} p95={value('p95_elapsed_ms', 'ms')}"
-            if streaks:
-                s = row["failure_streaks"]
-                total = "unavailable" if s["total_elapsed_ms"] is None else f"{s['total_elapsed_ms']}ms"
-                expected_line += (f" | runs={s['runs']} streak_calls={s['calls']} "
-                                  f"streak_timed={s['timed']} streak_total={total}")
-            assert " ".join(line.split()) == expected_line, line
-        return data
-
-    def metrics(calls, known, failed, timed, total, mean):
-        return dict(calls=calls, known_outcomes=known, failed=failed, timed=timed,
-                    total_elapsed_ms=total, mean_elapsed_ms=mean)
 
     data = report(*SCOPE)
     assert data == dict(
@@ -182,8 +203,121 @@ def exercise_command_stats(cli, env):
     print("Passed command stats in text and JSON: git status 2 calls, 0/2 failed, 2000/1000 ms total/mean; "
           "cargo test 1/1 failed, 9000/9000 ms; npm test unavailable. Verified filters, 36000 ms control, "
           "privacy, invalid combinations, unclassified calls, timing edges and 211-call aggregation.", flush=True)
+    exercise_outcomes(run, report)
     exercise_latency(Path(env["AITM_HOME"]), run, report, metrics)
     exercise_streaks(Path(env["AITM_HOME"]), run, report, metrics)
+
+
+def outcomes(succeeded=(0, 0, None), failed=(0, 0, None), unknown=0):
+    def bucket(calls, timed, total):
+        return dict(calls=calls, timed=timed, total_elapsed_ms=total)
+
+    return dict(succeeded=bucket(*succeeded), failed=bucket(*failed), unknown_calls=unknown)
+
+
+def exercise_outcome_pages(cli, env):
+    """Compare two synthetic histories before any other Codex calls are seeded."""
+    run, report, metrics = command_checks(cli, env)
+    mode = ("--stats", "--by-command")
+    scope = ("--source", "Codex", "--since", "1h")
+    session = "PRIVATE_OUTCOMES"
+    database = Path(env["AITM_HOME"]) / "events.sqlite3"
+    # v0.1.92 packaged text and JSON, including final newlines.
+    digests = [
+        ((), "678ed7a57278e817db447daa13bdc787465b62ac8bceeef32184114f95ec54bd",
+         "c32039c041c144da37077c17fbb1c919520c22c36a81901408158fe8cb8a1b79"),
+        (("--latency",), "198b1b0d8da6d785414832daeaa1e798d7627cc14ffdcdcbd790521fdc1a63dc",
+         "f44a0f4803abdabecf8947f73ed99c941e318fed350c037ebd6f2d13908fc7b8"),
+        (("--failure-streaks",), "33ba5fe971a9ca0c2ec4f4d472f9eeb04e81a5a2bc2db4c01144cef5f2c06dc3",
+         "c2400024495e059f3f91101f38a14c4bbe9dff02aea38cbbc309b421dc9ac794"),
+    ]
+    now = int(time.time() * 1000)
+    for extra, failed_ms, succeeded_ms in [((100, 200), 18200, 19600), ((102, 202), 200, 37600)]:
+        rows = []
+        for i in range(204):
+            failed = None if i in (1, 2) else i in (3, 8, *extra)
+            status = "unknown" if failed is None else "failed" if failed else "completed"
+            ms = {0: None, 1: 700, 2: None, 3: 0, 4: 0, 8: None, 100: 9100, 200: 9100}.get(i, 100)
+            start = now - 2_000_000 + i * 8000
+            rows.append((session, f"PRIVATE_OUTCOME_{i}", i, status, start,
+                         start + ms if ms is not None else None, ms, now, "cargo test", failed))
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executemany(
+                """INSERT INTO tool_calls
+                   (source,session_id,call_uid,seq,tool_name,canonical_name,category,target_summary,
+                    status,started_at,ended_at,duration_ms,origin,updated_at,command_label,command_failed)
+                   VALUES ('Codex',?,?,?,'exec_command','shell','shell','cargo test PRIVATE_ARG',
+                           ?,?,?,?,'transcript',?,?,?)""", reversed(rows))
+            # Check the two internal fields omitted by list mode, in the same order as both pages.
+            assert db.execute(
+                """SELECT command_label,command_failed FROM tool_calls WHERE source='Codex'
+                   AND session_id=? ORDER BY started_at""", (session,)
+            ).fetchall() == [row[8:] for row in rows]
+        pages = [json.loads(run(*scope, "--oldest", "--offset", offset, "--limit", "200", "--json").stdout)
+                 for offset in ("0", "200")]
+        assert [len(page["items"]) for page in pages] == [200, 4]
+        keys = ("session_id", "call_uid", "seq", "status", "started_at", "ended_at", "duration_ms")
+        assert [tuple(item.get(k) for k in keys) for page in pages for item in page["items"]] == [
+            row[:7] for row in rows]
+        for options, text_hash, json_hash in digests:
+            for fmt, digest in [((), text_hash), (("--json",), json_hash)]:
+                raw = run(*mode, *options, *scope, *fmt).stdout.replace(b"\r\n", b"\n")
+                assert hashlib.sha256(raw).hexdigest() == digest, raw
+        data = report("--outcomes", *scope)
+        expected = dict(**metrics(204, 202, 4, 200, 37800, 189),
+                        outcomes=outcomes((198, 197, succeeded_ms), (4, 3, failed_ms), 2))
+        assert data == dict(scope=dict(source="Codex", session="all", search="all"), period="1h",
+                            summary=expected, by_command=[dict(command="cargo test", **expected)]), data
+        print(f"Command outcomes text + JSON, failures 3/8/{extra[0]}/{extra[1]}, verified 200+4 rows "
+              f"and six v0.1.92 SHA-256 matches: {json.dumps(data)}", flush=True)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("DELETE FROM tool_calls WHERE source='Codex' AND session_id=?", (session,))
+
+
+def exercise_outcomes(run, report):
+    mode = ("--stats", "--by-command")
+    for options in [(), ("--stats",), ("--by-command",), (*mode, "--latency"), (*mode, "--failure-streaks"),
+                    (*mode, "--ingest"), (*mode, "--canonical"), (*mode, "--status", "failed"),
+                    (*mode, "--tool", "PRIVATE_TOOL"), (*mode, "--limit", "1"), (*mode, "--offset", "0"),
+                    (*mode, "--oldest")]:
+        rejected = run("--outcomes", *options, "--json", check=False)
+        diagnostic = options[2] if len(options) > 2 else "--outcomes requires --stats --by-command"
+        assert rejected.returncode and not rejected.stdout and diagnostic.encode() in rejected.stderr
+
+    def check(*args):
+        return report("--outcomes", *args)
+
+    data = check(*SCOPE)
+    assert data["scope"] == dict(source="Codex", session="filtered", search="all")
+    assert data["summary"]["outcomes"] == outcomes((2, 2, 2000), (1, 1, 9000), 1)
+    assert [(r["command"], r["outcomes"]) for r in data["by_command"]] == [
+        ("git status", outcomes((2, 2, 2000))),
+        ("cargo test", outcomes(failed=(1, 1, 9000))),
+        ("npm test", outcomes(unknown=1))]
+    assert check(*SCOPE, "--search", "PRIVATE_ZERO")["summary"]["outcomes"] == outcomes((1, 1, 0))
+    assert check(*SCOPE, "--search", "PRIVATE_OTHER")["summary"]["outcomes"] == outcomes(unknown=1)
+    assert check(*SCOPE, "--search", "PRIVATE_100%")["summary"]["outcomes"] == outcomes((1, 1, 2000))
+    day = check("--source", "Codex", "--session", SESSION, "--since", "24h")
+    assert day["summary"]["outcomes"] == outcomes((2, 2, 2000), (2, 2, 19000), 1)
+    # Only the legacy Claude Code transcript establishes the command result.
+    legacy = check("--session", "PRIVATE_LEGACY")["summary"]
+    assert legacy["total_elapsed_ms"] == 800 and legacy["outcomes"] == outcomes(failed=(1, 1, 450), unknown=1)
+    unknown = check("--source", "Codex", "--session", "PRIVATE_LEGACY")["summary"]
+    assert unknown["failed"] is None and unknown["outcomes"] == outcomes(unknown=1)
+    empty = check("--source", "PRIVATE_SOURCE", "--search", "PRIVATE_SEARCH")
+    assert empty["summary"]["outcomes"] == outcomes() and empty["by_command"] == []
+    assert empty["scope"] == dict(source="filtered", session="all", search="filtered")
+    edges = check("--session", "edges")
+    assert edges["summary"]["total_elapsed_ms"] == 350
+    assert [(r["command"], r["outcomes"]) for r in edges["by_command"]] == [
+        ("rg", outcomes((1, 0, None), (1, 0, None), 4)),
+        ("Unclassified", outcomes((1, 1, 0), (1, 1, 50)))]
+    runs = {r["command"]: r["outcomes"] for r in check("--session", "PRIVATE_RUNS")["by_command"]}
+    assert runs["git status"] == outcomes(failed=(2, 0, None))
+    assert runs["npm test"] == outcomes(failed=(2, 2, 0))
+    assert check("--session", "PRIVATE_OVERLAP")["summary"]["outcomes"] == outcomes(failed=(7, 7, 20500))
+    print("Passed outcome filters, privacy, multiple labels, unclassified calls, overlapping spans, "
+          "unknown results, measured zero, untimed groups, empty scope and invalid options.", flush=True)
 
 
 def exercise_latency(profile, run, report, metrics):
