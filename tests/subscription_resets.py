@@ -39,15 +39,20 @@ def provider():
             return
 
 
+def install_provider(directory):
+    windows = os.name == "nt"
+    stub = Path(directory) / ("codex.cmd" if windows else "codex")
+    command = f'"{sys.executable}" -u "{Path(__file__).resolve()}"'
+    stub.write_text(f"@{command} %*\n" if windows else f'#!/bin/sh\nexec {command} "$@"\n')
+    stub.chmod(0o755)
+    return stub
+
+
 def exercise_subscription_resets(cli, env):
     assert env["AITM_AUTO_DISCOVERY"] == "0"
     with tempfile.TemporaryDirectory(prefix="aitm-resets-") as temp:
         # Use the same isolated executable for Codex RPC and a cached Grok sample.
-        windows = os.name == "nt"
-        stub = Path(temp) / ("codex.cmd" if windows else "codex")
-        command = f'"{sys.executable}" -u "{Path(__file__).resolve()}"'
-        stub.write_text(f"@{command} %*\n" if windows else f'#!/bin/sh\nexec {command} "$@"\n')
-        stub.chmod(0o755)
+        stub = install_provider(temp)
 
         def run(response, *args, provider="codex", zone="Asia/Seoul"):
             isolated = dict(env, PATH=temp + os.pathsep + env["PATH"], CODEX_HOME=temp,
@@ -81,6 +86,12 @@ def exercise_subscription_resets(cli, env):
         section, = doc["providers"]
         reported = section["reported"]
         assert doc["version"] == 1 and section["provider"] == "codex"
+        assert doc["status"] == "disabled" and doc["collected_at_ms"] is None
+        assert text.count("local collection: disabled") == 2 and "AITM_TOKSCALE=1" in text
+        for activity in section["local_window_activity"]:
+            assert activity["status"] == "collection_unavailable"
+            assert activity["collection"] == dict(status="disabled", snapshot="unavailable", collected_at_ms=None)
+            assert activity["local_totals"] is None and not activity["repos"] and not activity["folders"]
         assert reported["banked_resets"] == 1 and reported["extra_credits"]["balance"] == 12.34
         assert [w["resets_at"] for w in reported["windows"]] == [1797433500, 1797811200]
         assert reported["credits"][0]["expires_at"] == 1797432900 and reported["checked_at"] > 0

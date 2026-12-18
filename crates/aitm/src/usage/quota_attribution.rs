@@ -1473,7 +1473,142 @@ struct CliProviderSection {
     label: String,
     failure: Option<String>,
     reported: Option<ReportedSampleSummary>,
-    local_window_activity: Option<Vec<WindowLocalActivity>>,
+    local_window_activity: Option<Vec<CliWindowActivity>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Snapshot {
+    Ready,
+    Previous,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct LocalCollection {
+    status: super::Status,
+    collected_at_ms: Option<i64>,
+    snapshot: Snapshot,
+}
+
+impl LocalCollection {
+    fn new(status: super::Status, collected_at_ms: Option<i64>) -> Self {
+        use super::Status;
+        let snapshot = match (status, collected_at_ms) {
+            (Status::Ready, Some(_)) => Snapshot::Ready,
+            (Status::Scanning | Status::Failed, Some(_)) => Snapshot::Previous,
+            _ => Snapshot::Unavailable,
+        };
+        Self {
+            status,
+            collected_at_ms,
+            snapshot,
+        }
+    }
+
+    fn describe(self, zone: chrono_tz::Tz) -> String {
+        use super::Status;
+        let state = match self.status {
+            Status::Ready => "ready",
+            Status::Scanning => "refresh in progress",
+            Status::Failed => "refresh failed",
+            Status::Disabled => "disabled",
+            Status::Unavailable => "unavailable",
+        };
+        let time = local_time(self.collected_at_ms.map(|ms| ms.div_euclid(1000)), zone);
+        let source = match self.snapshot {
+            Snapshot::Ready => "last successful collection",
+            Snapshot::Previous => "cached previous snapshot collected",
+            Snapshot::Unavailable => "no usable snapshot",
+        };
+        let action = match self.status {
+            Status::Scanning => ". Wait for collection to finish.",
+            Status::Disabled => {
+                ". Enable usage collection (AITM_TOKSCALE=1) and restart the collector."
+            }
+            Status::Unavailable => {
+                ". Restore the Tokscale and aitm-usage-events helpers and restart the collector."
+            }
+            Status::Failed => ". Retry with --refresh --wait 30.",
+            Status::Ready if self.snapshot == Snapshot::Unavailable => {
+                ". Retry with --refresh --wait 30."
+            }
+            Status::Ready => "",
+        };
+        let timestamp = match (self.snapshot, time) {
+            (Snapshot::Unavailable, _) => String::new(),
+            (_, Some(time)) => format!(" {time}"),
+            (_, None) => " at an unknown time".into(),
+        };
+        format!("{state}, {source}{timestamp}{action}")
+    }
+}
+
+// The shared analyzer is also used by Desktop. Only the CLI knows whether
+// its input came from a successful scan or an unavailable collector.
+#[derive(Serialize)]
+struct CliWindowActivity {
+    collection: LocalCollection,
+    window_key: String,
+    scope: Option<String>,
+    duration_minutes: Option<i64>,
+    direct_quota_attribution: bool,
+    status: CliActivityStatus,
+    scope_status: ScopeMatchStatus,
+    bounds: Option<WindowBounds>,
+    basis: BasisResolution,
+    local_totals: Option<LocalWindowTotals>,
+    unpriced_records: Option<usize>,
+    undated_excluded_records: Option<usize>,
+    excluded_non_native_records: Option<usize>,
+    repos: Vec<RepoBreakdown>,
+    folders: Vec<FolderBreakdown>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CliActivityStatus {
+    CollectionUnavailable,
+    SnapshotBeforeWindow,
+    #[serde(untagged)]
+    Analyzed(LocalActivityStatus),
+}
+
+impl CliWindowActivity {
+    fn new(collection: LocalCollection, act: WindowLocalActivity) -> Self {
+        let mappable = matches!(
+            act.status,
+            LocalActivityStatus::Observed | LocalActivityStatus::NoLocalActivity
+        );
+        let status = if mappable && collection.snapshot == Snapshot::Unavailable {
+            CliActivityStatus::CollectionUnavailable
+        } else if mappable
+            && let (Some(at), Some(bounds)) = (collection.collected_at_ms, &act.bounds)
+            && at < bounds.start_ms
+        {
+            CliActivityStatus::SnapshotBeforeWindow
+        } else {
+            CliActivityStatus::Analyzed(act.status)
+        };
+        let measured = mappable && matches!(status, CliActivityStatus::Analyzed(_));
+        Self {
+            collection,
+            window_key: act.window_key,
+            scope: act.scope,
+            duration_minutes: act.duration_minutes,
+            direct_quota_attribution: act.direct_quota_attribution,
+            status,
+            scope_status: act.scope_status,
+            bounds: act.bounds,
+            basis: act.basis,
+            local_totals: measured.then_some(act.local_totals),
+            unpriced_records: measured.then_some(act.unpriced_records),
+            undated_excluded_records: measured.then_some(act.undated_excluded_records),
+            excluded_non_native_records: measured.then_some(act.excluded_non_native_records),
+            repos: if measured { act.repos } else { Vec::new() },
+            folders: if measured { act.folders } else { Vec::new() },
+        }
+    }
 }
 
 fn failure_code(f: Failure) -> &'static str {
@@ -1588,6 +1723,7 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
     let catalog = load_workspace_catalog_for_cli(&local_sidecar_data);
     let lookup = WorkspaceLookup::from_catalog(&catalog);
     let now_sec = chrono::Utc::now().timestamp();
+    let collection = LocalCollection::new(page.status, page.revision);
 
     let mut sections = Vec::with_capacity(providers.len());
     for provider in providers {
@@ -1602,7 +1738,12 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
                 basis,
                 now_sec,
             );
-            (Some(report.reported), Some(report.local_window_activity))
+            let activity = report
+                .local_window_activity
+                .into_iter()
+                .map(|act| CliWindowActivity::new(collection, act))
+                .collect();
+            (Some(report.reported), Some(activity))
         } else {
             (None, None)
         };
@@ -1714,7 +1855,7 @@ fn print_human_report(doc: &CliSubscriptionsDocument) {
         let checked = local_time(Some(reported.checked_at), zone);
         let stale = if reported.stale { " (stale)" } else { "" };
         println!(
-            "  last checked: {}{stale}",
+            "  provider last checked: {}{stale}",
             checked.as_deref().unwrap_or("unavailable")
         );
         if let Some(ec) = &reported.extra_credits {
@@ -1788,14 +1929,31 @@ fn print_human_report(doc: &CliSubscriptionsDocument) {
             let Some(act) = activities.get(idx) else {
                 continue;
             };
+            println!("    local collection: {}", act.collection.describe(zone));
+            if act.bounds.as_ref().is_some_and(|b| b.used_rolling_fallback) {
+                println!(
+                    "    local window: rolling {} (provider reset unavailable)",
+                    format_window_name(rwin.duration_minutes)
+                );
+            }
+            use CliActivityStatus::Analyzed;
             match act.status {
-                LocalActivityStatus::DurationUnavailable => {
+                CliActivityStatus::CollectionUnavailable => {
+                    println!("    local activity: unavailable");
+                }
+                CliActivityStatus::SnapshotBeforeWindow => {
+                    println!("    local activity: unavailable (snapshot predates this window)");
+                    if act.collection.snapshot == Snapshot::Ready {
+                        println!("    Refresh with --refresh --wait 30 to check this window.");
+                    }
+                }
+                Analyzed(LocalActivityStatus::DurationUnavailable) => {
                     println!("    local activity: window duration unavailable");
                 }
-                LocalActivityStatus::ScopeUnmappable => {
+                Analyzed(LocalActivityStatus::ScopeUnmappable) => {
                     println!("    local activity: model scope mapping unavailable");
                 }
-                LocalActivityStatus::NoLocalActivity => {
+                Analyzed(LocalActivityStatus::NoLocalActivity) => {
                     if rwin.used_percent.is_some_and(|p| p > 0.0) {
                         println!(
                             "    local activity: none observed in window (external or unobserved usage)"
@@ -1804,13 +1962,13 @@ fn print_human_report(doc: &CliSubscriptionsDocument) {
                         println!("    local activity: none observed in window");
                     }
                 }
-                LocalActivityStatus::Observed => {
+                Analyzed(LocalActivityStatus::Observed) => {
                     let basis_label = match act.basis.effective {
                         AttributionBasis::EstimatedCost => "est_cost",
                         AttributionBasis::Tokens => "tokens",
                     };
                     println!(
-                        "    local activity share during window (basis: {basis_label}; provider does not attribute quota by repo/folder):"
+                        "    local activity share during window (basis: {basis_label}; independent of subscription quota):"
                     );
                     match doc.group {
                         BreakdownGroup::Folder => {
@@ -2571,6 +2729,67 @@ mod tests {
         );
         assert_eq!(empty.status, LocalActivityStatus::NoLocalActivity);
         assert!(empty.repos.is_empty());
+    }
+
+    #[test]
+    fn cli_only_reports_zero_for_a_collected_mappable_window() {
+        use super::super::Status;
+        let window = Window {
+            scope: None,
+            duration_minutes: Some(300),
+            used_percent: Some(0.0),
+            resets_at: Some(20_000),
+        };
+        let analyze = |win: &Window, state, at| {
+            let activity = analyze_window_local_activity(
+                &[],
+                &WorkspaceLookup::default(),
+                Provider::Codex,
+                win,
+                10_000,
+                false,
+                AttributionBasis::Tokens,
+                10_000,
+            );
+            serde_json::to_value(CliWindowActivity::new(
+                LocalCollection::new(state, at),
+                activity,
+            ))
+            .unwrap()
+        };
+        let ready = analyze(&window, Status::Ready, Some(2_000_000));
+        assert_eq!(ready["status"], "no_local_activity");
+        assert_eq!(ready["local_totals"]["tokens"], 0);
+        for state in [
+            Status::Ready,
+            Status::Unavailable,
+            Status::Disabled,
+            Status::Scanning,
+            Status::Failed,
+        ] {
+            let cold = analyze(&window, state, None);
+            assert_eq!(cold["status"], "collection_unavailable");
+            assert!(cold["local_totals"].is_null());
+            assert!(cold["unpriced_records"].is_null());
+        }
+        for state in [Status::Scanning, Status::Failed] {
+            let cached = analyze(&window, state, Some(2_000_000));
+            assert_eq!(cached["collection"]["snapshot"], "previous");
+            assert_eq!(cached["local_totals"]["tokens"], 0);
+            let old = analyze(&window, state, Some(1_999_999));
+            assert_eq!(old["status"], "snapshot_before_window");
+            assert!(old["local_totals"].is_null());
+        }
+        let unknown = analyze(
+            &Window {
+                duration_minutes: None,
+                ..window
+            },
+            Status::Ready,
+            Some(2_000_000),
+        );
+        assert_eq!(unknown["status"], "duration_unavailable");
+        assert!(unknown["local_totals"].is_null());
     }
 
     #[test]

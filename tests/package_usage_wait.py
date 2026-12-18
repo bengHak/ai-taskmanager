@@ -1,4 +1,4 @@
-"""Run the dashboard refresh wait against the exact binaries in a release ZIP."""
+"""Run dashboard and subscription refresh checks against the exact binaries in a release ZIP."""
 import hashlib
 import json
 import os
@@ -10,6 +10,7 @@ import tempfile
 import time
 import zipfile
 
+from subscription_freshness import exercise_subscription_freshness
 from usage_dashboard import EXE, ROOT, THREAD, antigravity_db, logs, orca_session_root, put
 
 
@@ -47,6 +48,7 @@ def exercise(package, bins, root):
     cli = bins / ("aitm" + EXE)
     version = json.loads((package / "extension/manifest.json").read_text())["version"]
     assert subprocess.check_output([cli, "--version"], env=env, timeout=10).decode().strip() == f"aitm {version}"
+    print(f"Packaged CLI and extension match version {version}.", flush=True)
     query = ["--query", json.dumps({"period": {"Custom": ["2026-11-02", "2026-11-02"]},
                                     "group": "Hour", "clients": ["codex"]})]
     dashboard = [cli, "usage", "dashboard", *query]
@@ -176,6 +178,8 @@ def exercise(package, bins, root):
             except subprocess.TimeoutExpired:
                 daemon.kill()
 
+    exercise_subscription_freshness(bins, root, env, until)
+
     # Restart from the extracted ZIP with the warm profile. Use the real
     # sibling helper, without the gate or an explicit binary override.
     for name in ("AITM_TOKSCALE_BIN", "AITM_TEST_SCAN_GATE", "AITM_TEST_REAL_EVENTS"):
@@ -226,7 +230,7 @@ def main(archive):
         exercise(package, bins, root)
         with archive.open("rb") as data:
             digest = hashlib.file_digest(data, "sha256").hexdigest()
-        print(f"Passed usage refresh wait acceptance for {archive.name} (ZIP SHA-256 {digest}).")
+        print(f"Passed usage refresh wait and subscription freshness acceptance for {archive.name} (ZIP SHA-256 {digest}).")
 
 
 if __name__ == "__main__":

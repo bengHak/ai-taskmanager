@@ -41,7 +41,7 @@ jobs:
       - if: runner.os == 'macOS'
         run: python scripts/package_macos.py --abtop target/helper/bin/abtop
       - if: runner.os == 'macOS'
-        name: Verify bounded Usage dashboard refresh from the macOS ZIP
+        name: Verify Usage refresh and subscription freshness from the macOS ZIP
         run: python tests/package_usage_wait.py target/AITM-macos-*.zip
       - if: runner.os == 'macOS'
         name: Verify Chrome host removal from the macOS ZIP
@@ -60,7 +60,7 @@ jobs:
       - if: runner.os == 'Windows'
         run: python scripts/package_windows.py --bin-dir target/release --abtop target/helper/bin/abtop.exe
       - if: runner.os == 'Windows'
-        name: Verify bounded Usage dashboard refresh from the Windows ZIP
+        name: Verify Usage refresh and subscription freshness from the Windows ZIP
         run: python tests/package_usage_wait.py target/AITM-windows-x64.zip
       - if: runner.os == 'Windows'
         name: Verify Monitor preview, first Chrome session, and host removal from the Windows ZIP
