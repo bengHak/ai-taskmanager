@@ -1,12 +1,15 @@
 """Check running and waiting summaries with debug and bundled binaries."""
 from contextlib import closing
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
 import subprocess
 import tempfile
 import time
+
+REPORTS = ("--running-models", "--waiting-models", "--waiting-sessions")
 
 
 def exercise_running_models(cli, daemon, env):
@@ -17,22 +20,23 @@ def exercise_running_models(cli, daemon, env):
         def run(*args, check=True, stdin=b""):
             result = subprocess.run([cli, *args], env=env, input=stdin,
                                     capture_output=True, check=check, timeout=15)
-            if "--running-models" in args or "--waiting-models" in args:
+            if any(flag in args for flag in REPORTS):
                 assert b"PRIVATE" not in result.stdout + result.stderr
                 assert b"\x1b" not in result.stdout + result.stderr
             return result
 
         def unavailable():
-            for flag in ("--running-models", "--waiting-models"):
+            for flag in REPORTS:
                 for options in ((), ("--json",)):
                     result = run("snapshot", flag, *options, check=False)
                     assert result.returncode and not result.stdout and b"unavailable" in result.stderr
 
         for args in (("--help",), ("snapshot", "--help")):
             help_text = run(*args).stdout
-            assert b"--running-models" in help_text and b"--waiting-models" in help_text
-        for flag, other in (("--running-models", "--waiting-models"), ("--waiting-models", "--running-models")):
-            for options in ((other,), (flag,), ("--PRIVATE",), ("--json", "--json")):
+            assert all(flag.encode() in help_text for flag in REPORTS)
+        invalid_options = [(other,) for other in REPORTS] + [("--PRIVATE",), ("--json", "--json")]
+        for flag in REPORTS:
+            for options in invalid_options:
                 invalid = run("snapshot", flag, *options, check=False)
                 assert invalid.returncode and not invalid.stdout and b"Usage:" in invalid.stderr
         unavailable()
@@ -56,7 +60,7 @@ def exercise_running_models(cli, daemon, env):
           "offline and error handling, incompatible flags and full snapshot compatibility.", flush=True)
 
 
-def expect_waiting(run, *rows):
+def expect_waiting(run, *rows, expected_hashes=None):
     keys = ("approval", "input", "other", "unreported")
     totals = dict.fromkeys(keys, 0)
     groups = []
@@ -77,22 +81,94 @@ def expect_waiting(run, *rows):
     data = run("snapshot", "--waiting-models", "--json").stdout
     assert json.loads(data) == expected, data
     assert run("snapshot", "--json", "--waiting-models").stdout == data
-    output = run("snapshot", "--waiting-models").stdout.decode().splitlines()
+    text = run("snapshot", "--waiting-models").stdout
+    output = text.decode().splitlines()
     assert output == [f"Waiting sessions now: {total}  {labels(totals)}", *lines], output
+    if expected_hashes:
+        hashes = tuple(hashlib.sha256(raw).hexdigest() for raw in (text, data))
+        assert hashes == expected_hashes, hashes
+        print(f"Waiting models match v0.1.93 SHA-256: text={hashes[0]} json={hashes[1]}", flush=True)
     return json.loads(data)
+
+
+def expect_sessions(run, *rows):
+    sessions = []
+    for provider, model, identifier, reason in rows:
+        row = dict(provider=provider, model=model, reason=reason)
+        if isinstance(identifier, tuple):
+            pair = json.dumps(identifier, ensure_ascii=False, separators=(",", ":")).encode()
+            row["session_ref"] = hashlib.sha256(pair).hexdigest()[:24]
+        else:
+            row["session_id"] = identifier
+        sessions.append(row)
+    sessions.sort(key=lambda s: (s["provider"], s["model"] or "", "session_ref" in s,
+                                 s.get("session_id") or s.get("session_ref")))
+    data = run("snapshot", "--waiting-sessions", "--json").stdout
+    assert json.loads(data) == dict(scope="now", waiting_sessions=len(rows), sessions=sessions), data
+    assert run("snapshot", "--json", "--waiting-sessions").stdout == data
+    lines = [f"Waiting sessions now: {len(rows)}"]
+    for row in sessions:
+        model = json.dumps(row["model"]) if row["model"] is not None else "unreported"
+        label = f'session="{row["session_id"]}"' if "session_id" in row else f'ref={row["session_ref"]}'
+        lines.append(f'  {row["provider"]}  model={model}  {label}  reason={row["reason"]}')
+    output = run("snapshot", "--waiting-sessions").stdout.decode().splitlines()
+    assert output == lines, output
+
+
+def replay_event(run, provider, session_id, seq, kind, **payload):
+    event = dict(schema_version=1, source_id=provider, session_id=session_id,
+                 observer_id=f"PRIVATE_observer_{session_id}", epoch=1, seq=seq,
+                 event_id=f"PRIVATE_{session_id}_{seq}", request_id="PRIVATE_request", run_id="PRIVATE_run",
+                 observed_at=datetime.now(timezone.utc).isoformat(), evidence="PRIVATE_event", kind=kind)
+    if payload:
+        event["payload"] = payload
+    run("replay", stdin=(json.dumps(event) + "\n").encode())
+
+
+def check_same_model(run, expect_running):
+    ids = ("sample-A", "sample-B")
+    # The v0.1.93 aggregate bytes are identical across swaps with the same counts.
+    hashes_by_count = {
+        2: ("d949425f888198ae44b32b7fa7c76bbefaecb84095cbc9169aae550895a196ff",
+            "be20c39825a54dc18d055431a7c3b5e963e3b86103b4322c1946bcdb11a3ab51"),
+        1: ("2309ac789da266deb0dfb1e293316e19b8376ed87ed16c6bd7561f584b0345a5",
+            "3197c2f51ae0cd0c53a2e0012d50fccf924cba916eaafb11ffbd316bc8564de3"),
+        0: ("057e04ac69942e8b91de01a55a0d2b7ec87ef2cc48de7150d9f51d08550ff0de",
+            "8df837bbc7bb31a97de6ae87f860053d25c739075ac5d0ac4f80db7e7416e85a"),
+    }
+    stages = [("approval", "input"), ("input", "approval"), (None, "approval"),
+              ("approval", None), (None, None)]
+    for seq, reasons in enumerate(stages, 1):
+        expected = dict(zip(ids, reasons, strict=True))
+        for sid, reason in expected.items():
+            if reason:
+                replay_event(run, "Codex", sid, seq, "input.required", reason=reason)
+            else:
+                replay_event(run, "Codex", sid, seq, "run.active")
+        full = json.loads(run("snapshot").stdout)["sessions"]
+        observed = {}
+        for session in full:
+            assert session["source"] == "Codex" and session["local"]["model"] == "fixture-mini"
+            current, = session["runs"].values()
+            observed[session["id"]] = (current["phase"], current.get("waiting_reason"))
+        assert observed == {sid: ("Waiting" if r else "Active", r) for sid, r in expected.items()}, observed
+        rows = [("Codex", "fixture-mini", sid, r) for sid, r in expected.items() if r]
+        expect_sessions(run, *rows)
+        waiting = [("Codex", "fixture-mini", reasons.count("approval"), reasons.count("input"), 0, 0)]
+        report = expect_waiting(run, *(waiting if rows else []), expected_hashes=hashes_by_count[len(rows)])
+        assert report["waiting_sessions"] == len(rows)
+        active = reasons.count(None)
+        expect_running(*([("Codex", "fixture-mini", active)] if active else []))
+        print(f"Codex fixture-mini (text, JSON, counts and full snapshot): "
+              f"sample-A={reasons[0] or 'active'} sample-B={reasons[1] or 'active'} waiting={len(rows)}",
+              flush=True)
 
 
 def check_waiting_replay(run, expect_running):
     providers = ("Claude Code", "Codex", "OpenClaw")
 
     def emit(provider, seq, kind, **payload):
-        event = dict(schema_version=1, source_id=provider, session_id=f"PRIVATE_{provider}",
-                     observer_id=f"PRIVATE_observer_{provider}", epoch=1, seq=seq,
-                     event_id=f"PRIVATE_{provider}_{seq}", request_id="PRIVATE_request", run_id="PRIVATE_run",
-                     observed_at=datetime.now(timezone.utc).isoformat(), evidence="PRIVATE_event", kind=kind)
-        if payload:
-            event["payload"] = payload
-        run("replay", stdin=(json.dumps(event) + "\n").encode())
+        replay_event(run, provider, f"PRIVATE_{provider}", seq, kind, **payload)
 
     for provider in providers:
         emit(provider, 1, "request.submitted")
@@ -121,6 +197,8 @@ def check_waiting_replay(run, expect_running):
                    for p, (phase, r) in states.items() if phase == "Waiting"]
         running = [(p, None, 1) for p, (phase, _) in states.items() if phase == "Generating"]
         report = expect_waiting(run, *sorted(waiting))
+        expect_sessions(run, *((p, None, (p, f"PRIVATE_{p}"), r)
+                               for p, (phase, r) in states.items() if phase == "Waiting"))
         active = expect_running(*sorted(running))
         print(f"Replay {stage + 1} (text, JSON and full state): waiting={report['waiting_sessions']} "
               f"approval={report['reasons']['approval']} input={report['reasons']['input']} "
@@ -161,6 +239,11 @@ def check_snapshots(run, db):
 
     expect()
     expect_waiting(run)
+    expect_sessions(run)
+    save(*(session("Codex", sid, "fixture-mini", id=sid) for sid in ("sample-B", "sample-A")))
+    check_same_model(run, expect)
+    with db:
+        db.execute("DELETE FROM sessions WHERE source='Codex' AND id IN ('sample-A', 'sample-B')")
     replayed = check_waiting_replay(run, expect)
     # Reset the three synthetic projections before the independent storage fixtures.
     with db:
@@ -235,8 +318,8 @@ def check_snapshots(run, db):
     blocked["runs"]["PRIVATE_RUN_0"]["waiting_reason"] = "approval"
     save(
         concurrent, blocked,
-        waiting("Codex", "ask", "shared", " approval "),
-        waiting("Claude Code", "ask", "shared", "input"),
+        waiting("Codex", "ask", "shared", " approval ", id="ask"),
+        waiting("Claude Code", "ask", "shared", "input", id="ask"),
         waiting("Codex", "custom", "shared", "PRIVATE approval requested\n\x1b[2J /PRIVATE/path"),
         waiting("Codex", "unknown-value", "shared", "confirm"),
         waiting("Codex", "empty", "   ", " "),
@@ -259,6 +342,39 @@ def check_snapshots(run, db):
     tail = [("Codex", "unreported", 0, 0, 0, 1), ("Ollama", None, 1, 0, 0, 0),
             ("Other", "safe", 0, 1, 0, 0)]
     expect_waiting(run, *fixed, ("Codex", "shared", 1, 1, 2, 0), *tail)
+    unchanged = [
+        ("ChatGPT", None, ("ChatGPT · a1b2c3d4", "PRIVATE_await"), "input"),
+        ("Claude Code", "quiet", ("Claude Code", "PRIVATE_quiet-wait"), "approval"),
+        ("Claude Code", "shared", "ask", "input"),
+        ("Codex", None, ("Codex", "PRIVATE_blocked"), "unreported"),
+        ("Codex", None, ("Codex", "PRIVATE_empty"), "unreported"),
+        ("Codex", "shared", "ask", "approval"),
+        ("Codex", "shared", ("Codex", "PRIVATE_custom"), "other"),
+        ("Codex", "shared", ("Codex", "PRIVATE_unknown-value"), "other"),
+        ("Codex", "unreported", ("Codex", "PRIVATE_missing-reason"), "unreported"),
+        ("Ollama", None, ("Ollama", "PRIVATE_unsafe-wait"), "approval"),
+        ("Other", "safe", ("PRIVATE\x1b[2J", "PRIVATE_unsafe-source"), "input"),
+    ]
+    expect_sessions(run, *unchanged, ("Codex", "shared", ("Codex", "PRIVATE_waiting"), "input"))
     concurrent["local"]["model"] = "next"
     save(concurrent)
     expect_waiting(run, *fixed, ("Codex", "next", 0, 1, 0, 0), ("Codex", "shared", 1, 0, 2, 0), *tail)
+    expect_sessions(run, *unchanged, ("Codex", "next", ("Codex", "PRIVATE_waiting"), "input"))
+
+    # Keep identical IDs in separate browser profiles distinct. Never shorten a
+    # long ID into a misleading common prefix or print untrusted raw data.
+    with db:
+        db.execute("DELETE FROM sessions")
+    profiles = ["ChatGPT · a1b2c3d4", "ChatGPT · a1b2c3d5"]
+    hidden = ["/PRIVATE/path", "echo PRIVATE", "sk-proj-PRIVATE-key", "PRIVATE\x1b[2J",
+              "PRIVATE\u202e", "z" * 50 + "A", "z" * 50 + "B"]
+    public = "0194d280-78f1-7068-93d9-deadbeef1234"
+    save(*(waiting(p, "tab", None, "input", id="tab") for p in profiles),
+         *(waiting("Codex", "hidden", None, "input", id=sid) for sid in hidden),
+         waiting("Codex", "uuid", "provider/sk-proj-PRIVATE-model", "approval", id=public),
+         waiting("Codex", "command", "$(echo PRIVATE)", "input", id="command"))
+    expect_sessions(run, *(("ChatGPT", None, (p, "tab"), "input") for p in profiles),
+                    *(("Codex", None, ("Codex", sid), "input") for sid in hidden),
+                    ("Codex", None, public, "approval"), ("Codex", None, "command", "input"))
+    print("Waiting sessions passed: shared IDs across providers and browser profiles, concurrent waits, "
+          "model changes, blocked agents, lost and expired leases, unsafe labels and stable references.", flush=True)
