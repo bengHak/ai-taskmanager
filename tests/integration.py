@@ -14,7 +14,7 @@ import threading
 import time
 
 from codex_doctor import exercise_repair, exercise_scoped_and_global_fix
-from command_stats import exercise_command_stats, exercise_outcome_pages
+from command_stats import exercise_command_stats, exercise_model_filter, exercise_outcome_pages
 from running_models import exercise_running_models
 from subscription_resets import exercise_subscription_resets
 
@@ -92,6 +92,7 @@ def exercise(home):
 
     daemon = start()
     try:
+        exercise_model_filter(CLI, env)
         exercise_outcome_pages(CLI, env)
         exercise_subscription_resets(CLI, env)
         e = dict(schema_version=1, event_id="ready", source_id="ChatGPT · fixture", session_id="test-web",

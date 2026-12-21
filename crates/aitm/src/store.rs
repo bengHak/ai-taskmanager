@@ -2406,6 +2406,10 @@ impl Store {
             filters.push("t.session_id=?");
             binds.push(SqlVal::Text(session.to_owned()));
         }
+        if let Some(model) = &query.model {
+            filters.push("t.model=?");
+            binds.push(SqlVal::Text(model.clone()));
+        }
         if let Some(model) = query.command_model.as_deref().filter(|s| !s.is_empty()) {
             filters.push("t.model=?");
             binds.push(SqlVal::Text(model.to_owned()));
@@ -2449,18 +2453,14 @@ impl Store {
         let mut tracker = failure_streaks.then(StreakTracker::default);
         // In streak mode keep intervening calls as boundaries. The membership
         // predicate moves to SELECT, so its parameters precede the WHERE binds.
-        let mut selected = COMMAND_CANDIDATES.to_owned();
-        if let Some((search, like)) = Self::stats_search(query) {
-            selected.push_str(" AND ");
-            selected.push_str(search);
-            if failure_streaks {
-                binds.insert(0, like);
-            } else {
-                binds.push(like);
-            }
-        }
-        if !failure_streaks {
+        let (mut selection, values) = Self::stats_selection(query);
+        selection.push(COMMAND_CANDIDATES);
+        let selected = selection.join(" AND ");
+        if failure_streaks {
+            binds.splice(..0, values);
+        } else {
             filters.push(&selected);
+            binds.extend(values);
         }
         let mut summary = Observation::new(outcomes);
         let mut groups = BTreeMap::new();
@@ -2612,24 +2612,32 @@ impl Store {
         (where_parts, binds)
     }
 
-    fn stats_search(
+    fn stats_selection(
         query: &tool_calls::StatsQuery,
-    ) -> Option<(&'static str, rusqlite::types::Value)> {
+    ) -> (Vec<&'static str>, Vec<rusqlite::types::Value>) {
+        let mut filters = Vec::new();
+        let mut binds = Vec::new();
+        if let Some(model) = &query.model {
+            // IS yields false for an unobserved model, including in the streak SELECT.
+            filters.push("t.model IS ?");
+            binds.push(model.clone().into());
+        }
         let search = query.search.trim().to_lowercase();
         if search.is_empty() {
-            return None;
+            return (filters, binds);
         }
         let escaped = escape_like(&search);
         let like = format!("%{escaped}%");
-        Some((
+        filters.push(
             "(lower(t.tool_name) LIKE :search ESCAPE '\\' \
               OR lower(t.canonical_name) LIKE :search ESCAPE '\\' \
               OR lower(coalesce(t.target_summary,'')) LIKE :search ESCAPE '\\' \
               OR lower(coalesce(t.model,'')) LIKE :search ESCAPE '\\' \
               OR lower(t.source) LIKE :search ESCAPE '\\' \
               OR lower(coalesce(t.command_label,'')) LIKE :search ESCAPE '\\')",
-            like.into(),
-        ))
+        );
+        binds.push(like.into());
+        (filters, binds)
     }
 
     pub fn tool_call_stats(
@@ -2644,10 +2652,9 @@ impl Store {
             .then(|| self.tool_command_stats(query, now_ms))
             .transpose()?;
         let (mut where_parts, mut binds) = Self::stats_scope(query, now_ms);
-        if let Some((search, like)) = Self::stats_search(query) {
-            where_parts.push(search);
-            binds.push(like);
-        }
+        let (selection, values) = Self::stats_selection(query);
+        where_parts.extend(selection);
+        binds.extend(values);
         let where_sql = if where_parts.is_empty() {
             String::new()
         } else {
@@ -3867,6 +3874,35 @@ mod tests {
 
         list.offset = 0;
         list.model = Some("fixture-model".into());
+        let filtered = StatsQuery {
+            model: list.model.clone(),
+            ..query.clone()
+        };
+        let stats = store.tool_call_stats(&filtered, now).unwrap();
+        assert_eq!(stats.summary.total_calls, 2);
+        assert_eq!(stats.commands.unwrap().current.shell_calls, 2);
+        let report = store
+            .command_stats(&filtered, now, false, false, false)
+            .unwrap();
+        let git = report
+            .by_command
+            .iter()
+            .find(|(name, _)| *name == command.name)
+            .unwrap();
+        assert_eq!(git.1.calls, 1);
+        assert_eq!(git.1.failed, 1);
+        assert_eq!(
+            store
+                .list_command_tool_calls(&list, &command, now)
+                .unwrap()
+                .total,
+            1
+        );
+        let failures = store
+            .list_failed_command_calls(&list, &command, now)
+            .unwrap();
+        assert_eq!(failures.total, 1);
+        assert_eq!(failures.items[0].call_uid, "status");
         list.status = Some(ToolCallStatus::Failed);
         let failed = store.list_command_tool_calls(&list, &command, now).unwrap();
         assert_eq!(failed.total, 1);

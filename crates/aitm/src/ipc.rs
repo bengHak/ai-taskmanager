@@ -300,6 +300,9 @@ pub struct Reply {
     pub tool_call_stats: Option<crate::tool_calls::StatsResponse>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_stats: Option<crate::tool_calls::commands::CommandReport>,
+    // Older collectors can ignore unknown query fields. Confirm filtering on this very reply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tool_model_filtered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

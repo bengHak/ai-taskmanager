@@ -757,7 +757,8 @@ def main():
             for target in ("argument-only", "qa-other-client", "qa-other-model", "qa-older"):
                 absent(target)
             capture("02-command-log")
-            button(tr("오류", "Failed"))
+            # The English "Failed commands" toggle also starts with "Failed".
+            press("tc-log-status-failed")
             log(1)
             absent("qa-legacy")
             button("exec_command · git status --short qa-failure")

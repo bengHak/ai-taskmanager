@@ -843,6 +843,7 @@ impl GlobalState {
         StatsQuery {
             source: source.map(str::to_owned),
             session_id: self.session_filter.as_ref().map(|((_, id), _)| id.clone()),
+            model: None,
             window: self.window,
             group_by_canonical: self.group_by_canonical,
             search: search.trim().to_owned(),
@@ -911,6 +912,7 @@ impl SessionState {
         StatsQuery {
             source: Some(key.0.clone()),
             session_id: Some(key.1.clone()),
+            model: None,
             window: TimeWindow::All,
             group_by_canonical: false,
             search: String::new(),

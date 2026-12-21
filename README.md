@@ -160,6 +160,16 @@ aitm tool-calls --stats --by-command --source Codex --since 24h --json
 
 Use `--source S`, `--session ID`, `--since 1h|24h|7d|30d|all` and `--search TEXT` together or separately. Include the source when session IDs overlap across clients. The default `all` includes undated calls. Rolling periods use the start time. Future starts are excluded. Search matches the same fields as tool statistics, including saved previews, models and command labels. The report shows the period and active filters without printing session IDs, search terms or uncatalogued source names.
 
+To compare models, copy an observed name from `by_model` in the first report below. Repeat the next two commands with each name, keeping the source and period fixed.
+
+```sh
+aitm tool-calls --stats --source Codex --since 1h --json
+aitm tool-calls --source Codex --since 1h --model gpt-5.3-codex --stats --by-command --outcomes
+aitm tool-calls --source Codex --since 1h --model gpt-5.3-codex --status failed --json
+```
+
+`--model NAME` matches the exact, case-sensitive model recorded on each call. It excludes calls with no observed model and combines with the other filters before paging or aggregation in list mode and all statistics modes. Without `--source`, the same name matches across providers. Unknown names return no matches. Command reports mark the model as `filtered` without echoing the name. Use the matching collector because the CLI rejects unconfirmed model filters. The last example lists failed tool calls. A command can also fail inside an interrupted call.
+
 The summary and each `by_command` row show `calls`, `known_outcomes`, `failed`, `timed`, `total_elapsed_ms` and `mean_elapsed_ms`. Only observed command outcomes contribute to failures. Only terminal calls with a valid observed start and end contribute to elapsed time, including zero-length spans. The mean divides total milliseconds by the timed count and drops fractional milliseconds. With no relevant samples, failures or elapsed values read `unavailable` in text and `null` in JSON. A measured zero stays `0`.
 
 Rows are sorted by call count descending, then by command name. Unrecognized shell calls share the `Unclassified` row. Command labels omit arguments, paths and output. Omit `--by-command` for the usual tool breakdown, or use `--canonical` instead for canonical tool names. `--by-command` requires `--stats` and conflicts with `--canonical` and `--ingest`. The list options `--tool`, `--status`, `--limit`, `--offset` and `--oldest` cannot be used with `--stats`.
@@ -174,7 +184,7 @@ Each command adds `p50_elapsed_ms` and `p95_elapsed_ms`. For each label, take al
 
 To find which commands failed repeatedly in a session, run `aitm tool-calls --stats --by-command --failure-streaks --since 24h` with optional `--json`. This ranks commands by calls in streaks, then all matching calls (both descending), then name. Ordinary totals stay intact. The summary and each command add `failure_streaks` with the number of distinct `runs`, their `calls`, the `timed` subset and its summed `total_elapsed_ms`. Two failures measured at 9,000 ms each count as one run, two calls and 18,000 ms. With no measured spans the sum is unavailable.
 
-A run is a maximal sequence of at least two known failures of the same recognized label, ordered by start within one source and session in the selected period. A success, unknown result, other tool or label, unclassified call or search miss breaks the sequence. Tied starts and calls with observed overlaps are excluded from runs and break them. Undated calls have no place in the sequence. A missing end leaves timing unknown. Labels can cover different arguments, and a streak alone establishes no retry, cause or potential savings.
+A run is a maximal sequence of at least two known failures of the same recognized label, ordered by start within one source and session in the selected period. A success, unknown result, other tool or label, unclassified call or call excluded by search or model breaks the sequence. Tied starts and calls with observed overlaps are excluded from runs and break them. Undated calls have no place in the sequence. A missing end leaves timing unknown. Labels can cover different arguments, and a streak alone establishes no retry, cause or potential savings.
 
 ### Token Usage
 

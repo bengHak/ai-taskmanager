@@ -183,6 +183,7 @@ fn main() -> Result<()> {
             let mut tool_calls_page = None;
             let mut tool_call_stats = None;
             let mut command_stats = None;
+            let mut tool_model_filtered = false;
             let mut tool_calls_revision = None;
             let mut quota_history = None;
             let mut session_tool_rollups = None;
@@ -215,6 +216,7 @@ fn main() -> Result<()> {
                         let now_ms = chrono::Utc::now().timestamp_millis();
                         let store = db.lock().unwrap();
                         let page = store.list_tool_calls(&query, now_ms)?;
+                        tool_model_filtered = query.model.as_deref().is_some_and(|m| !m.is_empty());
                         tool_calls_revision = Some(page.revision);
                         tool_calls_page = Some(page);
                         return Ok(None);
@@ -241,6 +243,7 @@ fn main() -> Result<()> {
                         let now_ms = chrono::Utc::now().timestamp_millis();
                         let store = db.lock().unwrap();
                         let stats = store.tool_call_stats(&query, now_ms)?;
+                        tool_model_filtered = query.model.is_some();
                         tool_calls_revision = Some(stats.revision);
                         tool_call_stats = Some(stats);
                         return Ok(None);
@@ -259,6 +262,7 @@ fn main() -> Result<()> {
                             latency,
                             outcomes,
                         )?);
+                        tool_model_filtered = query.model.is_some();
                         return Ok(None);
                     }
                     Request::RecordToolCalls { records } => {
@@ -697,6 +701,7 @@ fn main() -> Result<()> {
                     tool_calls: tool_calls_page,
                     tool_call_stats,
                     command_stats,
+                    tool_model_filtered,
                     tool_calls_revision,
                     error: None,
                     error_code: None,
@@ -725,6 +730,7 @@ fn main() -> Result<()> {
                         tool_calls: None,
                         tool_call_stats: None,
                         command_stats: None,
+                        tool_model_filtered: false,
                         tool_calls_revision: None,
                         error: Some(e.to_string()),
                         error_code,

@@ -24,11 +24,15 @@ Use the exact source shown in AITM. Add --json for a redacted report.
 Exit 0 for diagnosis or at least one verified repair. Exit 2 if no repair was verified.";
 
 const TOOL_CALLS_HELP: &str = "Usage:
-  aitm tool-calls [--source S] [--session ID] [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
+  aitm tool-calls [--source S] [--session ID] [--model NAME]
+                  [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
                   [--tool NAME] [--canonical] [--status ST] [--limit N] [--offset N] [--oldest]
   aitm tool-calls --stats [--canonical | --by-command [--failure-streaks | --latency | --outcomes]]
-                  [--source S] [--session ID]
+                  [--source S] [--session ID] [--model NAME]
                   [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
+--model matches the exact, case-sensitive model recorded on each call before paging
+or aggregation. Calls without a model are excluded. Use --source to select a provider.
+Model filtering requires the matching collector.
 List mode: --canonical matches --tool against canonical names.
 Stats mode: --canonical groups by canonical tool name. --by-command groups shell calls
 by recognized command or Unclassified. Both use the full filtered set (default period: all).
@@ -36,12 +40,12 @@ Command failures count only known outcomes. Total and mean elapsed time in milli
 use timed calls only. Missing measurements are unavailable (null in JSON).
 Add --outcomes to --stats --by-command for succeeded and failed calls, timed counts
 and summed elapsed milliseconds per label and overall. Unknown outcomes are counted
-separately. Overlapping spans each contribute their full duration.
+separately. Totals sum measured spans, including overlaps, and can exceed wall time.
 Add --latency to --stats --by-command for P50 and P95 elapsed milliseconds per label.
 Use all n timed calls after filters and before pagination, including zero. Each percentile
 is the value at rank ceil(p*n/100) in ascending order, starting at rank 1.
 Add --failure-streaks to --stats --by-command to rank by calls in runs of 2+ consecutive
-known failures of the same label per source and session, in start order. Search gaps,
+known failures of the same label per source and session, in start order. Model or search gaps,
 other calls, tied starts and observed overlaps break runs. Streak time sums timed calls.";
 
 fn doctor_command(mut args: impl Iterator<Item = String>) -> Result<()> {
@@ -1232,6 +1236,14 @@ impl CommandStatsLine {
     }
 }
 
+fn checked_tool_reply(reply: Reply, model_requested: bool) -> Result<Reply> {
+    ensure!(
+        !model_requested || reply.tool_model_filtered,
+        "--model requires the collector from the matching AITM package"
+    );
+    Ok(reply)
+}
+
 fn print_command_stats(
     query: tool_calls::StatsQuery,
     json_out: bool,
@@ -1259,15 +1271,17 @@ fn print_command_stats(
         TimeWindow::Days30 => "30d",
         TimeWindow::All => "all",
     };
-    let report = send(Request::CommandStats {
+    let model_requested = query.model.is_some();
+    let reply = send(Request::CommandStats {
         query,
         failure_streaks,
         latency,
         outcomes,
     })
-    .context("cannot load command stats, use the collector from the matching AITM package")?
-    .command_stats
-    .context("missing command stats report")?;
+    .context("cannot load command stats, use the collector from the matching AITM package")?;
+    let report = checked_tool_reply(reply, model_requested)?
+        .command_stats
+        .context("missing command stats report")?;
     ensure!(
         !failure_streaks || report.summary.failure_streaks.is_some(),
         "failure streaks require the collector from the matching AITM package"
@@ -1302,14 +1316,22 @@ fn print_command_stats(
             "summary": summary,
             "by_command": rows,
         });
+        if model_requested {
+            output["scope"]["model"] = "filtered".into();
+        }
         if failure_streaks {
             output["streak_definition"] = STREAK_DEFINITION.into();
             output["order"] = STREAK_ORDER.into();
         }
         println!("{}", serde_json::to_string_pretty(&output)?);
     } else {
+        let model = if model_requested {
+            " | Model: filtered"
+        } else {
+            ""
+        };
         println!(
-            "By command | Source: {source} | Session: {session} | Search: {search} | Period: {period}"
+            "By command | Source: {source} | Session: {session}{model} | Search: {search} | Period: {period}"
         );
         if failure_streaks {
             println!("{STREAK_DEFINITION}. {STREAK_ORDER}.");
@@ -1325,6 +1347,7 @@ fn print_command_stats(
 fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut source = None;
     let mut session_id = None;
+    let mut model = None;
     let mut tool = None;
     let mut canonical = false;
     let mut status = None;
@@ -1345,6 +1368,15 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
         match arg.as_str() {
             "--source" => source = Some(args.next().context("missing --source value")?),
             "--session" => session_id = Some(args.next().context("missing --session value")?),
+            "--model" => {
+                ensure!(model.is_none(), "specify --model only once");
+                let name = args.next().context("missing --model value")?;
+                ensure!(
+                    !name.trim().is_empty() && !name.starts_with("--") && name != "-h",
+                    "expected a non-empty --model value"
+                );
+                model = Some(name);
+            }
             "--tool" => tool = Some(args.next().context("missing --tool value")?),
             "--canonical" => canonical = true,
             "--status" => {
@@ -1423,6 +1455,7 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
     }
 
     if ingest {
+        ensure!(model.is_none(), "--model cannot be combined with --ingest");
         #[derive(serde::Deserialize)]
         struct RawIngest {
             source: String,
@@ -1494,6 +1527,7 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
         return Ok(());
     }
 
+    let model_requested = model.is_some();
     if stats {
         let list_options: Vec<_> = [
             (tool.is_some(), "--tool"),
@@ -1513,6 +1547,7 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
         let query = tool_calls::StatsQuery {
             source,
             session_id,
+            model,
             window,
             group_by_canonical: canonical,
             search,
@@ -1522,7 +1557,7 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
         if by_command {
             return print_command_stats(query, json_out, failure_streaks, latency, outcomes);
         }
-        let report = send(Request::ToolCallStats { query })?
+        let report = checked_tool_reply(send(Request::ToolCallStats { query })?, model_requested)?
             .tool_call_stats
             .context("missing tool-call stats report")?;
         if json_out {
@@ -1570,7 +1605,7 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
             canonical_name,
             category: None,
             status,
-            model: None,
+            model,
             search,
             window,
             order: if oldest {
@@ -1581,7 +1616,7 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
             offset: offset.unwrap_or_default(),
             limit: limit.unwrap_or(tool_calls::DEFAULT_LIST_LIMIT),
         };
-        let page = send(Request::ToolCalls { query })?
+        let page = checked_tool_reply(send(Request::ToolCalls { query })?, model_requested)?
             .tool_calls
             .context("missing tool-calls list")?;
         if json_out {
@@ -2159,6 +2194,13 @@ fn build_demo_tool_calls(fixture: &DemoFixture, epoch_ms: i64) -> Vec<tool_calls
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_tool_reply_is_only_valid_without_a_model_filter() {
+        let legacy = || serde_json::from_str(r#"{"snapshot":null,"error":null}"#).unwrap();
+        assert!(checked_tool_reply(legacy(), false).is_ok());
+        assert!(checked_tool_reply(legacy(), true).is_err());
+    }
 
     fn has_hangul(s: &str) -> bool {
         s.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c))

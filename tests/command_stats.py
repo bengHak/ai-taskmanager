@@ -63,6 +63,9 @@ def seed(profile, now):
     for age in (120, 90):
         failure("PRIVATE_SEARCH", age, model="PRIVATE_MATCH%")
     add("cargo test", 500, False, age=105, session="PRIVATE_SEARCH")
+    for age, name in [(150, "gpt-5.3-codex"), (135, None), (120, "gpt-5.3-codex"),
+                      (105, "claude-sonnet-4"), (90, "gpt-5.3-codex"), (75, "gpt-5.3-codex")]:
+        failure("PRIVATE_MODELS", age, model=name)
     for age, elapsed in ((150, 9000), (135, None), (120, 0)):
         failure("PRIVATE_RUNS", age, elapsed)
     add("cargo test", 2000, False, age=105, session="PRIVATE_RUNS")
@@ -103,7 +106,9 @@ def command_checks(cli, env):
         data = json.loads(run(*args, "--json").stdout)
         lines = run(*args).stdout.decode().splitlines()
         scope = data["scope"]
-        assert lines[0] == (f"By command | Source: {scope['source']} | Session: {scope['session']} | "
+        model = " | Model: filtered" if "--model" in args else ""
+        assert scope.get("model") == ("filtered" if model else None)
+        assert lines[0] == (f"By command | Source: {scope['source']} | Session: {scope['session']}{model} | "
                             f"Search: {scope['search']} | Period: {data['period']}")
         streaks = "--failure-streaks" in args
         if streaks:
@@ -213,6 +218,100 @@ def outcomes(succeeded=(0, 0, None), failed=(0, 0, None), unknown=0):
         return dict(calls=calls, timed=timed, total_elapsed_ms=total)
 
     return dict(succeeded=bucket(*succeeded), failed=bucket(*failed), unknown_calls=unknown)
+
+
+def exercise_model_filter(cli, env):
+    """Reproduce the v0.1.94 model swap on the debug and both packaged collectors."""
+    run, report, metrics = command_checks(cli, env)
+    database = Path(env["AITM_HOME"]) / "events.sqlite3"
+    model = "PRIVATE_orbit"
+    sibling = model + "-lite"
+    session = "PRIVATE_SWITCH"
+    scope = ("--source", "Codex", "--since", "1h")
+    exact = (*scope, "--model", model)
+    assert b"--model" in run("--help").stdout
+    for args in [(), ("",), ("  ",), ("--stats",), (model, "--model", sibling), (model, "--ingest")]:
+        bad = run("--model", *args, check=False)
+        assert bad.returncode and not bad.stdout and b"--model" in bad.stderr and b"PRIVATE" not in bad.stderr
+
+    def read(*args):
+        return json.loads(run(*args, "--json").stdout)
+
+    unfiltered = None
+    now = int(time.time() * 1000)
+    for swap, total, failure, failed_ms in [(False, 13280, "cargo test", 8200), (True, 6520, "git status", 1200)]:
+        rows = []
+
+        def add(label, name, ms, failed=False, *, preview="PRIVATE_PAYLOAD", source="Codex", age=None):
+            i = len(rows)
+            start = now - (age or 3000 - 12 * i) * 1000
+            rows.append((source, session, f"PRIVATE_CALL_{i}", i, preview, "failed" if failed else "completed",
+                         start, start + ms if ms is not None else None, ms, name, now, label, failed))
+
+        a, b = (sibling, model) if swap else (model, sibling)
+        add("cargo test", a, 8200, True)
+        add("git status", b, 1200, True)
+        add("git status", a, 80)
+        add("cargo test", b, 320)
+        add("npm test", model, 0)
+        add("git diff", model, None)
+        add("rg", None, 1900, preview=model)
+        add("rg", "other", 2300, preview=model)
+        add("rg", model.upper(), 3100)
+        add("rg", "", 3700, preview=model)
+        for _ in range(200):
+            add("cargo check", model, 25)
+        add("rg", model, 6400, True, source="Claude Code")
+        add("rg", model, 8900, True, age=4500)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executemany(
+                """INSERT INTO tool_calls
+                   (source,session_id,call_uid,seq,tool_name,canonical_name,category,target_summary,
+                    status,started_at,ended_at,duration_ms,model,origin,updated_at,command_label,command_failed)
+                   VALUES (?,?,?,?,'exec_command','shell','shell',?,?,?,?,?,?,'transcript',?,?,?)""", rows)
+
+        expected = [r for r in rows if r[0] == "Codex" and r[6] >= now - 3600000 and r[9] == model]
+        reports = [run(*scope, "--stats", *mode, *fmt).stdout
+                   for mode in [(), ("--by-command",), ("--by-command", "--outcomes")] for fmt in [(), ("--json",)]]
+        assert unfiltered is None or unfiltered == reports
+        unfiltered = reports
+        pages = [read(*exact, "--oldest", "--limit", "200", "--offset", offset) for offset in ("0", "200")]
+        assert [(p["total"], len(p["items"]), p["has_more"]) for p in pages] == [(204, 200, True), (204, 4, False)]
+        assert [(c["call_uid"], c["model"], c.get("duration_ms")) for p in pages for c in p["items"]] == [
+            (r[2], model, r[8]) for r in expected]
+        assert b"Showing 1 of 204" in run(*exact, "--offset", "203", "--limit", "2").stdout
+        one, = read(*exact, "--session", session, "--status", "failed", "--tool", "shell",
+                    "--canonical", "--search", failure)["items"]
+        assert one["duration_ms"] == failed_ms
+        for mode, tool in [((), "exec_command"), (("--canonical",), "shell")]:
+            args = (*exact, "--stats", *mode)
+            data = read(*args)
+            row, = data["by_tool"]
+            assert (row["name"], row["call_count"], row["timed_count"], row["error_count"],
+                    row["total_duration_ms"]) == (tool, 204, 203, 1, total)
+            assert [m["model"] for m in data["by_model"]] == [model]
+            assert "Total: 204 | Unique: 1" in run(*args).stdout.decode()
+        assert report(*scope, "--search", model)["summary"] == metrics(210, 210, 2, 209, 25800, 123)
+        assert report(*exact)["summary"] == metrics(204, 204, 1, 203, total, total // 203)
+        data = report(*exact, "--outcomes")
+        assert data["summary"]["outcomes"] == outcomes((203, 202, total - failed_ms), (1, 1, failed_ms))
+        assert [(r["command"], r["total_elapsed_ms"]) for r in data["by_command"] if r["failed"]] == [
+            (failure, failed_ms)]
+        latency = {r["command"]: r["p95_elapsed_ms"] for r in report(*exact, "--latency")["by_command"]}
+        assert latency[failure] == failed_ms and latency["npm test"] == 0 and latency["git diff"] is None
+        assert report("--model", model, "--since", "1h")["summary"]["total_elapsed_ms"] == total + 6400
+        assert report("--model", model, "--source", "Codex")["summary"]["total_elapsed_ms"] == total + 8900
+        assert report(*scope, "--model", sibling)["summary"]["calls"] == 2
+        assert report(*exact, "--session", session, "--search", failure)["summary"] == metrics(
+            1, 1, 1, 1, failed_ms, failed_ms)
+        assert read(*exact, "--stats", "--search", failure)["summary"]["total_duration_ms"] == failed_ms
+        missing = (*scope, "--model", "PRIVATE_orbit%")
+        assert read(*missing)["total"] == read(*missing, "--stats")["summary"]["total_calls"] == 0
+        assert report(*missing, "--outcomes")["summary"]["outcomes"] == outcomes()
+        print(f"Exact model text + JSON, Codex 1h, pages 200+4, {failure} failed {failed_ms} ms, "
+              f"203 timed, {total} cumulative ms, substring 210 calls / 25800 ms.", flush=True)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("DELETE FROM tool_calls WHERE session_id=?", (session,))
 
 
 def exercise_outcome_pages(cli, env):
@@ -464,6 +563,11 @@ def exercise_streaks(profile, run, report, metrics):
         **metrics(1, 1, 1, 1, 100, 100), failure_streaks=streaks())
     search = summary("PRIVATE_SEARCH", "--since", "1h", "--source", "Codex", "--search", " private_match% ")
     assert search == dict(**metrics(2, 2, 2, 2, 200, 100), failure_streaks=streaks())
+    assert summary("PRIVATE_SEARCH", "--model", "PRIVATE_MATCH%") == search
+    # A missing or different model breaks the run even when the command and outcome match.
+    selected = summary("PRIVATE_MODELS", "--source", "Codex", "--since", "1h",
+                       "--search", "cargo test", "--model", "gpt-5.3-codex")
+    assert selected == dict(**metrics(4, 4, 4, 4, 400, 100), failure_streaks=streaks(1, 2, 2, 200))
     assert summary("PRIVATE_EMPTY")["failure_streaks"] == streaks()
     data = report(flag, "--session", "PRIVATE_RUNS")
     assert [row["command"] for row in data["by_command"]] == ["cargo test", "git status", "npm test", "rg"]

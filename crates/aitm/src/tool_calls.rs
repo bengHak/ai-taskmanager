@@ -384,11 +384,14 @@ pub struct ListPage {
 pub struct StatsQuery {
     pub source: Option<String>,
     pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub window: TimeWindow,
     pub group_by_canonical: bool,
     pub search: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub include_commands: bool,
+    /// The desktop can narrow just its command comparison while keeping other tabs unfiltered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command_model: Option<String>,
 }

@@ -13,7 +13,7 @@ import tempfile
 import time
 import zipfile
 
-from command_stats import exercise_command_stats, exercise_outcome_pages
+from command_stats import exercise_command_stats, exercise_model_filter, exercise_outcome_pages
 from running_models import exercise_running_models
 from subscription_resets import exercise_subscription_resets
 
@@ -98,6 +98,7 @@ def check(package, root, version, command, system_install=False):
                     with binary.open("rb") as contents:
                         digest = hashlib.file_digest(contents, "sha256").hexdigest()
                     print(f"Packaged {binary.name} SHA-256 {digest}", flush=True)
+                exercise_model_filter(cli, env)
                 exercise_outcome_pages(cli, env)
                 exercise_command_stats(cli, env)
                 exercise_subscription_resets(cli, env)
