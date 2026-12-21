@@ -87,7 +87,7 @@ fn fetch_via_tokscale(budget: &Budget) -> Result<Sample, Failure> {
 }
 
 fn fetch_via_agy_cli(path: &std::path::Path, budget: &Budget) -> Result<Sample, Failure> {
-    let mut cmd = Command::new(path);
+    let mut cmd = command_for_executable(path);
     cmd.args(["usage", "--json"])
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
     let (ok, bytes) = process::output(cmd, budget)?;

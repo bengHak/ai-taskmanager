@@ -3,6 +3,9 @@
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
+    ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
     process::Command,
     sync::{
         Arc, OnceLock,
@@ -385,7 +388,169 @@ fn parse_reset_credits(bank: &Value) -> (Option<u64>, Option<Vec<Credit>>) {
     (banked, credits)
 }
 
-fn executable(name: &str) -> Option<std::path::PathBuf> {
+fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()))
+    }
+    #[cfg(not(windows))]
+    {
+        directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+    }
+}
+
+#[cfg(not(windows))]
+fn parse_node_semver(name: &str) -> (u64, u64, u64) {
+    let trimmed = name.trim().trim_start_matches('v');
+    let mut parts = trimmed.split('.').map(|part| {
+        part.chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse::<u64>()
+            .unwrap_or(0)
+    });
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+#[cfg(not(windows))]
+fn nvm_node_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    let nvm_root = std::env::var_os("NVM_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".nvm"));
+    let mut dirs = Vec::new();
+    let current_bin = nvm_root.join("current").join("bin");
+    if current_bin.is_dir() {
+        dirs.push(current_bin);
+    }
+    let versions_dir = nvm_root.join("versions").join("node");
+    if let Ok(entries) = std::fs::read_dir(&versions_dir) {
+        let mut versions = Vec::new();
+        for entry in entries.flatten() {
+            let bin = entry.path().join("bin");
+            if bin.is_dir() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                versions.push((parse_node_semver(&name), name, bin));
+            }
+        }
+        versions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        dirs.extend(versions.into_iter().take(3).map(|(_, _, bin)| bin));
+    }
+    dirs
+}
+
+fn fallback_bin_dirs(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(not(windows))]
+    {
+        // Order user-local directories ahead of system/package-manager directories
+        // so standalone user installs take precedence over older system wrappers
+        // when GUI apps inherit a minimal PATH.
+        if let Some(home) = home {
+            dirs.push(home.join(".local/bin"));
+            dirs.push(home.join(".codex/packages/standalone/current/bin"));
+            if let Some(bun) = std::env::var_os("BUN_INSTALL").filter(|v| !v.is_empty()) {
+                dirs.push(PathBuf::from(bun).join("bin"));
+            }
+            dirs.push(home.join(".bun/bin"));
+            if let Some(volta) = std::env::var_os("VOLTA_HOME").filter(|v| !v.is_empty()) {
+                dirs.push(PathBuf::from(volta).join("bin"));
+            }
+            dirs.push(home.join(".volta/bin"));
+            dirs.push(home.join(".local/share/mise/shims"));
+            dirs.push(home.join(".asdf/shims"));
+            dirs.push(home.join(".fnm/current/bin"));
+            dirs.push(home.join(".fnm/aliases/default/bin"));
+            dirs.extend(nvm_node_bin_dirs(home));
+            if let Some(pnpm) = std::env::var_os("PNPM_HOME").filter(|v| !v.is_empty()) {
+                dirs.push(PathBuf::from(pnpm));
+            }
+            #[cfg(target_os = "macos")]
+            dirs.push(home.join("Library/pnpm"));
+            #[cfg(not(target_os = "macos"))]
+            dirs.push(home.join(".local/share/pnpm"));
+            dirs.push(home.join(".yarn/bin"));
+            dirs.push(home.join(".npm-global/bin"));
+            dirs.push(home.join(".cargo/bin"));
+            dirs.push(home.join("bin"));
+        }
+        #[cfg(target_os = "macos")]
+        dirs.extend([
+            "/opt/homebrew/bin".into(),
+            "/opt/homebrew/sbin".into(),
+            "/usr/local/bin".into(),
+            "/Applications/Codex.app/Contents/Resources".into(),
+        ]);
+        #[cfg(not(target_os = "macos"))]
+        dirs.extend(["/usr/local/bin".into(), "/snap/bin".into()]);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(home) = home {
+            dirs.push(home.join(".local").join("bin"));
+            dirs.push(
+                home.join(".codex")
+                    .join("packages")
+                    .join("standalone")
+                    .join("current")
+                    .join("bin"),
+            );
+            dirs.push(home.join(".bun").join("bin"));
+            dirs.push(home.join(".volta").join("bin"));
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(appdata).join("npm"));
+        }
+        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let local_appdata = PathBuf::from(local_appdata);
+            dirs.push(local_appdata.join("pnpm"));
+            dirs.push(local_appdata.join("Programs").join("nodejs"));
+        }
+        if let Some(program_files) = std::env::var_os("ProgramFiles").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(program_files).join("nodejs"));
+        }
+    }
+    dirs
+}
+
+fn search_dirs_from(path_env: Option<&OsStr>, fallback_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(s) = path_env {
+        for dir in std::env::split_paths(s).filter(|p| p.is_absolute()) {
+            if seen.insert(dir.clone()) {
+                dirs.push(dir);
+            }
+        }
+    }
+    for dir in fallback_dirs {
+        if dir.is_absolute() && seen.insert(dir.clone()) {
+            dirs.push(dir.clone());
+        }
+    }
+    dirs
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+fn executables_in(name: &str, dirs: &[PathBuf]) -> Vec<PathBuf> {
     #[cfg(windows)]
     let candidates = [
         format!("{name}.exe"),
@@ -394,32 +559,78 @@ fn executable(name: &str) -> Option<std::path::PathBuf> {
     ];
     #[cfg(not(windows))]
     let candidates = [format!("{name}{}", std::env::consts::EXE_SUFFIX)];
-    let mut dirs = std::env::var_os("PATH")
-        .map(|s| {
-            std::env::split_paths(&s)
-                .filter(|p| p.is_absolute())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    #[cfg(target_os = "macos")]
-    dirs.extend([
-        "/opt/homebrew/bin".into(),
-        "/usr/local/bin".into(),
-        "/Applications/Codex.app/Contents/Resources".into(),
-    ]);
-    #[cfg(windows)]
-    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-        dirs.push(std::path::PathBuf::from(appdata).join("npm"));
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    for dir in dirs {
+        for exe in &candidates {
+            let path = dir.join(exe);
+            if is_executable_file(&path) {
+                let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if seen.insert(canonical) {
+                    found.push(path);
+                }
+            }
+        }
     }
-    if let Some(home) = directories::BaseDirs::new() {
-        dirs.push(home.home_dir().join(".local/bin"));
+    found
+}
+
+fn executables(name: &str) -> Vec<PathBuf> {
+    let home = user_home_dir();
+    let fallbacks = fallback_bin_dirs(home.as_deref());
+    let dirs = search_dirs_from(std::env::var_os("PATH").as_deref(), &fallbacks);
+    executables_in(name, &dirs)
+}
+
+fn executable(name: &str) -> Option<PathBuf> {
+    executables(name).into_iter().next()
+}
+
+fn augmented_path_from(
+    current_path: Option<&OsStr>,
+    bin: &Path,
+    fallback_dirs: &[PathBuf],
+) -> Option<OsString> {
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(s) = current_path {
+        for dir in std::env::split_paths(s) {
+            if !dir.as_os_str().is_empty() && seen.insert(dir.clone()) {
+                entries.push(dir);
+            }
+        }
     }
-    dirs.into_iter().find_map(|d| {
-        candidates
-            .iter()
-            .map(|exe| d.join(exe))
-            .find(|p| p.is_file())
-    })
+    if let Some(parent) = bin.parent()
+        && !parent.as_os_str().is_empty()
+        && parent.is_dir()
+        && seen.insert(parent.to_path_buf())
+    {
+        entries.push(parent.to_path_buf());
+    }
+    for dir in fallback_dirs {
+        if dir.is_dir() && seen.insert(dir.clone()) {
+            entries.push(dir.clone());
+        }
+    }
+    std::env::join_paths(entries).ok()
+}
+
+fn command_for_executable_with(
+    path: &Path,
+    current_path: Option<&OsStr>,
+    fallback_dirs: &[PathBuf],
+) -> Command {
+    let mut cmd = Command::new(path);
+    if let Some(joined) = augmented_path_from(current_path, path, fallback_dirs) {
+        cmd.env("PATH", joined);
+    }
+    cmd
+}
+
+fn command_for_executable(path: &Path) -> Command {
+    let home = user_home_dir();
+    let fallbacks = fallback_bin_dirs(home.as_deref());
+    command_for_executable_with(path, std::env::var_os("PATH").as_deref(), &fallbacks)
 }
 pub fn read(provider: Provider, previous: Option<Sample>, cancel: Cancel) -> Outcome {
     let budget = Budget {
@@ -823,7 +1034,7 @@ json.loads('{}')
 print(json.dumps({'ready':True}),flush=True)
 read('initialize'); respond(1,{})
 read('initialized')
-if mode=='codex-0177-hydration':
+if mode=='codex-0177-hydration' or mode=='codex-0179-weekly' or mode=='routing-hydrated-midflight':
     print(json.dumps({'method':'remoteControl/status/changed','params':{'enabled':False}}),flush=True)
     print(json.dumps({'method':'skills/changed','params':{}}),flush=True)
     print(json.dumps({'method':'account/updated','params':{'authMode':'chatgpt','planType':'pro','reason':'workspaceRoutingReady'}}),flush=True)
@@ -834,6 +1045,12 @@ elif mode=='apikey': respond(2,{'account':{'type':'apiKey'}})
 else:
     if mode=='codex-0177-hydration':
         info={'account':{'type':'chatgpt','email':'synthetic@example.test','planType':'pro'}}
+    elif mode=='codex-0179-weekly':
+        info={'account':{'type':'chatgpt','email':'synthetic@example.test','planType':'pro','workspaceName':None},'userId':'user-synthetic-0179','workspaceRouting':{'chatgptAccountId':'ws-synthetic-0179'}}
+    elif mode=='routing-hydrated-midflight':
+        info={'account':{'type':'chatgpt','email':'synthetic@example.test','planType':'pro','workspaceName':None},'userId':'user-synthetic-hyd'}
+    elif mode=='routing-switched-midflight':
+        info={'account':{'type':'chatgpt','email':'synthetic@example.test','planType':'pro','workspaceName':None},'userId':'user-synthetic-sw','workspaceRouting':{'chatgptAccountId':'ws-a'}}
     respond(2,info)
     read('account/rateLimits/read')
     if mode=='old':print(json.dumps({'id':3,'error':{'code':-32601}}),flush=True)
@@ -856,6 +1073,38 @@ else:
         })
         assert read('account/read')['params']=={'refreshToken':False}
         respond(4,info)
+    elif mode=='codex-0179-weekly':
+        bucket={
+            'limitId':'codex',
+            'limitName':None,
+            'normalModelSlug':None,
+            'primary':{'usedPercent':66,'windowDurationMins':10080,'resetsAt':1798339725},
+            'secondary':None,
+            'credits':{'hasCredits':True,'unlimited':False,'balance':'123.45'},
+            'planType':'pro'
+        }
+        respond(3,{
+            'ordinaryUsageAllowed':True,
+            'rateLimits':bucket,
+            'rateLimitsByLimitId':{'codex':bucket},
+            'rateLimitResetCredits':{
+                'availableCount':1,
+                'credits':[{'id':'synthetic-reset-id','status':'available','resetType':'codexRateLimits','grantedAt':1795673319,'expiresAt':1798265319}]
+            }
+        })
+        assert read('account/read')['params']=={'refreshToken':False}
+        respond(4,info)
+    elif mode=='routing-hydrated-midflight':
+        print(json.dumps({'method':'account/updated','params':{'authMode':'chatgpt','planType':'pro','reason':'workspaceRoutingReady'}}),flush=True)
+        respond(3,{'rateLimits':{'limitId':'codex','primary':{'usedPercent':25,'windowDurationMins':300,'resetsAt':1798339725}}})
+        assert read('account/read')['params']=={'refreshToken':False}
+        hydrated=dict(info,workspaceRouting={'chatgptAccountId':'ws-hydrated'})
+        respond(4,hydrated)
+    elif mode=='routing-switched-midflight':
+        respond(3,{'rateLimits':{'limitId':'codex','primary':{'usedPercent':25,'windowDurationMins':300,'resetsAt':1798339725}}})
+        assert read('account/read')['params']=={'refreshToken':False}
+        switched=dict(info,workspaceRouting={'chatgptAccountId':'ws-b'})
+        respond(4,switched)
     else:
         respond(3,{'rateLimits':{'primary':{'usedPercent':12,'windowDurationMins':300}},'rateLimitResetCredits':{'availableCount':0}})
         assert read('account/read')['params']=={'refreshToken':False}
@@ -883,10 +1132,13 @@ else:
         for (mode, expected) in [
             ("ok", None),
             ("codex-0177-hydration", None),
+            ("codex-0179-weekly", None),
+            ("routing-hydrated-midflight", None),
             ("none", Some(Failure::NoAccount)),
             ("apikey", Some(Failure::NoSubscription)),
             ("old", Some(Failure::Unsupported)),
             ("switch", Some(Failure::AccountChanged)),
+            ("routing-switched-midflight", Some(Failure::AccountChanged)),
             ("midflight-notify-switch", Some(Failure::AccountChanged)),
         ] {
             let mut rpc = open_ready_fake_codex(mode);
@@ -896,8 +1148,12 @@ else:
             };
             let mut account = None;
             let out = codex::fetch_rpc(&mut rpc, &budget, &mut account);
-            assert!(!format!("{out:?}").contains("example.test"));
-            assert!(!format!("{account:?}").contains("example.test"));
+            let dbg = format!("{out:?} {account:?}");
+            assert!(!dbg.contains("example.test"), "{mode}");
+            assert!(!dbg.contains("ws-synthetic-0179"), "{mode}");
+            assert!(!dbg.contains("ws-hydrated"), "{mode}");
+            assert!(!dbg.contains("user-synthetic"), "{mode}");
+            assert!(!dbg.contains("synthetic-reset-id"), "{mode}");
             if mode == "ok" {
                 let sample = out.expect("ok handshake should return a sample");
                 assert!(account.is_some());
@@ -927,10 +1183,497 @@ else:
                         balance: Some(58980.14),
                     })
                 );
+            } else if mode == "codex-0179-weekly" {
+                let sample =
+                    out.expect("codex-cli 0.179 weekly-only primary window must parse cleanly");
+                assert!(account.is_some());
+                assert_eq!(sample.account, account);
+                assert_eq!(sample.plan.as_deref(), Some("pro"));
+                assert_eq!(sample.windows.len(), 1);
+                assert_eq!(sample.windows[0].scope.as_deref(), Some("codex"));
+                assert_eq!(sample.windows[0].duration_minutes, Some(10080));
+                assert_eq!(sample.windows[0].used_percent, Some(66.0));
+                assert_eq!(sample.windows[0].resets_at, Some(1798339725));
+                assert_eq!(sample.banked, Some(1));
+                assert_eq!(sample.credits.as_ref().map(Vec::len), Some(1));
+                assert_eq!(
+                    sample.extra_credits,
+                    Some(ExtraCredits {
+                        has_credits: true,
+                        unlimited: false,
+                        balance: Some(123.45),
+                    })
+                );
+            } else if mode == "routing-hydrated-midflight" {
+                let sample =
+                    out.expect("routing hydration for the same user must not emit AccountChanged");
+                assert!(account.is_some());
+                assert_eq!(sample.account, account);
+                assert_eq!(sample.plan.as_deref(), Some("pro"));
+                assert_eq!(sample.windows.len(), 1);
+                assert_eq!(sample.windows[0].duration_minutes, Some(300));
+                assert_eq!(sample.windows[0].used_percent, Some(25.0));
+                let unhydrated_key = identity(&[Some("user-synthetic-hyd"), None, None]);
+                assert_ne!(sample.account, unhydrated_key);
             } else {
                 assert_eq!(out.err(), expected, "{mode}");
             }
         }
+    }
+
+    #[test]
+    fn codex_parse_accepts_snake_case_and_plan_fallback() {
+        let payload = json!({
+            "rateLimits": {
+                "limitId": "codex",
+                "planType": "pro",
+                "primary": {
+                    "window_minutes": 10080,
+                    "used_percent": 42.5,
+                    "resets_at": "2026-12-27T02:48:45Z"
+                }
+            }
+        });
+        let s = codex::parse(&payload, None, None, None).unwrap();
+        assert_eq!(s.plan.as_deref(), Some("pro"));
+        assert_eq!(s.windows.len(), 1);
+        assert_eq!(s.windows[0].duration_minutes, Some(10080));
+        assert_eq!(s.windows[0].used_percent, Some(42.5));
+        assert_eq!(
+            s.windows[0].resets_at,
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-12-27T02:48:45Z")
+                    .unwrap()
+                    .timestamp()
+            )
+        );
+    }
+
+    #[test]
+    fn search_dirs_and_executables_prioritize_explicit_path_then_user_local_then_system_and_dedup()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_home = dir.path().join("home");
+        let explicit_dir = dir.path().join("explicit-bin");
+        let local_bin = fake_home.join(".local").join("bin");
+        let second_dir = dir.path().join("second-bin");
+        for d in [&explicit_dir, &local_bin, &second_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let fallbacks = fallback_bin_dirs(Some(&fake_home));
+        #[cfg(not(windows))]
+        {
+            let local_pos = fallbacks
+                .iter()
+                .position(|p| p == &local_bin)
+                .expect("~/.local/bin must be in fallback dirs");
+            let usr_local_pos = fallbacks
+                .iter()
+                .position(|p| p == Path::new("/usr/local/bin"))
+                .expect("/usr/local/bin must be in fallback dirs");
+            assert!(
+                local_pos < usr_local_pos,
+                "user-local bin must precede /usr/local/bin"
+            );
+            #[cfg(target_os = "macos")]
+            {
+                let brew_pos = fallbacks
+                    .iter()
+                    .position(|p| p == Path::new("/opt/homebrew/bin"))
+                    .expect("/opt/homebrew/bin must be in fallback dirs");
+                assert!(
+                    local_pos < brew_pos,
+                    "user-local bin must precede /opt/homebrew/bin"
+                );
+            }
+        }
+        #[cfg(windows)]
+        {
+            let local_pos = fallbacks
+                .iter()
+                .position(|p| p == &local_bin)
+                .expect("%USERPROFILE%\\.local\\bin must be in fallback dirs");
+            if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+                let npm_dir = PathBuf::from(appdata).join("npm");
+                let npm_pos = fallbacks
+                    .iter()
+                    .position(|p| p == &npm_dir)
+                    .expect("%APPDATA%\\npm must be in fallback dirs");
+                assert!(
+                    local_pos < npm_pos,
+                    "user-local bin must precede %APPDATA%\\npm"
+                );
+            }
+        }
+
+        let path_env = std::env::join_paths([&explicit_dir, &explicit_dir]).unwrap();
+        let searched = search_dirs_from(Some(&path_env), &fallbacks);
+        assert_eq!(searched[0], explicit_dir);
+        assert_eq!(
+            searched.iter().filter(|p| *p == &explicit_dir).count(),
+            1,
+            "duplicate PATH entries must be deduplicated"
+        );
+        let local_search_pos = searched.iter().position(|p| p == &local_bin).unwrap();
+        assert!(local_search_pos > 0);
+
+        let missing_dir = dir.path().join("does-not-exist");
+        let augmented = augmented_path_from(
+            Some(&path_env),
+            &second_dir.join("codex"),
+            &[local_bin.clone(), missing_dir.clone()],
+        )
+        .expect("augmented PATH should join cleanly");
+        let aug_dirs: Vec<PathBuf> = std::env::split_paths(&augmented).collect();
+        assert_eq!(
+            aug_dirs,
+            vec![explicit_dir.clone(), second_dir.clone(), local_bin]
+        );
+        assert!(!aug_dirs.contains(&missing_dir));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let non_exec_dir = dir.path().join("non-exec-bin");
+            std::fs::create_dir_all(&non_exec_dir).unwrap();
+            let exe1 = explicit_dir.join("codex");
+            let exe2 = second_dir.join("codex");
+            let non_exec = non_exec_dir.join("codex");
+            std::fs::write(&exe1, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::write(&exe2, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&exe1, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&exe2, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+            let link_dir = dir.path().join("link-bin");
+            std::fs::create_dir_all(&link_dir).unwrap();
+            symlink(&exe1, link_dir.join("codex")).unwrap();
+
+            let found =
+                executables_in("codex", &[non_exec_dir, explicit_dir, link_dir, second_dir]);
+            assert_eq!(found, vec![exe1, exe2]);
+        }
+        #[cfg(windows)]
+        {
+            let exe1 = explicit_dir.join("codex.cmd");
+            let exe2 = second_dir.join("codex.exe");
+            std::fs::write(&exe1, "@echo off\r\n").unwrap();
+            std::fs::write(&exe2, "stub").unwrap();
+            let found = executables_in("codex", &[explicit_dir, second_dir]);
+            assert_eq!(found, vec![exe1, exe2]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_augmented_path_rescues_env_wrapper_under_minimal_gui_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let node_dir = dir.path().join("node-bin");
+        let wrapper_dir = dir.path().join("wrapper-bin");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        std::fs::create_dir_all(&wrapper_dir).unwrap();
+
+        let py_exe = {
+            let out = Command::new("python3")
+                .args(["-c", "import sys; print(sys.executable)"])
+                .output()
+                .expect("locate python3");
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let fake_node = node_dir.join("fake-codex-node");
+        std::fs::write(
+            &fake_node,
+            format!("#!/bin/sh\nexec '{py_exe}' -S -B -u \"$@\"\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let wrapper = wrapper_dir.join("codex");
+        let script = r#"#!/usr/bin/env fake-codex-node
+import json, sys
+for line in sys.stdin:
+    r = json.loads(line)
+    m = r['method']
+    if m == 'initialized':
+        continue
+    if m == 'initialize':
+        out = {}
+    elif m == 'account/read':
+        out = {'account': {'type': 'chatgpt', 'email': 'synthetic@example.test', 'planType': 'pro'}}
+    elif m == 'account/rateLimits/read':
+        out = {'rateLimits': {'limitId': 'codex', 'primary': {'windowDurationMins': 10080, 'usedPercent': 33, 'resetsAt': 1798339725}}}
+    else:
+        sys.exit(2)
+    print(json.dumps({'id': r['id'], 'result': out}), flush=True)
+"#;
+        std::fs::write(&wrapper, script).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let minimal_path = OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin");
+        let budget = Budget {
+            cancel: Cancel::default(),
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+
+        // Reproduce the exact GUI minimal PATH failure without PATH augmentation.
+        let mut raw_cmd = Command::new(&wrapper);
+        raw_cmd
+            .env("PATH", minimal_path)
+            .args(["-s", "read-only", "-a", "never", "app-server"]);
+        let mut raw_account = None;
+        assert_eq!(
+            codex::fetch_with(raw_cmd, &budget, &mut raw_account).unwrap_err(),
+            Failure::Request
+        );
+        assert!(raw_account.is_none());
+
+        // With augmented child PATH containing node_dir, the exact same wrapper succeeds.
+        let mut aug_cmd = command_for_executable_with(&wrapper, Some(minimal_path), &[node_dir]);
+        aug_cmd.args(["-s", "read-only", "-a", "never", "app-server"]);
+        let mut aug_account = None;
+        let sample = codex::fetch_with(aug_cmd, &budget, &mut aug_account)
+            .expect("augmented PATH must rescue env-based codex wrapper");
+        assert!(aug_account.is_some());
+        assert_eq!(sample.plan.as_deref(), Some("pro"));
+        assert_eq!(sample.windows.len(), 1);
+        assert_eq!(sample.windows[0].duration_minutes, Some(10080));
+        assert_eq!(sample.windows[0].used_percent, Some(33.0));
+    }
+
+    #[test]
+    fn codex_fetch_candidates_fallback_and_auth_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_stub = |name: &str, body: &str| -> PathBuf {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let py_path = dir.path().join(format!("{name}.py"));
+                let path = dir.path().join(name);
+                std::fs::write(&py_path, body).unwrap();
+                std::fs::write(
+                    &path,
+                    format!(
+                        "#!/bin/sh\nexec python3 -S -B -u '{}' \"$@\"\n",
+                        py_path.display()
+                    ),
+                )
+                .unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                path
+            }
+            #[cfg(windows)]
+            {
+                let py_path = dir.path().join(format!("{name}.py"));
+                let cmd_path = dir.path().join(format!("{name}.cmd"));
+                std::fs::write(&py_path, body).unwrap();
+                std::fs::write(
+                    &cmd_path,
+                    format!("@python -S -B -u \"{}\" %*\r\n", py_path.display()),
+                )
+                .unwrap();
+                cmd_path
+            }
+        };
+
+        let broken_127 = make_stub("broken127", "import sys; sys.exit(127)");
+        let working = make_stub(
+            "working",
+            r#"import json, sys
+for line in sys.stdin:
+    r = json.loads(line)
+    m = r['method']
+    if m == 'initialized': continue
+    if m == 'initialize': out = {}
+    elif m == 'account/read': out = {'account': {'type': 'chatgpt', 'email': 'synthetic@example.test', 'planType': 'pro'}}
+    elif m == 'account/rateLimits/read': out = {'rateLimits': {'limitId': 'codex', 'primary': {'windowDurationMins': 300, 'usedPercent': 19, 'resetsAt': 1798339725}}}
+    else: sys.exit(2)
+    print(json.dumps({'id': r['id'], 'result': out}), flush=True)
+    if r['id'] == 4: break
+"#,
+        );
+        let legacy_only = make_stub(
+            "legacy_only",
+            r#"import json, sys
+if sys.argv[1:] != ['app-server']: sys.exit(2)
+for line in sys.stdin:
+    r = json.loads(line)
+    m = r['method']
+    if m == 'initialized': continue
+    if m == 'initialize': out = {}
+    elif m == 'account/read': out = {'account': {'type': 'chatgpt', 'email': 'synthetic@example.test', 'planType': 'plus'}}
+    elif m == 'account/rateLimits/read': out = {'rateLimits': {'limitId': 'codex', 'primary': {'windowDurationMins': 300, 'usedPercent': 7, 'resetsAt': 1798339725}}}
+    else: sys.exit(2)
+    print(json.dumps({'id': r['id'], 'result': out}), flush=True)
+    if r['id'] == 4: break
+"#,
+        );
+        let old_32601 = make_stub(
+            "old32601",
+            r#"import json, sys
+for line in sys.stdin:
+    r = json.loads(line)
+    m = r['method']
+    if m == 'initialized': continue
+    if m == 'initialize': out = {'id': r['id'], 'result': {}}
+    elif m == 'account/read': out = {'id': r['id'], 'result': {'account': {'type': 'chatgpt', 'email': 'synthetic@example.test', 'planType': 'pro'}}}
+    elif m == 'account/rateLimits/read': out = {'id': r['id'], 'error': {'code': -32601}}
+    else: sys.exit(2)
+    print(json.dumps(out), flush=True)
+    if r['id'] == 3: break
+"#,
+        );
+        let no_account = make_stub(
+            "no_account",
+            r#"import json, sys
+for line in sys.stdin:
+    r = json.loads(line)
+    m = r['method']
+    if m == 'initialized': continue
+    if m == 'initialize': out = {}
+    elif m == 'account/read': out = {'account': None}
+    else: sys.exit(2)
+    print(json.dumps({'id': r['id'], 'result': out}), flush=True)
+    if r['id'] == 2: break
+"#,
+        );
+        let apikey = make_stub(
+            "apikey",
+            r#"import json, sys
+for line in sys.stdin:
+    r = json.loads(line)
+    m = r['method']
+    if m == 'initialized': continue
+    if m == 'initialize': out = {}
+    elif m == 'account/read': out = {'account': {'type': 'apiKey'}}
+    else: sys.exit(2)
+    print(json.dumps({'id': r['id'], 'result': out}), flush=True)
+    if r['id'] == 2: break
+"#,
+        );
+        let rl_fail = make_stub(
+            "rl_fail",
+            r#"import json, sys
+for line in sys.stdin:
+    r = json.loads(line)
+    m = r['method']
+    if m == 'initialized': continue
+    if m == 'initialize': out = {'id': r['id'], 'result': {}}
+    elif m == 'account/read': out = {'id': r['id'], 'result': {'account': {'type': 'chatgpt', 'email': 'synthetic@example.test', 'planType': 'pro'}}}
+    elif m == 'account/rateLimits/read': out = {'id': r['id'], 'error': {'code': -32000}}
+    else: sys.exit(2)
+    print(json.dumps(out), flush=True)
+    if r['id'] == 3: break
+"#,
+        );
+
+        let budget = || Budget {
+            cancel: Cancel::default(),
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+        let tokscale_sample = || Sample {
+            account: identity(&[Some("synthetic-tok@example.test")]),
+            account_key: None,
+            plan: Some("Pro".into()),
+            checked_at: 1_798_000_000,
+            stale: false,
+            windows: vec![Window {
+                scope: Some("Weekly".into()),
+                duration_minutes: Some(10080),
+                used_percent: Some(55.0),
+                resets_at: Some(1_798_339_725),
+            }],
+            banked: None,
+            credits: None,
+            extra_credits: None,
+        };
+
+        let make_cmd = |p: &Path| Command::new(p);
+
+        // 1. Broken exit-127 binary falls through to working candidate.
+        let mut acct = None;
+        let s = codex::fetch_candidates_with(
+            &[broken_127, working.clone()],
+            make_cmd,
+            &budget(),
+            &mut acct,
+            |_| panic!("tokscale fallback must not run when candidate 2 succeeds"),
+        )
+        .expect("candidate 2 should succeed");
+        assert!(acct.is_some());
+        assert_eq!(s.windows[0].used_percent, Some(19.0));
+
+        // 2. Legacy binary rejecting -s/-a succeeds via bare `app-server`.
+        let mut acct = None;
+        let s =
+            codex::fetch_candidates_with(&[legacy_only], make_cmd, &budget(), &mut acct, |_| {
+                panic!("tokscale fallback must not run when legacy retry succeeds")
+            })
+            .expect("legacy app-server retry should succeed");
+        assert!(acct.is_some());
+        assert_eq!(s.plan.as_deref(), Some("plus"));
+        assert_eq!(s.windows[0].used_percent, Some(7.0));
+
+        // 3. Unsupported (-32601) falls back to tokscale when available.
+        let mut acct = None;
+        let s = codex::fetch_candidates_with(
+            std::slice::from_ref(&old_32601),
+            make_cmd,
+            &budget(),
+            &mut acct,
+            |tok_acct| {
+                let sample = tokscale_sample();
+                *tok_acct = sample.account.clone();
+                Some(Ok(sample))
+            },
+        )
+        .expect("tokscale fallback should succeed");
+        assert!(acct.is_some());
+        assert_eq!(s.windows[0].used_percent, Some(55.0));
+
+        // 4. Unsupported (-32601) is preserved when tokscale returns MissingCli.
+        let mut acct = None;
+        let err =
+            codex::fetch_candidates_with(&[old_32601], make_cmd, &budget(), &mut acct, |_| {
+                Some(Err(Failure::MissingCli))
+            })
+            .unwrap_err();
+        assert_eq!(err, Failure::Unsupported);
+
+        // 5. NoAccount stops immediately without trying candidate 2 or tokscale.
+        let mut acct = None;
+        let err = codex::fetch_candidates_with(
+            &[no_account, working.clone()],
+            make_cmd,
+            &budget(),
+            &mut acct,
+            |_| panic!("tokscale fallback must not run on NoAccount"),
+        )
+        .unwrap_err();
+        assert_eq!(err, Failure::NoAccount);
+
+        // 6. NoSubscription stops immediately without trying candidate 2 or tokscale.
+        let mut acct = None;
+        let err = codex::fetch_candidates_with(
+            &[apikey, working],
+            make_cmd,
+            &budget(),
+            &mut acct,
+            |_| panic!("tokscale fallback must not run on NoSubscription"),
+        )
+        .unwrap_err();
+        assert_eq!(err, Failure::NoSubscription);
+
+        // 7. Rate-limit Request error preserves confirmed account identity for stale retention.
+        let mut acct = None;
+        let err =
+            codex::fetch_candidates_with(&[rl_fail], make_cmd, &budget(), &mut acct, |_| None)
+                .unwrap_err();
+        assert_eq!(err, Failure::Request);
+        assert!(acct.is_some());
     }
 
     #[test]

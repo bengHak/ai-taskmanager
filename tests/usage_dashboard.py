@@ -780,7 +780,71 @@ else:
         assert [p["failure"] for p in all_doc["providers"]] == [
             None, "no_account", None, None, None
         ]
-        print("Passed subscriptions quota separation, Codex extra credits, Antigravity CLI fallback, Grok/Copilot parity, deleted-worktree survival, and privacy checks.")
+
+        # Step 8: Minimal GUI PATH discovers synthetic codex in ~/.local/bin without PATH help.
+        local_bin = profile / ".local" / "bin"
+        local_bin.mkdir(parents=True, exist_ok=True)
+        gui_codex_py = local_bin / "codex_gui_stub.py"
+        put(gui_codex_py, f"""import sys, json
+assert sys.argv[1:] in (['-s', 'read-only', '-a', 'never', 'app-server'], ['app-server']), sys.argv[1:]
+now = {now_sec}
+for line in sys.stdin:
+    r = json.loads(line)
+    m = r['method']
+    if m == 'initialized':
+        print(json.dumps({{'method': 'account/updated', 'params': {{'authMode': 'chatgpt', 'planType': 'pro', 'reason': 'workspaceRoutingReady'}}}}), flush=True)
+        continue
+    if m == 'initialize': out = {{}}
+    elif m == 'account/read':
+        out = {{'account': {{'type': 'chatgpt', 'email': 'owner@example.test', 'planType': 'pro'}}}}
+    elif m == 'account/rateLimits/read':
+        out = {{
+            'rateLimits': {{
+                'limitId': 'codex',
+                'primary': {{'windowDurationMins': 10080, 'usedPercent': 66, 'resetsAt': now + 172800}},
+                'secondary': None,
+                'credits': {{'hasCredits': True, 'unlimited': False, 'balance': '123.45'}},
+            }},
+            'rateLimitResetCredits': {{'availableCount': 1, 'credits': [{{'status': 'available', 'resetType': 'codexRateLimits', 'expiresAt': now + 86400}}]}},
+        }}
+    else:
+        raise RuntimeError(m)
+    print(json.dumps({{'id': r['id'], 'result': out}}), flush=True)
+    if r.get('id') == 4:
+        break
+""")
+        if os.name == "nt":
+            put(local_bin / "codex.cmd", f'@"{sys.executable}" -u "{gui_codex_py}" %*\n')
+            minimal_path = str(Path(os.environ["SystemRoot"]) / "System32")
+        else:
+            wrapper = local_bin / "codex"
+            put(wrapper, f'#!/bin/sh\nexec "{sys.executable}" -u "{gui_codex_py}" "$@"\n')
+            wrapper.chmod(0o755)
+            minimal_path = "/usr/bin:/bin:/usr/sbin:/sbin"
+        gui_env = dict(
+            env,
+            HOME=str(profile),
+            USERPROFILE=str(profile),
+            APPDATA=str(profile / "AppData/Roaming"),
+            LOCALAPPDATA=str(profile / "AppData/Local"),
+            PATH=minimal_path,
+            AITM_TOKSCALE="0",
+        )
+        gui_raw = subprocess.check_output(
+            [bins / ("aitm" + EXE), "usage", "subscriptions", "--provider", "codex", "--json"],
+            env=gui_env, timeout=30,
+        )
+        for forbidden in [b"secret-owner-repos", b"estimated_quota_percent", b"est_quota", b"owner@example.test", str(main_repo).encode()]:
+            assert forbidden not in gui_raw, f"Forbidden token {forbidden!r} leaked under GUI PATH"
+        gui_sec = json.loads(gui_raw)["providers"][0]
+        assert gui_sec["provider"] == "codex" and gui_sec["failure"] is None, gui_sec
+        assert gui_sec["reported"]["plan"] == "pro"
+        assert len(gui_sec["reported"]["windows"]) == 1
+        assert gui_sec["reported"]["windows"][0]["duration_minutes"] == 10080
+        assert gui_sec["reported"]["windows"][0]["used_percent"] == 66.0
+        assert gui_sec["reported"]["banked_resets"] == 1
+        assert gui_sec["reported"]["extra_credits"]["has_credits"] is True
+        print("Passed subscriptions quota separation, Codex extra credits, GUI minimal PATH discovery, Antigravity CLI fallback, Grok/Copilot parity, deleted-worktree survival, and privacy checks.")
     finally:
         daemon.terminate()
         daemon.wait(timeout=10)

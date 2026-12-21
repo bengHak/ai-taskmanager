@@ -6,7 +6,7 @@ use std::{
     thread,
 };
 
-const LIMIT: u64 = 1024 * 1024;
+const LIMIT: u64 = 4 * 1024 * 1024;
 struct Running(Child);
 impl Drop for Running {
     fn drop(&mut self) {
@@ -55,7 +55,7 @@ pub(super) struct Rpc {
 impl Rpc {
     pub fn open(cmd: Command) -> Result<Self, Failure> {
         let (child, stdout) = start(cmd)?;
-        let (send, lines) = mpsc::sync_channel(8);
+        let (send, lines) = mpsc::sync_channel(64);
         thread::spawn(move || {
             let mut input = BufReader::new(stdout.take(LIMIT));
             let mut buf = Vec::new();

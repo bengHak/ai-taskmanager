@@ -4,6 +4,9 @@ use serde_json::json;
 struct CodexAccountInfo {
     ephemeral_key: Option<String>,
     persistent_key: Option<String>,
+    user_hash: Option<String>,
+    workspace_hash: Option<String>,
+    routing_hash: Option<String>,
     plan: Option<String>,
 }
 
@@ -16,52 +19,145 @@ fn account_info(v: &Value) -> Result<CodexAccountInfo, Failure> {
         return Err(Failure::NoSubscription);
     }
     let user = v["userId"].as_str().or_else(|| account["email"].as_str());
-    let parts_opt = user.map(|user| {
-        [
-            Some(user),
-            account["workspaceName"].as_str(),
-            v.pointer("/workspaceRouting/chatgptAccountId")
-                .and_then(Value::as_str),
-        ]
-    });
+    let workspace = account["workspaceName"].as_str();
+    let routing = v
+        .pointer("/workspaceRouting/chatgptAccountId")
+        .and_then(Value::as_str);
+    let parts_opt = user.map(|user| [Some(user), workspace, routing]);
     let ephemeral_key = parts_opt.and_then(|parts| identity(&parts));
     let persistent_key = parts_opt
         .and_then(|parts| super::super::quota_history::persistent_account_key("codex", &parts));
     Ok(CodexAccountInfo {
         ephemeral_key,
         persistent_key,
+        user_hash: user.and_then(|u| identity(&[Some(u)])),
+        workspace_hash: workspace.and_then(|w| identity(&[Some(w)])),
+        routing_hash: routing.and_then(|r| identity(&[Some(r)])),
         plan: label(account.get("planType")),
     })
+}
+
+fn same_account_or_routing_hydrated(before: &CodexAccountInfo, after: &CodexAccountInfo) -> bool {
+    if before.ephemeral_key == after.ephemeral_key {
+        return true;
+    }
+    // `workspaceRoutingReady` can hydrate `workspaceRouting.chatgptAccountId`
+    // between the initial and post-read `account/read` calls for the same user.
+    before.user_hash.is_some()
+        && before.user_hash == after.user_hash
+        && (before.workspace_hash.is_none() || before.workspace_hash == after.workspace_hash)
+        && before.routing_hash.is_none()
+        && after.routing_hash.is_some()
 }
 
 fn has_local_codex_auth() -> bool {
     let home = std::env::var_os("CODEX_HOME")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
-        .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().join(".codex")));
+        .or_else(|| user_home_dir().map(|b| b.join(".codex")));
     home.is_some_and(|dir| dir.join("auth.json").is_file())
 }
 
-pub(super) fn fetch(budget: &Budget, account: &mut Option<String>) -> Result<Sample, Failure> {
-    if let Some(path) = executable("codex") {
-        let mut cmd = Command::new(&path);
-        cmd.args(["-s", "read-only", "-a", "never", "app-server"]);
-        match fetch_with(cmd, budget, account) {
-            Ok(sample) => return Ok(sample),
-            Err(Failure::Request) if account.is_none() && budget.check().is_ok() => {
-                // Fallback for older Codex CLI releases that do not accept `-s`/`-a`
-                // before `app-server`.
-                let mut legacy = Command::new(path);
-                legacy.arg("app-server");
-                return fetch_with(legacy, budget, account);
+fn fetch_candidate_with<F>(
+    path: &Path,
+    make_cmd: &F,
+    budget: &Budget,
+    account: &mut Option<String>,
+) -> Result<Sample, Failure>
+where
+    F: Fn(&Path) -> Command,
+{
+    let mut cmd = make_cmd(path);
+    cmd.args(["-s", "read-only", "-a", "never", "app-server"]);
+    match fetch_with(cmd, budget, account) {
+        Ok(sample) => Ok(sample),
+        Err(Failure::Request) if account.is_none() && budget.check().is_ok() => {
+            // Fallback for older Codex CLI releases that do not accept `-s`/`-a`
+            // before `app-server`.
+            let mut legacy = make_cmd(path);
+            legacy.arg("app-server");
+            fetch_with(legacy, budget, account)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) fn fetch_candidates_with<C, T>(
+    candidates: &[PathBuf],
+    make_cmd: C,
+    budget: &Budget,
+    account: &mut Option<String>,
+    tokscale_fallback: T,
+) -> Result<Sample, Failure>
+where
+    C: Fn(&Path) -> Command,
+    T: FnOnce(&mut Option<String>) -> Option<Result<Sample, Failure>>,
+{
+    let mut last_err = None;
+    let mut last_account = None;
+    for path in candidates {
+        if let Err(err) = budget.check() {
+            *account = last_account;
+            return Err(err);
+        }
+        let mut cand_account = None;
+        match fetch_candidate_with(path, &make_cmd, budget, &mut cand_account) {
+            Ok(sample) => {
+                *account = cand_account;
+                return Ok(sample);
             }
-            Err(err) => return Err(err),
+            Err(
+                err @ (Failure::NoAccount
+                | Failure::NoSubscription
+                | Failure::AccountChanged
+                | Failure::Timeout
+                | Failure::Cancelled),
+            ) => {
+                *account = cand_account.or(last_account);
+                return Err(err);
+            }
+            Err(err) => {
+                if cand_account.is_some() {
+                    last_account = cand_account;
+                }
+                if last_err.is_none() || matches!(last_err, Some(Failure::MissingCli)) {
+                    last_err = Some(err);
+                }
+            }
         }
     }
-    if has_local_codex_auth() {
-        return fetch_via_tokscale(budget, account);
+    if budget.check().is_ok() {
+        let mut tok_account = None;
+        if let Some(res) = tokscale_fallback(&mut tok_account) {
+            match res {
+                Ok(sample) => {
+                    *account = tok_account;
+                    return Ok(sample);
+                }
+                Err(err @ (Failure::Timeout | Failure::Cancelled)) => {
+                    *account = last_account;
+                    return Err(err);
+                }
+                Err(tok_err) => {
+                    *account = last_account;
+                    return Err(last_err.unwrap_or(tok_err));
+                }
+            }
+        }
     }
-    Err(Failure::MissingCli)
+    *account = last_account;
+    Err(last_err.unwrap_or(Failure::MissingCli))
+}
+
+pub(super) fn fetch(budget: &Budget, account: &mut Option<String>) -> Result<Sample, Failure> {
+    let candidates = executables("codex");
+    fetch_candidates_with(
+        &candidates,
+        command_for_executable,
+        budget,
+        account,
+        |tok_account| has_local_codex_auth().then(|| fetch_via_tokscale(budget, tok_account)),
+    )
 }
 
 fn fetch_via_tokscale(budget: &Budget, account: &mut Option<String>) -> Result<Sample, Failure> {
@@ -137,15 +233,17 @@ pub(super) fn fetch_rpc(
     let response = rpc.response(3, budget, true)?;
     rpc.send(account_request(4))?;
     let after = account_info(&rpc.response(4, budget, true)?)?;
-    if after.ephemeral_key != info.ephemeral_key {
+    if !same_account_or_routing_hydrated(&info, &after) {
         return Err(Failure::AccountChanged);
     }
-    parse(
-        &response,
-        info.ephemeral_key,
-        info.persistent_key,
-        info.plan,
-    )
+    let (ephemeral_key, persistent_key) = if after.ephemeral_key != info.ephemeral_key {
+        *account = after.ephemeral_key.clone();
+        (after.ephemeral_key, after.persistent_key)
+    } else {
+        (info.ephemeral_key, info.persistent_key)
+    };
+    let plan = after.plan.or(info.plan);
+    parse(&response, ephemeral_key, persistent_key, plan)
 }
 
 pub(super) fn parse(
@@ -183,9 +281,13 @@ pub(super) fn parse(
         {
             windows.push(Window {
                 scope: scope.clone(),
-                duration_minutes: win["windowDurationMins"].as_i64().filter(|n| *n > 0),
-                used_percent: percent(&win["usedPercent"]),
-                resets_at: instant(&win["resetsAt"]),
+                duration_minutes: win
+                    .get("windowDurationMins")
+                    .or_else(|| win.get("window_minutes"))
+                    .and_then(Value::as_i64)
+                    .filter(|n| *n > 0),
+                used_percent: parse_used_percent(win),
+                resets_at: parse_resets_at(win),
             });
         }
     }
@@ -198,6 +300,7 @@ pub(super) fn parse(
         return Err(Failure::Unsupported);
     }
     let (banked, credits) = parse_reset_credits(bank);
+    let plan = plan.or_else(|| label(v.pointer("/rateLimits/planType")));
     Ok(Sample {
         account,
         account_key,

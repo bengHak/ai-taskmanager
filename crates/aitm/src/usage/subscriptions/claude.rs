@@ -19,7 +19,7 @@ fn auth(
     path: &std::path::Path,
     budget: &Budget,
 ) -> Result<(Option<String>, Option<String>), Failure> {
-    let mut cmd = Command::new(path);
+    let mut cmd = command_for_executable(path);
     cmd.args(["auth", "status"]);
     let (_, bytes) = process::output(cmd, budget)?;
     let v: Value = serde_json::from_slice(&bytes).map_err(|_| Failure::Unsupported)?;
