@@ -160,15 +160,17 @@ aitm tool-calls --stats --by-command --source Codex --since 24h --json
 
 Use `--source S`, `--session ID`, `--since 1h|24h|7d|30d|all` and `--search TEXT` together or separately. Include the source when session IDs overlap across clients. The default `all` includes undated calls. Rolling periods use the start time. Future starts are excluded. Search matches the same fields as tool statistics, including saved previews, models and command labels. The report shows the period and active filters without printing session IDs, search terms or uncatalogued source names.
 
-To compare models, copy an observed name from `by_model` in the first report below. Repeat the next two commands with each name, keeping the source and period fixed.
+To see which models account for a command's failures and measured time, add `--by-model`. The first example compares all providers over the last hour. The second also shows how much time went to successful and failed calls in each group.
 
 ```sh
-aitm tool-calls --stats --source Codex --since 1h --json
-aitm tool-calls --source Codex --since 1h --model gpt-5.3-codex --stats --by-command --outcomes
+aitm tool-calls --stats --by-command --by-model --since 1h
+aitm tool-calls --stats --by-command --by-model --outcomes --since 1h --json
 aitm tool-calls --source Codex --since 1h --model gpt-5.3-codex --status failed --json
 ```
 
-`--model NAME` matches the exact, case-sensitive model recorded on each call. It excludes calls with no observed model and combines with the other filters before paging or aggregation in list mode and all statistics modes. Without `--source`, the same name matches across providers. Unknown names return no matches. Command reports mark the model as `filtered` without echoing the name. Use the matching collector because the CLI rejects unconfirmed model filters. The last example lists failed tool calls. A command can also fail inside an interrupted call.
+Each command's `by_model` rows show the same metrics for each provider and exact, case-sensitive model recorded on the calls. A model change within one session can produce multiple rows. Missing or blank models appear as `unreported` (`null` in JSON). Uncatalogued providers and unsafe model labels get separate aliases such as `Other #1` and `Hidden #1`, valid only within that report. The counts and cumulative milliseconds describe observed calls. They cannot establish that a model caused a failure or delay. Use `--by-model` separately from `--latency` and `--failure-streaks`.
+
+To inspect a group, use its source and model as in the last example. `--model NAME` matches the exact, case-sensitive model recorded on each call. It excludes calls with no observed model and combines with the other filters before paging or aggregation in list mode and all statistics modes. Without `--source`, the same name matches across providers. Unknown names return no matches. Command reports mark the model filter as `filtered`. Only `--by-model` displays observed model labels. Use the matching collector because the CLI rejects unconfirmed model filters and breakdowns. The last example lists failed tool calls. A command can also fail inside an interrupted call.
 
 The summary and each `by_command` row show `calls`, `known_outcomes`, `failed`, `timed`, `total_elapsed_ms` and `mean_elapsed_ms`. Only observed command outcomes contribute to failures. Only terminal calls with a valid observed start and end contribute to elapsed time, including zero-length spans. The mean divides total milliseconds by the timed count and drops fractional milliseconds. With no relevant samples, failures or elapsed values read `unavailable` in text and `null` in JSON. A measured zero stays `0`.
 

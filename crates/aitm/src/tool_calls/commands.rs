@@ -494,6 +494,60 @@ pub struct CommandStats {
 pub struct CommandReport {
     pub summary: CommandMetrics,
     pub by_command: Vec<(String, CommandMetrics)>,
+    // Presence confirms that the collector supports grouping, even for an empty result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by_model: Option<BTreeMap<String, Vec<ModelMetrics>>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ModelMetrics {
+    pub provider: String,
+    pub model: Option<String>,
+    pub metrics: CommandMetrics,
+}
+
+// Assign report-local aliases to private names without combining distinct identities
+// or sending those names across IPC. Reuse aliases across commands.
+#[derive(Default)]
+pub(crate) struct ReportLabels {
+    sources: BTreeMap<String, String>,
+    models: BTreeMap<String, String>,
+}
+
+impl ReportLabels {
+    pub(crate) fn provider(&mut self, source: &str) -> String {
+        use crate::monitor_clients::{client_id, source as catalog_name};
+        if let Some(name) = client_id(source).and_then(catalog_name) {
+            return name.to_owned();
+        }
+        let next = self.sources.len() + 1;
+        self.sources
+            .entry(source.to_owned())
+            .or_insert_with(|| format!("Other #{next}"))
+            .clone()
+    }
+
+    pub(crate) fn model(&mut self, name: String) -> String {
+        // Accept model slugs (including namespaces and version tags), never
+        // absolute paths, traversal, terminal controls or credential segments.
+        if name.len() <= 256
+            && !name.contains(":/")
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || "._-+:/@".contains(c))
+            && name.split(['/', ':', '@']).all(|part| {
+                !matches!(part, "" | "." | "..")
+                    && super::redact_summary(part, 256).as_deref() == Some(part)
+            })
+        {
+            return name;
+        }
+        let next = self.models.len() + 1;
+        self.models
+            .entry(name)
+            .or_insert_with(|| format!("Hidden #{next}"))
+            .clone()
+    }
 }
 
 /// Source/status pairs for already indexed records where the result is explicit.

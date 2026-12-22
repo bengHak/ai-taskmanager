@@ -115,7 +115,10 @@ def command_checks(cli, env):
             assert "2+ consecutive known failures" in data["streak_definition"]
             assert data["order"] == "Streak calls descending, then calls descending, then command name"
             assert lines.pop(1) == f"{data['streak_definition']}. {data['order']}."
-        expected = [data["summary"], *data["by_command"]]
+        expected = [data["summary"]]
+        for command in data["by_command"]:
+            assert ("by_model" in command) == ("--by-model" in args)
+            expected.extend([command, *command.get("by_model", [])])
         outcomes = "--outcomes" in args
         assert len(lines) == len(expected) * (4 if outcomes else 1) + 1
         lines = iter(lines[1:])
@@ -125,8 +128,13 @@ def command_checks(cli, env):
             def value(key, unit=""):
                 return "unavailable" if row[key] is None else f"{row[key]}{unit}"
 
+            label = row.get("command", "All commands")
+            if "provider" in row:
+                model = json.dumps(row["model"]) if row["model"] is not None else "unreported"
+                label = f'provider="{row["provider"]}" model={model}'
+                assert line.startswith("  provider=")
             expected_line = (
-                f"{row.get('command', 'All commands')} calls={row['calls']} known={row['known_outcomes']} "
+                f"{label} calls={row['calls']} known={row['known_outcomes']} "
                 f"failed={value('failed')} timed={row['timed']} total={value('total_elapsed_ms', 'ms')} "
                 f"mean={value('mean_elapsed_ms', 'ms')}")
             if "--latency" in args and "command" in row:
@@ -218,6 +226,109 @@ def outcomes(succeeded=(0, 0, None), failed=(0, 0, None), unknown=0):
         return dict(calls=calls, timed=timed, total_elapsed_ms=total)
 
     return dict(succeeded=bucket(*succeeded), failed=bucket(*failed), unknown_calls=unknown)
+
+
+def exercise_model_breakdown(cli, env):
+    """Two histories with identical command totals and different failing models."""
+    run, report, metrics = command_checks(cli, env)
+    database = Path(env["AITM_HOME"]) / "events.sqlite3"
+    session = "PRIVATE_PAIR"
+    scope = ("--session", session, "--since", "1h")
+    mode = ("--stats", "--by-command")
+    assert b"--by-model" in run("--help").stdout
+    for args in [(), ("--stats",), ("--by-command",), (*mode, "--latency"), (*mode, "--failure-streaks"),
+                 (*mode, "--canonical"), (*mode, "--ingest"), (*mode, "--limit", "1")]:
+        bad = run("--by-model", *args, "--json", check=False)
+        assert bad.returncode and not bad.stdout and b"--" in bad.stderr
+
+    def expected(calls, split):
+        def bucket(items):
+            times = [c["ended_at"] - c["started_at"] for c in items if c.get("ended_at") is not None]
+            return len(items), len(times), sum(times) if times else None
+
+        success, failed = [bucket([c for c in calls if c["status"] == status])
+                           for status in ("completed", "failed")]
+        count, timed, total = bucket(calls)
+        known = success[0] + failed[0]
+        result = metrics(count, known, failed[0] if known else None, timed, total, total // timed if timed else None)
+        if split:
+            result["outcomes"] = outcomes(success, failed, count - known)
+        return result
+
+    ordinary = None
+    now = int(time.time() * 1000)
+    for swap in (False, True):
+        rows = []
+
+        def add(model, ms, failed, source="Codex", label="cargo test", age=180):
+            i = len(rows)
+            start = now - age * 1000 + i
+            status = "unknown" if failed is None else "failed" if failed else "completed"
+            rows.append((source, session, f"PRIVATE_UID_{i}", i, status, start,
+                         None if ms is None else start + ms, ms, model, now, label, failed))
+
+        a, b = ("orbit-lite", "orbit") if swap else ("orbit", "orbit-lite")
+        add(a, 8300, True)
+        add(b, 400, False)
+        for _ in range(200):
+            add("orbit", 20, False)
+        add("orbit", 0, True, "Claude Code")
+        add("Orbit", None, True)
+        add(None, None, None)
+        add("", 0, False)
+        add("orbit", 500, False, label="git status")
+        add("orbit-lite", 2200, True, label="git status")
+        add("orbit", 7700, True, age=4200)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executemany("""INSERT OR REPLACE INTO tool_calls
+                (source,session_id,call_uid,seq,tool_name,canonical_name,category,target_summary,
+                 status,started_at,ended_at,duration_ms,model,origin,updated_at,command_label,command_failed)
+                VALUES (?,?,?,?,'exec_command','shell','shell','PRIVATE_PREVIEW',?,?,?,?,?,'transcript',?,?,?)""", rows)
+
+        pages = [json.loads(run(*scope, "--json", "--limit", "200", "--offset", offset).stdout)["items"]
+                 for offset in ("0", "200")]
+        assert list(map(len, pages)) == [200, 8]
+        calls = pages[0] + pages[1]
+        assert sorted(c["seq"] for c in calls) == list(range(208))
+        groups = {}
+        for call in calls:
+            row = rows[call["seq"]]
+            assert (call["source"], call.get("model"), call["status"], call.get("duration_ms")) == (
+                row[0], row[8], row[4], row[7])
+            groups.setdefault((row[10], call["source"], call.get("model") or None), []).append(call)
+
+        raw = [run(*mode, *scope, *opts, *fmt).stdout for opts in ((), ("--outcomes",)) for fmt in ((), ("--json",))]
+        assert ordinary is None or ordinary == raw
+        ordinary = raw
+        for opts in ((), ("--outcomes",)):
+            data = report(*scope, "--by-model", *opts)
+            assert data["period"] == "1h" and data["summary"] == expected(calls, bool(opts))
+            for command in data["by_command"]:
+                children = command.pop("by_model")
+                assert children == [dict(provider=provider, model=model, **expected(items, bool(opts)))
+                                    for (label, provider, model), items in sorted(
+                                        groups.items(), key=lambda pair: tuple(x or "" for x in pair[0]))
+                                    if label == command["command"]], children
+            assert data == json.loads(raw[3 if opts else 1])
+        scoped = report(*scope, "--by-model", "--source", "Codex", "--model", "orbit", "--search", "cargo test")
+        command, = scoped["by_command"]
+        assert command["by_model"] == [dict(provider="Codex", model="orbit", **scoped["summary"])]
+        assert scoped["summary"]["calls"] == 201 and scoped["summary"]["failed"] == int(not swap)
+        assert report(*scope, "--by-model", "--model", "PRIVATE_ABSENT")["by_command"] == []
+        print(f"Command models text + JSON with and without outcomes, 1h, 200+8 calls, 4 failed, 206 timed, "
+              f"15400 ms. Codex cargo test failure: {a} 8300 ms. All 7 groups match raw calls.", flush=True)
+
+    with closing(sqlite3.connect(database)) as db, db:
+        for i, model in enumerate(("/PRIVATE/path", "PRIVATE\x1b[2J", "vendor/sk-proj-PRIVATE-token",
+                                   "vendor/orbit:1", "PRIVATE\u202e", "PRIVATE ARG")):
+            db.execute("UPDATE tool_calls SET model=?,source=? WHERE session_id=? AND seq=?",
+                       (model, f"PRIVATE_SOURCE_{i % 2}", session, i))
+    hidden = report(*scope, "--by-model", "--search", "PRIVATE_PREVIEW")["by_command"][0]["by_model"]
+    assert len({r["provider"] for r in hidden if r["provider"].startswith("Other #")}) == 2
+    assert len({r["model"] for r in hidden if (r["model"] or "").startswith("Hidden #")}) == 5
+    assert any(r["model"] == "vendor/orbit:1" for r in hidden)
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("DELETE FROM tool_calls WHERE session_id=?", (session,))
 
 
 def exercise_model_filter(cli, env):

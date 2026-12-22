@@ -27,7 +27,7 @@ const TOOL_CALLS_HELP: &str = "Usage:
   aitm tool-calls [--source S] [--session ID] [--model NAME]
                   [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
                   [--tool NAME] [--canonical] [--status ST] [--limit N] [--offset N] [--oldest]
-  aitm tool-calls --stats [--canonical | --by-command [--failure-streaks | --latency | --outcomes]]
+  aitm tool-calls --stats [--canonical | --by-command [--failure-streaks | --latency | [--by-model] [--outcomes]]]
                   [--source S] [--session ID] [--model NAME]
                   [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
 --model matches the exact, case-sensitive model recorded on each call before paging
@@ -38,6 +38,9 @@ Stats mode: --canonical groups by canonical tool name. --by-command groups shell
 by recognized command or Unclassified. Both use the full filtered set (default period: all).
 Command failures count only known outcomes. Total and mean elapsed time in milliseconds
 use timed calls only. Missing measurements are unavailable (null in JSON).
+Add --by-model to --stats --by-command for each command's provider and exact model
+groups. Missing models are unreported (null in JSON). Combine with --outcomes to
+split each group's measured time by result. Requires the matching collector.
 Add --outcomes to --stats --by-command for succeeded and failed calls, timed counts
 and summed elapsed milliseconds per label and overall. Unknown outcomes are counted
 separately. Totals sum measured spans, including overlaps, and can exceed wall time.
@@ -1155,9 +1158,24 @@ const STREAK_DEFINITION: &str = "Maximal runs of 2+ consecutive known failures o
 const STREAK_ORDER: &str = "Streak calls descending, then calls descending, then command name";
 
 #[derive(serde::Serialize)]
-struct CommandStatsLine {
+struct ModelStatsLine {
+    provider: String,
+    model: Option<String>,
+    #[serde(flatten)]
+    stats: CommandStatsLine,
+}
+
+#[derive(serde::Serialize)]
+struct CommandLine {
+    command: String,
+    #[serde(flatten)]
+    stats: CommandStatsLine,
     #[serde(skip_serializing_if = "Option::is_none")]
-    command: Option<String>,
+    by_model: Option<Vec<ModelStatsLine>>,
+}
+
+#[derive(serde::Serialize)]
+struct CommandStatsLine {
     calls: u64,
     known_outcomes: u64,
     failed: Option<u64>,
@@ -1173,9 +1191,8 @@ struct CommandStatsLine {
 }
 
 impl CommandStatsLine {
-    fn new(command: Option<String>, metrics: tool_calls::commands::CommandMetrics) -> Self {
+    fn new(metrics: tool_calls::commands::CommandMetrics) -> Self {
         Self {
-            command,
             calls: metrics.calls,
             known_outcomes: metrics.known_outcomes,
             failed: (metrics.known_outcomes > 0).then_some(metrics.failed),
@@ -1188,12 +1205,11 @@ impl CommandStatsLine {
         }
     }
 
-    fn print(&self) {
+    fn print_metrics(&self, label: &str, indent: &str) {
         let ms =
             |value: Option<i64>| value.map_or_else(|| "unavailable".into(), |v| format!("{v}ms"));
         print!(
-            "{:<24} calls={}  known={}  failed={}  timed={}  total={}  mean={}",
-            self.command.as_deref().unwrap_or("All commands"),
+            "{indent}{label:<24} calls={}  known={}  failed={}  timed={}  total={}  mean={}",
             self.calls,
             self.known_outcomes,
             self.failed
@@ -1225,13 +1241,16 @@ impl CommandStatsLine {
                 ("failed", &outcomes.failed),
             ] {
                 println!(
-                    "  {name:<22} calls={}  timed={}  total={}",
+                    "{indent}  {name:<22} calls={}  timed={}  total={}",
                     bucket.calls,
                     bucket.timed,
                     ms(bucket.total_elapsed_ms)
                 );
             }
-            println!("  {:<22} calls={}", "unknown", outcomes.unknown_calls);
+            println!(
+                "{indent}  {:<22} calls={}",
+                "unknown", outcomes.unknown_calls
+            );
         }
     }
 }
@@ -1250,6 +1269,7 @@ fn print_command_stats(
     failure_streaks: bool,
     latency: bool,
     outcomes: bool,
+    by_model: bool,
 ) -> Result<()> {
     use tool_calls::TimeWindow;
 
@@ -1277,9 +1297,10 @@ fn print_command_stats(
         failure_streaks,
         latency,
         outcomes,
+        by_model,
     })
     .context("cannot load command stats, use the collector from the matching AITM package")?;
-    let report = checked_tool_reply(reply, model_requested)?
+    let mut report = checked_tool_reply(reply, model_requested)?
         .command_stats
         .context("missing command stats report")?;
     ensure!(
@@ -1303,12 +1324,45 @@ fn print_command_stats(
                     .all(|(_, row)| row.outcomes.is_some())),
         "command outcomes require the collector from the matching AITM package"
     );
-    let summary = CommandStatsLine::new(None, report.summary);
+    ensure!(
+        !by_model || report.by_model.is_some(),
+        "--by-model requires the collector from the matching AITM package"
+    );
+    let summary = CommandStatsLine::new(report.summary);
     let rows: Vec<_> = report
         .by_command
         .into_iter()
-        .map(|(name, metrics)| CommandStatsLine::new(Some(name), metrics))
-        .collect();
+        .map(|(name, metrics)| -> Result<_> {
+            let mut row = CommandLine {
+                command: name,
+                stats: CommandStatsLine::new(metrics),
+                by_model: None,
+            };
+            if by_model {
+                let groups = report
+                    .by_model
+                    .as_mut()
+                    .and_then(|map| map.remove(&row.command))
+                    .context("missing model breakdown for command")?;
+                ensure!(
+                    !groups.is_empty()
+                        && (!outcomes || groups.iter().all(|g| g.metrics.outcomes.is_some())),
+                    "incomplete model breakdown, use the collector from the matching AITM package"
+                );
+                row.by_model = Some(
+                    groups
+                        .into_iter()
+                        .map(|group| ModelStatsLine {
+                            provider: group.provider,
+                            model: group.model,
+                            stats: CommandStatsLine::new(group.metrics),
+                        })
+                        .collect(),
+                );
+            }
+            Ok(row)
+        })
+        .collect::<Result<_>>()?;
     if json_out {
         let mut output = serde_json::json!({
             "scope": {"source": source, "session": session, "search": search},
@@ -1336,9 +1390,19 @@ fn print_command_stats(
         if failure_streaks {
             println!("{STREAK_DEFINITION}. {STREAK_ORDER}.");
         }
-        summary.print();
+        summary.print_metrics("All commands", "");
         for row in rows {
-            row.print();
+            row.stats.print_metrics(&row.command, "");
+            for group in row.by_model.into_iter().flatten() {
+                let model = group
+                    .model
+                    .as_deref()
+                    .map_or_else(|| "unreported".to_owned(), |m| format!("{m:?}"));
+                group.stats.print_metrics(
+                    &format!("provider={:?} model={model}", group.provider),
+                    "  ",
+                );
+            }
         }
     }
     Ok(())
@@ -1358,6 +1422,7 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut oldest = false;
     let mut stats = false;
     let mut by_command = false;
+    let mut by_model = false;
     let mut failure_streaks = false;
     let mut latency = false;
     let mut outcomes = false;
@@ -1412,6 +1477,7 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--oldest" => oldest = true,
             "--stats" => stats = true,
             "--by-command" => by_command = true,
+            "--by-model" => by_model = true,
             "--failure-streaks" => failure_streaks = true,
             "--latency" => latency = true,
             "--outcomes" => outcomes = true,
@@ -1425,6 +1491,14 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
         }
     }
 
+    ensure!(
+        !by_model || (stats && by_command),
+        "--by-model requires --stats --by-command"
+    );
+    ensure!(
+        !by_model || !(latency || failure_streaks),
+        "--by-model cannot be combined with --latency or --failure-streaks"
+    );
     ensure!(
         !outcomes || (stats && by_command),
         "--outcomes requires --stats --by-command"
@@ -1555,7 +1629,14 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
             command_model: None,
         };
         if by_command {
-            return print_command_stats(query, json_out, failure_streaks, latency, outcomes);
+            return print_command_stats(
+                query,
+                json_out,
+                failure_streaks,
+                latency,
+                outcomes,
+                by_model,
+            );
         }
         let report = checked_tool_reply(send(Request::ToolCallStats { query })?, model_requested)?
             .tool_call_stats

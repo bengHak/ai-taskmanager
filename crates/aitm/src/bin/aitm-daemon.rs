@@ -253,6 +253,7 @@ fn main() -> Result<()> {
                         failure_streaks,
                         latency,
                         outcomes,
+                        by_model,
                     } => {
                         let now_ms = chrono::Utc::now().timestamp_millis();
                         command_stats = Some(db.lock().unwrap().command_stats(
@@ -261,6 +262,7 @@ fn main() -> Result<()> {
                             failure_streaks,
                             latency,
                             outcomes,
+                            by_model,
                         )?);
                         tool_model_filtered = query.model.is_some();
                         return Ok(None);

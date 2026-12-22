@@ -260,6 +260,12 @@ const COMMAND_CANDIDATES: &str =
     "(t.category='shell' OR (t.source='OpenClaw' AND lower(t.tool_name)='exec'))
      AND lower(t.tool_name) NOT IN ('write_stdin','command_status','send_command_input')";
 
+enum CommandScan<'a> {
+    Totals,
+    Models,
+    Streaks(&'a str, &'a mut tool_calls::commands::StreakTracker),
+}
+
 pub struct Store(Connection, u64, u64);
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -2426,8 +2432,8 @@ impl Store {
             &binds,
             &search,
             now_ms,
-            None,
-            |command, start, elapsed, failed| {
+            CommandScan::Totals,
+            |command, start, elapsed, failed, _, _| {
                 result.observe(command, start, elapsed, failed);
             },
         )?;
@@ -2443,9 +2449,12 @@ impl Store {
         failure_streaks: bool,
         latency: bool,
         outcomes: bool,
+        by_model: bool,
     ) -> Result<tool_calls::commands::CommandReport> {
         use std::collections::BTreeMap;
-        use tool_calls::commands::{CommandLatency, CommandReport, Observation, StreakTracker};
+        use tool_calls::commands::{
+            CommandLatency, CommandReport, ModelMetrics, Observation, ReportLabels, StreakTracker,
+        };
 
         let (mut filters, mut binds) = Self::stats_scope(query, now_ms);
         filters.push("(t.started_at IS NULL OR t.started_at<=?)");
@@ -2469,13 +2478,24 @@ impl Store {
             &binds,
             "",
             now_ms,
-            tracker.as_mut().map(|tracker| (selected.as_str(), tracker)),
-            |command, _, elapsed, failed| {
+            match &mut tracker {
+                Some(tracker) => CommandScan::Streaks(&selected, tracker),
+                None if by_model => CommandScan::Models,
+                None => CommandScan::Totals,
+            },
+            |command, _, elapsed, failed, source, model| {
                 summary.observe(elapsed, failed);
-                let (observed, samples) = groups
+                let (observed, samples, models) = groups
                     .entry(command)
-                    .or_insert_with(|| (Observation::new(outcomes), Vec::new()));
+                    .or_insert_with(|| (Observation::new(outcomes), Vec::new(), BTreeMap::new()));
                 observed.observe(elapsed, failed);
+                if by_model {
+                    let model = model.filter(|s| !s.trim().is_empty()).map(str::to_owned);
+                    models
+                        .entry((source.to_owned(), model))
+                        .or_insert_with(|| Observation::new(outcomes))
+                        .observe(elapsed, failed);
+                }
                 // Only the opt-in report retains samples, never call payloads.
                 if latency && let Some(ms) = elapsed {
                     samples.push(ms);
@@ -2485,10 +2505,23 @@ impl Store {
         let streaks = tracker.map(StreakTracker::finish);
         let mut summary = summary.metrics();
         summary.failure_streaks = streaks.as_ref().map(|(total, _)| *total);
+        let mut breakdown = by_model.then(BTreeMap::new);
+        let mut labels = ReportLabels::default();
         let mut by_command: Vec<_> = groups
             .into_iter()
-            .map(|(command, (observed, mut samples))| {
+            .map(|(command, (observed, mut samples, models))| {
                 let name = command.map_or_else(|| "Unclassified".into(), |command| command.label());
+                if let Some(breakdown) = &mut breakdown {
+                    let rows = models
+                        .into_iter()
+                        .map(|((source, model), observed)| ModelMetrics {
+                            provider: labels.provider(&source),
+                            model: model.map(|name| labels.model(name)),
+                            metrics: observed.metrics(),
+                        })
+                        .collect();
+                    breakdown.insert(name.clone(), rows);
+                }
                 let mut metrics = observed.metrics();
                 metrics.latency = latency.then(|| CommandLatency::from_samples(&mut samples));
                 metrics.failure_streaks = streaks.as_ref().map(|(_, groups)| {
@@ -2508,6 +2541,7 @@ impl Store {
         Ok(CommandReport {
             summary,
             by_command,
+            by_model: breakdown,
         })
     }
 
@@ -2517,22 +2551,25 @@ impl Store {
         binds: &[rusqlite::types::Value],
         search: &str,
         now_ms: i64,
-        mut timeline: Option<(&str, &mut tool_calls::commands::StreakTracker)>,
+        mut scan: CommandScan<'_>,
         mut observe: impl FnMut(
             Option<tool_calls::commands::Command>,
             Option<i64>,
             Option<i64>,
             Option<bool>,
+            &str,
+            Option<&str>,
         ),
     ) -> Result<()> {
         use tool_calls::commands;
 
-        let (extra, order) = match &timeline {
-            Some((selected, _)) => (
+        let (extra, order) = match &scan {
+            CommandScan::Streaks(selected, _) => (
                 format!(",t.session_id,({selected})"),
                 "ORDER BY t.source DESC,t.session_id DESC,t.started_at ASC",
             ),
-            None => (String::new(), ""),
+            CommandScan::Models => (",t.model".into(), ""),
+            CommandScan::Totals => (String::new(), ""),
         };
         let sql = format!(
             "SELECT t.source,t.tool_name,t.origin,t.status,t.started_at,t.ended_at,
@@ -2560,7 +2597,7 @@ impl Store {
                 }
                 _ => None,
             };
-            if let Some((_, tracker)) = &mut timeline
+            if let CommandScan::Streaks(_, tracker) = &mut scan
                 && !row.get::<_, bool>(10)?
             {
                 tracker.observe(source, row.get_ref(9)?.as_str()?, start, elapsed, None);
@@ -2579,11 +2616,16 @@ impl Store {
             let failed = row
                 .get::<_, Option<bool>>(7)?
                 .or_else(|| commands::legacy_outcome(source, origin, status));
-            if let Some((_, tracker)) = &mut timeline {
+            if let CommandScan::Streaks(_, tracker) = &mut scan {
                 let failure = command.filter(|_| failed == Some(true));
                 tracker.observe(source, row.get_ref(9)?.as_str()?, start, elapsed, failure);
             }
-            observe(command, start, elapsed, failed);
+            let model = if matches!(scan, CommandScan::Models) {
+                row.get_ref(9)?.as_str_or_null()?
+            } else {
+                None
+            };
+            observe(command, start, elapsed, failed, source, model);
         }
         Ok(())
     }
@@ -3836,7 +3878,7 @@ mod tests {
         assert_eq!(find("git diff").previous.total_elapsed_ms, Some(125));
         assert_eq!(find("git diff").previous.known_outcomes, 0);
         let report = store
-            .command_stats(&query, now, false, false, false)
+            .command_stats(&query, now, false, false, false, false)
             .unwrap();
         assert_eq!(report.summary.calls, commands.current.shell_calls);
         assert_eq!(report.by_command.len(), 3);
@@ -3882,7 +3924,7 @@ mod tests {
         assert_eq!(stats.summary.total_calls, 2);
         assert_eq!(stats.commands.unwrap().current.shell_calls, 2);
         let report = store
-            .command_stats(&filtered, now, false, false, false)
+            .command_stats(&filtered, now, false, false, false, false)
             .unwrap();
         let git = report
             .by_command
