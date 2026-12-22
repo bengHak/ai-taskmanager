@@ -27,7 +27,7 @@ const TOOL_CALLS_HELP: &str = "Usage:
   aitm tool-calls [--source S] [--session ID] [--model NAME]
                   [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
                   [--tool NAME] [--canonical] [--status ST] [--limit N] [--offset N] [--oldest]
-  aitm tool-calls --stats [--canonical | --by-command [--failure-streaks | --latency | [--by-model] [--outcomes]]]
+  aitm tool-calls --stats [--canonical | --by-command [--failure-streaks | --latency | [--by-model | --by-session] [--outcomes]]]
                   [--source S] [--session ID] [--model NAME]
                   [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
 --model matches the exact, case-sensitive model recorded on each call before paging
@@ -41,6 +41,10 @@ use timed calls only. Missing measurements are unavailable (null in JSON).
 Add --by-model to --stats --by-command for each command's provider and exact model
 groups. Missing models are unreported (null in JSON). Combine with --outcomes to
 split each group's measured time by result. Requires the matching collector.
+Add --by-session to --stats --by-command to compare sessions within each command.
+Use --source and --model to narrow the report. Each row shows the provider and a
+searchable session ID, a private reference or unreported (null in JSON). Supports
+--outcomes and requires the matching collector.
 Add --outcomes to --stats --by-command for succeeded and failed calls, timed counts
 and summed elapsed milliseconds per label and overall. Unknown outcomes are counted
 separately. Totals sum measured spans, including overlaps, and can exceed wall time.
@@ -1166,12 +1170,23 @@ struct ModelStatsLine {
 }
 
 #[derive(serde::Serialize)]
+struct SessionStatsLine {
+    provider: String,
+    #[serde(flatten)]
+    identifier: tool_calls::SessionIdentifier,
+    #[serde(flatten)]
+    stats: CommandStatsLine,
+}
+
+#[derive(serde::Serialize)]
 struct CommandLine {
     command: String,
     #[serde(flatten)]
     stats: CommandStatsLine,
     #[serde(skip_serializing_if = "Option::is_none")]
     by_model: Option<Vec<ModelStatsLine>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by_session: Option<Vec<SessionStatsLine>>,
 }
 
 #[derive(serde::Serialize)]
@@ -1266,12 +1281,16 @@ fn checked_tool_reply(reply: Reply, model_requested: bool) -> Result<Reply> {
 fn print_command_stats(
     query: tool_calls::StatsQuery,
     json_out: bool,
-    failure_streaks: bool,
-    latency: bool,
-    outcomes: bool,
-    by_model: bool,
+    options: CommandOptions,
 ) -> Result<()> {
     use tool_calls::TimeWindow;
+    let CommandOptions {
+        failure_streaks,
+        latency,
+        outcomes,
+        by_model,
+        by_session,
+    } = options;
 
     // Only echo source names from the bundled catalog. Other selectors can
     // contain arbitrary private text, even when they match no records.
@@ -1292,14 +1311,8 @@ fn print_command_stats(
         TimeWindow::All => "all",
     };
     let model_requested = query.model.is_some();
-    let reply = send(Request::CommandStats {
-        query,
-        failure_streaks,
-        latency,
-        outcomes,
-        by_model,
-    })
-    .context("cannot load command stats, use the collector from the matching AITM package")?;
+    let reply = send(Request::CommandStats { query, options })
+        .context("cannot load command stats, use the collector from the matching AITM package")?;
     let mut report = checked_tool_reply(reply, model_requested)?
         .command_stats
         .context("missing command stats report")?;
@@ -1328,6 +1341,10 @@ fn print_command_stats(
         !by_model || report.by_model.is_some(),
         "--by-model requires the collector from the matching AITM package"
     );
+    ensure!(
+        !by_session || report.by_session.is_some(),
+        "--by-session requires the collector from the matching AITM package"
+    );
     let summary = CommandStatsLine::new(report.summary);
     let rows: Vec<_> = report
         .by_command
@@ -1337,6 +1354,7 @@ fn print_command_stats(
                 command: name,
                 stats: CommandStatsLine::new(metrics),
                 by_model: None,
+                by_session: None,
             };
             if by_model {
                 let groups = report
@@ -1355,6 +1373,28 @@ fn print_command_stats(
                         .map(|group| ModelStatsLine {
                             provider: group.provider,
                             model: group.model,
+                            stats: CommandStatsLine::new(group.metrics),
+                        })
+                        .collect(),
+                );
+            }
+            if by_session {
+                let groups = report
+                    .by_session
+                    .as_mut()
+                    .and_then(|map| map.remove(&row.command))
+                    .context("missing session breakdown for command")?;
+                ensure!(
+                    !groups.is_empty()
+                        && (!outcomes || groups.iter().all(|g| g.metrics.outcomes.is_some())),
+                    "incomplete session breakdown, use the collector from the matching AITM package"
+                );
+                row.by_session = Some(
+                    groups
+                        .into_iter()
+                        .map(|group| SessionStatsLine {
+                            provider: group.provider,
+                            identifier: group.identifier,
                             stats: CommandStatsLine::new(group.metrics),
                         })
                         .collect(),
@@ -1393,6 +1433,12 @@ fn print_command_stats(
         summary.print_metrics("All commands", "");
         for row in rows {
             row.stats.print_metrics(&row.command, "");
+            for group in row.by_session.into_iter().flatten() {
+                group.stats.print_metrics(
+                    &format!("provider={:?} {}", group.provider, group.identifier),
+                    "  ",
+                );
+            }
             for group in row.by_model.into_iter().flatten() {
                 let model = group
                     .model
@@ -1423,6 +1469,7 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut stats = false;
     let mut by_command = false;
     let mut by_model = false;
+    let mut by_session = false;
     let mut failure_streaks = false;
     let mut latency = false;
     let mut outcomes = false;
@@ -1478,6 +1525,7 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--stats" => stats = true,
             "--by-command" => by_command = true,
             "--by-model" => by_model = true,
+            "--by-session" => by_session = true,
             "--failure-streaks" => failure_streaks = true,
             "--latency" => latency = true,
             "--outcomes" => outcomes = true,
@@ -1491,6 +1539,14 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
         }
     }
 
+    ensure!(
+        !by_session || (stats && by_command),
+        "--by-session requires --stats --by-command"
+    );
+    ensure!(
+        !by_session || !(by_model || latency || failure_streaks),
+        "--by-session cannot be combined with --by-model, --latency or --failure-streaks"
+    );
     ensure!(
         !by_model || (stats && by_command),
         "--by-model requires --stats --by-command"
@@ -1632,10 +1688,13 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
             return print_command_stats(
                 query,
                 json_out,
-                failure_streaks,
-                latency,
-                outcomes,
-                by_model,
+                CommandOptions {
+                    failure_streaks,
+                    latency,
+                    outcomes,
+                    by_model,
+                    by_session,
+                },
             );
         }
         let report = checked_tool_reply(send(Request::ToolCallStats { query })?, model_requested)?

@@ -13,6 +13,39 @@ pub const MAX_TOOL_NAME_CHARS: usize = 120;
 pub const DEFAULT_LIST_LIMIT: usize = 100;
 pub const MAX_LIST_LIMIT: usize = 200;
 
+/// A complete searchable ID, an absent ID, or a stable source-scoped private reference.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionIdentifier {
+    SessionId(Option<String>),
+    SessionRef(String),
+}
+
+pub fn session_identifier(source: &str, id: &str, source_visible: bool) -> SessionIdentifier {
+    // Only print complete, searchable IDs. Collapsed browser profiles and
+    // hidden sources can share the same provider and ID.
+    let slug = id.len() <= 32
+        && id
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric()));
+    let uuid = id.len() == 36 && uuid::Uuid::try_parse(id).is_ok();
+    if source_visible && (slug || uuid) && redact_summary(id, 36).as_deref() == Some(id) {
+        return SessionIdentifier::SessionId(Some(id.to_owned()));
+    }
+    let pair = serde_json::to_string(&(source, id)).expect("string pair serializes");
+    SessionIdentifier::SessionRef(crate::workspace::sha256_hex(&pair)[..24].to_owned())
+}
+
+impl std::fmt::Display for SessionIdentifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SessionId(Some(id)) => write!(f, "session={id:?}"),
+            Self::SessionId(None) => f.write_str("session=unreported"),
+            Self::SessionRef(hash) => write!(f, "ref={hash}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolCallStatus {

@@ -248,22 +248,10 @@ fn main() -> Result<()> {
                         tool_call_stats = Some(stats);
                         return Ok(None);
                     }
-                    Request::CommandStats {
-                        query,
-                        failure_streaks,
-                        latency,
-                        outcomes,
-                        by_model,
-                    } => {
+                    Request::CommandStats { query, options } => {
                         let now_ms = chrono::Utc::now().timestamp_millis();
-                        command_stats = Some(db.lock().unwrap().command_stats(
-                            &query,
-                            now_ms,
-                            failure_streaks,
-                            latency,
-                            outcomes,
-                            by_model,
-                        )?);
+                        command_stats =
+                            Some(db.lock().unwrap().command_stats(&query, now_ms, options)?);
                         tool_model_filtered = query.model.is_some();
                         return Ok(None);
                     }

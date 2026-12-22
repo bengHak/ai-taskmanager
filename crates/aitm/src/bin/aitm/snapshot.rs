@@ -1,8 +1,7 @@
 use aitm::{
     MonitorGroup, Phase, Session, Snapshot,
     ipc::{Request, send},
-    tool_calls::redact_summary,
-    workspace::sha256_hex,
+    tool_calls::{SessionIdentifier, redact_summary, session_identifier},
 };
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -261,32 +260,8 @@ struct WaitingSession<'a> {
     provider: &'a str,
     model: Option<&'a str>,
     #[serde(flatten)]
-    identifier: Identifier<'a>,
+    identifier: SessionIdentifier,
     reason: &'static str,
-}
-
-#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "snake_case")]
-enum Identifier<'a> {
-    SessionId(&'a str),
-    SessionRef(String),
-}
-
-fn identifier<'a>(session: &'a Session, provider: &str) -> Identifier<'a> {
-    let id = session.id.as_str();
-    // Only print complete, searchable IDs. Collapsed browser profiles and
-    // hidden sources can share the same provider and ID.
-    let slug = id.len() <= 32
-        && id
-            .split('-')
-            .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric()));
-    let uuid = id.len() == 36 && uuid::Uuid::try_parse(id).is_ok();
-    if session.source == provider && (slug || uuid) && redact_summary(id, 36).as_deref() == Some(id)
-    {
-        return Identifier::SessionId(id);
-    }
-    let pair = serde_json::to_string(&(&session.source, id)).expect("string pair serializes");
-    Identifier::SessionRef(sha256_hex(&pair)[..24].to_owned())
 }
 
 // Keep recognizable credentials and shell syntax out of the session list.
@@ -311,7 +286,11 @@ fn waiting_sessions(snapshot: &Snapshot, now: i64) -> WaitingReport<'_> {
             WaitingSession {
                 provider,
                 model: model.filter(|m| detail_label(m)),
-                identifier: identifier(session, provider),
+                identifier: session_identifier(
+                    &session.source,
+                    &session.id,
+                    session.source == provider,
+                ),
                 reason: wait_reason(session),
             }
         })
@@ -331,10 +310,7 @@ impl WaitingReport<'_> {
         } else {
             println!("Waiting sessions now: {}", self.waiting_sessions);
             for row in &self.sessions {
-                let id = match &row.identifier {
-                    Identifier::SessionId(id) => format!("session={id:?}"),
-                    Identifier::SessionRef(hash) => format!("ref={hash}"),
-                };
+                let id = &row.identifier;
                 println!(
                     "  {}  model={}  {id}  reason={}",
                     row.provider,

@@ -14,6 +14,7 @@ import threading
 import time
 
 from codex_doctor import exercise_repair, exercise_scoped_and_global_fix
+from command_sessions import exercise_command_sessions
 from command_stats import (exercise_command_stats, exercise_model_breakdown, exercise_model_filter,
                            exercise_outcome_pages)
 from running_models import exercise_running_models
@@ -93,6 +94,7 @@ def exercise(home):
 
     daemon = start()
     try:
+        exercise_command_sessions(CLI, env)
         exercise_model_breakdown(CLI, env)
         exercise_model_filter(CLI, env)
         exercise_outcome_pages(CLI, env)

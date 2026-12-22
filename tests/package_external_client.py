@@ -13,13 +13,14 @@ import tempfile
 import time
 import zipfile
 
+from command_sessions import exercise_command_sessions
 from command_stats import (exercise_command_stats, exercise_model_breakdown, exercise_model_filter,
                            exercise_outcome_pages)
 from running_models import exercise_running_models
 from subscription_resets import exercise_subscription_resets
 
 
-def check(package, root, version, command, system_install=False):
+def check(package, root, version, command, system_install=False, compare_cli=None):
     windows = sys.platform == "win32"
     home = root / "User Home"
     home.mkdir(exist_ok=True)
@@ -64,7 +65,7 @@ def check(package, root, version, command, system_install=False):
 
     reported_version = run(f"{command} --version").decode().strip()
     assert reported_version == f"aitm {version}", reported_version
-    if not system_install:
+    if not system_install and compare_cli is None:
         exercise_running_models(cli, daemon, env)
     clients = json.loads(run(f"{command} monitor-clients"))
     assert len(clients) == len(set(clients.values())) == 64 and clients["cline"] == "Cline", clients
@@ -84,6 +85,14 @@ def check(package, root, version, command, system_install=False):
                 time.sleep(0.1)
             assert json.loads(ready.stdout)["sessions"] == []
             print(f"{reported_version}, 64 client IDs, cline = Cline from {command} monitor-clients.", flush=True)
+            if compare_cli is not None:
+                assert version == "0.1.98"
+                exercise_command_sessions(cli, env, baseline=True)
+                mixed = subprocess.run([compare_cli, "tool-calls", "--stats", "--by-command", "--by-session",
+                                        "--json"], env=env, capture_output=True, timeout=15)
+                assert mixed.returncode and not mixed.stdout and b"matching AITM package" in mixed.stderr
+                print("Current CLI rejected an empty session breakdown from the v0.1.98 collector.", flush=True)
+                return
             print(f"Running documented replay:\n{replay}", flush=True)
             run(replay)
             after = snapshot()
@@ -99,6 +108,7 @@ def check(package, root, version, command, system_install=False):
                     with binary.open("rb") as contents:
                         digest = hashlib.file_digest(contents, "sha256").hexdigest()
                     print(f"Packaged {binary.name} SHA-256 {digest}", flush=True)
+                exercise_command_sessions(cli, env)
                 exercise_model_breakdown(cli, env)
                 exercise_model_filter(cli, env)
                 exercise_outcome_pages(cli, env)
@@ -112,7 +122,7 @@ def check(package, root, version, command, system_install=False):
                 collector.kill()
 
 
-def main(archive, system_install):
+def main(archive, system_install, compare_cli):
     windows = sys.platform == "win32"
     with tempfile.TemporaryDirectory(prefix="AITM package ", dir=None if windows else "/tmp") as temp:
         root = Path(temp).resolve()
@@ -125,7 +135,7 @@ def main(archive, system_install):
             package = root / "AITM"
         version = json.loads((package / "extension/manifest.json").read_text())["version"]
         if windows:
-            check(package, root, version, r".\aitm.exe")
+            check(package, root, version, r".\aitm.exe", compare_cli=compare_cli)
         else:
             app = package / "AITM.app"
             if system_install:
@@ -142,7 +152,7 @@ def main(archive, system_install):
             installed = root / "User Home/Applications/AITM.app"
             installed.parent.mkdir(parents=True)
             app.rename(installed)
-            check(package, root, version, '"$HOME/Applications/AITM.app/Contents/MacOS/aitm"')
+            check(package, root, version, '"$HOME/Applications/AITM.app/Contents/MacOS/aitm"', compare_cli=compare_cli)
         with archive.open("rb") as contents:
             sha256 = hashlib.file_digest(contents, "sha256").hexdigest()
         print(f"Package external client checks passed for {archive.name} (ZIP SHA-256 {sha256}).")
@@ -152,5 +162,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--system-install", action="store_true", help="Also test /Applications on a clean macOS runner")
+    parser.add_argument("--compare-cli", type=Path, help="Test a newer CLI against the published v0.1.98 collector")
     args = parser.parse_args()
-    main(args.archive.resolve(), args.system_install)
+    main(args.archive.resolve(), args.system_install, args.compare_cli)

@@ -70,6 +70,15 @@ jobs:
         name: Check for updates from the Windows ZIP
         run: python tests/package_update_check.py target/AITM-windows-x64.zip
       - if: runner.os == 'Windows'
+        name: Check session report compatibility with the published Windows collector
+        run: |
+          $zip = "target/baseline.zip"
+          curl.exe -fsSL --retry 3 -o $zip https://github.com/bengHak/ai-taskmanager/releases/download/v0.1.98/AITM-windows-x64.zip
+          if ((Get-FileHash $zip).Hash -ne "b818e5a43e3906c203f34742e46efd476a06fc3d5b860bd74ea75ebb568aa714") {
+            throw "Unexpected v0.1.98 Windows ZIP digest"
+          }
+          python tests/package_external_client.py $zip --compare-cli target/release/aitm.exe
+      - if: runner.os == 'Windows'
         name: Verify external client replay from the Windows ZIP
         run: python tests/package_external_client.py target/AITM-windows-x64.zip
       - if: runner.os == 'Windows'

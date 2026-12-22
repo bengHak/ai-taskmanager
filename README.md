@@ -158,7 +158,7 @@ aitm tool-calls --stats --by-command --source Codex --since 24h
 aitm tool-calls --stats --by-command --source Codex --since 24h --json
 ```
 
-Use `--source S`, `--session ID`, `--since 1h|24h|7d|30d|all` and `--search TEXT` together or separately. Include the source when session IDs overlap across clients. The default `all` includes undated calls. Rolling periods use the start time. Future starts are excluded. Search matches the same fields as tool statistics, including saved previews, models and command labels. The report shows the period and active filters without printing session IDs, search terms or uncatalogued source names.
+Use `--source S`, `--session ID`, `--since 1h|24h|7d|30d|all` and `--search TEXT` together or separately. Include the source when session IDs overlap across clients. The default `all` includes undated calls. Rolling periods use the start time. Future starts are excluded. Search matches the same fields as tool statistics, including saved previews, models and command labels. The report header shows the period and active filters without printing session IDs, search terms or uncatalogued source names.
 
 To see which models account for a command's failures and measured time, add `--by-model`. The first example compares all providers over the last hour. The second also shows how much time went to successful and failed calls in each group.
 
@@ -171,6 +171,18 @@ aitm tool-calls --source Codex --since 1h --model gpt-5.3-codex --status failed 
 Each command's `by_model` rows show the same metrics for each provider and exact, case-sensitive model recorded on the calls. A model change within one session can produce multiple rows. Missing or blank models appear as `unreported` (`null` in JSON). Uncatalogued providers and unsafe model labels get separate aliases such as `Other #1` and `Hidden #1`, valid only within that report. The counts and cumulative milliseconds describe observed calls. They cannot establish that a model caused a failure or delay. Use `--by-model` separately from `--latency` and `--failure-streaks`.
 
 To inspect a group, use its source and model as in the last example. `--model NAME` matches the exact, case-sensitive model recorded on each call. It excludes calls with no observed model and combines with the other filters before paging or aggregation in list mode and all statistics modes. Without `--source`, the same name matches across providers. Unknown names return no matches. Command reports mark the model filter as `filtered`. Only `--by-model` displays observed model labels. Use the matching collector because the CLI rejects unconfirmed model filters and breakdowns. The last example lists failed tool calls. A command can also fail inside an interrupted call.
+
+To choose a session to inspect, add `--by-session`. For example, compare sessions that ran `cargo test` under the same provider and model in the last hour. Use the ID from a row to inspect its calls.
+
+```sh
+aitm tool-calls --stats --by-command --by-session --source Codex --model gpt-5.3-codex --since 1h --search "cargo test"
+aitm tool-calls --stats --by-command --by-session --source Codex --model gpt-5.3-codex --since 1h --outcomes --json
+aitm tool-calls --source Codex --session SESSION_ID --model gpt-5.3-codex --since 1h --search "cargo test"
+```
+
+Each command's `by_session` rows group calls by provider and exact session ID across the selected models. Rows with more failures come first, then those with more cumulative measured milliseconds. Overlapping calls each contribute their full span, so the total can exceed wall time. Compare the mean and timed count to distinguish slower calls from more calls. Use `--by-session` separately from `--by-model`, `--latency` and `--failure-streaks`.
+
+Only this command breakdown displays session IDs. Alphanumeric IDs of up to 32 characters with optional hyphens and UUIDs appear as `session_id`. Other IDs, recognized credentials and IDs from uncatalogued sources use the same source-specific `session_ref` as `snapshot --waiting-sessions`. A reference cannot be used as a `--session` filter. Blank IDs share an `unreported` row per provider (`session_id: null` in JSON). Review IDs before sharing a report.
 
 The summary and each `by_command` row show `calls`, `known_outcomes`, `failed`, `timed`, `total_elapsed_ms` and `mean_elapsed_ms`. Only observed command outcomes contribute to failures. Only terminal calls with a valid observed start and end contribute to elapsed time, including zero-length spans. The mean divides total milliseconds by the timed count and drops fractional milliseconds. With no relevant samples, failures or elapsed values read `unavailable` in text and `null` in JSON. A measured zero stays `0`.
 

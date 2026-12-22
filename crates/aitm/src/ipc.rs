@@ -12,6 +12,20 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
 };
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub struct CommandOptions {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failure_streaks: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub latency: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outcomes: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_model: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_session: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
@@ -43,14 +57,8 @@ pub enum Request {
     // Older collectors must reject this mode instead of returning ordinary tool stats.
     CommandStats {
         query: crate::tool_calls::StatsQuery,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        failure_streaks: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        latency: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        outcomes: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        by_model: bool,
+        #[serde(flatten)]
+        options: CommandOptions,
     },
     RecordToolCalls {
         records: Vec<crate::tool_calls::ToolCallRecord>,

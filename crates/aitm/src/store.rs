@@ -263,6 +263,7 @@ const COMMAND_CANDIDATES: &str =
 enum CommandScan<'a> {
     Totals,
     Models,
+    Sessions,
     Streaks(&'a str, &'a mut tool_calls::commands::StreakTracker),
 }
 
@@ -2446,19 +2447,27 @@ impl Store {
         &self,
         query: &tool_calls::StatsQuery,
         now_ms: i64,
-        failure_streaks: bool,
-        latency: bool,
-        outcomes: bool,
-        by_model: bool,
+        crate::ipc::CommandOptions {
+            failure_streaks,
+            latency,
+            outcomes,
+            by_model,
+            by_session,
+        }: crate::ipc::CommandOptions,
     ) -> Result<tool_calls::commands::CommandReport> {
         use std::collections::BTreeMap;
         use tool_calls::commands::{
-            CommandLatency, CommandReport, ModelMetrics, Observation, ReportLabels, StreakTracker,
+            CommandLatency, CommandReport, ModelMetrics, Observation, ReportLabels, SessionMetrics,
+            StreakTracker,
         };
 
         let (mut filters, mut binds) = Self::stats_scope(query, now_ms);
         filters.push("(t.started_at IS NULL OR t.started_at<=?)");
         binds.push(now_ms.into());
+        anyhow::ensure!(
+            !(by_session && (by_model || latency || failure_streaks)),
+            "incompatible session breakdown options"
+        );
         let mut tracker = failure_streaks.then(StreakTracker::default);
         // In streak mode keep intervening calls as boundaries. The membership
         // predicate moves to SELECT, so its parameters precede the WHERE binds.
@@ -2481,18 +2490,19 @@ impl Store {
             match &mut tracker {
                 Some(tracker) => CommandScan::Streaks(&selected, tracker),
                 None if by_model => CommandScan::Models,
+                None if by_session => CommandScan::Sessions,
                 None => CommandScan::Totals,
             },
-            |command, _, elapsed, failed, source, model| {
+            |command, _, elapsed, failed, source, key| {
                 summary.observe(elapsed, failed);
-                let (observed, samples, models) = groups
+                let (observed, samples, breakdown) = groups
                     .entry(command)
                     .or_insert_with(|| (Observation::new(outcomes), Vec::new(), BTreeMap::new()));
                 observed.observe(elapsed, failed);
-                if by_model {
-                    let model = model.filter(|s| !s.trim().is_empty()).map(str::to_owned);
-                    models
-                        .entry((source.to_owned(), model))
+                if by_model || by_session {
+                    let key = key.filter(|s| !s.trim().is_empty()).map(str::to_owned);
+                    breakdown
+                        .entry((source.to_owned(), key))
                         .or_insert_with(|| Observation::new(outcomes))
                         .observe(elapsed, failed);
                 }
@@ -2505,14 +2515,15 @@ impl Store {
         let streaks = tracker.map(StreakTracker::finish);
         let mut summary = summary.metrics();
         summary.failure_streaks = streaks.as_ref().map(|(total, _)| *total);
-        let mut breakdown = by_model.then(BTreeMap::new);
+        let mut model_rows = by_model.then(BTreeMap::new);
+        let mut session_rows = by_session.then(BTreeMap::new);
         let mut labels = ReportLabels::default();
         let mut by_command: Vec<_> = groups
             .into_iter()
-            .map(|(command, (observed, mut samples, models))| {
+            .map(|(command, (observed, mut samples, breakdown))| {
                 let name = command.map_or_else(|| "Unclassified".into(), |command| command.label());
-                if let Some(breakdown) = &mut breakdown {
-                    let rows = models
+                if let Some(rows) = &mut model_rows {
+                    let models = breakdown
                         .into_iter()
                         .map(|((source, model), observed)| ModelMetrics {
                             provider: labels.provider(&source),
@@ -2520,7 +2531,38 @@ impl Store {
                             metrics: observed.metrics(),
                         })
                         .collect();
-                    breakdown.insert(name.clone(), rows);
+                    rows.insert(name.clone(), models);
+                } else if let Some(rows) = &mut session_rows {
+                    let mut sessions: Vec<_> = breakdown
+                        .into_iter()
+                        .map(|((source, id), observed)| {
+                            let provider = labels.provider(&source);
+                            let identifier = match id {
+                                Some(id) => tool_calls::session_identifier(
+                                    &source,
+                                    &id,
+                                    crate::monitor_clients::client_id(&source).is_some(),
+                                ),
+                                None => tool_calls::SessionIdentifier::SessionId(None),
+                            };
+                            SessionMetrics {
+                                provider,
+                                identifier,
+                                metrics: observed.metrics(),
+                            }
+                        })
+                        .collect();
+                    // Rank by observed failures and cumulative time. Break ties using
+                    // only exported labels, never the underlying private IDs.
+                    sessions.sort_by(|a, b| {
+                        let rank =
+                            |s: &SessionMetrics| (s.metrics.failed, s.metrics.total_elapsed_ms);
+                        rank(b)
+                            .cmp(&rank(a))
+                            .then_with(|| a.provider.cmp(&b.provider))
+                            .then_with(|| a.identifier.cmp(&b.identifier))
+                    });
+                    rows.insert(name.clone(), sessions);
                 }
                 let mut metrics = observed.metrics();
                 metrics.latency = latency.then(|| CommandLatency::from_samples(&mut samples));
@@ -2541,7 +2583,8 @@ impl Store {
         Ok(CommandReport {
             summary,
             by_command,
-            by_model: breakdown,
+            by_model: model_rows,
+            by_session: session_rows,
         })
     }
 
@@ -2569,6 +2612,7 @@ impl Store {
                 "ORDER BY t.source DESC,t.session_id DESC,t.started_at ASC",
             ),
             CommandScan::Models => (",t.model".into(), ""),
+            CommandScan::Sessions => (",t.session_id".into(), ""),
             CommandScan::Totals => (String::new(), ""),
         };
         let sql = format!(
@@ -2620,12 +2664,12 @@ impl Store {
                 let failure = command.filter(|_| failed == Some(true));
                 tracker.observe(source, row.get_ref(9)?.as_str()?, start, elapsed, failure);
             }
-            let model = if matches!(scan, CommandScan::Models) {
+            let key = if matches!(scan, CommandScan::Models | CommandScan::Sessions) {
                 row.get_ref(9)?.as_str_or_null()?
             } else {
                 None
             };
-            observe(command, start, elapsed, failed, source, model);
+            observe(command, start, elapsed, failed, source, key);
         }
         Ok(())
     }
@@ -3878,7 +3922,7 @@ mod tests {
         assert_eq!(find("git diff").previous.total_elapsed_ms, Some(125));
         assert_eq!(find("git diff").previous.known_outcomes, 0);
         let report = store
-            .command_stats(&query, now, false, false, false, false)
+            .command_stats(&query, now, Default::default())
             .unwrap();
         assert_eq!(report.summary.calls, commands.current.shell_calls);
         assert_eq!(report.by_command.len(), 3);
@@ -3924,7 +3968,7 @@ mod tests {
         assert_eq!(stats.summary.total_calls, 2);
         assert_eq!(stats.commands.unwrap().current.shell_calls, 2);
         let report = store
-            .command_stats(&filtered, now, false, false, false, false)
+            .command_stats(&filtered, now, Default::default())
             .unwrap();
         let git = report
             .by_command

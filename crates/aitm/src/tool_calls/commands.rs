@@ -497,6 +497,15 @@ pub struct CommandReport {
     // Presence confirms that the collector supports grouping, even for an empty result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub by_model: Option<BTreeMap<String, Vec<ModelMetrics>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by_session: Option<BTreeMap<String, Vec<SessionMetrics>>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionMetrics {
+    pub provider: String,
+    pub identifier: super::SessionIdentifier,
+    pub metrics: CommandMetrics,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

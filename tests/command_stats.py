@@ -118,7 +118,8 @@ def command_checks(cli, env):
         expected = [data["summary"]]
         for command in data["by_command"]:
             assert ("by_model" in command) == ("--by-model" in args)
-            expected.extend([command, *command.get("by_model", [])])
+            assert ("by_session" in command) == ("--by-session" in args)
+            expected.extend([command, *command.get("by_model", []), *command.get("by_session", [])])
         outcomes = "--outcomes" in args
         assert len(lines) == len(expected) * (4 if outcomes else 1) + 1
         lines = iter(lines[1:])
@@ -130,8 +131,13 @@ def command_checks(cli, env):
 
             label = row.get("command", "All commands")
             if "provider" in row:
-                model = json.dumps(row["model"]) if row["model"] is not None else "unreported"
-                label = f'provider="{row["provider"]}" model={model}'
+                if "session_ref" in row:
+                    detail = f'ref={row["session_ref"]}'
+                else:
+                    key = "session_id" if "--by-session" in args else "model"
+                    value_text = json.dumps(row[key]) if row[key] is not None else "unreported"
+                    detail = f'{key.removesuffix("_id")}={value_text}'
+                label = f'provider="{row["provider"]}" {detail}'
                 assert line.startswith("  provider=")
             expected_line = (
                 f"{label} calls={row['calls']} known={row['known_outcomes']} "
