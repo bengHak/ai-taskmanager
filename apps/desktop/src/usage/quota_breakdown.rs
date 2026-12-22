@@ -12,6 +12,7 @@
 //! Localized across all 8 supported desktop languages via `crate::i18n::{Msg, tr, fmt, plural}`.
 use super::{
     charts::{amount, exact_amount},
+    subscriptions::local_time as fmt_local_timestamp,
     toolbar::{compact_button, strip},
     *,
 };
@@ -292,16 +293,6 @@ fn fmt_share(share: f64) -> String {
 
 fn fmt_cost_opt(cost: Option<f64>) -> String {
     cost.map_or_else(|| "—".into(), usd)
-}
-
-fn fmt_local_timestamp(ts: i64) -> String {
-    chrono::DateTime::from_timestamp(ts, 0)
-        .map(|v| {
-            v.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M %:z")
-                .to_string()
-        })
-        .unwrap_or_else(|| "—".into())
 }
 
 fn pill_header_parts(

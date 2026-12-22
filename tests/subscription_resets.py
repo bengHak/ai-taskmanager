@@ -11,7 +11,10 @@ import time
 
 
 def provider():
-    response = json.loads(os.environ["TEST_SUBSCRIPTION"])
+    if "TEST_SUBSCRIPTION" in os.environ:
+        response = json.loads(os.environ["TEST_SUBSCRIPTION"])
+    else:
+        response = json.loads(Path(os.environ["TEST_SUBSCRIPTION_FILE"]).read_text(encoding="ascii"))
     if sys.argv[1:] == ["--version"]:
         print("tokscale 4.23.1")
         return
@@ -31,20 +34,36 @@ def provider():
             switched = request["id"] == 4 and response.get("switch")
             result = dict(account=dict(type="chatgpt", planType="pro"),
                           userId="fixture-second" if switched else "fixture-first")
+            if "--signed-out" in sys.argv:
+                result = dict(account=None)
         else:
             assert method == "account/rateLimits/read"
+            if response.get("request_error"):
+                print(json.dumps(dict(id=request["id"], error=dict(code=-32000))), flush=True)
+                return
             result = response
         print(json.dumps(dict(id=request["id"], result=result)), flush=True)
         if request["id"] == 4:
             return
 
 
-def install_provider(directory):
+def install_provider(directory, *, signed_out=False):
     windows = os.name == "nt"
     stub = Path(directory) / ("codex.cmd" if windows else "codex")
     command = f'"{sys.executable}" -u "{Path(__file__).resolve()}"'
+    if signed_out:
+        command += " --signed-out"
     stub.write_text(f"@{command} %*\n" if windows else f'#!/bin/sh\nexec {command} "$@"\n')
     stub.chmod(0o755)
+    return stub
+
+
+def codex_installations(directory, env):
+    stub = install_provider(directory)
+    secondary = Path(directory) / "other"
+    secondary.mkdir()
+    install_provider(secondary, signed_out=True)
+    env.update(PATH=os.pathsep.join([str(directory), str(secondary), env["PATH"]]), CODEX_HOME=str(directory))
     return stub
 
 
@@ -52,11 +71,11 @@ def exercise_subscription_resets(cli, env):
     assert env["AITM_AUTO_DISCOVERY"] == "0"
     with tempfile.TemporaryDirectory(prefix="aitm-resets-") as temp:
         # Use the same isolated executable for Codex RPC and a cached Grok sample.
-        stub = install_provider(temp)
+        env = env.copy()
+        stub = codex_installations(temp, env)
 
         def run(response, *args, provider="codex", zone="Asia/Seoul"):
-            isolated = dict(env, PATH=temp + os.pathsep + env["PATH"], CODEX_HOME=temp,
-                            AITM_TOKSCALE_BIN=str(stub), TEST_SUBSCRIPTION=json.dumps(response), TZ=zone)
+            isolated = dict(env, AITM_TOKSCALE_BIN=str(stub), TEST_SUBSCRIPTION=json.dumps(response), TZ=zone)
             done = subprocess.run([cli, "usage", "subscriptions", "--provider", provider, *args],
                                   env=isolated, stdin=subprocess.DEVNULL, capture_output=True,
                                   check=True, timeout=25)
@@ -99,6 +118,40 @@ def exercise_subscription_resets(cli, env):
         assert "2026-12-20 19:00:00 -05:00" in filtered and "2026-12-16 09:55:00 -05:00" in filtered
         assert "5h" not in filtered and filtered.count("scheduled reset:") == 1
         assert run(dict(response, switch=True)).splitlines() == ["== OpenAI · Codex ==", "  status: account_changed"]
+
+        # A second installation is signed out. Its login must never replace the
+        # authenticated account's rate-limit error, even across a quota reset.
+        now = int(time.time())
+        primary.update(usedPercent=63, resetsAt=now + 4)
+        weekly.update(usedPercent=41, resetsAt=now + 172800)
+        bank["credits"][0].update(expiresAt=now + 2)
+        before = json.loads(run(response, "--json"))["providers"][0]
+        assert "request_failed_at" not in before and before["reported"]["plan"] == "pro"
+        first, control = before["reported"]["windows"]
+        assert (first["used_percent"], first["remaining_percent"], first["status"]) == (63, 37, "measured")
+        assert (control["used_percent"], control["remaining_percent"]) == (41, 59)
+        assert before["reported"]["banked_resets"] == 1
+        assert before["reported"]["credits"] == [dict(kind="normal", expires_at=now + 2, expired=False)]
+        time.sleep(max(0, first["resets_at"] - time.time()))
+        error = dict(request_error=True)
+        failed = json.loads(run(error, "--json"))["providers"][0]
+        assert failed["failure"] == "request" and failed["reported"] is None, failed
+        assert first["resets_at"] <= failed["request_failed_at"] <= int(time.time())
+        assert failed["local_window_activity"] is None
+        retry = run(error)
+        assert re.search(r"status: request\n  provider request failed at .* \+09:00\. Check again\.", retry), retry
+        assert "%" not in retry and "banked resets" not in retry
+        primary.update(usedPercent=0, resetsAt=now + 18004)
+        bank.update(availableCount=0)
+        recovered = json.loads(run(response, "--json"))["providers"][0]
+        assert recovered["failure"] is None and "request_failed_at" not in recovered
+        fresh = recovered["reported"]
+        assert not fresh["stale"] and fresh["checked_at"] >= failed["request_failed_at"]
+        assert fresh["windows"] == [dict(first, used_percent=0, remaining_percent=100, resets_at=now + 18004), control]
+        assert fresh["banked_resets"] == 0 and fresh["credits"][0]["expired"]
+        print("Codex pro with signed-out fallback: 5h 63/37, request failed after reset (no quota), "
+              "then measured 0/100. Weekly 41/59 unchanged. One normal credit expired before reset, "
+              "then provider count zero. Retry time +09:00.", flush=True)
 
         now = int(time.time())
         primary.update(usedPercent=0, resetsAt=now + 7200)

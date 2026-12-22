@@ -1472,6 +1472,8 @@ struct CliProviderSection {
     provider: String,
     label: String,
     failure: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_failed_at: Option<i64>,
     reported: Option<ReportedSampleSummary>,
     local_window_activity: Option<Vec<CliWindowActivity>>,
 }
@@ -1728,6 +1730,8 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
     let mut sections = Vec::with_capacity(providers.len());
     for provider in providers {
         let outcome = subscriptions::read(provider, None, Cancel::default());
+        let request_failed_at =
+            (outcome.failure == Some(Failure::Request)).then(|| chrono::Utc::now().timestamp());
         let (reported, local_window_activity) = if let Some(sample) = outcome.sample {
             let report = analyze_provider(
                 &page.rows,
@@ -1751,6 +1755,7 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
             provider: provider_id(provider).into(),
             label: provider_label(provider).into(),
             failure: outcome.failure.map(|f| failure_code(f).into()),
+            request_failed_at,
             reported,
             local_window_activity,
         });
@@ -1842,6 +1847,9 @@ fn print_human_report(doc: &CliSubscriptionsDocument) {
         println!("== {} ==", section.label);
         if let Some(fail) = &section.failure {
             println!("  status: {fail}");
+            if let Some(time) = local_time(section.request_failed_at, zone) {
+                println!("  provider request failed at {time}. Check again.");
+            }
         }
         let Some(reported) = &section.reported else {
             continue;

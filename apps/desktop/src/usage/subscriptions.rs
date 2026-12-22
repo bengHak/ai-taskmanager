@@ -291,11 +291,11 @@ fn reason(f: Failure) -> &'static str {
         Failure::Request => tr(Msg::UsageSubErrRequest),
     }
 }
-fn local_time(ts: i64) -> String {
+pub(super) fn local_time(ts: i64) -> String {
     chrono::DateTime::from_timestamp(ts, 0)
         .map(|v| {
             v.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M %:z")
+                .format("%Y-%m-%d %H:%M:%S %:z")
                 .to_string()
         })
         .unwrap_or_else(|| "—".into())
@@ -340,10 +340,11 @@ impl Board {
         let cancel = Cancel::default();
         card.cancel = cancel.clone();
         card.task = Some(c.spawn(async move |this, c| {
-            let (out, history, rollout_since) = c
+            let (out, checked_at, history, rollout_since) = c
                 .background_executor()
                 .spawn(async move {
                     let out = api::read(p, prior, cancel);
+                    let checked_at = chrono::Utc::now().timestamp();
                     if identity.is_some() && identity != out.sample.as_ref().map(account)
                         || out.failure == Some(Failure::AccountChanged)
                     {
@@ -434,7 +435,7 @@ impl Board {
                             history_map.insert(wkey, snaps);
                         }
                     }
-                    (out, history_map, rollout_since)
+                    (out, checked_at, history_map, rollout_since)
                 })
                 .await;
             let _ = this.update(c, |b, c| {
@@ -452,7 +453,7 @@ impl Board {
                     card.selected_window = None;
                 }
                 card.last = Some(out);
-                card.checked_at = Some(chrono::Utc::now().timestamp());
+                card.checked_at = Some(checked_at);
                 // A check replaces the entire account/cycle snapshot, including an
                 // empty result. Never retain a previous account's curve or tween.
                 card.history = history;
@@ -837,7 +838,12 @@ impl Board {
             content = content.child(line()).child(head);
             if failure.is_some() || sample.is_some() {
                 if let Some(f) = failure {
-                    content = content.child(txt(reason(f), 12., AMBER).px(px(14.)).py(px(4.)));
+                    let mut warning = strip();
+                    // A retained sample has its own measurement time below.
+                    if let Some(ts) = checked_at.filter(|_| sample.is_some()) {
+                        warning = warning.child(mono(local_time(ts), 11., AMBER));
+                    }
+                    content = content.child(warning.child(txt(reason(f), 12., AMBER)));
                 }
                 if let Some(s) = &sample {
                     content =

@@ -1646,7 +1646,7 @@ for line in sys.stdin:
         // 5. NoAccount stops immediately without trying candidate 2 or tokscale.
         let mut acct = None;
         let err = codex::fetch_candidates_with(
-            &[no_account, working.clone()],
+            &[no_account.clone(), working.clone()],
             make_cmd,
             &budget(),
             &mut acct,
@@ -1669,11 +1669,19 @@ for line in sys.stdin:
 
         // 7. Rate-limit Request error preserves confirmed account identity for stale retention.
         let mut acct = None;
-        let err =
-            codex::fetch_candidates_with(&[rl_fail], make_cmd, &budget(), &mut acct, |_| None)
-                .unwrap_err();
+        let err = codex::fetch_candidates_with(
+            &[rl_fail, no_account],
+            make_cmd,
+            &budget(),
+            &mut acct,
+            |_| panic!("a confirmed request failure must not switch to another source"),
+        )
+        .unwrap_err();
         assert_eq!(err, Failure::Request);
-        assert!(acct.is_some());
+        assert_eq!(
+            acct,
+            identity(&[Some("synthetic@example.test"), None, None])
+        );
     }
 
     #[test]

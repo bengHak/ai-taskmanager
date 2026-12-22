@@ -106,6 +106,13 @@ where
                 *account = cand_account;
                 return Ok(sample);
             }
+            // Once this installation identified a subscription account, a failed
+            // request belongs to it. Another CLI may be signed out or use a
+            // different account. Keep startup and unsupported-RPC fallback below.
+            Err(Failure::Request) if cand_account.is_some() => {
+                *account = cand_account;
+                return Err(Failure::Request);
+            }
             Err(
                 err @ (Failure::NoAccount
                 | Failure::NoSubscription

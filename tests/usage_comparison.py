@@ -11,6 +11,7 @@ import time
 import zipfile
 
 from usage_dashboard import ROOT, THREAD, put
+from subscription_resets import codex_installations
 
 
 def seed(profile):
@@ -83,13 +84,17 @@ def windows_package(archive):
                         if collector.poll() is not None or time.monotonic() >= deadline:
                             raise
                         time.sleep(.1)
+                helpers = root / "Codex clients"
+                helpers.mkdir()
+                codex_installations(helpers, env)
+                env["TEST_SUBSCRIPTION_FILE"] = str(root / "limits.json")
                 with subprocess.Popen([package / "aitm-desktop.exe"], env=env) as desktop:
                     try:
                         subprocess.run(
                             ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                              "-File", ROOT / "extension/test/windows-package.ps1",
                              "-Action", "UsageComparison", "-Package", package],
-                            env=env, timeout=130, check=True,
+                            env=env, timeout=190, check=True,
                         )
                     finally:
                         desktop.terminate()

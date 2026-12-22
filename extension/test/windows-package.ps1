@@ -775,6 +775,47 @@ if ($Action -eq 'UsageComparison') {
     Click-Button 'Hide comparison'
     $null = Wait-UI 'Compare previous'
     Write-Output 'The same-day comparison retained a prior-only model, separated the same model name across providers, recalculated provider and model filters, and explained both a bounded empty range and All.'
+
+    # Stay in Usage and exercise three checks against the same desktop account.
+    Click-Button 'Subscriptions'
+    $check = "Check OpenAI $dot Codex"
+    $null = Wait-UI $check
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $limits = @{
+        rateLimits = @{
+            primary = @{windowDurationMins=300; usedPercent=63; resetsAt=($now+5)}
+            secondary = @{windowDurationMins=10080; usedPercent=41; resetsAt=($now+172800)}
+        }
+        rateLimitResetCredits = @{
+            availableCount=1
+            credits=@(@{status='available'; resetType='normal'; expiresAt=($now+2)})
+        }
+    }
+    function Check-Limits($Response) {
+        $Response | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $env:TEST_SUBSCRIPTION_FILE -Encoding Ascii
+        Click-Button $check
+    }
+    Check-Limits $limits
+    $null = Wait-UI '5h 63.0% used 37.0% left' -Prefix
+    $null = Wait-UI 'Weekly 41.0% used 59.0% left' -Prefix
+    Click-Button 'Details (1)'
+    $null = Wait-UI 'normal'
+    while ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -le $limits.rateLimits.primary.resetsAt) {
+        Start-Sleep -Milliseconds 200
+    }
+    Check-Limits @{request_error=$true}
+    $null = Wait-UI 'Provider request failed. Check again.'
+    $null = Wait-UI '5h 63.0% used 37.0% left Elapsed' -Prefix
+    $weekly = Wait-UI 'Weekly 41.0% used 59.0% left' -Prefix
+    if ($weekly.Current.Name -notlike '* Stale') { throw 'Expected a stale weekly measurement.' }
+    $limits.rateLimits.primary.usedPercent = 0
+    $limits.rateLimits.primary.resetsAt += 18000
+    $limits.rateLimitResetCredits.availableCount = 0
+    Check-Limits $limits
+    $null = Wait-UI '5h 0.0% used 100.0% left' -Prefix
+    $weekly = Wait-UI 'Weekly 41.0% used 59.0% left' -Prefix
+    if ($weekly.Current.Name -like '* Stale') { throw 'Expected a fresh weekly measurement.' }
+    Write-Output 'Packaged desktop showed Codex 63/37, request failure with elapsed 5h and stale weekly 41/59, then measured 0/100 and fresh weekly 41/59.'
     return
 }
 
