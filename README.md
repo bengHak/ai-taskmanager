@@ -261,6 +261,18 @@ Each row groups one provider and model. The largest signed change comes first, e
 
 In JSON, `previous_dates` and `current_dates` give the inclusive bounds. Each entry in `report.rows` and the overall `report.total` contain `previous`, `current` and `delta` in tokens. A dash (`null`) means no observation. A missing side contributes zero to the change, while two missing sides leave the change unavailable. A measured zero stays 0. A null `report` means no snapshot is available. These local observations cannot establish quota use or explain why activity changed.
 
+#### Find the sessions behind a model's token change
+
+Choose one known provider/model pair from the model report and keep the same dates and client filters. For example, to compare Codex sessions using OpenAI's `gpt-5` over the two periods above, run
+
+```sh
+aitm usage dashboard --compare-sessions --query '{"period":{"Custom":["2026-12-10","2026-12-11"]},"clients":["codex"],"models":[["openai","gpt-5"]]}'
+```
+
+Add `--json` for scripts. The session with the largest signed increase appears first. If one rises from 600 to 1,200 and another falls from 1,400 to 1,300, the first ranks higher at +600, even though its current count is smaller. The model total rises by 500. The same date and missing-count rules apply as above. Search now matches session labels, including the original ID and client. All filters apply to both periods and the total.
+
+Each row shows the client and a stable `session_ref`. To match a session privately, take the first 24 hexadecimal digits of the SHA-256 hash of the compact UTF-8 JSON pair `[client,session_id]` from the ordinary Session dashboard. Use the original ID for search. Identical IDs from different clients stay separate. When a client or session cannot be identified, its observed tokens appear in `report.unattributed` and the total, outside the ranking. This field is omitted when all observed tokens are attributed. Account aggregates without measured tokens are excluded.
+
 ## Viewing Already-Running Sessions
 
 Open **AITM → Monitor** to see local sessions and sessions observed through Orca. Select a row and inspect **Local Session Tracking** for the project, model, last action, or token counts reported by the client. You can search by project name, model, or Git branch. Press `⌘K` to search, then `↓` to jump to the first session. Press `Enter` to open the Session Detail sidebar.

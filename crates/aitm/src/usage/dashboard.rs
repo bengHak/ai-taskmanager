@@ -796,11 +796,12 @@ pub use series::{CategoryGrid, CategorySeries, Interval, SeriesCell};
 /// Scriptable consumer of the same immutable observations as the desktop.
 pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     use anyhow::{Context, bail, ensure};
-    const HELP: &str = "usage: aitm usage dashboard [--query JSON] [--all] [--refresh [--wait SECONDS]] [--compare-models [--json]]
---compare-models ranks provider/model pairs by signed token change from the preceding
-equal number of local dates. Use a finite period (default: Week) without a date scope.
-Filters apply to both periods. Add --json for machine-readable comparison output.";
-    let mut compare = false;
+    const HELP: &str = "usage: aitm usage dashboard [--query JSON] [--all] [--refresh [--wait SECONDS]] [--compare-models | --compare-sessions] [--json]
+--compare-models ranks provider/model pairs by signed token change.
+--compare-sessions ranks sessions for one pair, e.g. --query '{\"models\":[[\"openai\",\"gpt-5\"]]}'.
+Both compare the preceding equal number of local dates. Use a finite period (default:
+Week) without a date scope. Filters apply to both periods. Add --json for comparison JSON.";
+    let mut compare = None;
     let mut json = false;
     let mut all = false;
     let mut query = Query::default();
@@ -815,7 +816,14 @@ Filters apply to both periods. Add --json for machine-readable comparison output
                 all = true;
                 query.period = Period::All;
             }
-            "--compare-models" => compare = true,
+            "--compare-models" | "--compare-sessions" => {
+                ensure!(compare.is_none(), "choose only one comparison");
+                compare = Some(if arg == "--compare-models" {
+                    Group::Model
+                } else {
+                    Group::Session
+                });
+            }
             "--json" => json = true,
             "--help" | "-h" => {
                 println!("{HELP}");
@@ -841,13 +849,13 @@ Filters apply to both periods. Add --json for machine-readable comparison output
         bail!("Custom date range end ({end}) must be on or after start ({start})");
     }
     ensure!(
-        !json || compare,
-        "--json requires --compare-models (ordinary dashboard output is already JSON)"
+        !json || compare.is_some(),
+        "--json requires --compare-models or --compare-sessions (ordinary dashboard output is already JSON)"
     );
-    if compare {
-        ensure!(!all, "--compare-models requires a finite period");
+    if let Some(group) = compare {
+        query.group = group;
+        ensure!(!all, "comparison requires a finite period");
         comparison::validate(&query)?;
-        query.group = Group::Model;
     }
     let zone = system_zone().context("local time zone unavailable")?;
     let (page, fallback) = match wait {
@@ -872,7 +880,7 @@ Filters apply to both periods. Add --json for machine-readable comparison output
     let index = page
         .revision
         .map(|_| Index::with_workspaces(page.rows, zone, workspaces));
-    if compare {
+    if compare.is_some() {
         return comparison::Snapshot {
             status: page.status,
             collected_at_ms: page.revision,

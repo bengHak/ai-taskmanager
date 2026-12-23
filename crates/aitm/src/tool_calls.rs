@@ -32,8 +32,12 @@ pub fn session_identifier(source: &str, id: &str, source_visible: bool) -> Sessi
     if source_visible && (slug || uuid) && redact_summary(id, 36).as_deref() == Some(id) {
         return SessionIdentifier::SessionId(Some(id.to_owned()));
     }
+    SessionIdentifier::SessionRef(session_reference(source, id))
+}
+
+pub(crate) fn session_reference(source: &str, id: &str) -> String {
     let pair = serde_json::to_string(&(source, id)).expect("string pair serializes");
-    SessionIdentifier::SessionRef(crate::workspace::sha256_hex(&pair)[..24].to_owned())
+    crate::workspace::sha256_hex(&pair)[..24].to_owned()
 }
 
 impl std::fmt::Display for SessionIdentifier {

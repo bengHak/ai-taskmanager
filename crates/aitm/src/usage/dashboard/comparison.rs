@@ -1,22 +1,78 @@
-//! Compare two filtered model reports from one immutable dashboard snapshot.
-use super::{Index, Key, NaiveDate, Period, Query, Serialize};
-use crate::usage::Status;
+//! Compare two filtered reports from one immutable dashboard snapshot.
+use super::{Group, Index, Key, NaiveDate, Period, Query, Serialize};
+use crate::{
+    tool_calls::{redact_summary, session_reference},
+    usage::Status,
+};
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 
 pub(super) fn validate(q: &Query) -> Result<()> {
     ensure!(
         q.period != Period::All,
-        "--compare-models requires a finite period"
+        "comparison requires a finite period"
     );
     ensure!(
         !q.scope.iter().any(|k| matches!(
             k,
             Key::UnknownDate | Key::Day(_) | Key::Week(_) | Key::Month(_) | Key::Hour(..)
         )),
-        "remove date-specific scope filters before comparing models"
+        "remove date-specific scope filters before comparing periods"
     );
+    if q.group == Group::Session {
+        ensure!(
+            q.models.len() == 1,
+            "--compare-sessions requires exactly one provider/model pair in the query models filter"
+        );
+        let (provider, model) = q.models.first().unwrap();
+        ensure!(
+            known(provider)
+                && known(model)
+                && safe_label(provider)
+                && !model.contains(":/")
+                && model.split('/').all(safe_label)
+                && q.clients.iter().chain(&q.providers).all(|s| safe_label(s)),
+            "use a known provider/model and valid dashboard filter labels"
+        );
+    }
     Ok(())
+}
+
+fn known(s: &str) -> bool {
+    !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("unknown")
+}
+
+// Query labels, unlike collected metadata, have not passed through the events helper.
+fn safe_label(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    !s.is_empty()
+        && s.len() <= 200
+        && !s.starts_with('.')
+        && !s.contains("..")
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || "-_.:@".contains(c))
+        && s.split_once('@')
+            .is_none_or(|(_, v)| v.len() == 8 && v.bytes().all(|b| b.is_ascii_digit()))
+        && ![
+            "sk-",
+            "sk_",
+            "ghp_",
+            "gho_",
+            "ghu_",
+            "ghs_",
+            "ghr_",
+            "github_pat_",
+            "xox",
+            "bearer",
+            "akia",
+            "aiza",
+            "glpat-",
+            "xai-",
+            "eyj",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p))
+        && redact_summary(s, 200).as_deref() == Some(s)
 }
 
 #[derive(Serialize, Default)]
@@ -50,10 +106,17 @@ impl Change {
     }
 }
 
+#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(untagged)]
+enum Identity {
+    Model { provider: String, model: String },
+    Session { client: String, session_ref: String },
+}
+
 #[derive(Serialize)]
-struct Model {
-    provider: String,
-    model: String,
+struct Row {
+    #[serde(flatten)]
+    identity: Identity,
     #[serde(flatten)]
     tokens: Change,
 }
@@ -61,38 +124,59 @@ struct Model {
 #[derive(Serialize)]
 struct Comparison {
     total: Change,
-    rows: Vec<Model>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unattributed: Option<Change>,
+    rows: Vec<Row>,
 }
 
 fn compare(index: &Index, q: &Query, today: NaiveDate, previous: Period) -> Comparison {
     let mut total = Change::default();
-    let mut pairs = BTreeMap::new();
+    let mut unattributed = None;
+    let mut pairs = BTreeMap::<Identity, Change>::new();
     let prior = Query {
         period: previous,
         ..q.clone()
     };
     for (is_previous, query) in [(true, &prior), (false, q)] {
-        // Use every searched row, not the unsearched summary or its top five models.
+        // Only searched rows contribute. Account aggregates have no measured tokens.
         for row in index.report(query, today).rows.iter() {
-            if let (Key::Model(provider, model), Some(tokens)) = (&row.key, row.values.tokens) {
-                let change = pairs
-                    .entry((provider.clone(), model.clone()))
-                    .or_insert_with(Change::default);
-                change.observe(is_previous, tokens);
-                total.observe(is_previous, tokens);
-            }
+            let Some(tokens) = row.values.tokens else {
+                continue;
+            };
+            let change = match &row.key {
+                Key::Model(provider, model) => pairs
+                    .entry(Identity::Model {
+                        provider: provider.clone(),
+                        model: model.clone(),
+                    })
+                    .or_default(),
+                Key::Session(client, Some(id))
+                    if known(client) && safe_label(client) && known(id) =>
+                {
+                    pairs
+                        .entry(Identity::Session {
+                            client: client.clone(),
+                            session_ref: session_reference(client, id),
+                        })
+                        .or_default()
+                }
+                Key::Session(..) => unattributed.get_or_insert_with(Change::default),
+                _ => continue,
+            };
+            change.observe(is_previous, tokens);
+            total.observe(is_previous, tokens);
         }
     }
     let mut rows: Vec<_> = pairs
         .into_iter()
-        .map(|((provider, model), tokens)| Model {
-            provider,
-            model,
-            tokens,
-        })
+        .map(|(identity, tokens)| Row { identity, tokens })
         .collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r.tokens.delta));
-    Comparison { total, rows }
+    Comparison {
+        total,
+        unattributed,
+        rows,
+    }
 }
 
 #[derive(Serialize)]
@@ -139,10 +223,13 @@ impl Snapshot {
             })
             .collect();
         let search = !q.search.trim().is_empty();
+        let sessions = q.group == Group::Session;
         if json {
             #[derive(Serialize)]
             struct Document<'a> {
                 version: u8,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                comparison: Option<&'static str>,
                 #[serde(flatten)]
                 snapshot: &'a Snapshot,
                 previous_dates: (NaiveDate, NaiveDate),
@@ -156,6 +243,7 @@ impl Snapshot {
                 "{}",
                 serde_json::to_string(&Document {
                     version: 1,
+                    comparison: sessions.then_some("sessions"),
                     snapshot: self,
                     previous_dates,
                     current_dates,
@@ -166,7 +254,8 @@ impl Snapshot {
             return Ok(());
         }
         println!(
-            "Observed tokens by model ({}, {:?}{})",
+            "Observed tokens by {} ({}, {:?}{})",
+            if sessions { "session" } else { "model" },
             self.timezone,
             self.status,
             if self.local_fallback {
@@ -185,16 +274,33 @@ impl Snapshot {
         );
         if let Some(report) = report {
             println!(
-                "{:>12} {:>12} {:>12}  Model / provider",
-                "Previous", "Current", "Change"
+                "{:>12} {:>12} {:>12}  {}",
+                "Previous",
+                "Current",
+                "Change",
+                if sessions {
+                    "Session reference / client"
+                } else {
+                    "Model / provider"
+                }
             );
             println!("{}  Total", report.total.columns());
             for row in report.rows {
+                let counts = row.tokens.columns();
+                match row.identity {
+                    Identity::Model { provider, model } => {
+                        println!("{counts}  {model:?} / {provider:?}")
+                    }
+                    Identity::Session {
+                        client,
+                        session_ref,
+                    } => println!("{counts}  ref={session_ref} / {client:?}"),
+                }
+            }
+            if let Some(tokens) = report.unattributed {
                 println!(
-                    "{}  {:?} / {:?}",
-                    row.tokens.columns(),
-                    row.model,
-                    row.provider
+                    "{}  Unattributed (included in total, excluded from ranking)",
+                    tokens.columns()
                 );
             }
             println!("— = no observation. Missing counts contribute zero to observed change.");
@@ -208,8 +314,80 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::usage::{dashboard::Group, events::Record};
+    use crate::usage::events::Record;
     use chrono::DateTime;
+
+    #[test]
+    fn sessions_are_client_scoped_and_unattributed_usage_is_not_ranked() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let query = Query {
+            group: Group::Session,
+            period: Period::Today,
+            models: [("openai".into(), "shared".into())].into(),
+            ..Default::default()
+        };
+        let previous = query.period.preceding(today).unwrap();
+        let record = |client: &str, id: Option<&str>, day: NaiveDate, input| Record {
+            provider: "openai".into(),
+            model: "shared".into(),
+            client: client.into(),
+            session: id.map(String::from),
+            at: Some(
+                day.and_hms_opt(0, 0, 0)
+                    .unwrap()
+                    .and_utc()
+                    .timestamp_millis(),
+            ),
+            input,
+            ..Default::default()
+        };
+        let yesterday = today.pred_opt().unwrap();
+        let private = Some("/private/secret-session");
+        let mut records = vec![
+            record("codex", private, yesterday, 5),
+            record("codex", private, today, 0),
+            record("claude", private, today, 7),
+            record("codex", Some("gone"), yesterday, 3),
+            record("codex", None, yesterday, 0),
+            record("codex", Some(" "), today, 40),
+            record("unknown", Some("ambiguous"), today, 60),
+            record("codex", Some("unknown"), today, 20),
+        ];
+        records.push(Record {
+            aggregate: true,
+            ..records[0].clone()
+        });
+        records.push(Record {
+            provider: "other".into(),
+            ..records[0].clone()
+        });
+        records.push(Record {
+            at: None,
+            ..records[0].clone()
+        });
+        let index = Index::new(records, chrono_tz::UTC);
+        let report = compare(&index, &query, today, previous);
+        let doc = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            doc["total"],
+            serde_json::json!({"previous":8,"current":127,"delta":119})
+        );
+        assert_eq!(
+            doc["unattributed"],
+            serde_json::json!({"previous":0,"current":120,"delta":120})
+        );
+        assert_eq!(report.rows.len(), 3);
+        let rows = &doc["rows"];
+        assert_eq!(rows[0]["client"], "claude");
+        assert_ne!(rows[0]["session_ref"], rows[2]["session_ref"]);
+        assert!(rows[0]["previous"].is_null());
+        assert_eq!(rows[0]["delta"], 7);
+        assert!(rows[1]["current"].is_null());
+        assert_eq!(rows[1]["delta"], -3);
+        assert_eq!(rows[2]["current"], 0);
+        assert_eq!(rows[2]["delta"], -5);
+        assert!(!doc.to_string().contains("secret-session"));
+    }
 
     #[test]
     fn zero_is_observed_and_models_with_identical_names_stay_separate() {
@@ -249,7 +427,7 @@ mod tests {
         let result = compare(&index, &query, today, previous);
         assert_eq!(result.rows.len(), 2);
         let first = &result.rows[0];
-        assert_eq!(first.provider, "b");
+        assert!(matches!(&first.identity, Identity::Model { provider, .. } if provider == "b"));
         assert_eq!(first.tokens.previous, None);
         assert_eq!(first.tokens.current, Some(0));
         assert_eq!(first.tokens.delta, Some(0));
@@ -295,7 +473,9 @@ mod tests {
             query.period.preceding(today).unwrap(),
         );
         assert_eq!(report.rows.len(), 7);
-        assert_eq!(report.rows[0].model, "model-0");
+        assert!(
+            matches!(&report.rows[0].identity, Identity::Model { model, .. } if model == "model-0")
+        );
         assert_eq!(report.total.previous, None);
         assert_eq!(report.total.delta, Some(i128::from(i64::MAX) * 7));
         assert!(

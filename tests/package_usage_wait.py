@@ -14,6 +14,19 @@ from subscription_freshness import exercise_subscription_freshness
 from usage_dashboard import EXE, ROOT, THREAD, antigravity_db, logs, orca_session_root, put
 
 
+def write_rollout(codex, thread, events):
+    rows = [dict(type="session_meta", payload=dict(id=thread, model_provider="openai",
+                                                   cwd="/private-workspace"))]
+    for stamp, model, tokens in events:
+        t = f"2026-12-{stamp}Z"
+        rows.extend([
+            dict(type="turn_context", timestamp=t, payload=dict(model=model)),
+            dict(type="event_msg", timestamp=t, payload=dict(type="token_count", info=dict(
+                last_token_usage=dict(input_tokens=tokens - 10, output_tokens=10)))),
+        ])
+    put(codex.with_name(codex.name.replace(THREAD, thread)), "".join(json.dumps(row) + "\n" for row in rows))
+
+
 def exercise_model_changes(cli, env, codex):
     """Use the bundled collector and events helper. The top absolute model never changes."""
     query = {"period": {"Custom": ["2026-12-10", "2026-12-11"]}, "clients": ["codex"]}
@@ -30,23 +43,14 @@ def exercise_model_changes(cli, env, codex):
 
     a, b = "gpt-5", "gpt-5-mini"
     for first, second, leader in [(3700, 800, a), (2800, 1700, b)]:
-        rows = [dict(type="session_meta", payload=dict(id=THREAD, model_provider="openai",
-                                                       cwd="/private-workspace"))]
-        for stamp, model, tokens in [
+        write_rollout(codex, THREAD, [
             ("07T14:59:59", "outside", 9000),
             ("07T15:00:00", a, 3000),  # Dec 8 at midnight in Seoul
             ("09T14:59:59", b, 1000),
             ("09T15:00:00", a, first),
             ("11T14:59:59", b, second),
             ("11T15:00:00", "outside", 9000),
-        ]:
-            t = f"2026-12-{stamp}Z"
-            rows.extend([
-                dict(type="turn_context", timestamp=t, payload=dict(model=model)),
-                dict(type="event_msg", timestamp=t, payload=dict(type="token_count", info=dict(
-                    last_token_usage=dict(input_tokens=tokens - 10, output_tokens=10)))),
-            ])
-        put(codex, "".join(json.dumps(row) + "\n" for row in rows))
+        ])
         doc = compare("--refresh", "--wait", "15")
         assert doc["status"] == "ready" and not doc["local_fallback"] and doc["collected_at_ms"], doc
         assert doc["timezone"] == "Asia/Seoul" and doc["filters"]["clients"] == ["codex"], doc
@@ -82,6 +86,75 @@ def exercise_model_changes(cli, env, codex):
         result = subprocess.run([*dashboard, "--compare-models", *args], env=env, capture_output=True, timeout=10)
         assert result.returncode and not result.stdout, result
     print("Packaged model comparison passed local date boundaries, filters, missing counts and privacy.")
+
+
+def exercise_session_changes(cli, env, codex):
+    """Keep model totals and the largest session fixed while changing the fastest grower."""
+    model = "gpt-5"
+    query = dict(period={"Custom": ["2026-12-10", "2026-12-11"]}, clients=["codex"],
+                 models=[["openai", model]])
+    command = [cli, "usage", "dashboard", "--compare-sessions"]
+    other = THREAD[:-1] + "2"
+
+    def reference(thread):
+        pair = json.dumps(["codex", thread], separators=(",", ":")).encode()
+        return hashlib.sha256(pair).hexdigest()[:24]
+
+    def read(*flags, **filters):
+        args = [*command, "--query", json.dumps(dict(query, **filters)), *flags]
+        raw = subprocess.check_output(args, env=env, timeout=20).decode()
+        assert all(s not in raw for s in [THREAD, other, "private-workspace", "PRIVATE_SEARCH"])
+        return raw
+
+    def compare(*flags, **filters):
+        return json.loads(read("--json", *flags, **filters))
+
+    for first, second, leader in [(2000, 500, THREAD), (1300, 1200, other)]:
+        write_rollout(codex, THREAD, [
+            ("07T14:59:59", model, 9000),  # Outside on either side in Seoul.
+            ("07T15:00:00", model, 1400),
+            ("09T15:00:00", model, first),
+            ("10T12:00:00", "gpt-5-mini", 9500),
+            ("11T15:00:00", model, 9000),
+        ])
+        write_rollout(codex, other, [("09T14:59:59", model, 600), ("11T14:59:59", model, second)])
+        doc = compare("--refresh", "--wait", "15")
+        assert doc["comparison"] == "sessions" and doc["status"] == "ready" and not doc["local_fallback"]
+        assert doc["timezone"] == "Asia/Seoul" and doc["previous_dates"] == ["2026-12-08", "2026-12-09"]
+        assert doc["current_dates"] == query["period"]["Custom"] and doc["filters"]["models"] == query["models"]
+        expected = [dict(client="codex", session_ref=reference(thread), previous=old, current=new, delta=new-old)
+                    for thread, old, new in [(THREAD, 1400, first), (other, 600, second)]]
+        rows = sorted(expected, key=lambda row: -row["delta"])
+        assert doc["report"] == dict(total=dict(previous=2000, current=2500, delta=500), rows=rows), doc
+        assert rows[0]["session_ref"] == reference(leader)
+        text = read()
+        assert all(s in text for s in ["2026-12-08", "2026-12-11", "Asia/Seoul", "codex", "openai",
+                                       model, "+500", "+600", "-100"]), text
+        assert text.index(rows[0]["session_ref"]) < text.index(rows[1]["session_ref"]), text
+        print(f"Session changes: openai/{model} 2000 -> 2500, A {first-1400:+}, B {second-600:+}, "
+              f"leader {reference(leader)}.", flush=True)
+
+    filtered = compare(search=other, providers=["openai"], scope=[{"Agent": "codex"}])
+    assert filtered["filters"]["search_applied"] and filtered["filters"]["scope"] == ["Agent"]
+    assert filtered["report"]["total"] == dict(previous=600, current=1200, delta=600), filtered
+    assert compare(scope=[{"Session": ["codex", THREAD]}])["report"]["rows"] == [rows[1]]
+    for filters in [dict(providers=["google"]), dict(clients=["claude"]), dict(search="PRIVATE_SEARCH")]:
+        assert compare(**filters)["report"] == dict(rows=[], total=dict(previous=None, current=None, delta=None))
+    one = compare(period={"Custom": ["2026-12-10", "2026-12-10"]})["report"]
+    assert [(r["previous"], r["current"], r["delta"]) for r in one["rows"]] == [
+        (None, 1300, 1300), (600, None, -600)], one
+    for filters, flags in [({}, []), (dict(query, models=[["openai", model], ["other", model]]), []),
+                           (dict(query, models=[["unknown", model]]), []), (query, ["--compare-models"]),
+                           (query, ["--all"]), (dict(query, period="All"), []),
+                           (dict(query, scope=[{"Day": "2026-12-10"}]), []),
+                           (dict(query, clients=["/private-workspace"]), []),
+                           (dict(query, models=[["openai", "C:/private-workspace/model"]]), []),
+                           (dict(query, models=[["openai", "ns/sk-PRIVATE_SEARCH"]]), [])]:
+        result = subprocess.run([*command, "--query", json.dumps(filters), *flags],
+                                env=env, capture_output=True, timeout=10)
+        assert result.returncode and not result.stdout, result
+        assert b"private-workspace" not in result.stderr and b"PRIVATE_SEARCH" not in result.stderr
+    print("Packaged session comparison passed date boundaries, filters, new and missing sessions, and privacy.")
 
 
 def exercise(package, bins, root):
@@ -278,6 +351,7 @@ def exercise(package, bins, root):
                 assert row["key"] == {"Model": ["google", "gemini-4-neon"]}, row
                 assert (row["tokens"], row["sessions"], row["messages"]) == (112, 1, 1), row
             exercise_model_changes(cli, env, codex)
+            exercise_session_changes(cli, env, codex)
             assert settings.read_bytes() == original
             print("Bundled helper found historical Orca Neon usage twice in the selected profile only.")
         finally:
@@ -298,6 +372,10 @@ def main(archive):
             app = package / "AITM.app"
             subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
             bins = app / "Contents/MacOS"
+        for name in ("aitm", "aitm-daemon", "aitm-desktop", "aitm-usage-events", "tokscale", "abtop"):
+            with (bins / (name + EXE)).open("rb") as binary:
+                digest = hashlib.file_digest(binary, "sha256").hexdigest()
+            print(f"Packaged {name + EXE} SHA-256 {digest}", flush=True)
         exercise(package, bins, root)
         with archive.open("rb") as data:
             digest = hashlib.file_digest(data, "sha256").hexdigest()
