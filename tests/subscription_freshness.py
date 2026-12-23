@@ -109,6 +109,30 @@ def exercise_subscription_freshness(bins, root, base, until):
             assert waiting.returncode == 1 and not out and b"usage refresh failed" in err
         assert check("failed", expected) == revision
 
+    def check_expiries():
+        # Keep the provider count, weekly reset and native rollout fixed.
+        reset = now + 3600
+        quota = dict(limits, primary=dict(limits["primary"], resetsAt=reset), credits=dict(balance="12.34"))
+        label = "banked resets expiring before reset: "
+        for offset, short in [(-1, "1 (#1)"), (1, "0")]:
+            bank = dict(availableCount=2, credits=[
+                dict(status="available", resetType="normal", expiresAt=reset + offset),
+                dict(status="available", resetType="special", expiresAt=reset + 7200),
+            ])
+            env["TEST_SUBSCRIPTION"] = json.dumps(dict(rateLimits=quota, rateLimitResetCredits=bank))
+            weekly = "2 (#1, #2)"
+            for window, expected in [("5h", short), ("weekly", weekly)]:
+                text = read(window=window)
+                assert "banked resets: 2 (provider count)" in text and "extra credits: 12.34" in text
+                assert "#1 · type: normal" in text and "#2 · type: special" in text
+                assert text.count("(upcoming)") == 2 and text.count("scheduled reset:") == 1
+                assert "720 tok" in text and "plan: pro" in text
+                assert [line.strip() for line in text.splitlines() if label in line] == [label + expected]
+                print(f"Codex pro {window}, normal expiry {offset:+d}s from 5h reset, "
+                      f"provider count 2, {label}{expected}, 720 local tokens.", flush=True)
+            both = subprocess.check_output(cmd, env=env, timeout=20).decode()
+            assert [line.strip() for line in both.splitlines() if label in line] == [label + short, label + weekly]
+
     seed(400)
     with subprocess.Popen([bins / ("aitm-daemon" + EXE)], env=env, stdin=subprocess.DEVNULL) as daemon:
         try:
@@ -120,6 +144,7 @@ def exercise_subscription_freshness(bins, root, base, until):
             seed(600)
             fail_refresh(3, 520, good)
             assert check("ready", 720, group="worktree", refresh=4) > good
+            check_expiries()
             limits["primary"]["resetsAt"] = now - 60
             check("ready", 720)
             rollout.unlink()

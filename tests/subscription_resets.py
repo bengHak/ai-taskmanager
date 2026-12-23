@@ -155,10 +155,25 @@ def exercise_subscription_resets(cli, env):
 
         now = int(time.time())
         primary.update(usedPercent=0, resetsAt=now + 7200)
+        comparison = "banked resets expiring before reset: "
+        bank.update(availableCount=2, credits=[
+            dict(status="available", resetType="normal", expiresAt=now + 7200),
+            dict(status="available", resetType="special", expiresAt=now + 7199),
+        ])
+        exact = run(response)
+        assert [line.strip() for line in exact.splitlines() if comparison in line] == [
+            comparison + "1 (#2)", comparison + "2 (#1, #2)"]
+        assert "#2 · type: special" in exact
+        bank["credits"].append(bank["credits"][1].copy())
+        assert run(response).count(comparison + "unavailable") == 2
+        bank["credits"].pop()
+        del bank["credits"][1]["expiresAt"]
+        assert run(response).count(comparison + "unavailable") == 2
         bank.update(availableCount=0, credits=[dict(status="available", resetType="normal", expiresAt=now - 60)])
         rolled = run(response, "--window", "5h")
         assert "0.0% used (100.0% remaining) (measured)" in rolled and "weekly" not in rolled
         assert "banked resets: 0 (provider count)" in rolled and "(expired)" in rolled
+        assert comparison + "0" in rolled
         next_reset = datetime.fromtimestamp(now + 7200, timezone(timedelta(hours=9)))
         assert f"scheduled reset: {next_reset:%Y-%m-%d %H:%M:%S} +09:00" in rolled
         bank.update(availableCount=1, credits=[])
@@ -173,6 +188,7 @@ def exercise_subscription_resets(cli, env):
         assert "type: special · expiry: unknown date (expired)" in partial
         assert "type: unknown · expiry: unknown" in partial
         assert "reported: unavailable" in partial and "scheduled reset: unavailable" in partial
+        assert comparison + "unavailable" in partial
         assert "chatgpt.com/codex/settings/usage" in partial
         assert json.loads(run(response, "--json"))["providers"][0]["reported"]["banked_resets"] is None
 
@@ -182,6 +198,7 @@ def exercise_subscription_resets(cli, env):
                     provider="grok")
         assert "last checked: 2026-12-16 23:55:00 +09:00 (stale)" in stale
         assert "banked resets: 1 (provider count) (stale)" in stale and "(expired)" in stale
+        assert comparison + "unavailable" in stale
         assert "7.0% used (93.0% remaining) (stale)" in stale and ": available" not in stale
         assert "Codex" not in stale and "account:" not in stale and "12.34" not in stale
         print("Subscription checks passed for offsets, rollover, expired and unknown dates, zero and "
