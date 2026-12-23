@@ -1,10 +1,12 @@
 use super::*;
-pub fn summary(s: &Session, c: &Context<Board>) -> Div {
+pub fn summary(s: &Session, online: bool, c: &Context<Board>) -> Div {
     let mut p = col().gap(px(1.));
     let Some(d) = &s.local else {
         return p;
     };
-    let live = s.observers.get("local-discovery") == Some(&true);
+    let live = online
+        && s.has_live_observer_at(now())
+        && s.observers.get("local-discovery") == Some(&true);
     let key_width = style::key_width(locale());
     p = p.child(
         section(if live {

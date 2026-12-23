@@ -383,7 +383,7 @@ pub enum MonitorGroup {
     Idle,
 }
 
-pub(crate) const OBSERVER_LEASE_MS: i64 = 45_000;
+pub const OBSERVER_LEASE_MS: i64 = 45_000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Session {
@@ -412,6 +412,9 @@ pub struct Session {
     pub observers: BTreeMap<String, bool>,
     #[serde(default)]
     pub observed: BTreeMap<String, i64>,
+    /// Positive evidence retained separately because Lost also advances the event clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_confirmed_at: Option<i64>,
     #[serde(default)]
     pub speeds: Vec<(i64, f64)>,
     pub last: i64,
@@ -448,16 +451,24 @@ impl Session {
     }
     /// A snapshot can arrive between lease expiry and the collector's next sweep.
     /// Event-driven hooks and streams can be quiet for an entire turn.
+    pub fn live_signal_at(&self, now: i64) -> Option<i64> {
+        let browser = self.browser_site().is_some();
+        self.observers
+            .iter()
+            .filter_map(|(id, live)| {
+                if !live {
+                    return None;
+                }
+                let at = *self.observed.get(id)?;
+                let leased = browser
+                    || matches!(id.as_str(), "local-discovery" | "gateway" | "agent-list")
+                    || id.starts_with("agent-list/");
+                (at > 0 && at <= now && (!leased || now - at <= OBSERVER_LEASE_MS)).then_some(at)
+            })
+            .max()
+    }
     pub fn has_live_observer_at(&self, now: i64) -> bool {
-        self.observers.iter().any(|(id, live)| {
-            let leased = self.browser_site().is_some()
-                || matches!(id.as_str(), "local-discovery" | "gateway" | "agent-list")
-                || id.starts_with("agent-list/");
-            *live
-                && self.observed.get(id).is_some_and(|&at| {
-                    at > 0 && at <= now && (!leased || now - at <= OBSERVER_LEASE_MS)
-                })
-        })
+        self.live_signal_at(now).is_some()
     }
     pub fn name(&self) -> &str {
         self.title
@@ -495,6 +506,41 @@ impl Session {
         .flatten()
         .any(|s| contains_lowercase(s, lowercase))
     }
+    /// A disconnect, a poll of cached data, or an acknowledgement is never a
+    /// confirmation. For older projections only use attributable positive evidence.
+    pub fn confirmed_at(&self) -> Option<i64> {
+        let phase = self.phase();
+        if matches!(phase, Phase::Discovered | Phase::Gap) {
+            return None;
+        }
+        self.observed
+            .iter()
+            .filter(|(id, _)| self.observers.get(*id) == Some(&true))
+            .map(|(_, &at)| at)
+            .chain(self.last_confirmed_at)
+            .chain(self.current().filter(|r| r.phase == phase).map(|r| r.at))
+            .chain(
+                self.agent_state
+                    .filter(|state| state.phase() == phase)
+                    .map(|_| self.agent_state_at),
+            )
+            .chain(
+                self.marks
+                    .iter()
+                    .rev()
+                    .find(|m| m.phase == phase && m.at > 0)
+                    .map(|m| m.at),
+            )
+            .filter(|&at| at > 0)
+            .max()
+    }
+
+    pub(crate) fn remember_confirmation(&mut self) {
+        if self.connected() {
+            self.last_confirmed_at = self.confirmed_at();
+        }
+    }
+
     pub fn connected(&self) -> bool {
         self.observers.values().any(|v| *v)
     }
@@ -714,7 +760,28 @@ impl Session {
             self.process = Some(*key);
             return;
         }
+        if matches!(
+            change,
+            Change::AgentState {
+                state: AgentState::Unknown
+            }
+        ) {
+            // An explicit absence of state is not a new work phase.
+            if self.has_unsettled_work() {
+                if self.observers.get(&e.observer_id) == Some(&true) {
+                    self.apply_change(e, &Change::Lost);
+                }
+                return;
+            }
+            if self.phase().settled() {
+                self.apply_change(e, &Change::Heartbeat);
+                return;
+            }
+        }
         let connected = self.connected();
+        if matches!(change, Change::Lost) && self.observers.get(&e.observer_id) == Some(&true) {
+            self.remember_confirmation();
+        }
         self.observers
             .insert(e.observer_id.clone(), !matches!(change, Change::Lost));
         self.observed.insert(e.observer_id.clone(), at);

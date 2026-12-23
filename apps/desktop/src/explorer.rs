@@ -1,8 +1,5 @@
 use super::*;
-use monitor::{
-    GROUP_ORDER, IssueCause, RowTps, acknowledged_issue_label, category, context, observation_time,
-    waiting_reason,
-};
+use monitor::{GROUP_ORDER, RowTps, context, observation_time, waiting_reason};
 
 pub(super) struct ExplorerRow<'a> {
     session: &'a Session,
@@ -218,6 +215,7 @@ impl Columns {
         let dense = width < 820.;
         let show_metrics = width >= 960.;
         let show_action = !detail_open && width >= 760.;
+        let long_tracking_label = matches!(loc, Locale::De | Locale::Es);
         Self {
             #[cfg(test)]
             dense,
@@ -229,16 +227,26 @@ impl Columns {
                 density::PAGE_PAD_X
             },
             lead_x: if dense { 8. } else { 12. },
-            gap: if dense { 8. } else { 10. },
+            gap: if show_metrics {
+                10.
+            } else if dense && long_tracking_label {
+                6.
+            } else {
+                8.
+            },
             source: if dense {
-                (width * 0.21).clamp(116., 180.)
+                (width * 0.19).clamp(116., 168.)
+            } else if !show_metrics {
+                (width * 0.15).clamp(122., 144.)
             } else {
                 (width * 0.17).clamp(138., 224.)
             },
-            state: if dense {
-                (width * 0.17).clamp(96., 136.)
+            state: if long_tracking_label {
+                (width * 0.13).clamp(144., 156.)
+            } else if dense {
+                (width * 0.17).clamp(if loc.is_cjk() { 100. } else { 128. }, 136.)
             } else {
-                (width * 0.13).clamp(112., 156.)
+                (width * 0.13).clamp(if loc.is_cjk() { 112. } else { 136. }, 156.)
             },
             metrics: if show_metrics { 124. } else { 0. },
             activity: if dense {
@@ -332,7 +340,7 @@ impl Board {
                 .flat_map(|group| groups[group].iter().copied()),
             &self.collapsed_parents,
             reveal,
-            |s| self.has_active_issue(s) || matches!(category(s), 0 | 2 | 3),
+            |s| matches!(self.session_group(s), 0 | 2),
         )
     }
 
@@ -379,11 +387,8 @@ impl Board {
                     .and_then(|k| rows.iter().find(|r| r.matches_key(k)))
             })
             .or_else(|| {
-                rows.iter().find(|r| {
-                    !r.context_only
-                        && (self.has_active_issue(r.session)
-                            || matches!(category(r.session), 0 | 2 | 3))
-                })
+                rows.iter()
+                    .find(|r| !r.context_only && matches!(self.session_group(r.session), 0 | 2))
             })
             .or_else(|| rows.first());
         let selected = current.map(ExplorerRow::key);
@@ -405,58 +410,7 @@ impl Board {
                     c,
                 )
             }));
-        let issue_bar = (self.enabled(3) && !groups[3].is_empty()).then(|| {
-            let issue_keys = self.ackable_issue_keys(groups);
-            let count = groups[3].len();
-            row()
-                .h(px(density::ISSUE_STRIP_H))
-                .flex_none()
-                .px(px(columns.pad_x))
-                .gap(px(6.))
-                .bg(tint(RED, 0.08))
-                .border_b_1()
-                .border_color(tint(RED, 0.24))
-                .child(glyph("unplug", RED, 13.))
-                .child(
-                    txt(
-                        plural(
-                            Msg::ExplorerIssueCountOne,
-                            Msg::ExplorerIssueCountOther,
-                            count,
-                        ),
-                        11.5,
-                        RED_SOFT,
-                    )
-                    .font_weight(FontWeight::SEMIBOLD),
-                )
-                .child(div().flex_1())
-                .child(self.issue_doctor_button("explorer-open-doctor", c))
-                .when(!issue_keys.is_empty(), |bar| {
-                    bar.child(
-                        button(
-                            "explorer-ack-all-issues",
-                            fmt(
-                                Msg::MonitorAckIssues,
-                                &[("count", &issue_keys.len().to_string())],
-                            ),
-                            false,
-                            c,
-                            move |b, _, c| b.ack_all_issues(issue_keys.clone(), c),
-                        )
-                        .h(px(20.))
-                        .px(px(7.))
-                        .text_size(px(11.))
-                        .tooltip(tip({
-                            let count_s = count.to_string();
-                            fmt(Msg::MonitorAckAllIssuesTooltip, &[("count", &count_s)])
-                        })),
-                    )
-                })
-        });
-        board
-            .children(issue_bar)
-            .child(columns.heading())
-            .child(list)
+        board.child(columns.heading()).child(list)
     }
 
     fn explorer_row(
@@ -473,25 +427,17 @@ impl Board {
         let name = s.name();
         let source = source_label(s);
         let branch = branch_label(s);
-        let lost = self.observation_lost(s);
-        let acked_issue = !self.collector_lost(s) && s.issue_acknowledged();
-        let paused = self.data.is_paused(&s.source);
+        let confidence = self.confidence(s);
+        let lost = confidence != monitor::Confidence::Known;
         let unread = unread_count(s);
         let reason = waiting_reason(s);
         let (status, color) = if lost {
-            (
-                self.observation_issue(s).to_owned(),
-                if self.status.is_none() && paused {
-                    AMBER
-                } else {
-                    RED
-                },
-            )
-        } else if acked_issue {
-            (acknowledged_issue_label(s).to_owned(), SUB)
+            (confidence.label(s).to_owned(), SUB)
+        } else if s.phase() == Phase::Failed {
+            (s.phase().label().to_owned(), RED)
         } else if let Some(reason) = reason {
             (reason.to_owned(), AMBER)
-        } else if unread > 0 && category(s) == 2 {
+        } else if unread > 0 && self.session_group(s) == 2 {
             (
                 plural(
                     Msg::CommonUnreadCountOne,
@@ -501,11 +447,11 @@ impl Board {
                 BLUE,
             )
         } else {
-            (s.phase().label().to_owned(), tone(s.phase()))
+            (confidence.label(s).to_owned(), tone(s.phase()))
         };
         let parent = parent_caption(&self.data, s);
         let unmeasured = tr(Msg::CommonUnmeasured);
-        let row_tps = RowTps::read(s, at, self.status.is_none() && !paused);
+        let row_tps = RowTps::read(s, at, !lost && self.status.is_none());
         let tps = row_tps.map_or_else(|| unmeasured.into(), RowTps::description);
         let ctx = context(s);
         let ctx_pct = monitor::percent(s);
@@ -542,9 +488,22 @@ impl Board {
         let root_hint = (node.depth == 0)
             .then(|| parent.as_deref().or_else(|| session_folder_prefix(s)))
             .flatten();
-        let prompt = (!node.context_only)
-            .then(|| monitor::row_prompt_text(self.session_prompt(s)))
+        let confirmation = lost
+            .then(|| monitor::last_confirmed(s, at, locale()))
             .flatten();
+        if let Some(text) = &confirmation {
+            row_label.push_str(&format!(" · {text}"));
+        }
+        if unread > 0 && (lost || s.phase() == Phase::Failed) {
+            row_label.push_str(&format!(" · {}", tr(Msg::CommonUnreadResult)));
+        }
+        let prompt = if lost {
+            confirmation
+        } else {
+            (!node.context_only)
+                .then(|| monitor::row_prompt_text(self.session_prompt(s)))
+                .flatten()
+        };
         let has_meta = root_hint.is_some() || node.total_children > 0 || node.context_only;
         let summary = (!node.context_only).then(|| self.summary_line(s)).flatten();
         let (mut row_height, mut connector_top) = explorer_row_height(prompt.is_some(), has_meta);
@@ -711,11 +670,15 @@ impl Board {
                                 .min_w_0()
                                 .child(dot(color))
                                 .child(
-                                    txt(status, 11., soft_color(color))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .flex_shrink_1()
-                                        .min_w_0()
-                                        .truncate(),
+                                    txt(
+                                        status_badge(confidence, status, locale()),
+                                        BADGE_FONT_SIZE,
+                                        soft_color(color),
+                                    )
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .flex_shrink_1()
+                                    .min_w_0()
+                                    .truncate(),
                                 ),
                         ),
                     )
@@ -798,11 +761,12 @@ impl Board {
         );
 
         let indent = (node.depth.min(5) as f32) * 14.;
-        let icon = if node.total_children > 0 && !lost && !(unread > 0 && category(s) == 2) {
-            "git-branch"
-        } else {
-            phase_icon(s.phase(), lost, unread > 0 && category(s) == 2, s)
-        };
+        let icon =
+            if node.total_children > 0 && !lost && !(unread > 0 && self.session_group(s) == 2) {
+                "git-branch"
+            } else {
+                phase_icon(s.phase(), lost, unread > 0 && self.session_group(s) == 2, s)
+            };
         let action = key.clone();
         let disclose = if node.child_count == 0 || reveal {
             div()
@@ -864,8 +828,6 @@ impl Board {
             .hover(move |r| {
                 if selected {
                     r.bg(rgb(SELECTED))
-                } else if lost {
-                    r.bg(tint(RED, 0.085))
                 } else {
                     r.bg(rgb(SURFACE))
                 }
@@ -910,20 +872,14 @@ impl Board {
             ))
             .child(primary);
         if columns.show_action {
-            let kind = category(s);
-            let cause = self.issue_cause(s);
-            let browser = Self::original(s).is_some();
-            let quick = if lost {
-                match cause {
-                    Some(IssueCause::CollectorOffline) => Some(tr(Msg::CommonRestartShort)),
-                    Some(IssueCause::Paused) => Some(tr(Msg::CommonResume)),
-                    _ => Some(tr(Msg::CommonCheckLink)),
-                }
+            let kind = self.session_group(s);
+            let browser = !lost && Self::original(s).is_some();
+            let diagnose = monitor::show_diagnosis(confidence, self.status.is_some(), s.unread());
+            let quick = if diagnose {
+                Some(tr(Msg::MonitorDiagnose))
             } else if kind == 2 {
                 Some(tr(Msg::CommonViewResult))
-            } else if kind == 3 {
-                Some(tr(Msg::CommonAckIssue))
-            } else if selected {
+            } else if kind == 3 || selected {
                 Some(tr(Msg::CommonOpenDetail))
             } else if browser {
                 Some(tr(Msg::CommonOpenTabArrow))
@@ -936,40 +892,26 @@ impl Board {
                 .w(px(columns.action))
                 .flex_none();
             if let Some(btn_label) = quick {
-                let id = format!("explorer-action-{}-{}", s.source, s.id);
+                let id = if diagnose {
+                    format!("explorer-doctor-{}-{}", s.source, s.id)
+                } else {
+                    format!("explorer-action-{}-{}", s.source, s.id)
+                };
                 let action_key = key.clone();
-                let open_detail_only = !lost && kind != 2 && kind != 3 && selected;
+                let open_detail_only = kind == 3 || (kind != 2 && selected);
                 action_slot = action_slot.child(
                     button(
                         id,
                         btn_label,
-                        selected && open_detail_only,
+                        diagnose || (selected && open_detail_only),
                         c,
                         move |b, w, c| {
-                            if lost {
-                                match cause {
-                                    Some(IssueCause::CollectorOffline) => {
-                                        b.select(action_key.clone());
-                                        if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
-                                            b.root.focus(w, c);
-                                        }
-                                        b.restart_collector(c);
-                                    }
-                                    Some(IssueCause::Paused) => {
-                                        b.resume_observation(action_key.0.clone(), c);
-                                    }
-                                    _ => {
-                                        b.select(action_key.clone());
-                                        b.open_doctor(
-                                            action_key.0.clone(),
-                                            Some(action_key.1.clone()),
-                                            c,
-                                        );
-                                    }
-                                }
-                            } else if kind == 3 {
-                                b.ack_issue(&action_key, true, c);
-                            } else if !open_detail_only && browser && kind != 2 {
+                            if diagnose {
+                                c.stop_propagation();
+                                b.open_row_doctor(&action_key, c);
+                                return;
+                            }
+                            if !open_detail_only && browser && kind != 2 {
                                 b.select(action_key.clone());
                                 b.open_original(action_key.clone(), c);
                             } else {
@@ -983,12 +925,27 @@ impl Board {
                     .h(px(22.))
                     .px(px(7.))
                     .text_size(px(11.))
-                    .aria_label(format!("{btn_label} · {display_name}")),
+                    .aria_label(if diagnose {
+                        format!("{btn_label} · {display_name} · {source} · Doctor")
+                    } else {
+                        format!("{btn_label} · {display_name}")
+                    }),
                 );
             }
             r = r.child(action_slot);
         }
         r
+    }
+}
+
+const BADGE_FONT_SIZE: f32 = 11.;
+
+// Keep the full status in the row's accessibility label and session details.
+fn status_badge(confidence: monitor::Confidence, status: String, loc: Locale) -> String {
+    match confidence {
+        monitor::Confidence::Paused => tr_for(loc, Msg::ExplorerBadgePaused).into(),
+        monitor::Confidence::Unknown => tr_for(loc, Msg::ExplorerBadgeUnavailable).into(),
+        monitor::Confidence::Known => status,
     }
 }
 
@@ -1061,6 +1018,97 @@ mod tests {
         assert_eq!(super::explorer_row_height(true, false), (48., 24.));
         assert_eq!(super::explorer_row_height(false, true), (48., 24.));
         assert_eq!(super::explorer_row_height(true, true), (58., 29.));
+    }
+
+    #[test]
+    fn tracking_and_diagnosis_fit_both_explorer_widths_in_every_locale() {
+        use super::{BADGE_FONT_SIZE, monitor::Confidence, status_badge};
+        use crate::{Locale, Msg, tr_for};
+        use gpui::{AppContext as _, FontWeight, TestAppContext, VisualTestContext, px, size};
+        // The default test font reports 0.6 em even for full-width Japanese glyphs.
+        #[cfg(target_os = "macos")]
+        let mut app = TestAppContext::build_with_text_system(
+            gpui::TestDispatcher::new(0),
+            None,
+            std::sync::Arc::new(gpui_apple::AppleTextSystem::new()),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let mut app = TestAppContext::single();
+        app.update(gpui::init);
+        let window = app.open_window(size(px(820.), px(540.)), |w, c| {
+            let feed = c.new(|_| crate::Feed::new());
+            let updater = c.new(|_| crate::update::Updater::new());
+            crate::Board::new(w, c, &feed, &updater)
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), &app);
+        cx.update(|w, _| {
+            for loc in Locale::ALL {
+                let shape = |label: &str, size: f32, weight| {
+                    let mut run = w.text_style().to_run(label.len());
+                    run.font.weight = weight;
+                    run.font.fallbacks = crate::style::font_fallbacks_for(loc);
+                    run.font.family = ".SystemUIFont".into();
+                    w.text_system()
+                        .shape_line(label.to_owned().into(), px(size), &[run], None)
+                        .width()
+                };
+                #[cfg(target_os = "macos")]
+                for link in [crate::feed::Link::Retrying, crate::feed::Link::Stopped] {
+                    let banner = link.banner(Some(1), loc).unwrap();
+                    let actual = shape(&banner, 11.5, FontWeight::NORMAL);
+                    let space = px(820. - 2. * crate::style::density::PAGE_PAD_X);
+                    assert!(actual <= space, "{loc:?} {banner} {actual:?} > {space:?}");
+                }
+                let measure = |label: &str| shape(label, BADGE_FONT_SIZE, FontWeight::MEDIUM);
+                for width in [820., 1440.] {
+                    let col = super::Columns::for_width(width, false, loc);
+                    // Horizontal padding, border, dot and gap consume 25 logical pixels.
+                    let available = px(col.state - (2. * (6. + 1.) + 6. + 5.));
+                    let diagnose = tr_for(loc, Msg::MonitorDiagnose);
+                    assert!(
+                        measure(diagnose) <= px(col.action - 16.),
+                        "{loc:?} {diagnose}"
+                    );
+                    for (confidence, key) in [
+                        (Confidence::Paused, Msg::CommonPaused),
+                        (Confidence::Unknown, Msg::DetailStatusUnverified),
+                    ] {
+                        let full = tr_for(loc, key);
+                        let badge = status_badge(confidence, full.into(), loc);
+                        if loc == Locale::Ja {
+                            assert!(
+                                px(badge.chars().count() as f32 * BADGE_FONT_SIZE) <= available
+                            );
+                            #[cfg(target_os = "macos")]
+                            if width == 820. {
+                                eprintln!(
+                                    "{full} {:?} → {badge} {:?}, available {available:?}",
+                                    measure(full),
+                                    measure(&badge)
+                                );
+                                assert!(
+                                    measure(full) > available,
+                                    "expected the old label to clip: {full}"
+                                );
+                            }
+                        } else {
+                            assert_eq!(badge, full);
+                        }
+                        // The synthetic font overestimates proportional Latin text.
+                        if cfg!(target_os = "macos")
+                            || confidence == Confidence::Paused
+                            || loc.is_cjk()
+                        {
+                            let actual = measure(&badge);
+                            assert!(
+                                actual <= available,
+                                "{loc:?} {badge} {actual:?} > {available:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        });
     }
 
     #[test]

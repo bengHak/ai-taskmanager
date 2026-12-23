@@ -150,6 +150,19 @@ pub fn display_evidence(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub fn display_evidence_for(text: &str, loc: Locale) -> std::borrow::Cow<'_, str> {
+    let msg = match text {
+        "사용자 관측 중지" => Msg::StyleEvidencePausedByUser,
+        "rate_limit_exceeded" => Msg::DetailFailureRateLimitExceeded,
+        "insufficient_quota" => Msg::DetailFailureInsufficientQuota,
+        "context_length_exceeded" => Msg::DetailFailureContextLengthExceeded,
+        "invalid_api_key" => Msg::DetailFailureInvalidApiKey,
+        "model_not_found" => Msg::DetailFailureModelNotFound,
+        "server_error" => Msg::DetailFailureServerError,
+        _ => return display_source_evidence(text, loc),
+    };
+    std::borrow::Cow::Borrowed(tr_for(loc, msg))
+}
+fn display_source_evidence(text: &str, loc: Locale) -> std::borrow::Cow<'_, str> {
     if loc == Locale::Ko {
         return std::borrow::Cow::Borrowed(text);
     }
@@ -157,7 +170,6 @@ pub fn display_evidence_for(text: &str, loc: Locale) -> std::borrow::Cow<'_, str
         "예시 데이터" => Some(Msg::StyleEvidenceSampleData),
         "수집기 재시작" => Some(Msg::StyleEvidenceCollectorRestarted),
         "브라우저 관측 신호 만료" => Some(Msg::StyleEvidenceBrowserSignalExpired),
-        "사용자 관측 중지" => Some(Msg::StyleEvidencePausedByUser),
         "관측기 신호 만료" => Some(Msg::StyleEvidenceObserverSignalExpired),
         "자동 감지 신호 만료" => Some(Msg::StyleEvidenceAutoDiscoveryExpired),
         "화면 관측 · 재연결 시 발견" => Some(Msg::StyleEvidenceDomReconnect),
@@ -345,7 +357,6 @@ pub mod density {
     pub const TREE_ROW_BASE: f32 = 40.;
     pub const TREE_ROW_2: f32 = 48.;
     pub const TREE_ROW_3: f32 = 58.;
-    pub const ISSUE_STRIP_H: f32 = 28.;
 
     pub const TIMELINE_GROUP_H: f32 = 24.;
     pub const TIMELINE_RULER_H: f32 = 28.;
@@ -613,9 +624,12 @@ pub fn icon_badge(icon: &'static str, color: u32, box_size: f32, icon_size: f32)
         .child(glyph(icon, color, icon_size))
 }
 pub fn phase_icon(phase: Phase, lost: bool, unread: bool, s: &Session) -> &'static str {
-    if lost || matches!(phase, Phase::Gap | Phase::Failed | Phase::Interrupted) {
-        "unplug"
-    } else if matches!(phase, Phase::Waiting | Phase::Blocked) {
+    if lost || phase == Phase::Gap {
+        "clock"
+    } else if matches!(
+        phase,
+        Phase::Failed | Phase::Interrupted | Phase::Waiting | Phase::Blocked
+    ) {
         "circle-alert"
     } else if unread {
         "inbox"
@@ -834,6 +848,20 @@ mod tests {
         Locale, display_evidence_for, display_operation_for, display_resource_name_for,
         display_service_name_for, elapsed_for,
     };
+
+    #[test]
+    fn saved_pause_evidence_names_tracking_even_in_the_original_language() {
+        for loc in Locale::ALL {
+            assert_eq!(
+                display_evidence_for("사용자 관측 중지", loc),
+                super::tr_for(loc, super::Msg::StyleEvidencePausedByUser)
+            );
+        }
+        assert_eq!(
+            display_evidence_for("사용자 관측 중지", Locale::Ko),
+            "사용자가 수집을 일시 정지함"
+        );
+    }
 
     #[test]
     fn elapsed_for_formats_korean_and_english_cleanly() {

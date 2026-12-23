@@ -126,7 +126,7 @@ impl Board {
             let mut slice = Instant::now();
             for (session, s) in sessions.iter().enumerate() {
                 if s.matches_search(&query) {
-                    for (index, m) in s.activity_marks() {
+                    for (index, m) in s.activity_marks().filter(|(_, m)| m.phase != Phase::Gap) {
                         if filter.is_none_or(|f| f.includes(m.phase)) {
                             events.push(Event {
                                 session,

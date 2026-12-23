@@ -28,6 +28,9 @@ impl Producer {
         }
     }
     fn emit(&mut self, change: Change, call: &str) -> Result<()> {
+        self.emit_with_evidence(change, call, STREAM_EVIDENCE)
+    }
+    fn emit_with_evidence(&mut self, change: Change, call: &str, evidence: &str) -> Result<()> {
         self.seq += 1;
         send(Request::Ingest {
             event: Box::new(Event {
@@ -42,29 +45,43 @@ impl Producer {
                 request_id: self.run.clone(),
                 run_id: self.run.clone(),
                 call_id: call.into(),
-                evidence: STREAM_EVIDENCE.into(),
+                evidence: evidence.into(),
                 change,
             }),
         })?;
         Ok(())
     }
-    fn finish(&mut self, success: bool) -> Result<()> {
-        if success {
-            self.emit(
-                Change::Ready {
-                    result_id: self.run.clone(),
-                    historical: false,
-                },
-                "",
-            )?;
-        }
+    fn fail(&mut self, row: &Value) -> Result<()> {
+        // Persist only allowlisted error categories. Provider messages can
+        // contain prompts, credentials, file names, or tool output.
+        let evidence = match row.pointer("/error/code").and_then(Value::as_str) {
+            Some("rate_limit_exceeded") => "rate_limit_exceeded",
+            Some("insufficient_quota") => "insufficient_quota",
+            Some("context_length_exceeded") => "context_length_exceeded",
+            Some("invalid_api_key") => "invalid_api_key",
+            Some("model_not_found") => "model_not_found",
+            Some("server_error") => "server_error",
+            _ => STREAM_EVIDENCE,
+        };
+        self.emit_with_evidence(
+            Change::Ended {
+                outcome: Outcome::Failed,
+            },
+            "",
+            evidence,
+        )
+    }
+    fn complete(&mut self) -> Result<()> {
+        self.emit(
+            Change::Ready {
+                result_id: self.run.clone(),
+                historical: false,
+            },
+            "",
+        )?;
         self.emit(
             Change::Ended {
-                outcome: if success {
-                    Outcome::Completed
-                } else {
-                    Outcome::Failed
-                },
+                outcome: Outcome::Completed,
             },
             "",
         )
@@ -92,8 +109,8 @@ pub fn ingest_stream(source: &str, session: String, reader: impl BufRead) -> Res
                 started = true;
             }
             if source == "Ollama" {
-                if row.get("error").is_some() {
-                    producer.finish(false)?;
+                if row.get("error").is_some_and(|v| !v.is_null()) {
+                    producer.fail(&row)?;
                     ended = true;
                     break;
                 }
@@ -151,7 +168,7 @@ pub fn ingest_stream(source: &str, session: String, reader: impl BufRead) -> Res
                     },
                     "model",
                 )?;
-                producer.finish(true)?;
+                producer.complete()?;
                 ended = true;
                 break;
             }
@@ -212,12 +229,12 @@ pub fn ingest_stream(source: &str, session: String, reader: impl BufRead) -> Res
                         },
                         "model",
                     )?;
-                    producer.finish(true)?;
+                    producer.complete()?;
                     ended = true;
                     break;
                 }
                 Some("turn.failed") => {
-                    producer.finish(false)?;
+                    producer.fail(&row)?;
                     ended = true;
                     break;
                 }

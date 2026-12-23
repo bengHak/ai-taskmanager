@@ -4,7 +4,7 @@ A guided first-run experience designed so users understand AITM's observation mo
 
 ## Design Principles
 
-1. **Show live states before abstract concepts.** Preview AITM's four priority status groups (`Needs Attention · Running · New Results · Observation Issues`) along with activity bars when Timeline mode is enabled. Communicate the core local-only, no-content-storage, zero-model-call principles right on the first screen.
+1. **Start with live work.** Preview the three filters (Needs Response, Unread Results and Running) and explain how to read a session whose current state is unavailable. Include the local privacy and model-call defaults.
 2. **Diagnose the user's current machine live.** Even during onboarding, read the background collector's live snapshot directly to display collector connectivity, detected local sessions and running AI processes, and Chrome native bridge registration status immediately.
 3. **Separate zero-config auto-discovery from one-time setup.** Reassure users upfront that Codex, Antigravity, Claude Code (`abtop`), OpenCode, Hermes, Cursor, Gemini CLI, Copilot CLI, and others are auto-detected without extra configuration, and present optional setup steps only for sources that require explicit linking (such as Chrome web chats, detailed Claude Code hooks, or OpenClaw).
 4. **Frictionless one-time setup with immediate value.** In the Chrome connection step, provide one-click copy for `chrome://extensions`, direct opening of the `extension` folder, live extension ID validation, and Python-free one-click **Register Now** (plus a **Copy Registration Command** terminal fallback). On the final step, let macOS users turn on **Top-bar Task Status** and preview it live, and offer **View Token Usage First** so users see value from local logs even if no sessions are running right now.
@@ -14,7 +14,7 @@ A guided first-run experience designed so users understand AITM's observation mo
 
 | Step | Title | What the User Gets | Interactions |
 | --- | --- | --- | --- |
-| 1. Intro | AITM at a Glance | The 4 priority status groups, session list & TPS overview, and local-only privacy guarantees | Click the 4 status cards/rows in the mini-monitor to see each state's meaning and one-click action |
+| 1. Intro | AITM at a Glance | Session examples, activity, TPS and local privacy defaults | Select a sample row to learn what the status means and where to act |
 | 2. Environment | Detect Environment & Pick Tools | Local collector health, currently detected sessions/processes, and Chrome bridge registration status | Review auto-discovery coverage and choose optional tools to connect (`Chrome Web Chats`, `Claude Code Detailed Hooks · CLI · Bots`) |
 | 3. Connect | Quick Source Setup | Step-by-step connection guide tailored to selected tools | Copy `chrome://extensions`, open the `extension` folder, enter the 32-char ID for **Register Now** or **Copy Registration Command**, and copy CLI hook/Gateway commands |
 | 4. Finish | Display Mode & Launch | macOS notch/capsule/menu-bar mode selector, Reduce Motion toggle, 3 essential shortcuts, and readiness summary | Apply Top-bar Task Status immediately, then launch **Start Monitor** or **View Token Usage First** |

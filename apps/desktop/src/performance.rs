@@ -264,6 +264,7 @@ fn metric_heading(value: impl Into<SharedString>, width: Pixels) -> Div {
 fn peak_speed(sessions: &[&Session], at: i64) -> Option<(f64, bool)> {
     sessions
         .iter()
+        .filter(|s| s.has_live_observer_at(at))
         .filter_map(|s| monitor::live_speed(s, at))
         .max_by(|a, b| a.0.total_cmp(&b.0))
 }
@@ -412,7 +413,10 @@ pub(super) fn filter_performance<'a>(
         let warn_eligible = if running_only {
             running
         } else {
-            s.connected() && !s.phase().ended()
+            !offline
+                && !data.is_paused(&s.source)
+                && s.has_live_observer_at(now())
+                && !s.phase().ended()
         };
         if warn_eligible && monitor::percent(s).is_some_and(|v| v >= 80.) {
             context_warnings += 1;
@@ -450,12 +454,18 @@ pub(super) fn filter_performance<'a>(
     sources.sort_by_cached_key(|group| {
         (
             !group.sessions.iter().any(|s| {
-                s.connected() && !s.phase().ended() && monitor::percent(s).is_some_and(|v| v >= 80.)
+                !offline
+                    && !data.is_paused(&s.source)
+                    && s.has_live_observer_at(now())
+                    && !s.phase().ended()
+                    && monitor::percent(s).is_some_and(|v| v >= 80.)
             }),
-            !group
-                .sessions
-                .iter()
-                .any(|s| s.connected() && !s.phase().ended()),
+            !group.sessions.iter().any(|s| {
+                !offline
+                    && !data.is_paused(&s.source)
+                    && s.has_live_observer_at(now())
+                    && !s.phase().ended()
+            }),
             group.sessions.is_empty(),
             group.source,
         )
@@ -593,7 +603,8 @@ impl Board {
 
         let has_running = filtered.running_sessions > 0;
         let all_label = format!("{} {}", tr(Msg::CommonAll), filtered.total_sessions);
-        let running_label = format!("{} {}", tr(Msg::CommonRunning), filtered.running_sessions);
+        let count = monitor::count_text(monitor::RUNNING_GROUP, filtered.running_sessions, offline);
+        let running_label = format!("{} {}", tr(Msg::CommonRunning), count);
         let running_icon_color = if running_only || has_running {
             GREEN
         } else {
@@ -712,14 +723,7 @@ impl Board {
                 })
                 .child(glyph("activity", running_icon_color, 12.))
                 .child(tr(Msg::CommonRunning))
-                .child(
-                    mono(
-                        filtered.running_sessions.to_string(),
-                        11.,
-                        running_count_color,
-                    )
-                    .font_weight(FontWeight::SEMIBOLD),
-                ),
+                .child(mono(count, 11., running_count_color).font_weight(FontWeight::SEMIBOLD)),
             );
 
         let sys_metrics = format!(
@@ -731,7 +735,7 @@ impl Board {
         let warn_s = filtered.context_warnings.to_string();
         let warn_text = fmt_for(loc, Msg::PerfContextWarning, &[("count", &warn_s)]);
         let scope_badge = filtered_scope_label(
-            running_only,
+            running_only && !offline,
             filtered.shown_sessions,
             filtered.running_sessions,
             filtered.total_sessions,
@@ -806,7 +810,7 @@ impl Board {
             .data
             .sessions
             .iter()
-            .filter(|s| matches!(self.session_group(s), 0 | 2 | 3))
+            .filter(|s| matches!(self.session_group(s), 0 | 2))
             .count();
         if running_only && attention > 0 {
             p = p.child(
@@ -888,10 +892,14 @@ impl Board {
                         )),
                 );
             } else if running_only {
-                let (icon_name, heading, detail_copy) = if query.is_empty() {
-                    let subtitle = if offline {
-                        tr(Msg::MonitorCollectorOfflineRunningUnverified).to_owned()
-                    } else if filtered.total_sessions > 0 {
+                let (icon_name, heading, detail_copy) = if offline {
+                    (
+                        "activity",
+                        tr(Msg::DetailStatusUnverified),
+                        tr(Msg::MonitorCollectorOfflineRunningUnverified).to_owned(),
+                    )
+                } else if query.is_empty() {
+                    let subtitle = if filtered.total_sessions > 0 {
                         plural_for(
                             loc,
                             Msg::MonitorObservedNotRunningOne,
@@ -1074,6 +1082,21 @@ impl Board {
                     fmt_for(loc, Msg::PerfLiveRunningCount, &[("count", &live_s)])
                 } else if ss.is_empty() {
                     tr(Msg::PerfSharedProcess).to_owned()
+                } else if ss
+                    .iter()
+                    .all(|s| self.confidence(s) == monitor::Confidence::Paused)
+                {
+                    tr(Msg::CommonPaused).to_owned()
+                } else if ss
+                    .iter()
+                    .any(|s| self.confidence(s) == monitor::Confidence::Unknown)
+                {
+                    tr(Msg::DetailStatusUnverified).to_owned()
+                } else if let Some(s) = ss
+                    .iter()
+                    .find(|s| matches!(s.phase(), Phase::Waiting | Phase::Blocked | Phase::Failed))
+                {
+                    self.confidence(s).label(s).to_owned()
                 } else {
                     tr(Msg::PerfIdleDone).to_owned()
                 };
@@ -1093,10 +1116,14 @@ impl Board {
             }
             let max = ss
                 .iter()
-                .filter(|s| s.connected() && !s.phase().ended())
+                .filter(|s| {
+                    self.confidence(s) == monitor::Confidence::Known
+                        && !s.phase().ended()
+                        && !offline
+                })
                 .filter_map(|s| monitor::percent(s))
                 .reduce(f64::max);
-            let peak = peak_speed(&ss, at);
+            let peak = (!offline).then(|| peak_speed(&ss, at)).flatten();
             list = list.child(
                 r.children(resource_cells(
                     usage,
@@ -1127,7 +1154,10 @@ impl Board {
                     let k = (s.source.clone(), s.id.clone());
                     let is_selected = self.detail && self.selected.as_ref() == Some(&k);
                     let u = self.data.dedicated(s);
-                    let live = monitor::live_speed(s, at);
+                    let confidence = self.confidence(s);
+                    let live = (!offline && confidence == monitor::Confidence::Known)
+                        .then(|| monitor::live_speed(s, at))
+                        .flatten();
                     let rate = live.map_or_else(
                         || {
                             s.speeds.last().map_or("—".into(), |(_, v)| {
@@ -1143,8 +1173,8 @@ impl Board {
                     let mut child_row = raw_control(
                         format!("perf-{}-{}", s.source, s.id),
                         format!(
-                            "{name} · {display_src} · CPU {cpu} · RAM {ram} · {} {rate} · {} {context}",
-                            tr(Msg::PerfSessionTps),
+                            "{name} · {display_src} · {} · CPU {cpu} · RAM {ram} · {} {rate} · {} {context}",
+                            confidence.label(s),tr(Msg::PerfSessionTps),
                             tr(Msg::CommonContext),
                         ),
                         is_selected,
@@ -1167,7 +1197,11 @@ impl Board {
                     .child(provider_icon::performance_session_cell(s, name));
                     if show_status_col {
                         let phase = s.phase();
-                        let p_color = tone(phase);
+                        let p_color = if confidence == monitor::Confidence::Known {
+                            tone(phase)
+                        } else {
+                            SUB
+                        };
                         let model = provider_icon::session_model(s).map(str::to_owned);
                         child_row = child_row.child(
                             row()
@@ -1176,7 +1210,7 @@ impl Board {
                                 .gap(px(6.))
                                 .min_w_0()
                                 .child(dot(p_color))
-                                .child(txt(phase.label(), 11.5, p_color).flex_none())
+                                .child(txt(confidence.label(s), 11.5, p_color).min_w_0().truncate())
                                 .when_some(model, |cell, m| {
                                     cell.child(mono(m, 10.5, DIM).flex_1().min_w_0().truncate())
                                 }),
@@ -1276,6 +1310,7 @@ mod tests {
             title: Some(title.into()),
             runs,
             observers: BTreeMap::from([("fixture".into(), connected)]),
+            observed: BTreeMap::from([("fixture".into(), 1)]),
             ..Session::default()
         }
     }
@@ -1310,6 +1345,7 @@ mod tests {
             title: Some(title.into()),
             agent_state: Some(state),
             observers: BTreeMap::from([("fixture".into(), connected)]),
+            observed: BTreeMap::from([("fixture".into(), 1)]),
             ..Session::default()
         }
     }
@@ -1446,7 +1482,7 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         {
-            let (top_bar_running, _) = crate::top_bar::live_counts(&data, false);
+            let top_bar_running = crate::top_bar::live_count(&data, false);
             assert_eq!(result.running_sessions, top_bar_running);
         }
     }

@@ -298,6 +298,8 @@ pub fn subscribe() -> (mpsc::Receiver<Result<CollectorUpdate, String>>, Handle) 
                     })
                 }
                 Err(err) => {
+                    // Rebuild from a full snapshot on the first successful retry.
+                    cursor = None;
                     last_prompt_revision = None;
                     Err(err)
                 }

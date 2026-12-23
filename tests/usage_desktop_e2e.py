@@ -441,6 +441,9 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
             click(loc("Filter · Model", "필터 · 모델"))
             click("qa-shared-model · openai")
             click(loc("Done", "닫기"))
+            # All three values can already appear in the unfiltered model rows.
+            # Wait for the applied filter before checking the recalculated results.
+            button("qa-shared-model · openai  ×")
             for text in ["45", "20", "+25"]:
                 has_text(text)
             assert legacy not in tree()
@@ -468,8 +471,7 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
             button(compare)
             print("Prior-only drill-down, client/provider/model and search recalculation, bounded empty, All, and comparison dismissal passed.")
         def connection(daemon):
-            waiting = loc("Wait for reconnection or select Restart collector.",
-                          "연결을 기다리거나 수집기 재시작을 선택하세요.")
+            waiting = loc("Local collector disconnected · Reconnecting", "로컬 수집기 연결 끊김 · 다시 연결하는 중")
             no_report = loc("No report yet.", "아직 수집 결과가 없습니다.")
             last_report = loc("Showing the last report.", "마지막 수집 결과입니다.")
             failed = loc("Collection failed · select Recollect to retry", "수집 실패 · 새로 수집으로 다시 시도하세요")
@@ -490,9 +492,13 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
                 capture(label)
 
             def outage(message):
-                ui("wait", "--text", message+" "+waiting, "--timeout", "20000")
+                ui("wait", "--text", message, "--timeout", "20000")
+                ui("wait", "--text", waiting, "--timeout", "20000")
                 state = tree()
-                assert f"button {restart}" in state and failed not in state, state
+                assert "Doctor" in state and f"button {restart}" not in state and failed not in state, state
+                assert state.count(waiting) == 1, state
+                counts = loc("Running and response counts unavailable", "실행 중·응답 필요 건수 확인 불가")
+                assert state.count(counts) == 1, state
                 assert any("button" in line and refresh in line and "disabled" in line.lower()
                            for line in state.splitlines()), state
                 return state

@@ -161,7 +161,6 @@ fn matches_key(s: &Session, key: &Key) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Group {
     Response,
-    Recovery,
     Result,
 }
 
@@ -175,7 +174,6 @@ impl Group {
     fn label_for(self, loc: Locale) -> &'static str {
         match self {
             Self::Response => tr_for(loc, Msg::CommonNeedsResponse),
-            Self::Recovery => tr_for(loc, Msg::CommonObservationIssues),
             Self::Result => tr_for(loc, Msg::CommonUnreadResults),
         }
     }
@@ -183,7 +181,6 @@ impl Group {
     fn badge_label(self) -> &'static str {
         match self {
             Self::Response => tr(Msg::CommonNeedsResponse),
-            Self::Recovery => tr(Msg::CommonObservationIssue),
             Self::Result => tr(Msg::CommonUnreadResult),
         }
     }
@@ -206,7 +203,7 @@ fn entries(feed: &Feed) -> Vec<(Group, &Session)> {
     if feed.status.is_some() {
         return Vec::new();
     }
-    let (mut responses, mut recovery, mut results) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut responses, mut results) = (Vec::new(), Vec::new());
     for s in feed.data.sessions.iter() {
         if feed.data.is_paused(&s.source) {
             continue;
@@ -214,19 +211,15 @@ fn entries(feed: &Feed) -> Vec<(Group, &Session)> {
         let s = s.as_ref();
         if s.connected() && monitor::category(s) == 0 {
             responses.push(s);
-        } else if monitor::category(s) == 3 {
-            recovery.push(s);
         } else if let Some((_, at)) = latest_unread(s) {
             results.push((at, s));
         }
     }
     monitor::sort_sessions(&mut responses);
-    monitor::sort_sessions(&mut recovery);
     results.sort_by(|(a, sa), (b, sb)| b.cmp(a).then_with(|| sa.name().cmp(sb.name())));
     responses
         .into_iter()
         .map(|s| (Group::Response, s))
-        .chain(recovery.into_iter().map(|s| (Group::Recovery, s)))
         .chain(results.into_iter().map(|(_, s)| (Group::Result, s)))
         .collect()
 }
@@ -257,7 +250,7 @@ enum Destination {
 
 impl Destination {
     fn for_session(s: &Session) -> Self {
-        if monitor::category(s) == 3 {
+        if !s.has_live_observer_at(now()) || s.phase() == Phase::Failed {
             return Self::Details;
         }
         if s.browser_site().is_some() {
@@ -532,113 +525,9 @@ impl Attention {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        match selected_entry(self.feed.read(c), &id).map(|(_, (group, _))| group) {
-            Some(Group::Result) => self.confirm_result(c),
-            Some(Group::Recovery) => self.confirm_issue(c),
-            _ => {}
+        if let Some((_, (Group::Result, _))) = selected_entry(self.feed.read(c), &id) {
+            self.confirm_result(c);
         }
-    }
-
-    fn confirm_issue(&mut self, c: &mut Context<Self>) {
-        if let Some(id) = self.selected.clone() {
-            self.confirm_issue_for(id, c);
-        }
-    }
-
-    fn confirm_issue_for(&mut self, id: Key, c: &mut Context<Self>) {
-        let Some((index, (Group::Recovery, s))) = selected_entry(self.feed.read(c), &id) else {
-            return;
-        };
-        let session_name = s.name().to_owned();
-        if self.pending {
-            return;
-        }
-        self.selected = Some(id.clone());
-        self.selected_item = Some(index);
-        self.pending = true;
-        self.error = None;
-        self.feedback = None;
-        let source = id.0.clone();
-        let session = id.1.clone();
-        c.notify();
-        let task = c.background_executor().spawn(async move {
-            send(Request::AckIssue {
-                source: id.0,
-                session: id.1,
-                acknowledged: true,
-            })
-            .map(|_| ())
-            .map_err(|e| aitm::ipc::localize_error(&e, locale()))
-        });
-        c.spawn(async move |view, c| {
-            let reply = task.await;
-            let _ = view.update(c, |view, c| {
-                view.pending = false;
-                match reply {
-                    Ok(()) => {
-                        view.feed.update(c, |feed, c| {
-                            feed.data = Rc::new(feed.data.edit_session(&source, &session, |s| {
-                                s.acknowledged_issue = s.current_issue();
-                            }));
-                            c.notify();
-                        });
-                        c.global::<Desktop>().collector.poll_now();
-                        top_bar::refresh(view.feed.read(c));
-                        view.feedback = Some(monitor::issue_ack_notice(Some(&session_name), true));
-                    }
-                    Err(err) => {
-                        view.error = Some(fmt(Msg::AttentionAckIssueFailed, &[("err", &err)]));
-                    }
-                }
-                c.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn confirm_all_issues(&mut self, keys: Vec<Key>, c: &mut Context<Self>) {
-        if self.pending || keys.is_empty() {
-            return;
-        }
-        let count = keys.len();
-        self.pending = true;
-        self.error = None;
-        self.feedback = None;
-        c.notify();
-        let request_keys = keys.clone();
-        let task = c.background_executor().spawn(async move {
-            send(Request::AckAllIssues {
-                sessions: Some(request_keys),
-            })
-            .map(|_| ())
-            .map_err(|e| aitm::ipc::localize_error(&e, locale()))
-        });
-        c.spawn(async move |view, c| {
-            let reply = task.await;
-            let _ = view.update(c, |view, c| {
-                view.pending = false;
-                match reply {
-                    Ok(()) => {
-                        view.feed.update(c, |feed, c| {
-                            feed.data = Rc::new(feed.data.edit_sessions(&keys, |s| {
-                                if s.has_unacknowledged_issue() {
-                                    s.acknowledged_issue = s.current_issue();
-                                }
-                            }));
-                            c.notify();
-                        });
-                        c.global::<Desktop>().collector.poll_now();
-                        top_bar::refresh(view.feed.read(c));
-                        view.feedback = Some(monitor::bulk_issue_ack_notice(count));
-                    }
-                    Err(err) => {
-                        view.error = Some(fmt(Msg::AttentionAckAllIssuesFailed, &[("err", &err)]));
-                    }
-                }
-                c.notify();
-            });
-        })
-        .detach();
     }
 
     fn on_key(&mut self, e: &KeyDownEvent, w: &mut Window, c: &mut Context<Self>) {
@@ -688,18 +577,6 @@ impl Render for Attention {
             .flex_1()
             .overflow_y_scroll()
             .track_scroll(&self.scroll);
-        let recovery_keys: Vec<Key> = entry_keys
-            .iter()
-            .filter(|(group, id)| {
-                *group == Group::Recovery
-                    && feed_data
-                        .sessions
-                        .iter()
-                        .find(|s| matches_key(s, id))
-                        .is_some_and(|s| s.has_unacknowledged_issue())
-            })
-            .map(|(_, id)| id.clone())
-            .collect();
         let at = now();
         for (group, id) in &entry_keys {
             let Some(s) = feed_data.sessions.iter().find(|s| matches_key(s, id)) else {
@@ -708,7 +585,6 @@ impl Render for Attention {
             let group = *group;
             let color = match group {
                 Group::Response => AMBER,
-                Group::Recovery => RED,
                 Group::Result => BLUE,
             };
             let active = self.selected.as_ref() == Some(id);
@@ -722,8 +598,6 @@ impl Render for Attention {
                     Msg::CommonUnreadCountOther,
                     unread_count(s),
                 ),
-                Group::Recovery if s.observation_lost() => tr(Msg::CommonObservationLost).into(),
-                Group::Recovery => phase.label().into(),
                 Group::Response => monitor::waiting_reason(s)
                     .unwrap_or(phase.label())
                     .to_owned(),
@@ -749,29 +623,8 @@ impl Render for Attention {
             let dest = Destination::for_session(s);
             let action = dest.label();
             let age = (since > 0 && since <= at).then(|| elapsed(at - since));
-            let origin = if group != Group::Recovery {
-                self.origin_badge(s, c)
-            } else {
-                None
-            };
+            let origin = self.origin_badge(s, c);
             let detail_line = match group {
-                Group::Recovery => {
-                    if s.observation_lost() {
-                        if let Some(ref age) = age {
-                            format!(
-                                "{} ({age}) · {}",
-                                tr(Msg::AttentionObservationGap),
-                                tr(Msg::AttentionReconnectOrHistory)
-                            )
-                        } else {
-                            tr(Msg::AttentionLostReconnectOrHistory).into()
-                        }
-                    } else if let Some(ref age) = age {
-                        format!("{state} ({age}) · {}", tr(Msg::AttentionInspectHistory))
-                    } else {
-                        state.clone()
-                    }
-                }
                 Group::Response => {
                     let mut parts = vec![state.clone()];
                     if let Some(pct) = monitor::percent(s) {
@@ -842,52 +695,13 @@ impl Render for Attention {
                         )
                         .child(kbd("R")),
                 );
-            } else if group == Group::Recovery && active && !self.pending {
-                let ack_id = id.clone();
-                let ax_ack_id = id.clone();
-                let ack_view = c.weak_entity();
-                right_actions = right_actions.child(
-                    row()
-                        .id(SharedString::from(format!(
-                            "att-ack-issue:{}:{}",
-                            id.0, id.1
-                        )))
-                        .role(Role::Button)
-                        .aria_label(tr(Msg::AttentionAcknowledgeIssue))
-                        .h(px(density::CONTROL_H))
-                        .px(px(9.))
-                        .gap(px(5.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(tint(RED, 0.35))
-                        .bg(tint(RED, 0.10))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(tint(RED, 0.18)))
-                        .on_click(c.listener(move |this, _, _, c| {
-                            c.stop_propagation();
-                            this.confirm_issue_for(ack_id.clone(), c);
-                        }))
-                        .on_a11y_action(AccessibleAction::Click, move |_, _, c| {
-                            let _ = ack_view
-                                .update(c, |this, c| this.confirm_issue_for(ax_ack_id.clone(), c));
-                        })
-                        .child(
-                            txt(tr(Msg::AttentionAckShort), 11.5, RED_SOFT)
-                                .font_weight(FontWeight::MEDIUM),
-                        )
-                        .child(kbd("R")),
-                );
             }
 
             if active {
                 let go_id = id.clone();
                 let ax_go_id = id.clone();
                 let go_view = c.weak_entity();
-                let cta_label = if group == Group::Recovery {
-                    tr(Msg::AttentionInspectEnter).to_owned()
-                } else {
-                    format!("{action} ↵")
-                };
+                let cta_label = format!("{action} ↵");
                 right_actions = right_actions.child(
                     row()
                         .id("attention-return")
@@ -909,37 +723,6 @@ impl Render for Attention {
                             });
                         })
                         .child(txt(cta_label, 12., ACCENT_INK).font_weight(FontWeight::BOLD)),
-                );
-            } else if group == Group::Recovery {
-                let insp_id = id.clone();
-                let ax_insp_id = id.clone();
-                let insp_view = c.weak_entity();
-                right_actions = right_actions.child(
-                    row()
-                        .id(SharedString::from(format!("att-inspect:{}:{}", id.0, id.1)))
-                        .role(Role::Button)
-                        .aria_label(tr(Msg::AttentionInspect))
-                        .h(px(density::CONTROL_H))
-                        .px(px(10.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(rgb(CONTROL_BORDER))
-                        .bg(rgb(SURFACE_DIM))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(HOVER)).border_color(rgb(EDGE_IDLE)))
-                        .on_click(c.listener(move |_, _, w, c| {
-                            c.stop_propagation();
-                            Self::open_details(insp_id.clone(), w, c);
-                        }))
-                        .on_a11y_action(AccessibleAction::Click, move |_, w, c| {
-                            let _ = insp_view.update(c, |_, c| {
-                                Self::open_details(ax_insp_id.clone(), w, c);
-                            });
-                        })
-                        .child(
-                            txt(tr(Msg::AttentionInspectHint), 11.5, TEXT)
-                                .font_weight(FontWeight::MEDIUM),
-                        ),
                 );
             } else if group == Group::Response {
                 let open_id = id.clone();
@@ -971,11 +754,7 @@ impl Render for Attention {
                 );
             }
 
-            let source_display = if s.browser_site().is_some() && group == Group::Recovery {
-                format!("{source} · Chrome")
-            } else {
-                source.to_owned()
-            };
+            let source_display = source.to_owned();
 
             let item = row()
                 .id(SharedString::from(format!("attention:{}:{}", id.0, id.1)))
@@ -1046,20 +825,7 @@ impl Render for Attention {
                                         label,
                                     ))
                                 })
-                                .child(
-                                    txt(
-                                        detail_line,
-                                        11.5,
-                                        if group == Group::Recovery {
-                                            RED_SOFT
-                                        } else {
-                                            SUB
-                                        },
-                                    )
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate(),
-                                ),
+                                .child(txt(detail_line, 11.5, SUB).flex_1().min_w_0().truncate()),
                         )
                         .when_some(parent, |identity, parent| {
                             identity.child(
@@ -1125,36 +891,6 @@ impl Render for Attention {
                     )
                 })
                 .child(div().flex_1())
-                .when(recovery_keys.len() > 1, |header| {
-                    let click_keys = recovery_keys.clone();
-                    let ax_keys = recovery_keys.clone();
-                    let view = c.weak_entity();
-                    header.child(
-                        div()
-                            .id("attention-ack-all-issues")
-                            .role(Role::Button)
-                            .aria_label(tr(Msg::CommonAcknowledgeAll))
-                            .px(px(7.))
-                            .py(px(2.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(tint(RED, 0.35))
-                            .bg(tint(RED, 0.10))
-                            .text_size(px(11.))
-                            .text_color(rgb(RED_SOFT))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(tint(RED, 0.18)).text_color(rgb(TEXT)))
-                            .on_click(c.listener(move |this, _, _, c| {
-                                this.confirm_all_issues(click_keys.clone(), c);
-                            }))
-                            .on_a11y_action(AccessibleAction::Click, move |_, _, c| {
-                                let _ = view.update(c, |this, c| {
-                                    this.confirm_all_issues(ax_keys.clone(), c);
-                                });
-                            })
-                            .child(tr(Msg::CommonAcknowledgeAll)),
-                    )
-                })
                 .child(
                     row()
                         .gap(px(3.))
@@ -1305,6 +1041,7 @@ mod tests {
             source: source.into(),
             agent_state: Some(state),
             observers: BTreeMap::from([("local-discovery".into(), connected)]),
+            observed: BTreeMap::from([("local-discovery".into(), super::now())]),
             ..Default::default()
         };
         let data = Rc::new(FeedSnapshot::from_snapshot(Snapshot {
@@ -1333,6 +1070,7 @@ mod tests {
             data,
             prompts: Rc::default(),
             tool_calls_revision: None,
+            link: crate::feed::Link::Online,
             status: None,
             received: None,
         };
@@ -1342,11 +1080,7 @@ mod tests {
                     .iter()
                     .map(|(group, s)| (group.label(), s.source.as_str()))
                     .collect::<Vec<_>>(),
-                [
-                    ("응답 필요", "approval"),
-                    ("관측 문제", "disconnected"),
-                    ("미확인 결과", "browser")
-                ]
+                [("응답 필요", "approval"), ("미확인 결과", "browser")]
             );
         });
         assert_eq!(latest_unread(&feed.data.sessions[4]), Some(("result", 0)));
@@ -1355,7 +1089,7 @@ mod tests {
     }
 
     #[test]
-    fn acknowledged_issues_leave_attention_and_new_issues_resurface() {
+    fn gaps_do_not_enter_the_queue_or_hide_results_and_failures_stay_in_details() {
         use aitm::{Mark, Phase, Run};
 
         let mut acked_gap = Session {
@@ -1401,7 +1135,7 @@ mod tests {
             ..Default::default()
         };
         resurfaced_fail.acknowledged_issue = resurfaced_fail.current_issue();
-        // A newer failed run must resurface under "관측 문제".
+        // A later failure remains inspectable even after a legacy acknowledgement.
         resurfaced_fail.runs.insert(
             "r2".into(),
             Run {
@@ -1426,6 +1160,7 @@ mod tests {
             })),
             prompts: Rc::default(),
             tool_calls_revision: None,
+            link: crate::feed::Link::Online,
             status: None,
             received: Some(1),
         };
@@ -1435,11 +1170,13 @@ mod tests {
                     .iter()
                     .map(|(group, s)| (group.label(), s.id.as_str()))
                     .collect::<Vec<_>>(),
-                [
-                    ("관측 문제", "resurfaced-fail"),
-                    ("미확인 결과", "acked-unread"),
-                ]
+                [("미확인 결과", "acked-unread"),]
             );
+            assert_eq!(super::monitor::category(&feed.data.sessions[2]), 3);
+            assert!(matches!(
+                super::Destination::for_session(&feed.data.sessions[2]),
+                super::Destination::Details
+            ));
         });
     }
 }

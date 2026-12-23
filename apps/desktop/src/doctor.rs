@@ -5,12 +5,14 @@ use aitm::doctor::{Action, DesktopPlan, Finding, RepairStatus, Report, Scope, Ta
 pub(super) struct Doctor {
     pub(super) target: Target,
     pub(super) scroll: ScrollHandle,
+    return_to_list: bool,
     generation: u64,
     busy: bool,
     plans: Vec<DesktopPlan>,
     review: Option<Action>,
     repairing: bool,
     details: bool,
+    older_gaps: usize,
     report: Option<Report>,
     status: Option<Msg>,
 }
@@ -61,6 +63,7 @@ impl Doctor {
 
 fn check_tone(finding: Finding) -> u32 {
     match finding {
+        Finding::Paused => SUB,
         Finding::Responsive
         | Finding::Compatible
         | Finding::FileReadable
@@ -133,14 +136,28 @@ impl Board {
         self.run_doctor(None, c);
     }
 
-    pub(super) fn back_from_doctor(&mut self) {
+    pub(super) fn open_row_doctor(&mut self, key: &Key, c: &mut Context<Self>) {
+        self.open_doctor(key.0.clone(), Some(key.1.clone()), c);
+        self.doctor.return_to_list = true;
+    }
+
+    pub(super) fn back_from_doctor(&mut self, w: &mut Window, c: &mut Context<Self>) {
         let session = self
             .doctor
             .target
             .source
             .clone()
             .zip(self.doctor.target.session.clone());
+        let return_to_list = self.doctor.return_to_list;
         self.go(Page::Monitor);
+        if return_to_list {
+            let focus = session
+                .as_ref()
+                .and_then(|key| self.row_focus.get(key))
+                .unwrap_or(&self.root);
+            focus.focus(w, c);
+            return;
+        }
         if let Some(key) = session
             && self.data.get_session(&key.0, &key.1).is_some()
         {
@@ -160,6 +177,7 @@ impl Board {
     ) {
         self.open_settings(SettingsSection::Observation);
         self.connection_source = Some(source.clone());
+        self.doctor.older_gaps = 0;
         self.doctor.target = Target {
             source: Some(source),
             session,
@@ -203,28 +221,13 @@ impl Board {
                 .rounded_full()
                 .bg(rgb(if self.status.is_none() { GREEN } else { AMBER })),
         );
-        if !compact {
+        if !compact && self.status.is_none() {
             ctrl = ctrl.child(
                 txt(status_label, if compact { 11. } else { 12. }, SUB)
                     .font_weight(FontWeight::MEDIUM),
             );
         }
         ctrl.child(txt("Doctor", if compact { 11. } else { 12. }, ACCENT))
-    }
-
-    pub(super) fn issue_doctor_button(&self, id: &'static str, c: &Context<Self>) -> Control {
-        let source = self.source.clone();
-        button(id, tr(Msg::DoctorIssueCta), true, c, move |b, _, c| {
-            if let Some(source) = &source {
-                b.open_doctor(source.clone(), None, c);
-            } else {
-                b.open_global_doctor(c);
-            }
-        })
-        .h(px(22.))
-        .px(px(7.))
-        .text_size(px(11.))
-        .tooltip(tip(tr(Msg::DoctorIssueCtaTooltip)))
     }
 
     pub(super) fn check_doctor(&mut self, c: &mut Context<Self>) {
@@ -321,7 +324,7 @@ impl Board {
             .report
             .as_ref()
             .is_some_and(|r| r.actions.contains(&Action::Fix));
-        let expected_chrome = d.target.source.is_some()
+        let expected_chrome = d.target.source.as_deref() == Some("Chrome")
             || self
                 .data
                 .sessions
@@ -567,6 +570,12 @@ impl Board {
             )));
         }
 
+        if let Some(error) = &self.status {
+            panel = panel.child(txt(error.clone(), 11.5, SUB).whitespace_normal());
+        }
+        if scope == Scope::Session {
+            panel = self.connection_history(panel, c);
+        }
         let Some(r) = &d.report else {
             return panel;
         };
@@ -816,6 +825,8 @@ impl Board {
                     let paused = self.data.is_paused(&s.source);
                     let (state_label, state_color) = if s.phase() == Phase::Failed {
                         (tr_for(loc, Msg::DoctorTagFailed), RED)
+                    } else if paused {
+                        (tr_for(loc, Msg::DoctorTagPaused), SUB)
                     } else {
                         (tr_for(loc, Msg::DoctorSessionsDisconnected), RED_SOFT)
                     };
@@ -852,7 +863,9 @@ impl Board {
                                     .truncate(),
                                 )
                             })
-                            .when(paused, |r| r.child(tag(tr(Msg::DoctorTagPaused), AMBER)))
+                            .when(paused && s.phase() == Phase::Failed, |r| {
+                                r.child(tag(tr(Msg::DoctorTagPaused), SUB))
+                            })
                             .child(tag(state_label, state_color))
                             .child(
                                 button(
@@ -926,6 +939,27 @@ impl Board {
             && self.data.paused.is_empty();
         let mut hidden_missing = false;
         for check in &r.checks {
+            if scope == Scope::Session
+                && check.component == "History"
+                && matches!(check.finding, Finding::GapUnknown | Finding::Paused)
+            {
+                // The interval and its uncertainty are already in the history block.
+                continue;
+            }
+            let selected = (check.component == "Session")
+                .then(|| d.target.source.as_ref().zip(d.target.session.as_ref()))
+                .flatten()
+                .and_then(|(source, id)| self.data.get_session(source, id));
+            let current = selected.map(|s| {
+                aitm::doctor::session_check(
+                    s,
+                    self.status.is_none(),
+                    self.data.is_paused(&s.source),
+                    now(),
+                )
+            });
+            let check = current.as_ref().unwrap_or(check);
+
             if !d.details
                 && no_sources
                 && check.finding == Finding::Missing
@@ -953,7 +987,13 @@ impl Board {
             let value = format!(
                 "{} · {}{}",
                 display_service_name_for(label, loc),
-                check.label(loc),
+                selected
+                    .filter(|s| check.finding == Finding::Observing
+                        && !matches!(s.phase(), Phase::Gap | Phase::Discovered))
+                    .map_or_else(
+                        || check.label(loc),
+                        |s| monitor::phase_label(s.phase(), loc)
+                    ),
                 check
                     .at
                     .map(|at| format!(" · {}", fmt(at)))
@@ -1005,20 +1045,195 @@ impl Board {
                 .filter(|a| *a != Action::Fix)
                 .collect();
             if !secondary.is_empty() {
-                let mut actions = row().gap(px(6.)).flex_wrap();
-                for a in secondary {
-                    actions = actions.child(button(
-                        format!("doctor-{}", a.flag()),
-                        a.label_for_scope(scope, loc),
-                        false,
-                        c,
-                        move |b, _, _| b.doctor.begin_review(generation, a),
-                    ));
+                // Accessibility may request a repair control while its row is
+                // clipped. Reveal only the requested button, without pressing it.
+                let bounds = Rc::new(std::cell::RefCell::new(Vec::new()));
+                let measured = bounds.clone();
+                let mut actions =
+                    row()
+                        .gap(px(6.))
+                        .flex_wrap()
+                        .on_children_prepainted(move |children, _, _| {
+                            *measured.borrow_mut() = children;
+                        });
+                for (index, a) in secondary.into_iter().enumerate() {
+                    let scroll = d.scroll.clone();
+                    let bounds = bounds.clone();
+                    actions = actions.child(
+                        button(
+                            format!("doctor-{}", a.flag()),
+                            a.label_for_scope(scope, loc),
+                            false,
+                            c,
+                            move |b, _, _| b.doctor.begin_review(generation, a),
+                        )
+                        .on_a11y_action(
+                            AccessibleAction::ScrollIntoView,
+                            move |_, w, _| {
+                                if let Some(item) = bounds.borrow().get(index) {
+                                    let viewport = scroll.bounds();
+                                    let mut offset = scroll.offset();
+                                    let margin = px(8.);
+                                    offset.y += (viewport.top() + margin - item.top()).max(px(0.))
+                                        + (viewport.bottom() - margin - item.bottom()).min(px(0.));
+                                    scroll.set_offset(offset);
+                                    w.refresh();
+                                }
+                            },
+                        ),
+                    );
                 }
                 panel = panel.child(actions);
             }
         }
+        if scope != Scope::Session {
+            panel = self.connection_history(panel, c);
+        }
         panel
+    }
+
+    fn connection_history(&self, mut panel: Div, c: &Context<Self>) -> Div {
+        let target = &self.doctor.target;
+        let mut gaps = Vec::new();
+        for s in self.data.sessions.iter().filter(|s| in_scope(s, target)) {
+            if target.session.is_some()
+                && s.browser_site().is_some()
+                && s.observation_lost()
+                && self.status.is_none()
+                && !self.data.is_paused(&s.source)
+            {
+                let key = (s.source.clone(), s.id.clone());
+                let sync_key = key.clone();
+                panel = panel.child(
+                    row()
+                        .flex_wrap()
+                        .gap(px(5.))
+                        .child(button(
+                            "doctor-resync-browser",
+                            if self.browser_syncing.as_ref() == Some(&key) {
+                                tr(Msg::DetailRequestingSnapshot)
+                            } else {
+                                tr(Msg::DetailResyncSnapshot)
+                            },
+                            false,
+                            c,
+                            move |b, _, c| b.resync_browser(sync_key.clone(), c),
+                        ))
+                        .when(Self::original(s).is_some(), |r| {
+                            r.child(button(
+                                "doctor-reopen-browser",
+                                tr(Msg::DetailReopenChat),
+                                false,
+                                c,
+                                move |b, _, c| b.reopen_browser(key.clone(), c),
+                            ))
+                        }),
+                );
+            }
+            for (index, gap) in s
+                .marks
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.phase == Phase::Gap)
+            {
+                gaps.push((s.as_ref(), index, gap));
+            }
+        }
+        if gaps.is_empty() {
+            return panel;
+        }
+        gaps.sort_by_key(|(_, _, gap)| std::cmp::Reverse(gap.at));
+        let limit = 4 + self.doctor.older_gaps;
+        let more = gaps.len() > limit;
+        let mut history = col().gap(px(5.)).child(section(tr(Msg::DoctorGaps)));
+        for (s, index, gap) in gaps.into_iter().take(limit) {
+            let label = format!(
+                "{} · {} · {}",
+                display_service_name(&s.source),
+                session_label(s),
+                gap_stamp(gap.at)
+            );
+            let paused = self.data.is_paused(&s.source) && index + 1 == s.marks.len();
+            let cause = display_evidence(&gap.evidence);
+            let description = if paused && gap.evidence == "사용자 관측 중지" {
+                cause.into_owned()
+            } else {
+                let recovery = if paused {
+                    tr(Msg::CommonPaused).to_owned()
+                } else {
+                    gap_recovery(s, index, locale())
+                };
+                format!("{cause} · {recovery}")
+            };
+            let mut entry = col()
+                .gap(px(2.))
+                .child(txt(label, 12., TEXT).whitespace_normal())
+                .child(txt(description, 11.5, SUB).whitespace_normal());
+            if target.session.is_some() && gap.evidence != "사용자 관측 중지" {
+                entry = entry.child(txt(tr(Msg::DoctorGapUnknown), 11.5, SUB).whitespace_normal());
+            }
+            if target.session.is_some()
+                && index + 1 == s.marks.len()
+                && s.observation_lost()
+                && !self.data.is_paused(&s.source)
+            {
+                entry = entry.child(txt(tr(Msg::DoctorGapHint), 11.5, SUB).whitespace_normal());
+            }
+            history = history.child(entry);
+        }
+        if more {
+            history = history.child(row().child(button(
+                "doctor-older-gaps",
+                tr(Msg::DetailStepsLoadOlder),
+                false,
+                c,
+                |b, _, _| b.doctor.older_gaps += 20,
+            )));
+        }
+        panel.child(history)
+    }
+}
+
+fn in_scope(s: &Session, target: &Target) -> bool {
+    target.session.as_ref().is_none_or(|id| id == &s.id)
+        && match target.source.as_deref() {
+            None => true,
+            Some("Chrome") => s.browser_site().is_some(),
+            Some(source) => source == s.source,
+        }
+}
+
+fn gap_stamp(stamp: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(stamp)
+        .filter(|_| stamp > 0)
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|| "—".to_owned())
+}
+
+fn gap_recovery(s: &Session, index: usize, loc: Locale) -> String {
+    let gap = &s.marks[index];
+    if let Some(next) = s
+        .marks
+        .get(index + 1..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(|m| m.phase != Phase::Gap)
+        .find(|m| m.phase != Phase::Discovered && m.at > 0 && m.at > gap.at && m.at <= now())
+    {
+        fmt_for(
+            loc,
+            Msg::DoctorRecovered,
+            &[
+                ("time", &gap_stamp(next.at)),
+                ("state", monitor::phase_label(next.phase, loc)),
+            ],
+        )
+    } else {
+        tr_for(loc, Msg::DoctorNoRecovery).to_owned()
     }
 }
 
@@ -1026,6 +1241,61 @@ impl Board {
 mod tests {
     use super::{Doctor, component_label};
     use crate::i18n::{Locale, Msg, tr_for};
+
+    #[test]
+    fn scoped_gap_history_keeps_the_cause_and_requires_a_later_confirmed_mark() {
+        use aitm::{Mark, Phase, Session, doctor::Target};
+        let mark = |at, phase| Mark {
+            at,
+            phase,
+            run: "run".into(),
+            call: String::new(),
+            evidence: "fixture".into(),
+        };
+        let mut s = Session {
+            source: "Codex".into(),
+            id: "same".into(),
+            marks: vec![mark(100, Phase::Gap), mark(200, Phase::Discovered)],
+            ..Default::default()
+        };
+        assert!(!super::in_scope(
+            &s,
+            &Target {
+                source: Some("Other".into()),
+                session: Some("same".into())
+            }
+        ));
+        assert!(super::in_scope(
+            &s,
+            &Target {
+                source: Some("Codex".into()),
+                session: Some("same".into())
+            }
+        ));
+        assert_eq!(
+            super::gap_recovery(&s, 0, Locale::En),
+            "No later confirmation"
+        );
+        s.marks.push(mark(100, Phase::Active));
+        s.marks.push(mark(i64::MAX, Phase::Active));
+        assert_eq!(
+            super::gap_recovery(&s, 0, Locale::En),
+            "No later confirmation"
+        );
+        s.marks.truncate(2);
+        s.marks.push(mark(300, Phase::Completed));
+        for loc in Locale::ALL {
+            let line = super::gap_recovery(&s, 0, loc);
+            assert!(line.contains(Phase::Completed.label_for(loc)));
+            assert!(line.contains(&super::gap_stamp(300)));
+        }
+        s.marks.insert(2, mark(250, Phase::Gap));
+        assert_eq!(
+            super::gap_recovery(&s, 0, Locale::En),
+            "No later confirmation"
+        );
+        assert_eq!(s.marks[0].evidence, "fixture");
+    }
 
     #[test]
     fn doctor_components_and_status_localize_live_across_all_eight_locales() {

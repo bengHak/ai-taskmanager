@@ -126,6 +126,23 @@ def exercise(home):
         assert run["context"] == 91 and run["limit"] is None
         cli("codex", stdin=b'{"type":"thread.started","thread_id":"test-codex"}\n{"type":"turn.started"}\n{"type":"turn.failed"}\n')
         assert next(iter(find("test-codex")["runs"].values()))["phase"] == "Failed"
+        # A failed tool can be retried inside a successful turn. A terminal
+        # provider failure may expose an allowlisted category, never raw text.
+        def codex_turn(sid, events):
+            rows = [{"type": "thread.started", "thread_id": sid}, {"type": "turn.started"}, *events]
+            cli("codex", stdin="".join(json.dumps(row) + "\n" for row in rows).encode())
+            return find(sid)
+
+        item = dict(type="command_execution", id="failed-tool", command="false", exit_code=1, status="failed")
+        retried = codex_turn("retry-turn", [{"type": "item.completed", "item": item},
+                                           {"type": "turn.completed", "usage": {}}])
+        assert next(iter(retried["runs"].values()))["phase"] == "Completed"
+        assert all(m["phase"] != "Failed" for m in retried["marks"])
+        failed = codex_turn("failed-turn", [{"type": "turn.failed", "error": {
+            "code": "context_length_exceeded", "message": "PRIVATE_FAILURE_TEXT"}}])
+        assert failed["marks"][-1]["phase"] == "Failed"
+        assert failed["marks"][-1]["evidence"] == "context_length_exceeded"
+        assert "PRIVATE_FAILURE_TEXT" not in json.dumps(failed)
         cli("ack-issue", "Codex", "test-codex")
         acked_codex = find("test-codex")
         assert acked_codex["acknowledged_issue"]["kind"] == "failed"
@@ -555,9 +572,36 @@ def exercise(home):
             httpd.shutdown()
             httpd.server_close()
         exercise_repair(cli, find, codex_home, Path(home), CLI, env)
+
+        # The collector, Doctor and Explorer must use the original signal time.
+        # These quiet event streams deliberately exceed the inventory lease.
+        # Codex was just manually resumed above and rejects events before that boundary.
+        confirmed = dt.datetime.now(dt.timezone.utc).replace(microsecond=0) - dt.timedelta(minutes=5)
+        confirmed_ms = int(confirmed.timestamp() * 1000)
+        def session_check(sid):
+            report = json.loads(cli("doctor", "--source", "Ollama", "--session", sid, "--json").stdout)
+            return {c["component"]: (c["finding"], c.get("at")) for c in report["checks"]}
+
+        for sid in ("check-recovered", "check-still-lost"):
+            for seq, kind in enumerate(("run.active", "observer.lost", "run.active"), 1):
+                if sid == "check-still-lost" and seq == 3:
+                    break
+                when = confirmed - dt.timedelta(minutes=3-seq)
+                event = dict(schema_version=1, event_id=f"{sid}-{seq}", source_id="Ollama",
+                             observer_id=sid, session_id=sid, epoch=1, seq=seq, observed_at=when.isoformat(),
+                             request_id="task", run_id="turn", kind=kind, evidence="fixture")
+                cli("replay", stdin=(json.dumps(event)+"\n").encode())
+                if seq == 2:
+                    assert session_check(sid)["Session"] == ("disconnected", confirmed_ms - 60_000)
+        for _ in range(2):
+            recovered = session_check("check-recovered")
+            assert recovered["Session"] == ("observing", confirmed_ms)
+            assert recovered["History"] == ("gap_unknown", confirmed_ms - 60_000)
+            assert session_check("check-still-lost")["Session"] == ("disconnected", confirmed_ms - 60_000)
     finally:
         daemon.terminate()
         daemon.wait(timeout=8)
+    assert session_check("check-recovered")["Session"] == ("history_only", confirmed_ms)
     offline = cli("doctor", "--source", "Antigravity", "--session", agy_id, "--json")
     assert {"cached", "gap_unknown", "session_idle"} <= {row["finding"] for row in json.loads(offline.stdout)["checks"]}
     assert agy_id.encode() not in offline.stdout and str(home).encode() not in offline.stdout
@@ -590,6 +634,11 @@ def exercise(home):
     rollout.rename(hidden_rollout)
     daemon = start()
     try:
+        # Starting a new daemon alone cannot reconfirm work or advance its time.
+        assert session_check("check-recovered")["Session"] == ("disconnected", confirmed_ms)
+        assert find("check-recovered")["last_confirmed_at"] == confirmed_ms
+        assert session_check("check-still-lost")["Session"] == ("disconnected", confirmed_ms - 60_000)
+        print("Scoped Doctor matched a quiet recovery, a disconnected sibling, offline history and restart.")
         old_rows = upgraded_calls()
         assert {row["tool_name"] for row in old_rows} == {"exec", "command_execution", "read_file"}
         cli("rescan")

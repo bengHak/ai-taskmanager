@@ -1779,8 +1779,9 @@ impl Board {
             );
         }
 
-        if let Some(FetchError::Transport(error)) =
-            state.list.error.as_ref().or(state.error.as_ref())
+        if self.status.is_none()
+            && let Some(FetchError::Transport(error)) =
+                state.list.error.as_ref().or(state.error.as_ref())
         {
             card = card.child(
                 row()
@@ -2468,7 +2469,9 @@ impl Board {
             .error
             .as_ref()
             .filter(|_| effective_layout != LayoutMode::Stats);
-        if let Some(err) = list_error.or(state.error.as_ref()) {
+        if self.status.is_none()
+            && let Some(err) = list_error.or(state.error.as_ref())
+        {
             let (msg, show_restart) = match err {
                 FetchError::UnsupportedDaemon
                     if list_error.is_some() && state.selected_command.is_some() =>

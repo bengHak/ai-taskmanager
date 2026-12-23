@@ -1020,6 +1020,7 @@ impl Store {
         if !session.observers.get(id).copied().unwrap_or(false) {
             return Ok(());
         }
+        session.remember_confirmation();
         session.observers.insert(id.into(), false);
         if session.observation_lost() {
             session.marks.push(Mark {
@@ -1145,6 +1146,7 @@ impl Store {
             for body in sessions {
                 let mut s: Session = serde_json::from_str(&body)?;
                 if s.connected() {
+                    s.remember_confirmation();
                     for live in s.observers.values_mut() {
                         *live = false;
                     }
@@ -1438,19 +1440,35 @@ impl Store {
                 let automatic = report.observer == "local-discovery";
                 let same_epoch = previous == Some(report.epoch);
                 let connected = existing.observers.get(&report.observer) == Some(&true);
+                // A listing can retain a session name after losing its state.
+                // Do not renew an old busy lease with a metadata-only row or
+                // turn an authoritative terminal record into "discovered".
+                let missing_state = row.active_runs.is_none()
+                    && matches!(row.state, None | Some(AgentState::Unknown));
+                let unverified = missing_state && existing.has_unsettled_work();
+                if missing_state && existing.phase().settled() {
+                    row.state = None;
+                }
                 let last = existing
                     .observed
                     .get(&report.observer)
                     .copied()
                     .unwrap_or(0);
-                let unchanged = automatic
+                let unchanged = !unverified
+                    && automatic
                     && same_epoch
                     && connected
                     && row
                         .state
                         .is_none_or(|state| existing.agent_state == Some(state));
                 let will_update = automatic || row.label.is_some() || row.details.is_some();
-                let mut emitted = if !unchanged {
+                let mut emitted = if unverified {
+                    if connected {
+                        emit(&row.id, "", Change::Lost, !will_update)?
+                    } else {
+                        None
+                    }
+                } else if !unchanged {
                     emit(
                         &row.id,
                         "",
@@ -1465,6 +1483,7 @@ impl Store {
                     let prior_parent = existing.parent_id().map(str::to_owned);
                     let prior_local = existing.local.clone();
                     let prior_output = prior_local.as_ref().and_then(|l| l.output);
+                    let mut changed = emitted.is_some();
                     let updated = if unchanged {
                         &mut existing
                     } else if let Some(session) = emitted.as_mut() {
@@ -1472,7 +1491,6 @@ impl Store {
                     } else {
                         &mut existing
                     };
-                    let mut changed = !unchanged;
                     if let Some(label) = &row.label {
                         let next_name: String =
                             label.chars().filter(|c| !c.is_control()).take(96).collect();
@@ -1550,7 +1568,7 @@ impl Store {
                         }
                     }
                     let lease_age = now.timestamp_millis() - last;
-                    if changed || !(0..12_000).contains(&lease_age) {
+                    if changed || (unchanged && !(0..12_000).contains(&lease_age)) {
                         if unchanged {
                             updated
                                 .observed

@@ -15,7 +15,9 @@ fn metric(label: &'static str, value: String) -> Div {
 
 impl Board {
     pub(super) fn performance_card(&self, s: &Session) -> Div {
-        let online = self.status.is_none() && s.connected();
+        let online = self.status.is_none()
+            && self.confidence(s) == monitor::Confidence::Known
+            && s.connected();
         let at = now();
         let rate = online
             .then(|| {

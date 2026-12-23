@@ -180,7 +180,7 @@ impl ObservationState {
             Self::Lost => (tr(Msg::CommonDisconnected), RED),
             Self::Offline => (tr(Msg::ConnectionsUnverified), AMBER),
             Self::Connected => (tr(Msg::CommonConnected), GREEN),
-            Self::Paused => (tr(Msg::CommonPaused), AMBER),
+            Self::Paused => (tr(Msg::CommonPaused), SUB),
             Self::History => (tr(Msg::ConnectionsHistoryOnly), SUB),
         }
     }
@@ -201,11 +201,7 @@ impl ObservedSource<'_> {
         if offline {
             return ObservationState::Offline;
         }
-        if self
-            .sessions
-            .iter()
-            .any(|s| s.observation_lost() && !s.issue_acknowledged())
-        {
+        if self.sessions.iter().any(|s| s.observation_lost()) {
             return ObservationState::Lost;
         }
         if self.services.iter().any(|s| s.connected) || self.sessions.iter().any(|s| s.connected())
@@ -797,6 +793,11 @@ impl Board {
                 .push(service);
         }
         for session in self.data.sessions.iter() {
+            if let Some(id) = self.doctor.target.session.as_deref()
+                && (id != session.id || scoped != Some(session.source.as_str()))
+            {
+                continue;
+            }
             sources
                 .entry(&session.source)
                 .or_default()
@@ -1179,8 +1180,6 @@ impl Board {
                 ObservationState::Paused.display()
             } else if offline {
                 ObservationState::Offline.display()
-            } else if session.observation_lost() && session.issue_acknowledged() {
-                (tr(Msg::MonitorDisconnectedAcked), SUB)
             } else if session.observation_lost() {
                 ObservationState::Lost.display()
             } else if session.connected() {
@@ -1217,7 +1216,9 @@ impl Board {
                             .child(txt(session_label(session), 13., TEXT))
                             .child(txt(
                                 {
-                                    let time_s = clock(session.last);
+                                    let time_s = session
+                                        .confirmed_at()
+                                        .map_or_else(|| "—".to_owned(), clock);
                                     plural_with(
                                         Msg::ConnectionsObserverCountOne,
                                         Msg::ConnectionsObserverCountOther,
@@ -1373,6 +1374,6 @@ mod tests {
         acked.acknowledged_issue = acked.current_issue();
         source.paused = false;
         source.sessions = vec![&acked];
-        assert!(source.state(false) == ObservationState::History);
+        assert!(source.state(false) == ObservationState::Lost);
     }
 }

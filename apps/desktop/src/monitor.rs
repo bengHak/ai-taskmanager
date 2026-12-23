@@ -139,7 +139,10 @@ pub fn observation_time(s: &Session) -> String {
             t_val.with_timezone(&chrono::Local).format("%m-%d %H:%M")
         )
     } else {
-        format!("{} {}", tr(Msg::MonitorObserved), clock(s.last))
+        s.confirmed_at().map_or_else(
+            || "—".into(),
+            |at| format!("{} {}", tr(Msg::MonitorObserved), clock(at)),
+        )
     }
 }
 
@@ -162,63 +165,101 @@ pub(super) fn last_signal(s: &Session, at: i64) -> Option<String> {
 }
 
 pub(super) fn last_signal_for(s: &Session, at: i64, loc: Locale) -> Option<String> {
-    (s.last > 0).then(|| {
-        let span = elapsed_for(at - s.last, loc);
+    s.confirmed_at().filter(|t| *t <= at).map(|stamp| {
+        let span = elapsed_for(at - stamp, loc);
         fmt_for(loc, Msg::CommonAgo, &[("span", &span)])
     })
 }
 
+/// The source's phase is immutable here. A transport outage only changes
+/// whether we can present ongoing work as current.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum IssueCause {
-    CollectorOffline,
+pub(super) enum Confidence {
+    Known,
     Paused,
-    BrowserLost,
-    LocalLost,
-    Failed,
+    Unknown,
 }
-
-pub(super) fn issue_cause_for(s: &Session, offline: bool, paused: bool) -> Option<IssueCause> {
-    if offline && s.has_unsettled_work() {
-        Some(IssueCause::CollectorOffline)
-    } else if paused && s.observation_lost() {
-        Some(IssueCause::Paused)
-    } else if s.observation_lost() {
-        if s.browser_site().is_some() {
-            Some(IssueCause::BrowserLost)
+impl Confidence {
+    pub(super) fn at(s: &Session, offline: bool, paused: bool, at: i64) -> Self {
+        let phase = s.phase();
+        if paused {
+            Self::Paused
+        } else if phase.settled() {
+            Self::Known
+        } else if matches!(phase, Phase::Discovered | Phase::Gap)
+            || offline
+            || !s.has_live_observer_at(at)
+        {
+            Self::Unknown
         } else {
-            Some(IssueCause::LocalLost)
+            Self::Known
         }
-    } else if s.phase() == Phase::Failed {
-        Some(IssueCause::Failed)
-    } else {
-        None
+    }
+
+    pub(super) fn label(self, s: &Session) -> &'static str {
+        match self {
+            Self::Paused => tr(Msg::CommonPaused),
+            Self::Unknown => tr(Msg::DetailStatusUnverified),
+            Self::Known => phase_label(s.phase(), locale()),
+        }
+    }
+
+    pub(super) fn group(self, s: &Session) -> usize {
+        let phase = s.phase();
+        if self == Self::Known && matches!(phase, Phase::Waiting | Phase::Blocked) {
+            0
+        } else if s.unread() {
+            2
+        } else if phase == Phase::Failed {
+            3
+        } else if self == Self::Known
+            && matches!(
+                phase,
+                Phase::Active | Phase::Submitted | Phase::Generating | Phase::Tool
+            )
+        {
+            RUNNING_GROUP
+        } else {
+            4
+        }
     }
 }
 
-pub(super) fn acknowledged_issue_label(s: &Session) -> &'static str {
-    if s.observation_lost() {
-        tr(Msg::MonitorDisconnectedAcked)
-    } else {
-        tr(Msg::MonitorFailedAcked)
+pub(super) fn phase_label(phase: Phase, loc: Locale) -> &'static str {
+    match phase {
+        Phase::Inactive => tr_for(loc, Msg::MonitorIdle),
+        Phase::Discovered | Phase::Gap => tr_for(loc, Msg::DetailStatusUnverified),
+        _ => phase.label_for(loc),
     }
 }
 
+pub(super) fn last_confirmed(s: &Session, at: i64, loc: Locale) -> Option<String> {
+    let stamp = s.confirmed_at().filter(|t| *t <= at)?;
+    let date = chrono::DateTime::from_timestamp_millis(stamp)?.with_timezone(&chrono::Local);
+    let today = chrono::DateTime::from_timestamp_millis(at)?
+        .with_timezone(&chrono::Local)
+        .date_naive();
+    let time = date
+        .format(if date.date_naive() == today {
+            "%H:%M"
+        } else {
+            "%Y-%m-%d %H:%M"
+        })
+        .to_string();
+    Some(fmt_for(
+        loc,
+        Msg::MonitorLastConfirmed,
+        &[("time", &time), ("state", phase_label(s.phase(), loc))],
+    ))
+}
+
+#[cfg(any(test, target_os = "macos"))]
 pub(super) fn category(s: &Session) -> usize {
-    match s.monitor_group() {
-        aitm::MonitorGroup::NeedsResponse => 0,
-        aitm::MonitorGroup::Running => RUNNING_GROUP,
-        aitm::MonitorGroup::Unread => 2,
-        aitm::MonitorGroup::Issue => 3,
-        aitm::MonitorGroup::Idle => 4,
-    }
+    Confidence::at(s, false, false, now()).group(s)
 }
 
-/// Canonical definition of a live Running ("실행 중") session across AITM:
-/// collector is online, the session's source is not paused, and its monitor
-/// category is `1` (connected & active/submitted/generating/tool, with no
-/// unacknowledged issue, not waiting/blocked, and no unread result).
 pub(super) fn is_running_session(s: &Session, data: &feed::FeedSnapshot, offline: bool) -> bool {
-    !offline && !data.is_paused(&s.source) && category(s) == 1
+    Confidence::at(s, offline, data.is_paused(&s.source), now()).group(s) == RUNNING_GROUP
 }
 
 pub(super) fn sort_sessions(sessions: &mut [&Session]) {
@@ -234,11 +275,24 @@ pub(super) fn group_meta(index: usize, loc: Locale) -> (&'static str, &'static s
         0 => (tr_for(loc, Msg::CommonNeedsResponse), "circle-alert", AMBER),
         1 => (tr_for(loc, Msg::CommonRunning), "activity", GREEN),
         2 => (tr_for(loc, Msg::CommonUnreadResults), "inbox", BLUE),
-        3 => (tr_for(loc, Msg::CommonObservationIssues), "unplug", RED),
+        3 => (Phase::Failed.label_for(loc), "circle-alert", RED),
         _ => (tr_for(loc, Msg::MonitorIdleOther), "moon", SUB),
     }
 }
 pub(super) const GROUP_ORDER: [usize; 5] = [0, 2, 3, 1, 4];
+const FILTERS: [usize; 3] = [0, 2, RUNNING_GROUP];
+
+pub(super) fn count_text(group: usize, n: usize, offline: bool) -> String {
+    if offline && matches!(group, 0 | RUNNING_GROUP) {
+        "—".into()
+    } else {
+        n.to_string()
+    }
+}
+
+pub(super) fn show_diagnosis(confidence: Confidence, offline: bool, unread: bool) -> bool {
+    confidence == Confidence::Unknown && !offline && !unread
+}
 pub(super) const RUNNING_GROUP: usize = 1;
 pub(super) const DEFAULT_TREE_GROUPS: [bool; 5] = [false; 5];
 pub(super) const DEFAULT_TIMELINE_GROUPS: [bool; 5] = [false, true, false, false, false];
@@ -294,7 +348,7 @@ impl MonitorGroupFilters {
         *self.for_view_mut(timeline) = [false; 5];
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(test)]
     pub(super) fn select_only(&mut self, timeline: bool, group: usize) {
         let active = self.for_view_mut(timeline);
         *active = [false; 5];
@@ -326,10 +380,15 @@ pub(super) fn running_empty_copy(
     offline: bool,
     loc: Locale,
 ) -> RunningEmptyCopy {
+    if offline {
+        return RunningEmptyCopy {
+            heading: tr_for(loc, Msg::DetailStatusUnverified),
+            icon: "activity",
+            detail: tr_for(loc, Msg::MonitorCollectorOfflineRunningUnverified).to_owned(),
+        };
+    }
     if !has_query {
-        let detail = if offline {
-            tr_for(loc, Msg::MonitorCollectorOfflineRunningUnverified).to_owned()
-        } else if total_sessions > 0 {
+        let detail = if total_sessions > 0 {
             plural_for(
                 loc,
                 Msg::MonitorObservedNotRunningOne,
@@ -370,13 +429,12 @@ pub(super) fn running_empty_copy(
     }
 }
 
-pub(super) fn timeline_group_header_shell(has_bulk_action: bool) -> Div {
-    let container = row().h(px(GROUP_HEADER_HEIGHT)).w_full().flex_none();
-    if has_bulk_action {
-        container.pr(px(12.))
-    } else {
-        container.gap_0()
-    }
+fn timeline_group_header_shell() -> Div {
+    row()
+        .h(px(GROUP_HEADER_HEIGHT))
+        .w_full()
+        .flex_none()
+        .gap_0()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -509,7 +567,7 @@ impl TimelineLayout {
         } else {
             (board_width * 0.33).clamp(310., 410.)
         };
-        let status_w = if dense { 96. } else { 124. };
+        let status_w = if dense { 108. } else { 132. };
         let track_w = (board_width - list_pad * 2. - 18. - left_w - action_w).max(0.);
         Self {
             dense,
@@ -612,44 +670,6 @@ pub(super) fn result_ack_notice_for(
     }
 }
 
-pub(super) fn issue_ack_notice(session_name: Option<&str>, acknowledged: bool) -> String {
-    issue_ack_notice_for(session_name, acknowledged, locale())
-}
-
-pub(super) fn issue_ack_notice_for(
-    session_name: Option<&str>,
-    acknowledged: bool,
-    loc: Locale,
-) -> String {
-    let name = session_name.map(str::trim).filter(|name| !name.is_empty());
-    match (name, acknowledged) {
-        (Some(name), true) => fmt_for(loc, Msg::MonitorNoticeIssueAckNamed, &[("name", name)]),
-        (Some(name), false) => fmt_for(loc, Msg::MonitorNoticeIssueUnackNamed, &[("name", name)]),
-        (None, true) => tr_for(loc, Msg::MonitorNoticeIssueAck).to_owned(),
-        (None, false) => tr_for(loc, Msg::MonitorNoticeIssueUnack).to_owned(),
-    }
-}
-
-pub(super) fn bulk_issue_ack_notice(count: usize) -> String {
-    bulk_issue_ack_notice_for(count, locale())
-}
-
-pub(super) fn bulk_issue_ack_notice_for(count: usize, loc: Locale) -> String {
-    if count == 0 {
-        tr_for(loc, Msg::MonitorNoticeBulkIssueZero).to_owned()
-    } else if count == 1 {
-        let count_s = count.to_string();
-        fmt_for(loc, Msg::MonitorNoticeBulkIssueOne, &[("count", &count_s)])
-    } else {
-        let count_s = count.to_string();
-        fmt_for(
-            loc,
-            Msg::MonitorNoticeBulkIssueOther,
-            &[("count", &count_s)],
-        )
-    }
-}
-
 pub(super) fn next_list_selection(
     keys: &[Key],
     focused: Option<&Key>,
@@ -691,7 +711,7 @@ fn rail_line(at: f32) -> Div {
         .w(px(1.5))
         .bg(rgba(0xeaf0f452))
 }
-fn segment(x: f32, w: f32, color: u32, gap: bool) -> Div {
+fn segment(x: f32, w: f32, color: u32) -> Div {
     div()
         .absolute()
         .flex()
@@ -700,56 +720,19 @@ fn segment(x: f32, w: f32, color: u32, gap: bool) -> Div {
         .w(relative(w))
         .min_w(px(3.))
         .rounded(px(4.))
-        .bg(if gap {
-            rgba(0xef737917)
-        } else {
-            tint(color, 0.15)
-        })
+        .bg(tint(color, 0.15))
 }
 impl Board {
-    pub(super) fn collector_lost(&self, s: &Session) -> bool {
-        self.status.is_some() && s.has_unsettled_work() && !s.issue_acknowledged()
+    pub(super) fn confidence(&self, s: &Session) -> Confidence {
+        Confidence::at(
+            s,
+            self.status.is_some(),
+            self.data.is_paused(&s.source),
+            now(),
+        )
     }
-
-    pub(super) fn observation_lost(&self, s: &Session) -> bool {
-        self.collector_lost(s) || (s.observation_lost() && !s.issue_acknowledged())
-    }
-
-    pub(super) fn has_active_issue(&self, s: &Session) -> bool {
-        self.collector_lost(s) || s.has_unacknowledged_issue()
-    }
-
-    pub(super) fn ackable_issue_keys(&self, groups: &[Vec<&Session>; 5]) -> Vec<Key> {
-        if self.status.is_some() {
-            return Vec::new();
-        }
-        groups[3]
-            .iter()
-            .filter(|s| s.has_unacknowledged_issue())
-            .map(|s| (s.source.clone(), s.id.clone()))
-            .collect()
-    }
-
-    pub(super) fn issue_cause(&self, s: &Session) -> Option<IssueCause> {
-        issue_cause_for(s, self.status.is_some(), self.data.is_paused(&s.source))
-    }
-
-    pub(super) fn observation_issue(&self, s: &Session) -> &'static str {
-        if self.status.is_some() {
-            tr(Msg::CollectorOffline)
-        } else if self.data.is_paused(&s.source) {
-            tr(Msg::TopBarLeadObservationPaused)
-        } else {
-            tr(Msg::CommonObservationLost)
-        }
-    }
-
     pub(super) fn session_group(&self, s: &Session) -> usize {
-        if self.collector_lost(s) {
-            3
-        } else {
-            category(s)
-        }
+        self.confidence(s).group(s)
     }
 
     pub(super) fn groups_for<'a>(
@@ -935,12 +918,10 @@ impl Board {
             .border_color(rgb(BORDER_SUBTLE));
         let any_active = self.has_active_group_filter();
         let active_groups = *self.active_groups();
-        for i in GROUP_ORDER {
+        for i in FILTERS {
             let (label, icon, color) = group_meta(i, locale());
             let n = groups[i].len();
-            if i == 4 && n == 0 && !active_groups[i] {
-                continue;
-            }
+            let count = count_text(i, n, self.status.is_some());
             let active = active_groups[i];
             let chip_icon = if active || n > 0 { color } else { DIM };
             let chip_text = if active {
@@ -978,7 +959,7 @@ impl Board {
                 top.child(
                     raw_control(
                         format!("filter-{i}"),
-                        format!("{label}   {n}"),
+                        format!("{label}   {count}"),
                         active,
                         c,
                         move |b, _, c| {
@@ -1011,7 +992,7 @@ impl Board {
                     })
                     .child(glyph(icon, chip_icon, 12.5))
                     .child(label)
-                    .child(mono(n.to_string(), 11.5, chip_icon).font_weight(FontWeight::SEMIBOLD)),
+                    .child(mono(count, 11.5, chip_icon).font_weight(FontWeight::SEMIBOLD)),
                 );
         }
         top = top.child(div().flex_1());
@@ -1139,7 +1120,11 @@ impl Board {
                 .enumerate()
                 .filter(|(i, _)| self.enabled(*i))
                 .flat_map(|(_, sessions)| sessions)
-                .filter(|s| percent(s).is_some_and(|p| p >= 80.))
+                .filter(|s| {
+                    self.confidence(s) == Confidence::Known
+                        && !s.phase().settled()
+                        && percent(s).is_some_and(|p| p >= 80.)
+                })
                 .count();
             if warnings > 0 {
                 top = top.child(tag(
@@ -1148,7 +1133,7 @@ impl Board {
                 ));
             }
         }
-        let hidden = groups[0].len() + groups[2].len() + groups[3].len();
+        let hidden = groups[0].len() + groups[2].len();
         if self.group_filters.is_running_only(self.timeline) && hidden > 0 {
             top = top.child(
                 button(
@@ -1605,11 +1590,6 @@ impl Board {
             }
             let (name, icon, color) = group_meta(i, locale());
             let closed = self.collapsed.contains(&i);
-            let issue_keys = if i == 3 {
-                self.ackable_issue_keys(&groups)
-            } else {
-                Vec::new()
-            };
             let count_s = ss.len().to_string();
             let heading = raw_control(
                 format!("group-{i}"),
@@ -1647,44 +1627,7 @@ impl Board {
                 DIM,
                 11.5,
             ));
-            // Keep Doctor in the identity column, outside the time cursor's
-            // path, even when the detail sidebar narrows the timeline.
-            let mut header = if i == 3 {
-                timeline_group_header_shell(true)
-                    .child(
-                        row()
-                            .flex_none()
-                            .w(px(left_w))
-                            .gap(px(4.))
-                            .child(heading.gap(px(4.)).px(px(4.)))
-                            .child(self.issue_doctor_button("timeline-open-doctor", c)),
-                    )
-                    .child(div().flex_1())
-            } else {
-                timeline_group_header_shell(false).child(heading)
-            };
-            if !issue_keys.is_empty() {
-                let count = issue_keys.len();
-                header = header.child(
-                    button(
-                        "timeline-ack-all-issues",
-                        fmt(
-                            Msg::MonitorAckIssues,
-                            &[("count", &issue_keys.len().to_string())],
-                        ),
-                        false,
-                        c,
-                        move |b, _, c| b.ack_all_issues(issue_keys.clone(), c),
-                    )
-                    .h(px(20.))
-                    .px(px(7.))
-                    .text_size(px(11.))
-                    .tooltip(tip({
-                        let count_s = count.to_string();
-                        fmt(Msg::MonitorAckAllIssuesTooltip, &[("count", &count_s)])
-                    })),
-                );
-            }
+            let header = timeline_group_header_shell().child(heading);
             list = list.child(header);
             if closed {
                 continue;
@@ -1745,44 +1688,30 @@ impl Board {
         let picked = self.selected.as_ref() == Some(&key) && self.detail;
         let k = key.clone();
         let display_name = session_label(s);
-        let lost = self.observation_lost(s);
-        let acked_issue = !self.collector_lost(s) && s.issue_acknowledged();
+        let confidence = self.confidence(s);
+        let lost = confidence != Confidence::Known;
         let phase = s.phase();
-        let issue = lost.then(|| self.observation_issue(s));
-        let paused = self.data.is_paused(&s.source);
-        let unread_primary = s.unread() && category(s) == 2;
-        let color = if acked_issue {
+        let unread_primary = phase != Phase::Failed && self.session_group(s) == 2;
+        let color = if lost {
             SUB
-        } else if self.status.is_none() && paused && lost {
-            AMBER
         } else if unread_primary {
             BLUE
         } else {
-            tone(if lost { Phase::Gap } else { phase })
+            tone(phase)
         };
-        let reason = waiting_reason(s);
+        let reason = (!lost).then(|| waiting_reason(s)).flatten();
         let last = last_signal(s, at);
-        let mut observation = match issue {
-            Some(issue) => format!("{issue} · {} {}", tr(Msg::MonitorLastSeen), phase.label()),
-            None if acked_issue => {
-                format!(
-                    "{} · {} {}",
-                    acknowledged_issue_label(s),
-                    tr(Msg::MonitorLastSeen),
-                    phase.label()
-                )
-            }
-            None => phase.label().into(),
-        };
-        if lost && let Some(last) = &last {
-            observation.push_str(&format!(" · {} {last}", tr(Msg::MonitorLastSignal)));
+        let confirmation = lost.then(|| last_confirmed(s, at, locale())).flatten();
+        let mut observation = confidence.label(s).to_owned();
+        if let Some(text) = &confirmation {
+            observation.push_str(&format!(" · {text}"));
         }
         if let Some(reason) = reason {
             observation.push_str(&format!(" · {reason}"));
         }
         let source = s.browser_site().unwrap_or(&s.source);
         let parent = parent_caption(&self.data, s);
-        let tps = RowTps::read(s, at, self.status.is_none() && !paused);
+        let tps = RowTps::read(s, at, !lost && self.status.is_none());
         let tps_label = tps.map_or_else(|| tr(Msg::CommonUnmeasured).into(), RowTps::description);
         let ctx = context(s);
         let mut label = format!(
@@ -1852,12 +1781,7 @@ impl Board {
                     .map_or_else(String::new, |parent| format!("\n{parent}")),
                 observation,
                 if lost {
-                    format!(
-                        "{} {} · TPS {}",
-                        tr(Msg::MonitorLastSignal),
-                        clock(s.last),
-                        tps_label
-                    )
+                    format!("TPS {tps_label}")
                 } else {
                     format!(
                         "{} · TPS {} · {} {}",
@@ -1879,7 +1803,11 @@ impl Board {
                 }
                 c.notify();
             }));
-        let prompt = row_prompt_text(self.session_prompt(s));
+        let prompt = if lost {
+            confirmation.clone()
+        } else {
+            row_prompt_text(self.session_prompt(s))
+        };
         let mut layout = RowLayout::for_lines(prompt.is_some(), parent.is_some());
         if summary.as_ref().is_some_and(|s| !s.inline) {
             layout.height += 16.;
@@ -1932,18 +1860,8 @@ impl Board {
                 s, 11.5, 10.5, DIM, true, true, None,
             ));
         let warning = percent(s).is_some_and(|n| n >= 80.);
-        let (status, secondary, secondary_color) = if let Some(issue) = issue {
-            (
-                issue.to_owned(),
-                last.unwrap_or_else(|| phase.label().to_owned()),
-                if paused { AMBER } else { RED },
-            )
-        } else if acked_issue {
-            (
-                acknowledged_issue_label(s).into(),
-                phase.label().to_owned(),
-                MUTED,
-            )
+        let (status, secondary, secondary_color) = if lost {
+            (confidence.label(s).to_owned(), String::new(), MUTED)
         } else if unread_primary {
             let unread = unread_count(s);
             let headline = if unread > 1 {
@@ -2002,7 +1920,7 @@ impl Board {
             } else {
                 PROMPT
             };
-            (phase.label().into(), metric, metric_color)
+            (confidence.label(s).into(), metric, metric_color)
         };
         let badge_icon = phase_icon(phase, lost, unread_primary, s);
         let row_bg = if picked { SELECTED } else { BG };
@@ -2024,8 +1942,6 @@ impl Board {
             .hover(move |r| {
                 if picked {
                     r.bg(rgb(SELECTED)).border_color(tint(ACCENT, 0.65))
-                } else if lost {
-                    r.bg(tint(RED, 0.085)).border_color(tint(RED, 0.48))
                 } else {
                     r.bg(rgb(SURFACE)).border_color(rgb(BORDER_SUBTLE))
                 }
@@ -2066,8 +1982,8 @@ impl Board {
                 .flex_1()
                 .overflow_hidden();
             let mut marks = s.activity_marks().peekable();
-            let horizon = if self.status.is_some() {
-                self.received.unwrap_or(s.last).min(at)
+            let horizon = if lost {
+                s.confirmed_at().unwrap_or(0).min(at)
             } else {
                 at
             };
@@ -2083,6 +1999,9 @@ impl Board {
                     .bg(rgb(SURFACE)),
             );
             while let Some((n, m)) = marks.next() {
+                if m.phase == Phase::Gap {
+                    continue;
+                }
                 let ended = m.phase.settled();
                 let until = if ended {
                     m.at
@@ -2097,8 +2016,7 @@ impl Board {
                 let color = tone(m.phase);
                 let k = key.clone();
                 let label = m.phase.label();
-                let is_gap = m.phase == Phase::Gap;
-                let mut pill = segment(left, frac, color, is_gap)
+                let mut pill = segment(left, frac, color)
                     .top(px(layout.bar_top))
                     .h(px(layout.bar_height))
                     .overflow_hidden()
@@ -2141,41 +2059,6 @@ impl Board {
                         .bg(rgb(color))
                         .aria_label(format!("{label} · {}", clock(m.at)));
                 } else {
-                    if is_gap {
-                        pill = pill.child(
-                            canvas(
-                                |_, _, _| (),
-                                |bounds, _, w, _| {
-                                    let mut path = PathBuilder::stroke(px(4.5));
-                                    let width = f32::from(bounds.size.width);
-                                    let height = f32::from(bounds.size.height);
-                                    let mut x0 = -height;
-                                    while x0 < width {
-                                        let x_start = x0.max(0.);
-                                        let y_start = height - (x_start - x0);
-                                        let x_end = (x0 + height).min(width);
-                                        let y_end = height - (x_end - x0);
-                                        if x_end > x_start {
-                                            path.move_to(point(
-                                                bounds.left() + px(x_start),
-                                                bounds.top() + px(y_start),
-                                            ));
-                                            path.line_to(point(
-                                                bounds.left() + px(x_end),
-                                                bounds.top() + px(y_end),
-                                            ));
-                                        }
-                                        x0 += 11.;
-                                    }
-                                    if let Ok(path) = path.build() {
-                                        w.paint_path(path, rgba(0xef73794d));
-                                    }
-                                },
-                            )
-                            .absolute()
-                            .size_full(),
-                        );
-                    }
                     // Flush 3px solid bottom semantic accent strip on every timed segment.
                     pill = pill.child(
                         div()
@@ -2207,15 +2090,11 @@ impl Board {
         } else {
             r = r.child(txt(observation_time(s), 12., SUB).flex_1());
         }
-        let kind = category(s);
-        let cause = self.issue_cause(s);
-        let browser = Self::original(s).is_some();
-        let action = if lost {
-            match cause {
-                Some(IssueCause::CollectorOffline) => Some(tr(Msg::CommonRestartShort)),
-                Some(IssueCause::Paused) => Some(tr(Msg::CommonResume)),
-                _ => Some(tr(Msg::CommonCheckLink)),
-            }
+        let kind = self.session_group(s);
+        let browser = !lost && Self::original(s).is_some();
+        let diagnose = show_diagnosis(confidence, self.status.is_some(), s.unread());
+        let action = if diagnose {
+            Some(tr(Msg::MonitorDiagnose))
         } else if kind == 2 {
             Some(tr(Msg::CommonViewResult))
         } else if kind == 0 && browser {
@@ -2223,7 +2102,7 @@ impl Board {
         } else if kind == 0 {
             Some(tr(Msg::MonitorReviewWait))
         } else if kind == 3 {
-            Some(tr(Msg::CommonAckIssue))
+            Some(tr(Msg::CommonOpenDetail))
         } else if browser && !self.detail {
             Some(tr(Msg::CommonOpenTabArrow))
         } else {
@@ -2233,34 +2112,18 @@ impl Board {
         if let Some(label) = action {
             let id = format!("action-{}-{}", s.source, s.id);
             actions = actions.child(
-                button(id, label, false, c, move |b, w, c| {
-                    if lost {
-                        match cause {
-                            Some(IssueCause::CollectorOffline) => {
-                                b.select(key.clone());
-                                if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
-                                    b.root.focus(w, c);
-                                }
-                                b.restart_collector(c);
-                            }
-                            Some(IssueCause::Paused) => {
-                                b.resume_observation(key.0.clone(), c);
-                            }
-                            _ => {
-                                b.select(key.clone());
-                                b.open_doctor(key.0.clone(), Some(key.1.clone()), c);
-                            }
-                        }
-                    } else if kind == 3 {
-                        b.ack_issue(&key, true, c);
-                    } else {
-                        b.select(key.clone());
-                        if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
-                            b.root.focus(w, c);
-                        }
-                        if browser && matches!(kind, 0 | 1 | 4) {
-                            b.open_original(key.clone(), c);
-                        }
+                button(id, label, diagnose, c, move |b, w, c| {
+                    if diagnose {
+                        c.stop_propagation();
+                        b.open_row_doctor(&key, c);
+                        return;
+                    }
+                    b.select(key.clone());
+                    if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
+                        b.root.focus(w, c);
+                    }
+                    if browser && matches!(kind, 0 | 1 | 4) {
+                        b.open_original(key.clone(), c);
                     }
                 })
                 .h(px(24.))
@@ -2277,6 +2140,82 @@ impl Board {
 mod tests {
     use super::{RowLayout, RowTps, Session, row_prompt_text};
     use aitm::{Phase, Run, Sample, prompt::PromptPreview};
+
+    #[test]
+    fn live_totals_and_row_diagnosis_distinguish_source_loss_from_transport_loss() {
+        use super::{Confidence::*, count_text, show_diagnosis};
+        assert_eq!(count_text(1, 1, false), "1");
+        assert_eq!(count_text(1, 0, false), "0");
+        assert_eq!(count_text(1, 0, true), "—");
+        assert_eq!(count_text(0, 0, true), "—");
+        assert_eq!(count_text(2, 3, true), "3");
+        assert!(show_diagnosis(Unknown, false, false));
+        for state in [Known, Paused, Unknown] {
+            assert!(!show_diagnosis(state, true, false));
+            assert!(!show_diagnosis(state, false, true));
+            if state != Unknown {
+                assert!(!show_diagnosis(state, false, false));
+            }
+        }
+    }
+
+    #[test]
+    fn confidence_and_last_confirmation_require_actual_evidence_in_every_locale() {
+        use super::{Confidence, Locale, last_confirmed};
+        let mut s = Session {
+            agent_state: Some(aitm::AgentState::Working),
+            last: 90_000,
+            ..Default::default()
+        };
+        let at = 100_000;
+        for loc in Locale::ALL {
+            assert_eq!(last_confirmed(&s, at, loc), None);
+        }
+        s.observers.insert("local-discovery".into(), true);
+        assert_eq!(Confidence::at(&s, false, false, at), Confidence::Unknown);
+        s.observed.insert("local-discovery".into(), at);
+        assert_eq!(Confidence::at(&s, false, false, at).group(&s), 1);
+        assert_eq!(Confidence::at(&s, false, true, at), Confidence::Paused);
+        assert_eq!(Confidence::at(&s, true, false, at), Confidence::Unknown);
+        assert_eq!(
+            Confidence::at(&s, false, false, at + aitm::OBSERVER_LEASE_MS + 1).group(&s),
+            4
+        );
+        for loc in Locale::ALL {
+            let saved = last_confirmed(&s, at, loc).unwrap();
+            assert_eq!(
+                last_confirmed(&s, at + 90_000, loc).as_deref(),
+                Some(saved.as_str())
+            );
+            assert!(saved.contains(Phase::Active.label_for(loc)));
+            assert!(!saved.contains('{'));
+        }
+        s.observers.insert("hook".into(), true);
+        s.observed.insert("hook".into(), 1);
+        assert_eq!(
+            Confidence::at(&s, false, false, at + 1_000_000).group(&s),
+            1
+        );
+        s.results.insert("result".into(), false);
+        assert_eq!(Confidence::at(&s, true, false, at).group(&s), 2);
+        for phase in [
+            Phase::Failed,
+            Phase::Completed,
+            Phase::Inactive,
+            Phase::Ready,
+        ] {
+            s.runs.insert(
+                "turn".into(),
+                Run {
+                    phase,
+                    at,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(Confidence::at(&s, true, false, at), Confidence::Known);
+            assert_eq!(Confidence::at(&s, true, false, at).group(&s), 2);
+        }
+    }
 
     #[test]
     fn tps_column_distinguishes_live_stale_and_previous_readings() {
@@ -2311,8 +2250,8 @@ mod tests {
     }
 
     #[test]
-    fn category_and_issue_causes_respect_acknowledged_issues() {
-        use super::{IssueCause, category, issue_cause_for};
+    fn confidence_is_independent_of_legacy_issue_acknowledgements() {
+        use super::{Confidence, category};
         use aitm::{AgentState, Mark};
 
         let mut lost_generating = Session {
@@ -2341,22 +2280,19 @@ mod tests {
             since: 900,
             ..Session::default()
         };
-        assert_eq!(category(&lost_generating), 3);
+        assert_eq!(category(&lost_generating), 4);
         assert_eq!(
-            issue_cause_for(&lost_generating, false, false),
-            Some(IssueCause::BrowserLost)
+            Confidence::at(&lost_generating, false, false, 5000),
+            Confidence::Unknown
         );
         assert_eq!(
-            issue_cause_for(&lost_generating, false, true),
-            Some(IssueCause::Paused)
+            Confidence::at(&lost_generating, false, true, 5000),
+            Confidence::Paused
         );
         assert_eq!(
-            issue_cause_for(&lost_generating, true, true),
-            Some(IssueCause::CollectorOffline)
+            Confidence::at(&lost_generating, true, true, 5000),
+            Confidence::Paused
         );
-
-        // Once acknowledged, a disconnected Generating session leaves group 3 and
-        // goes to group 4 (not group 1 "실행 중") unless it has unread results.
         lost_generating.acknowledged_issue = lost_generating.current_issue();
         assert_eq!(category(&lost_generating), 4);
         lost_generating.results.insert("res-1".into(), false);
@@ -2370,15 +2306,15 @@ mod tests {
             observers: [("local-discovery".into(), false)].into(),
             ..Session::default()
         };
-        assert_eq!(category(&lost_waiting), 3);
+        assert_eq!(category(&lost_waiting), 4);
         assert_eq!(
-            issue_cause_for(&lost_waiting, false, false),
-            Some(IssueCause::LocalLost)
+            Confidence::at(&lost_waiting, false, false, 5000),
+            Confidence::Unknown
         );
         lost_waiting.acknowledged_issue = lost_waiting.current_issue();
         assert_eq!(category(&lost_waiting), 4);
 
-        // A Failed session leaves group 3 once acknowledged, then resurfaces on a new failed run.
+        // Acknowledging a diagnostic never hides a confirmed failure.
         let mut failed = Session {
             source: "Codex".into(),
             id: "codex-fail".into(),
@@ -2404,11 +2340,11 @@ mod tests {
         };
         assert_eq!(category(&failed), 3);
         assert_eq!(
-            issue_cause_for(&failed, false, false),
-            Some(IssueCause::Failed)
+            Confidence::at(&failed, true, false, 5000),
+            Confidence::Known
         );
         failed.acknowledged_issue = failed.current_issue();
-        assert_eq!(category(&failed), 4);
+        assert_eq!(category(&failed), 3);
 
         failed.runs.insert(
             "r2".into(),
@@ -2526,7 +2462,7 @@ mod tests {
 
     #[test]
     fn ack_notices_capture_acted_session_name_and_remaining_unread_count() {
-        use super::{issue_ack_notice, result_ack_notice};
+        use super::result_ack_notice;
 
         aitm::locale::with_thread_locale(aitm::locale::Locale::Ko, || {
             assert_eq!(
@@ -2554,34 +2490,18 @@ mod tests {
                 "미확인으로 되돌렸습니다."
             );
 
+            let s = Session {
+                source: "test".into(),
+                id: "one".into(),
+                results: [("unread".into(), false), ("seen".into(), true)].into(),
+                ..Default::default()
+            };
             assert_eq!(
-                issue_ack_notice(Some("경쟁 제품 조사"), true),
-                "경쟁 제품 조사의 관측 문제를 확인 처리했습니다."
+                super::unread_batch(&[&s]),
+                vec![("test".into(), "one".into(), vec!["unread".into()])]
             );
-            assert_eq!(
-                issue_ack_notice(Some("경쟁 제품 조사"), false),
-                "경쟁 제품 조사의 관측 문제 확인을 되돌렸습니다."
-            );
-            assert_eq!(
-                issue_ack_notice(None, true),
-                "관측 문제를 확인 처리했습니다."
-            );
-            assert_eq!(
-                issue_ack_notice(None, false),
-                "관측 문제 확인을 되돌렸습니다."
-            );
-            assert_eq!(
-                super::bulk_issue_ack_notice(0),
-                "확인할 관측 문제가 없습니다."
-            );
-            assert_eq!(
-                super::bulk_issue_ack_notice(1),
-                "관측 문제 1건을 확인 처리했습니다."
-            );
-            assert_eq!(
-                super::bulk_issue_ack_notice(5),
-                "관측 문제 5건을 모두 확인 처리했습니다."
-            );
+            assert_eq!(super::category(&s), 2);
+            assert_eq!(super::FILTERS, [0, 2, 1]);
         });
     }
 
@@ -2599,6 +2519,7 @@ mod tests {
                 title: Some(id.into()),
                 agent_state: Some(state),
                 observers: BTreeMap::from([("demo".into(), connected)]),
+                observed: BTreeMap::from([("demo".into(), 1)]),
                 progress,
                 ..Session::default()
             };
@@ -2672,7 +2593,7 @@ mod tests {
                     .flat_map(|g| groups[g].iter().copied()),
                 &BTreeSet::new(),
                 only_group.is_some(),
-                |s| s.has_unacknowledged_issue() || matches!(category(s), 0 | 2 | 3),
+                |s| matches!(category(s), 0 | 2),
             );
             rows.into_iter().map(|r| r.key()).collect()
         };
@@ -2682,18 +2603,18 @@ mod tests {
         let before = order(&sessions, None);
         assert_eq!(before.iter().position(|k| k == &review_key), Some(3));
 
-        // Acknowledge both unread results so '코드 리뷰' re-sorts into Completed at position 8 (9th row).
+        // Acknowledge both unread results so '코드 리뷰' re-sorts into Completed at position 7 (8th row), before the disconnected session.
         sessions[2].results.insert("r-doc".into(), true);
         sessions[3].results.insert("r-review".into(), true);
         let after_ack = order(&sessions, None);
         assert_eq!(after_ack.len(), 9);
-        assert_eq!(after_ack.iter().position(|k| k == &doc_key), Some(7));
-        assert_eq!(after_ack.iter().position(|k| k == &review_key), Some(8));
+        assert_eq!(after_ack.iter().position(|k| k == &doc_key), Some(6));
+        assert_eq!(after_ack.iter().position(|k| k == &review_key), Some(7));
 
         // Even before row focus is explicitly set, Up/Down starts from selected session ID ('코드 리뷰').
         assert_eq!(
             next_list_selection(&after_ack, None, Some(&review_key), false, None, true),
-            Some(7)
+            Some(6)
         );
         assert_eq!(
             next_list_selection(&after_ack, None, Some(&review_key), false, None, false),
@@ -2757,10 +2678,7 @@ mod tests {
 
     #[test]
     fn english_locale_copy_matches_expected_labels_without_hangul() {
-        use super::{
-            Locale, attention_entry_copy_for, bulk_issue_ack_notice_for, group_meta,
-            issue_ack_notice_for, result_ack_notice_for,
-        };
+        use super::{Locale, attention_entry_copy_for, group_meta, result_ack_notice_for};
         let labels: Vec<&str> = (0..5).map(|i| group_meta(i, Locale::En).0).collect();
         assert_eq!(
             labels,
@@ -2768,7 +2686,7 @@ mod tests {
                 "Needs Response",
                 "Running",
                 "Unread Results",
-                "Observation Issues",
+                "Failed",
                 "Idle & Other"
             ]
         );
@@ -2783,17 +2701,13 @@ mod tests {
             "Acknowledged result for Code review. · 1 remaining"
         );
         assert_eq!(
-            issue_ack_notice_for(Some("Competitor analysis"), true, Locale::En),
-            "Acknowledged observation issue for Competitor analysis."
-        );
-        assert_eq!(
-            bulk_issue_ack_notice_for(2, Locale::En),
-            "Acknowledged all 2 observation issues."
+            super::FILTERS.map(|i| group_meta(i, Locale::En).0),
+            ["Needs Response", "Unread Results", "Running"]
         );
         for text in [
             result_ack_notice_for(Some("Fix"), false, 0, Locale::En),
-            issue_ack_notice_for(Some("Fix"), false, Locale::En),
-            bulk_issue_ack_notice_for(1, Locale::En),
+            result_ack_notice_for(Some("Fix"), true, 2, Locale::En),
+            result_ack_notice_for(None, true, 0, Locale::En),
         ] {
             assert!(
                 !text.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
@@ -2805,20 +2719,21 @@ mod tests {
     #[test]
     fn timeline_group_headers_never_flex_grow_or_collapse_in_vertical_list() {
         use super::{GROUP_HEADER_HEIGHT, timeline_group_header_shell};
-        use gpui::{DefiniteLength, Length, Styled, px, relative};
+        use gpui::{DefiniteLength, Length, ParentElement, Styled, px, relative};
 
-        for has_bulk_action in [false, true] {
-            let mut shell = timeline_group_header_shell(has_bulk_action);
+        for group in super::GROUP_ORDER {
+            let mut shell =
+                timeline_group_header_shell().child(super::group_meta(group, super::Locale::En).0);
             let style = shell.style();
             assert_eq!(
                 style.flex_grow,
                 Some(0.0),
-                "group header (bulk={has_bulk_action}) must not grow proportionally in vertical list"
+                "group header (group={group}) must not grow proportionally in vertical list"
             );
             assert_eq!(
                 style.flex_shrink,
                 Some(0.0),
-                "group header (bulk={has_bulk_action}) must not shrink when timeline list scrolls"
+                "group header (group={group}) must not shrink when timeline list scrolls"
             );
             assert_eq!(
                 style.size.height,
@@ -3062,9 +2977,8 @@ mod tests {
             assert!(jump_filters.enabled(true, group));
         }
 
-        // Selecting a single group (e.g., Observation Issues route) works cleanly.
-        jump_filters.select_only(true, 3);
-        assert!(jump_filters.enabled(true, 3));
+        jump_filters.select_only(true, 2);
+        assert!(jump_filters.enabled(true, 2));
         assert!(!jump_filters.enabled(true, RUNNING_GROUP));
         jump_filters.clear_view(true);
         assert!(!jump_filters.has_active(true));
@@ -3079,7 +2993,7 @@ mod tests {
         assert_eq!(ko_zero.heading, "실행 중인 세션이 없습니다");
         assert_eq!(
             ko_zero.detail,
-            "관측된 전체 세션 5개 중 현재 실행 중인 세션이 없습니다."
+            "전체 세션 5개 중 현재 실행 중인 세션이 없습니다."
         );
 
         let en_one = running_empty_copy(1, 0, 0, false, false, Locale::En);

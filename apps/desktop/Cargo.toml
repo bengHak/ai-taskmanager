@@ -1,6 +1,6 @@
 [package]
 name = "aitm-desktop"
-version = "0.1.104"
+version = "0.1.105"
 edition = "2024"
 license = "MIT"
 
@@ -29,3 +29,6 @@ embed-resource = "3"
 
 [dev-dependencies]
 gpui-pre = { version = "=0.3.14", features = ["test-support"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui-pre-apple = { version = "=0.3.14", features = ["font-kit"] }

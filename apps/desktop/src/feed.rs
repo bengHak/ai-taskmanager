@@ -250,7 +250,39 @@ impl FeedSnapshot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Link {
+    Connecting,
+    Online,
+    Retrying,
+    Stopped,
+}
+impl Link {
+    pub(super) fn banner(self, last: Option<i64>, loc: Locale) -> Option<String> {
+        let state = match self {
+            Self::Online => return None,
+            Self::Connecting => return Some(tr_for(loc, Msg::CollectorConnecting).to_owned()),
+            Self::Retrying => Msg::CollectorReconnecting,
+            Self::Stopped => Msg::CollectorOffline,
+        };
+        let mut message = format!(
+            "{} · {}",
+            tr_for(loc, state),
+            tr_for(loc, Msg::CollectorCountsUnavailable)
+        );
+        if let Some(at) = last {
+            message.push_str(&format!(
+                " · {} {}",
+                tr_for(loc, Msg::CollectorLastReceived),
+                clock(at)
+            ));
+        }
+        Some(message)
+    }
+}
+
 pub(super) struct Feed {
+    pub link: Link,
     pub data: Rc<FeedSnapshot>,
     pub prompts: Rc<PromptMap>,
     pub tool_calls_revision: Option<u64>,
@@ -271,8 +303,19 @@ impl Feed {
             data: Rc::default(),
             prompts: Rc::default(),
             tool_calls_revision: None,
+            link: Link::Connecting,
             status: Some(tr(Msg::CollectorConnecting).into()),
             received: None,
+        }
+    }
+
+    fn stop_polling(&mut self) -> ReceiveOutcome {
+        self.link = Link::Stopped;
+        self.status = Some(tr(Msg::CollectorOffline).into());
+        ReceiveOutcome {
+            attention: false,
+            changed: true,
+            sessions_or_prompts_changed: true,
         }
     }
 
@@ -282,7 +325,8 @@ impl Feed {
     ) -> ReceiveOutcome {
         let Ok(update) = update else {
             let err = update.err();
-            let changed = self.status != err;
+            let changed = self.status != err || self.link != Link::Retrying;
+            self.link = Link::Retrying;
             self.status = err;
             return ReceiveOutcome {
                 attention: false,
@@ -293,12 +337,16 @@ impl Feed {
         let data = update.snapshot;
         let attention = self.status.is_none()
             && data.sessions.iter().any(|next| {
+                if data.paused.contains(&next.source) {
+                    return false;
+                }
                 let prior = self.data.get_session(&next.source, &next.id);
                 next.results
                     .iter()
                     .any(|(id, ack)| !*ack && prior.is_none_or(|s| !s.results.contains_key(id)))
             });
         let status_changed = self.status.is_some();
+        let pause_changed = self.data.paused != data.paused;
         let metrics_changed = !same_metrics(&self.data, &data);
         let (merged, sessions_changed) = self.data.merge_delta(data);
         let mut prompts_changed = false;
@@ -322,11 +370,15 @@ impl Feed {
             self.data = Rc::new(merged);
         }
         self.received = Some(now());
+        self.link = Link::Online;
         self.status = None;
         ReceiveOutcome {
             attention,
             changed,
-            sessions_or_prompts_changed: status_changed || sessions_changed || prompts_changed,
+            sessions_or_prompts_changed: status_changed
+                || sessions_changed
+                || prompts_changed
+                || pause_changed,
         }
     }
 }
@@ -357,12 +409,16 @@ pub(super) fn subscribe(
                 });
             }
             let update = match rx.try_recv() {
-                Ok(update) => update,
+                Ok(update) => Some(update),
                 Err(mpsc::TryRecvError::Empty) => continue,
-                Err(mpsc::TryRecvError::Disconnected) => break,
+                Err(mpsc::TryRecvError::Disconnected) => None,
             };
+            let stopped = update.is_none();
             let outcome = feed.update(c, |feed, c| {
-                let outcome = feed.receive(update);
+                let outcome = match update {
+                    Some(update) => feed.receive(update),
+                    None => feed.stop_polling(),
+                };
                 if outcome.changed {
                     c.notify();
                 }
@@ -400,6 +456,9 @@ pub(super) fn subscribe(
                     });
                 }
             });
+            if stopped {
+                break;
+            }
         }
     })
     .detach();
@@ -417,6 +476,90 @@ mod tests {
             id: id.into(),
             progress,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_stopped_subscription_never_claims_to_be_retrying() {
+        let mut feed = Feed::new();
+        assert_eq!(feed.link, super::Link::Connecting);
+        feed.receive(Err("temporary".into()));
+        assert_eq!(feed.link, super::Link::Retrying);
+        let retrying = feed.link;
+        let outcome = feed.stop_polling();
+        assert!(outcome.changed && outcome.sessions_or_prompts_changed && !outcome.attention);
+        for loc in crate::Locale::ALL {
+            let retry = crate::tr_for(loc, crate::Msg::CollectorReconnecting);
+            let offline = crate::tr_for(loc, crate::Msg::CollectorOffline);
+            let (subject, action) = retry.split_once(" · ").unwrap();
+            let (stopped_subject, stopped_action) = offline.split_once(" · ").unwrap();
+            assert_eq!(subject, stopped_subject);
+            assert!(!subject.is_empty() && action != stopped_action);
+            for (link, state) in [(retrying, retry), (feed.link, offline)] {
+                let message = link.banner(Some(1), loc).unwrap();
+                assert!(message.starts_with(state));
+                assert!(
+                    message.contains(crate::tr_for(loc, crate::Msg::CollectorCountsUnavailable))
+                );
+                assert!(message.ends_with(&format!(
+                    "{} {}",
+                    crate::tr_for(loc, crate::Msg::CollectorLastReceived),
+                    super::clock(1)
+                )));
+            }
+            let stopped = feed.link.banner(None, loc).unwrap();
+            assert!(!stopped.contains(retry));
+            assert!(!stopped.contains(crate::tr_for(loc, crate::Msg::CollectorLastReceived)));
+            assert!(stopped.contains(crate::tr_for(loc, crate::Msg::CollectorCountsUnavailable)));
+            assert!(super::Link::Online.banner(Some(1), loc).is_none());
+        }
+    }
+
+    #[test]
+    fn a_transport_outage_keeps_the_snapshot_and_recovery_does_not_replay_notifications() {
+        let mut feed = Feed::new();
+        let mut active = sess("Codex", "running", 1);
+        active.agent_state = Some(aitm::AgentState::Working);
+        active.observers.insert("stream".into(), true);
+        active.observed.insert("stream".into(), 1);
+        let mut done = sess("Gemini", "done", 2);
+        done.results.insert("receipt".into(), false);
+        let update = || {
+            Ok(collector::CollectorUpdate {
+                snapshot: Snapshot {
+                    sessions: vec![active.clone(), done.clone()],
+                    ..Default::default()
+                },
+                prompts: None,
+                tool_calls_revision: None,
+            })
+        };
+        let running = |feed: &Feed| {
+            feed.data
+                .sessions
+                .iter()
+                .filter(|s| {
+                    crate::monitor::is_running_session(s, &feed.data, feed.status.is_some())
+                })
+                .count()
+        };
+        assert!(!feed.receive(update()).attention);
+        assert_eq!(running(&feed), 1);
+        let received = feed.received;
+        let before = feed.data.clone();
+        for i in 0..3 {
+            let result = feed.receive(Err("unreachable".into()));
+            assert!(!result.attention);
+            assert_eq!(result.changed, i == 0);
+            assert_eq!(running(&feed), 0);
+            assert!(Rc::ptr_eq(&before, &feed.data));
+            assert!(feed.data.sessions[1].unread());
+            assert_eq!(feed.received, received);
+        }
+        for _ in 0..2 {
+            assert!(!feed.receive(update()).attention);
+            assert_eq!(running(&feed), 1);
+            assert_eq!(feed.data.sessions.len(), 2);
         }
     }
 

@@ -1000,3 +1000,125 @@ fn bulk_issue_ack_persists_preserves_marks_and_resurfaces_on_new_issue() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn last_confirmation_survives_repeated_loss_reopen_pause_and_recovery() {
+    let path = std::env::temp_dir().join(format!("{}.sqlite3", uuid::Uuid::new_v4()));
+    let read = |db: &Store| db.session("source", "s").unwrap();
+    {
+        let mut db = Store::open(&path).unwrap();
+        db.ingest(&event("s", 1, Change::Generating)).unwrap();
+        db.ingest(&event("s", 2, Change::Heartbeat)).unwrap();
+        assert_eq!(read(&db).confirmed_at(), Some(1_002_000));
+        for seq in 3..=5 {
+            db.ingest(&event("s", seq, Change::Lost)).unwrap();
+            let s = read(&db);
+            assert_eq!(s.confirmed_at(), Some(1_002_000));
+            assert_eq!(s.phase(), Phase::Generating);
+            assert_eq!(s.marks.iter().filter(|m| m.phase == Phase::Gap).count(), 1);
+        }
+    }
+    {
+        let mut db = Store::open(&path).unwrap();
+        assert_eq!(read(&db).confirmed_at(), Some(1_002_000));
+        db.ingest(&event("s", 6, Change::Generating)).unwrap();
+        assert_eq!(read(&db).confirmed_at(), Some(1_006_000));
+        db.observe("source", false).unwrap();
+        assert_eq!(read(&db).confirmed_at(), Some(1_006_000));
+    }
+    {
+        let db = Store::open(&path).unwrap();
+        assert!(db.is_paused("source"));
+        assert!(!read(&db).connected());
+        assert_eq!(read(&db).confirmed_at(), Some(1_006_000));
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn metadata_only_inventory_cannot_refresh_a_previous_working_state() {
+    use aitm::inventory::{Inventory, InventoryRow};
+    let mut db = memory();
+    let mut report = Inventory {
+        source: "Codex".into(),
+        service: "Codex".into(),
+        observer: "local-discovery".into(),
+        epoch: 1,
+        evidence: "fixture".into(),
+        complete: true,
+        rows: Some(vec![InventoryRow {
+            id: "s".into(),
+            state: Some(AgentState::Working),
+            orca_id: None,
+            label: None,
+            details: None,
+            active_runs: None,
+        }]),
+    };
+    db.inventory(&report).unwrap();
+    let confirmed = db.session("Codex", "s").unwrap().confirmed_at().unwrap();
+    for (i, state) in [None, Some(AgentState::Unknown), None]
+        .into_iter()
+        .enumerate()
+    {
+        let label = format!("updated {i}");
+        report.rows.as_mut().unwrap()[0].label = Some(label.clone());
+        report.rows.as_mut().unwrap()[0].state = state;
+        db.inventory(&report).unwrap();
+        let s = db.session("Codex", "s").unwrap();
+        assert_eq!(s.phase(), Phase::Active);
+        assert!(!s.connected());
+        assert_eq!(s.confirmed_at(), Some(confirmed));
+        assert_eq!(s.discovered_name.as_ref(), Some(&label));
+        assert_eq!(s.marks.iter().filter(|m| m.phase == Phase::Gap).count(), 1);
+    }
+    for state in [
+        Some(AgentState::Working),
+        Some(AgentState::Done),
+        Some(AgentState::Unknown),
+    ] {
+        report.rows.as_mut().unwrap()[0].state = state;
+        db.inventory(&report).unwrap();
+        let s = db.session("Codex", "s").unwrap();
+        assert!(s.connected());
+        assert_eq!(
+            s.phase(),
+            if state == Some(AgentState::Working) {
+                Phase::Active
+            } else {
+                Phase::Inactive
+            }
+        );
+    }
+}
+
+#[test]
+fn unknown_state_events_do_not_erase_work_or_advance_confirmation() {
+    let mut db = memory();
+    for (seq, state) in [
+        (1, AgentState::Working),
+        (2, AgentState::Unknown),
+        (3, AgentState::Unknown),
+        (4, AgentState::Working),
+        (5, AgentState::Done),
+        (6, AgentState::Unknown),
+    ] {
+        db.ingest(&event("status", seq, Change::AgentState { state }))
+            .unwrap();
+        let s = db.session("source", "status").unwrap();
+        assert_eq!(
+            s.phase(),
+            if seq < 5 {
+                Phase::Active
+            } else {
+                Phase::Inactive
+            }
+        );
+        if (2..=3).contains(&seq) {
+            assert!(!s.connected());
+            assert_eq!(s.confirmed_at(), Some(1_001_000));
+        } else {
+            assert!(s.connected());
+        }
+    }
+}

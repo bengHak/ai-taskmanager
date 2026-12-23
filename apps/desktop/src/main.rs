@@ -85,6 +85,7 @@ struct Board {
     reconciled_sessions_rev: u64,
     status: Option<String>,
     received: Option<i64>,
+    link: feed::Link,
     page: Page,
     selected: Option<Key>,
     detail: bool,
@@ -137,7 +138,6 @@ struct Board {
     notice: String,
     result_undo: monitor::ResultBatch,
     result_batch_error: bool,
-    show_collector_error: bool,
     collector_notice_active: bool,
     short_search: bool,
     return_generation: u64,
@@ -195,18 +195,22 @@ impl Board {
                 b.prompts = feed.prompts.clone();
                 b.tool_calls_revision = feed.tool_calls_revision;
                 b.status = feed.status.clone();
-                if b.status.is_none() {
-                    b.show_collector_error = false;
-                }
                 b.received = feed.received;
+                b.link = feed.link;
                 if b.status.is_some() {
-                    b.summaries.clear();
+                    b.summaries.disconnect();
                 } else {
                     b.summaries.retain(&b.data, locale());
                 }
                 if reconnected {
                     b.tool_calls.on_collector_reconnected();
                     b.usage.on_collector_reconnected();
+                    if b.page == Page::Settings
+                        && b.settings_section == SettingsSection::Observation
+                        && !b.doctor.in_review()
+                    {
+                        b.check_doctor(c);
+                    }
                 }
                 if reconnected && b.collector_notice_active {
                     b.collector_notice_active = false;
@@ -272,6 +276,7 @@ impl Board {
             reconciled_sessions_rev: 0,
             status: feed.status.clone(),
             received: feed.received,
+            link: feed.link,
             page: initial_page,
             selected: None,
             detail: false,
@@ -325,7 +330,6 @@ impl Board {
             notice: String::new(),
             result_undo: Vec::new(),
             result_batch_error: false,
-            show_collector_error: false,
             collector_notice_active: false,
             short_search: false,
             return_generation: 0,
@@ -662,53 +666,6 @@ impl Board {
             self.poll_collector(c);
         }
     }
-    fn ack_issue(&mut self, key: &Key, acknowledged: bool, c: &mut Context<Self>) {
-        let name = self
-            .data
-            .get_session(&key.0, &key.1)
-            .map(|s| s.name().to_owned());
-        let ok = monitor::issue_ack_notice(name.as_deref(), acknowledged);
-        if self.cmd(
-            Request::AckIssue {
-                source: key.0.clone(),
-                session: key.1.clone(),
-                acknowledged,
-            },
-            &ok,
-        ) {
-            self.edit_feed_session(c, &key.0, &key.1, |s| {
-                s.acknowledged_issue = if acknowledged {
-                    s.current_issue()
-                } else {
-                    None
-                };
-            });
-            if self.selected.as_ref() == Some(key) {
-                self.reveal_selected_row(c);
-            }
-            self.poll_collector(c);
-        }
-    }
-    fn ack_all_issues(&mut self, keys: Vec<Key>, c: &mut Context<Self>) {
-        if keys.is_empty() || self.status.is_some() {
-            return;
-        }
-        let ok = monitor::bulk_issue_ack_notice(keys.len());
-        if self.cmd(
-            Request::AckAllIssues {
-                sessions: Some(keys.clone()),
-            },
-            &ok,
-        ) {
-            self.edit_feed_sessions(c, &keys, |s| {
-                if s.has_unacknowledged_issue() {
-                    s.acknowledged_issue = s.current_issue();
-                }
-            });
-            self.reveal_selected_row(c);
-            self.poll_collector(c);
-        }
-    }
     fn rescan_local(&mut self, c: &mut Context<Self>) {
         if self.rescanning {
             return;
@@ -976,7 +933,7 @@ impl Board {
             self.display = false;
             self.notice.clear();
         } else if self.connection_source.is_some() {
-            self.back_from_doctor();
+            self.back_from_doctor(w, c);
         } else if self.resource.take().is_some() {
             self.notice.clear();
         } else if self.detail {
@@ -1527,8 +1484,9 @@ impl Render for Board {
         } else {
             self.top(viewport_width, c)
         });
-        if let Some(e) = &self.status
-            && !matches!(self.page, Page::Settings | Page::Onboarding)
+        if !matches!(self.page, Page::Settings | Page::Onboarding)
+            && self.status.is_some()
+            && let Some(message) = self.link.banner(self.received, locale())
         {
             root = root.child(
                 row()
@@ -1539,52 +1497,12 @@ impl Render for Board {
                     .border_b_1()
                     .border_color(rgb(BORDER_SUBTLE))
                     .child(
-                        txt(
-                            self.received.map_or_else(
-                                || tr(Msg::CollectorConnecting).to_owned(),
-                                |at| {
-                                    format!(
-                                        "{} · {} {}",
-                                        tr(Msg::CollectorOffline),
-                                        tr(Msg::MonitorLastSeen),
-                                        clock(at)
-                                    )
-                                },
-                            ),
-                            11.5,
-                            AMBER,
-                        )
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_normal(),
-                    )
-                    .child(
-                        button(
-                            "collector-details",
-                            tr(Msg::CommonDetails),
-                            self.show_collector_error,
-                            c,
-                            |b, _, _| b.show_collector_error ^= true,
-                        )
-                        .aria_expanded(self.show_collector_error),
-                    )
-                    .child(button(
-                        "banner-restart-collector",
-                        tr(Msg::CommonRestartCollector),
-                        true,
-                        c,
-                        |b, _, c| b.restart_collector(c),
-                    )),
+                        txt(message, 11.5, AMBER)
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal(),
+                    ),
             );
-            if self.show_collector_error {
-                root = root.child(
-                    txt(e.clone(), 11.5, SUB)
-                        .w_full()
-                        .px(px(density::PAGE_PAD_X))
-                        .py(px(4.))
-                        .whitespace_normal(),
-                );
-            }
         }
         if self.page == Page::Monitor
             && !full_detail
@@ -1621,7 +1539,7 @@ impl Render for Board {
                     (tr(Msg::CommonTool), VIOLET),
                     (tr(Msg::CommonNeedsResponse), AMBER),
                     (tr(Msg::CommonUnreadResult), BLUE),
-                    (tr(Msg::MainLegendObservationGap), RED),
+                    (Phase::Failed.label(), RED),
                 ]
                 .map(|(v, col)| {
                     row()
@@ -1697,7 +1615,7 @@ enum Route {
     #[cfg(target_os = "macos")]
     TopBarSettings,
     #[cfg(target_os = "macos")]
-    ObservationIssues,
+    Doctor,
     #[cfg(target_os = "macos")]
     Session(Key),
 }
@@ -1715,21 +1633,7 @@ impl Route {
             #[cfg(target_os = "macos")]
             Self::TopBarSettings => board.open_settings(SettingsSection::TopBar),
             #[cfg(target_os = "macos")]
-            Self::ObservationIssues => {
-                board.clear(w, c);
-                board.group_filters.select_only(board.timeline, 3);
-                board.collapsed.remove(&3);
-                let groups = board.groups_of(c);
-                if let Some(first) = groups[3].first() {
-                    let key = (first.source.clone(), first.id.clone());
-                    if f32::from(w.viewport_size().width) >= COMPACT_BREAKPOINT {
-                        board.select(key);
-                    } else {
-                        board.selected = Some(key);
-                    }
-                    board.reveal_selected_row(c);
-                }
-            }
+            Self::Doctor => board.open_global_doctor(c),
             #[cfg(target_os = "macos")]
             Self::Session(key) => {
                 if board.data.get_session(&key.0, &key.1).is_some() {
@@ -2013,6 +1917,7 @@ mod perf_bench {
             data: feed_snap.clone(),
             prompts: Rc::default(),
             tool_calls_revision: None,
+            link: crate::feed::Link::Online,
             status: None,
             received: Some(1_700_000_060_000),
         };
@@ -2091,7 +1996,7 @@ mod perf_bench {
                         .flat_map(|g| groups[g].iter().copied()),
                     &collapsed,
                     false,
-                    |s| s.has_unacknowledged_issue() || matches!(monitor::category(s), 0 | 2 | 3),
+                    |s| matches!(monitor::category(s), 0 | 2),
                 );
                 assert_eq!(rows.len(), 200);
             },

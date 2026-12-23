@@ -30,6 +30,7 @@ struct Slot {
     manual: bool,
     busy: bool,
     stale: bool,
+    disconnected: bool,
 }
 struct Job {
     key: Key,
@@ -61,17 +62,33 @@ impl State {
         self.slots.clear();
         self.logins.clear();
     }
+    // Keep the fingerprint and cooldown across a transport interruption.
+    // The next ordinary local comparison must revalidate the answer before display.
+    pub(super) fn disconnect(&mut self) {
+        self.running = None;
+        for slot in self.slots.values_mut() {
+            slot.suspend();
+        }
+    }
     pub(super) fn retain(&mut self, data: &feed::FeedSnapshot, loc: Locale) {
         self.slots.retain(|(source, id), slot| {
             !data.is_paused(source)
-                && data
-                    .get_session(source, id)
-                    .is_some_and(|s| live(s) && Scope::new(s, loc).as_ref() == Ok(&slot.scope))
+                && data.get_session(source, id).is_some_and(|s| {
+                    if Scope::new(s, loc).as_ref() != Ok(&slot.scope) {
+                        return false;
+                    }
+                    if live(s) {
+                        slot.disconnected = false;
+                    } else {
+                        slot.suspend();
+                    }
+                    true
+                })
         });
         if self
             .running
             .as_ref()
-            .is_some_and(|j| !self.slots.contains_key(&j.key))
+            .is_some_and(|j| self.slots.get(&j.key).is_none_or(|slot| slot.disconnected))
         {
             self.running = None;
         }
@@ -88,6 +105,7 @@ impl State {
             manual: false,
             busy: false,
             stale: false,
+            disconnected: false,
         });
         if manual && !slot.busy {
             slot.manual = true;
@@ -184,7 +202,8 @@ impl State {
             .slots
             .iter()
             .filter(|(_, s)| {
-                s.due <= at
+                !s.disconnected
+                    && s.due <= at
                     && (self.auto
                         || s.manual
                         || s.answer.is_some()
@@ -247,8 +266,20 @@ impl State {
         changed
     }
 }
+impl Slot {
+    fn suspend(&mut self) {
+        self.disconnected = true;
+        self.manual = false;
+        self.busy = false;
+        self.stale = self.answer.is_some();
+    }
+}
 fn live(s: &Session) -> bool {
     s.observers.get("local-discovery") == Some(&true)
+        && s.observed.get("local-discovery").is_some_and(|&stamp| {
+            let at = now();
+            stamp > 0 && (0..=aitm::OBSERVER_LEASE_MS).contains(&(at - stamp))
+        })
 }
 fn reason(issue: Issue) -> Msg {
     match issue {
@@ -319,7 +350,11 @@ impl Board {
                     .await;
                 if this
                     .update(c, |b, c| {
-                        if !b.summaries.show || !b.show_prompts || b.status.is_some() {
+                        if b.status.is_some() {
+                            b.summaries.disconnect();
+                            return;
+                        }
+                        if !b.summaries.show || !b.show_prompts {
                             b.summaries.clear();
                             return;
                         }
@@ -364,14 +399,12 @@ impl Board {
                 can_refresh: false,
             })
         };
+        if self.status.is_some() || !live(s) {
+            return None;
+        }
         let scope = match Scope::new(s, locale()) {
-            Err(Issue::Unsupported) => return unavailable(Msg::SummaryUnsupported),
-            _ if self.status.is_some() || !s.connected() => {
-                return unavailable(Msg::SummaryOffline);
-            }
             Err(e) => return unavailable(reason(e)),
-            Ok(scope) if live(s) => scope,
-            _ => return unavailable(Msg::SummaryProfile),
+            Ok(scope) => scope,
         };
         let slot = self
             .summaries
@@ -551,6 +584,7 @@ mod tests {
             source: "Codex".into(),
             id: uuid::Uuid::new_v4().to_string(),
             observers: BTreeMap::from([("local-discovery".into(), true)]),
+            observed: BTreeMap::from([("local-discovery".into(), super::now())]),
             local: Some(aitm::telemetry::LocalDetails {
                 codex_home: Some(home.clone()),
                 summary_profile: Some(home),
@@ -566,6 +600,42 @@ mod tests {
             ..Default::default()
         })
     }
+
+    #[test]
+    fn disconnect_cancels_work_and_keeps_the_fingerprint_until_a_local_recheck() {
+        let s = session();
+        let key = (s.source.clone(), s.id.clone());
+        let at = Instant::now();
+        let mut state = State {
+            auto: true,
+            ..Default::default()
+        };
+        state.request(key.clone(), Scope::new(&s, Locale::En).unwrap(), false, at);
+        let slot = state.slots.get_mut(&key).unwrap();
+        slot.answer = Some(("Prior description".into(), 1));
+        slot.fingerprint = Some("unchanged".into());
+        slot.busy = true;
+        for _ in 0..3 {
+            state.disconnect();
+            assert!(state.slots[&key].stale);
+            assert!(!state.advance(at + std::time::Duration::from_secs(120)));
+            assert!(state.running.is_none());
+        }
+        state.retain(&data(s), Locale::En);
+        assert_eq!(state.slots[&key].fingerprint.as_deref(), Some("unchanged"));
+        assert!(state.slots[&key].stale);
+        let (tx, rx) = mpsc::channel();
+        state.running = Some(Job {
+            key: key.clone(),
+            cancel: Cancel::default(),
+            rx,
+        });
+        tx.send(Update::Same).unwrap();
+        assert!(state.advance(at));
+        assert!(!state.slots[&key].stale);
+        assert!(state.running.is_none());
+    }
+
     #[test]
     fn late_results_cannot_cross_model_profile_locale_pause_or_deletion() {
         let at = Instant::now();

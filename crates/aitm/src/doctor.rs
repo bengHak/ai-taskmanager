@@ -19,7 +19,7 @@ use std::{
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const LEASE_MS: i64 = 45_000;
+const LEASE_MS: i64 = crate::OBSERVER_LEASE_MS;
 fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -489,16 +489,51 @@ fn recent(at: i64, checked: i64) -> bool {
         .checked_sub(at)
         .is_some_and(|age| (0..=LEASE_MS).contains(&age))
 }
-fn observed(s: &Session, live_only: bool) -> Option<i64> {
-    s.observed
-        .iter()
-        .filter(|(id, _)| !live_only || s.observers.get(*id) == Some(&true))
-        .map(|(_, at)| *at)
-        .max()
-        .filter(|at| *at > 0)
+fn observed(s: &Session) -> Option<i64> {
+    s.observed.values().copied().max().filter(|at| *at > 0)
 }
+/// Resolve the selected session independently of sibling sessions and the
+/// collector's own check time. A quiet stream has no inventory lease.
+pub fn session_check(session: &Session, online: bool, paused: bool, checked: i64) -> Check {
+    let last = session.confirmed_at().filter(|&t| t <= checked);
+    let (finding, at) = if paused {
+        // A positive observation records work, not when tracking was paused.
+        (
+            Finding::Paused,
+            session
+                .marks
+                .last()
+                .filter(|m| {
+                    m.phase == Phase::Gap
+                        && m.evidence == "사용자 관측 중지"
+                        && m.at > 0
+                        && m.at <= checked
+                })
+                .map(|m| m.at),
+        )
+    } else if online && let Some(signal) = session.live_signal_at(checked) {
+        (Finding::Observing, Some(signal))
+    } else if online && session.observation_lost() {
+        (
+            Finding::Disconnected,
+            session
+                .marks
+                .iter()
+                .rev()
+                .find(|m| m.phase == Phase::Gap && m.at > 0 && m.at <= checked)
+                .map(|m| m.at),
+        )
+    } else if last.is_some() || observed(session).is_some() {
+        (Finding::HistoryOnly, last)
+    } else {
+        (Finding::NoCoverage, None)
+    };
+    Check::new("Session", finding, at)
+}
+
 fn source_check(
     source: &str,
+    session: Option<&str>,
     snap: &Snapshot,
     online: bool,
     checked: i64,
@@ -508,21 +543,19 @@ fn source_check(
         .iter()
         .filter(|s| s.source_name() == source)
         .max_by_key(|s| s.at);
-    let last = snap
-        .sessions
-        .iter()
-        .filter(|s| s.source == source)
-        .filter_map(|s| observed(s, true))
-        .max();
-    let at = service.map(|s| s.at).max(
+    // Narrow all session-derived evidence, including the source line in a
+    // session report. A live sibling cannot supply this target's timestamp.
+    let sessions = || {
         snap.sessions
             .iter()
-            .filter(|s| s.source == source)
-            .filter_map(|s| observed(s, false))
-            .max(),
-    );
+            .filter(|s| s.source == source && session.is_none_or(|id| id == s.id))
+    };
+    let last = sessions().filter_map(|s| s.live_signal_at(checked)).max();
+    let at = service
+        .map(|s| s.at)
+        .max(sessions().filter_map(observed).max());
     if snap.paused.iter().any(|p| p == source) {
-        return (Finding::Paused, at);
+        return (Finding::Paused, None);
     }
     if !online {
         return (
@@ -550,14 +583,11 @@ fn source_check(
         };
         return (state, Some(s.at));
     }
-    if let Some(last) = last.filter(|at| recent(*at, checked)) {
+    if let Some(last) = last {
         return (Finding::Observing, Some(last));
     }
     if matches!(source, "Claude Code" | "Ollama" | "Codex" | "Hermes")
-        && snap
-            .sessions
-            .iter()
-            .any(|s| s.source == source && s.observers.keys().any(|id| id != "local-discovery"))
+        && sessions().any(|s| s.observers.keys().any(|id| id != "local-discovery"))
     {
         return (Finding::EventDriven, at);
     }
@@ -921,7 +951,7 @@ fn inspect_scoped(mut target: Target, desktop: bool) -> Result<Inspection> {
         if src == "Chrome" {
             continue;
         }
-        let (f, seen) = source_check(src, &snap, online, at);
+        let (f, seen) = source_check(src, target.session.as_deref(), &snap, online, at);
         source_findings.insert(src.to_owned(), f);
         let name = public_name(src);
         let mut check = Check::new(name, f, seen);
@@ -956,18 +986,10 @@ fn inspect_scoped(mut target: Target, desktop: bool) -> Result<Inspection> {
         }
     }
     if target.session.is_some() {
-        let last = selected.and_then(|s| observed(s, false));
-        let signal = selected.and_then(|s| observed(s, true));
-        let state = if online && selected.is_some_and(|s| s.observation_lost()) {
-            Finding::Disconnected
-        } else if online && signal.is_some_and(|t| recent(t, at)) {
-            Finding::Observing
-        } else if last.is_some() {
-            Finding::HistoryOnly
-        } else {
-            Finding::NoCoverage
-        };
-        r.check("Session", state, last);
+        r.checks.push(selected.map_or_else(
+            || Check::new("Session", Finding::NoCoverage, None),
+            |s| session_check(s, online, snap.paused.contains(&s.source), at),
+        ));
     }
     let mut evidence = ProviderEvidence::default();
     if let Some(s) = selected {
@@ -1763,6 +1785,15 @@ fn desktop_report(i: Inspection) -> (Report, Vec<DesktopPlan>) {
                         .any(|c| c.data_file && c.finding != Finding::FileReadable)
             });
         }
+        // A pause is the current state even if an older gap predates it.
+        // Keep the historical finding and repair scope intact.
+        if summary.scope == Scope::Session && !paused.is_empty() {
+            for check in &mut r.checks {
+                if check.component == "Session" && check.finding == Finding::Disconnected {
+                    check.finding = Finding::Paused;
+                }
+            }
+        }
         if quiet > 0 {
             for check in &mut r.checks {
                 if (check.component == "Sessions"
@@ -1983,6 +2014,93 @@ mod tests {
     }
 
     #[test]
+    fn scoped_signal_survives_quiet_time_but_not_loss_or_inventory_expiry() {
+        let mut i = isolated_inspection();
+        let at = 10_000_000;
+        let confirmed = at - 120_000;
+        let mut live = i.snapshot.sessions.remove(0);
+        live.observers.insert("fixture".into(), true);
+        live.observed.insert("fixture".into(), confirmed);
+        live.observers.insert("lost".into(), false);
+        live.observed.insert("lost".into(), at - 1);
+        live.observers.insert("future".into(), true);
+        live.observed.insert("future".into(), at + 1);
+        let check = session_check(&live, true, false, at);
+        assert_eq!(
+            (check.finding, check.at),
+            (Finding::Observing, Some(confirmed))
+        );
+        assert_eq!(
+            session_check(&live, false, false, at).finding,
+            Finding::HistoryOnly
+        );
+        assert_eq!(
+            session_check(&live, true, true, at).finding,
+            Finding::Paused
+        );
+        let mut other = live.clone();
+        other.id = "still-lost".into();
+        for observer in other.observers.values_mut() {
+            *observer = false;
+        }
+        other.observed.clear();
+        other.last_confirmed_at = Some(confirmed);
+        other.marks.push(crate::Mark {
+            phase: Phase::Gap,
+            at: confirmed + 1,
+            run: String::new(),
+            call: String::new(),
+            evidence: "lost".into(),
+        });
+        i.snapshot.sessions = vec![live, other];
+        assert_eq!(
+            source_check("Codex", None, &i.snapshot, true, at),
+            (Finding::Observing, Some(confirmed))
+        );
+        assert_eq!(
+            source_check("Codex", Some("still-lost"), &i.snapshot, true, at),
+            (Finding::EventDriven, None)
+        );
+        let lost = &i.snapshot.sessions[1];
+        assert_eq!(session_check(lost, true, true, at).at, None);
+        for tick in [at, at + 100_000] {
+            let check = session_check(lost, true, false, tick);
+            assert_eq!(
+                (check.finding, check.at),
+                (Finding::Disconnected, Some(confirmed + 1))
+            );
+        }
+        let mut stale = lost.clone();
+        stale.observers.insert("local-discovery".into(), true);
+        stale.observed.insert("local-discovery".into(), confirmed);
+        assert_eq!(
+            session_check(&stale, true, false, at).finding,
+            Finding::HistoryOnly
+        );
+        assert_eq!(
+            session_check(&Session::default(), true, false, at).finding,
+            Finding::NoCoverage
+        );
+    }
+
+    #[test]
+    fn scoped_pause_keeps_the_prior_gap_as_history_only() {
+        let mut i = isolated_inspection();
+        i.target.source = Some("Codex".into());
+        i.target.session = Some("original".into());
+        i.snapshot.paused.push("Codex".into());
+        i.report.summary.as_mut().unwrap().scope = Scope::Session;
+        i.report.checks = vec![
+            Check::new("Session", Finding::Disconnected, Some(10)),
+            Check::new("History", Finding::GapUnknown, Some(10)),
+        ];
+        let (report, _) = desktop_report(i);
+        assert_eq!(report.checks[0].finding, Finding::Paused);
+        assert_eq!(report.checks[1].finding, Finding::GapUnknown);
+        assert_eq!(report.checks[1].at, Some(10));
+    }
+
+    #[test]
     fn refresh_ack_alone_stale_or_unrelated_signals_do_not_verify() {
         let observer = "aabbccdd-ff00-4321-8461-123456781234-7".to_owned();
         let before = Session {
@@ -2011,7 +2129,10 @@ mod tests {
     #[test]
     fn absent_idle_pause_and_adapter_failure_have_distinct_evidence() {
         let mut snap = Snapshot::default();
-        assert_eq!(source_check("Codex", &snap, true, 100).0, Finding::Missing);
+        assert_eq!(
+            source_check("Codex", None, &snap, true, 100).0,
+            Finding::Missing
+        );
         snap.services.push(Service {
             source: Some("Codex".into()),
             name: "Codex".into(),
@@ -2020,17 +2141,23 @@ mod tests {
             connected: false,
             sessions: 0,
         });
-        assert_eq!(source_check("Codex", &snap, true, 101).0, Finding::Idle);
+        assert_eq!(
+            source_check("Codex", None, &snap, true, 101).0,
+            Finding::Idle
+        );
         snap.services[0].discovery = Some(DiscoveryState::Error);
         assert_eq!(
-            source_check("Codex", &snap, true, 101).0,
+            source_check("Codex", None, &snap, true, 101).0,
             Finding::AdapterError
         );
         snap.paused.push("Codex".into());
-        assert_eq!(source_check("Codex", &snap, true, 101).0, Finding::Paused);
+        assert_eq!(
+            source_check("Codex", None, &snap, true, 101).0,
+            Finding::Paused
+        );
         snap.paused.clear();
         assert_eq!(
-            source_check("Codex", &snap, false, 101).0,
+            source_check("Codex", None, &snap, false, 101).0,
             Finding::HistoryOnly
         );
     }

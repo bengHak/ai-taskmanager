@@ -70,7 +70,6 @@ impl Mode {
 #[serde(default)]
 pub(super) struct Preferences {
     pub mode: Mode,
-    pub show_issue_indicator: bool,
     pub row_limit: usize,
     pub show_metrics: bool,
     pub hover_expand: bool,
@@ -80,7 +79,6 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             mode: Mode::Off,
-            show_issue_indicator: true,
             row_limit: DEFAULT_ROW_LIMIT,
             show_metrics: true,
             hover_expand: true,
@@ -91,7 +89,6 @@ impl Default for Preferences {
 #[derive(Default, Deserialize)]
 struct StoredPreferences {
     mode: Option<Mode>,
-    show_issue_indicator: Option<bool>,
     row_limit: Option<usize>,
     show_metrics: Option<bool>,
     hover_expand: Option<bool>,
@@ -128,9 +125,6 @@ fn load_preferences_in(dir: &Path) -> Preferences {
     {
         if let Some(mode) = stored.mode {
             prefs.mode = mode;
-        }
-        if let Some(show_issue_indicator) = stored.show_issue_indicator {
-            prefs.show_issue_indicator = show_issue_indicator;
         }
         if let Some(row_limit) = stored.row_limit {
             prefs.row_limit = normalize_row_limit(row_limit);
@@ -217,7 +211,7 @@ extern "C" fn action(kind: u8, source: *const c_char, session: *const c_char) {
             let session = unsafe { CStr::from_ptr(session) }.to_string_lossy();
             Action::Open(Route::Session((source.into_owned(), session.into_owned())))
         }
-        4 => Action::Open(Route::ObservationIssues),
+        4 => Action::Open(Route::Doctor),
         _ => return,
     };
     ACTIONS.with_borrow_mut(|queue| queue.push(action));
@@ -278,11 +272,6 @@ pub(super) fn set_mode(mode: Mode, c: &App) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(super) fn set_show_issue_indicator(enabled: bool, c: &App) -> std::io::Result<()> {
-    update_preferences(c, |prefs| prefs.show_issue_indicator = enabled)?;
-    Ok(())
-}
-
 pub(super) fn set_row_limit(limit: usize, c: &App) -> std::io::Result<()> {
     update_preferences(c, |prefs| prefs.row_limit = normalize_row_limit(limit))?;
     Ok(())
@@ -333,23 +322,11 @@ pub(super) fn refresh(feed: &Feed) {
     });
 }
 
-pub(super) fn live_counts(data: &feed::FeedSnapshot, offline: bool) -> (usize, usize) {
-    if offline {
-        return (0, 0);
-    }
-    let mut running = 0usize;
-    let mut issues = 0usize;
-    for s in data.sessions.iter() {
-        if data.is_paused(&s.source) {
-            continue;
-        }
-        match monitor::category(s) {
-            1 => running += 1,
-            3 => issues += 1,
-            _ => {}
-        }
-    }
-    (running, issues)
+pub(super) fn live_count(data: &feed::FeedSnapshot, offline: bool) -> usize {
+    data.sessions
+        .iter()
+        .filter(|s| monitor::is_running_session(s, data, offline))
+        .count()
 }
 
 fn row_metric(s: &Session, at: i64, loc: Locale) -> (Option<String>, bool) {
@@ -396,30 +373,16 @@ pub(super) fn summarize(feed: &Feed) -> Value {
 fn summarize_with_prefs(feed: &Feed, prefs: Preferences, reduced: bool, loc: Locale) -> Value {
     let at = now();
     let row_limit = normalize_row_limit(prefs.row_limit);
-    let mut running: Vec<&Session> = Vec::new();
-    let mut lost_count: usize = 0;
-
-    if feed.status.is_none() {
-        for s in feed.data.sessions.iter() {
-            if feed.data.is_paused(&s.source) {
-                continue;
-            }
-            match monitor::category(s) {
-                1 => running.push(s.as_ref()),
-                3 => lost_count += 1,
-                _ => {}
-            }
-        }
-    }
+    let mut running: Vec<&Session> = feed
+        .data
+        .sessions
+        .iter()
+        .map(Rc::as_ref)
+        .filter(|s| monitor::is_running_session(s, &feed.data, feed.status.is_some()))
+        .collect();
 
     monitor::sort_sessions(&mut running);
     let running_count = running.len();
-    let visible_issue_count = if prefs.show_issue_indicator {
-        lost_count
-    } else {
-        0
-    };
-
     let mut rows = Vec::with_capacity(running_count.min(row_limit));
     for s in running.iter().take(row_limit) {
         let source = s.source.split(" · ").next().unwrap_or(&s.source);
@@ -468,32 +431,14 @@ fn summarize_with_prefs(feed: &Feed, prefs: Preferences, reduced: bool, loc: Loc
         }));
     }
 
-    let (lead_label, lead_count, lead) = if feed.status.is_some() {
-        if feed.received.is_none() {
-            let label = tr_for(loc, Msg::CollectorConnecting);
-            (
-                label,
-                0usize,
-                json!({
-                    "kind": "idle",
-                    "label": label,
-                    "icon": "waveform",
-                    "count": 0,
-                }),
-            )
-        } else {
-            let label = tr_for(loc, Msg::CollectorOffline);
-            (
-                label,
-                0usize,
-                json!({
-                    "kind": "lost",
-                    "label": label,
-                    "icon": "bolt.slash",
-                    "count": 0,
-                }),
-            )
-        }
+    let offline = feed.status.is_some();
+    let (lead_label, lead_count, lead) = if offline {
+        let label = tr_for(loc, Msg::DetailStatusUnverified);
+        (
+            label,
+            0,
+            json!({"kind":"offline","icon":"waveform","label":label,"empty":true,"count":0}),
+        )
     } else if running_count > 0 {
         let label = tr_for(loc, Msg::CommonRunning);
         (
@@ -506,24 +451,6 @@ fn summarize_with_prefs(feed: &Feed, prefs: Preferences, reduced: bool, loc: Loc
                 "count": running_count,
             }),
         )
-    } else if !feed.data.paused.is_empty()
-        && feed
-            .data
-            .services
-            .iter()
-            .all(|service| feed.data.is_paused(service.source_name()))
-    {
-        let label = tr_for(loc, Msg::TopBarLeadObservationPaused);
-        (
-            label,
-            0usize,
-            json!({
-                "kind": "idle",
-                "label": label,
-                "icon": "pause.circle",
-                "count": 0,
-            }),
-        )
     } else {
         let label = tr_for(loc, Msg::TopBarLeadNoRunningTasks);
         let mut idle = json!({
@@ -532,18 +459,9 @@ fn summarize_with_prefs(feed: &Feed, prefs: Preferences, reduced: bool, loc: Loc
             "icon": "waveform",
             "count": 0,
         });
-        if visible_issue_count == 0 {
-            idle["empty"] = json!(true);
-        }
+        idle["empty"] = json!(true);
         (label, 0usize, idle)
     };
-
-    let issue_label = plural_for(
-        loc,
-        Msg::TopBarIssueLabelOne,
-        Msg::TopBarIssueLabelOther,
-        visible_issue_count,
-    );
 
     let mut summary_a11y = if lead_count > 0 {
         let count_s = lead_count.to_string();
@@ -555,35 +473,18 @@ fn summarize_with_prefs(feed: &Feed, prefs: Preferences, reduced: bool, loc: Loc
     } else {
         lead_label.to_owned()
     };
-    if visible_issue_count > 0 {
-        summary_a11y.push_str(" · ");
-        summary_a11y.push_str(&plural_for(
-            loc,
-            Msg::TopBarA11yIssueCountOne,
-            Msg::TopBarA11yIssueCountOther,
-            visible_issue_count,
-        ));
-    }
     summary_a11y.push_str(" · ");
     summary_a11y.push_str(tr_for(loc, Msg::TopBarA11yExpandSuffix));
 
-    let mut menu_tooltip = if running_count > 0 {
+    let menu_tooltip = if running_count > 0 {
         format!("AITM · {lead_label} {running_count}")
     } else {
         format!("AITM · {lead_label}")
     };
-    if visible_issue_count > 0 {
-        menu_tooltip.push_str(" · ");
-        menu_tooltip.push_str(&plural_for(
-            loc,
-            Msg::TopBarA11yIssueCountOne,
-            Msg::TopBarA11yIssueCountOther,
-            visible_issue_count,
-        ));
-    }
-
-    let running_s = running_count.to_string();
-    let header_count = if running_count > 0 {
+    let running_s = monitor::count_text(monitor::RUNNING_GROUP, running_count, offline);
+    let header_count = if offline {
+        lead_label.to_owned()
+    } else if running_count > 0 {
         fmt_for(loc, Msg::TopBarHeaderRunningCount, &[("count", &running_s)])
     } else {
         tr_for(loc, Msg::TopBarHeaderIdle).to_owned()
@@ -594,15 +495,11 @@ fn summarize_with_prefs(feed: &Feed, prefs: Preferences, reduced: bool, loc: Loc
         let overflow_s = overflow.to_string();
         fmt_for(loc, Msg::TopBarMoreRunning, &[("count", &overflow_s)])
     });
-    let issue_a11y = fmt_for(loc, Msg::TopBarIssueA11y, &[("issue_label", &issue_label)]);
 
     json!({
         "locale": loc.code(),
         "lead": lead,
         "runningCount": running_count,
-        "issueCount": visible_issue_count,
-        "showIssueIndicator": prefs.show_issue_indicator,
-        "issueLabel": issue_label,
         "rows": rows,
         "rowLimit": row_limit,
         "showMetrics": prefs.show_metrics,
@@ -614,7 +511,7 @@ fn summarize_with_prefs(feed: &Feed, prefs: Preferences, reduced: bool, loc: Loc
             "menuA11y": tr_for(loc, Msg::TopBarPanelTitle),
             "summaryA11y": summary_a11y,
             "menuTooltip": menu_tooltip,
-            "emptyMessage": tr_for(loc, Msg::TopBarNoRunningSessions),
+            "emptyMessage": tr_for(loc, if offline {Msg::MonitorCollectorOfflineRunningUnverified} else {Msg::TopBarNoRunningSessions}),
             "headerCount": header_count,
             "sectionTitle": section_title,
             "moreTitle": more_title,
@@ -623,8 +520,6 @@ fn summarize_with_prefs(feed: &Feed, prefs: Preferences, reduced: bool, loc: Loc
             "explorerLabel": tr_for(loc, Msg::NavMonitor),
             "openExplorer": tr_for(loc, Msg::TopBarOpenExplorer),
             "quitAitm": tr_for(loc, Msg::TopBarQuitAitm),
-            "issueTooltip": tr_for(loc, Msg::TopBarIssueTooltip),
-            "issueA11y": issue_a11y,
         },
     })
 }
@@ -647,12 +542,24 @@ mod tests {
     use serde_json::json;
     use std::{collections::BTreeMap, rc::Rc};
 
+    #[test]
+    fn old_indicator_action_opens_doctor_without_applying_a_filter() {
+        super::action(4, std::ptr::null(), std::ptr::null());
+        super::ACTIONS.with_borrow_mut(|actions| {
+            assert!(matches!(
+                actions.pop(),
+                Some(super::Action::Open(super::Route::Doctor))
+            ));
+        });
+    }
+
     fn session(id: &str, state: AgentState, connected: bool) -> Session {
         Session {
             source: id.into(),
             id: id.into(),
             agent_state: Some(state),
             observers: BTreeMap::from([("fixture".into(), connected)]),
+            observed: BTreeMap::from([("fixture".into(), 1)]),
             ..Session::default()
         }
     }
@@ -666,13 +573,14 @@ mod tests {
             })),
             prompts: Rc::default(),
             tool_calls_revision: None,
+            link: crate::feed::Link::Online,
             status: None,
             received: Some(1),
         }
     }
 
     #[test]
-    fn always_shows_running_only_and_surfaces_observation_issues_as_indicator() {
+    fn only_verified_running_sessions_appear_in_the_panel() {
         let mut result = session("result", AgentState::Done, true);
         result.results.insert("reply".into(), false);
         let feed = feed_with(
@@ -690,8 +598,8 @@ mod tests {
         assert_eq!(data["lead"]["label"], "실행 중");
         assert_eq!(data["lead"]["count"], 1);
         assert_eq!(data["runningCount"], 1);
-        assert_eq!(data["issueCount"], 1);
-        assert_eq!(data["issueLabel"], "관측 문제 1");
+        assert!(data.get("issueLabel").is_none());
+        assert!(!data.to_string().contains("관측 문제"));
         let rows = data["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["session"], "active");
@@ -714,26 +622,15 @@ mod tests {
         assert_eq!(data["lead"]["kind"], "idle");
         assert_eq!(data["lead"]["label"], "실행 중인 작업 없음");
         assert_eq!(data["lead"]["count"], 0);
-        // Remains visible (not empty) so Auto mode surfaces the red issue indicator.
-        assert!(data["lead"]["empty"].is_null());
+        assert_eq!(data["lead"]["empty"], true);
         assert_eq!(data["runningCount"], 0);
-        assert_eq!(data["issueCount"], 1);
+        assert!(data.get("issueCount").is_none());
         assert_eq!(data["rows"], json!([]));
 
-        // When the indicator toggle is off, issueCount drops to 0 and idle marks empty.
-        let hidden = summarize_with_prefs(
-            &feed,
-            Preferences {
-                show_issue_indicator: false,
-                ..Preferences::default()
-            },
-            false,
-            Locale::Ko,
-        );
-        assert_eq!(hidden["issueCount"], 0);
-        assert_eq!(hidden["showIssueIndicator"], false);
-        assert_eq!(hidden["lead"]["empty"], true);
-        assert_eq!(hidden["rows"], json!([]));
+        assert!(data.get("showIssueIndicator").is_none());
+        assert!(data["strings"].get("issueTooltip").is_none());
+        assert!(data["strings"].get("issueA11y").is_none());
+        assert_eq!(super::live_count(&feed.data, false), 0);
     }
 
     #[test]
@@ -748,14 +645,28 @@ mod tests {
             })),
             prompts: Rc::default(),
             tool_calls_revision: None,
+            link: crate::feed::Link::Retrying,
             status: Some("transport failure".into()),
             received: Some(1),
         };
         let data = summarize_with_prefs(&feed, Preferences::default(), false, Locale::Ko);
-        assert_eq!(data["lead"]["kind"], "lost");
-        assert_eq!(data["lead"]["label"], "수집기 연결 끊김");
+        assert_eq!(data["lead"]["kind"], "offline");
+        assert_eq!(data["lead"]["label"], "상태 확인 불가");
+        assert!(
+            data["strings"]["sectionTitle"]
+                .as_str()
+                .unwrap()
+                .contains('—')
+        );
+        assert!(
+            !data["strings"]["headerCount"]
+                .as_str()
+                .unwrap()
+                .contains('0')
+        );
+        assert_eq!(data["lead"]["empty"], true);
         assert_eq!(data["runningCount"], 0);
-        assert_eq!(data["issueCount"], 0);
+        assert!(data.get("issueCount").is_none());
         assert_eq!(data["rows"], json!([]));
     }
 
@@ -809,7 +720,7 @@ mod tests {
     }
 
     #[test]
-    fn paused_uses_the_service_source() {
+    fn paused_sources_have_no_top_bar_alert() {
         let feed = Feed {
             data: Rc::new(FeedSnapshot::from_snapshot(Snapshot {
                 services: vec![aitm::Service {
@@ -825,12 +736,15 @@ mod tests {
             })),
             prompts: Rc::default(),
             tool_calls_revision: None,
+            link: crate::feed::Link::Online,
             status: None,
             received: Some(1),
         };
         let data = summarize_with_prefs(&feed, Preferences::default(), false, Locale::Ko);
-        assert_eq!(data["lead"]["label"], "관측 일시 정지");
-        assert_eq!(data["issueCount"], 0);
+        assert_eq!(data["lead"]["label"], "실행 중인 작업 없음");
+        assert_eq!(data["lead"]["empty"], true);
+        assert_eq!(data["rows"], json!([]));
+        assert!(data.get("issueCount").is_none());
     }
 
     #[test]
@@ -854,7 +768,7 @@ mod tests {
     }
 
     #[test]
-    fn acknowledged_and_paused_issues_leave_indicator_without_creating_rows() {
+    fn old_acknowledgements_and_paused_sessions_never_create_rows() {
         let mut acked_lost = session("acked-lost", AgentState::Working, false);
         acked_lost.acknowledged_issue = acked_lost.current_issue();
 
@@ -871,13 +785,13 @@ mod tests {
         );
         let data = summarize_with_prefs(&feed, Preferences::default(), false, Locale::Ko);
         assert_eq!(data["runningCount"], 0);
-        assert_eq!(data["issueCount"], 1);
+        assert!(data.get("issueCount").is_none());
         assert_eq!(data["lead"]["kind"], "idle");
         assert_eq!(data["rows"], json!([]));
     }
 
     #[test]
-    fn english_locale_summary_emits_running_and_issue_indicator_labels() {
+    fn english_summary_and_accessibility_only_report_running_work() {
         let mut running = session("s-run", AgentState::Working, true);
         running.title = Some("Build release".into());
         let lost_a = session("s-lost-a", AgentState::Working, false);
@@ -889,16 +803,16 @@ mod tests {
         assert_eq!(data["lead"]["kind"], "running");
         assert_eq!(data["lead"]["label"], "Running");
         assert_eq!(data["lead"]["count"], 1);
-        assert_eq!(data["issueCount"], 2);
-        assert_eq!(data["issueLabel"], "2 issues");
+        assert!(!data.to_string().to_lowercase().contains("issue"));
+        assert_eq!(data["strings"]["menuTooltip"], "AITM · Running 1");
         assert_eq!(data["rows"][0]["status"], "Running");
 
         let single_issue = feed_with(vec![session("s-lost", AgentState::Working, false)], vec![]);
         let single_data =
             summarize_with_prefs(&single_issue, Preferences::default(), false, Locale::En);
         assert_eq!(single_data["lead"]["label"], "No running tasks");
-        assert_eq!(single_data["issueCount"], 1);
-        assert_eq!(single_data["issueLabel"], "1 issue");
+        assert_eq!(single_data["lead"]["empty"], true);
+        assert_eq!(single_data["rows"], json!([]));
     }
 
     #[test]
@@ -921,14 +835,18 @@ mod tests {
         let legacy = load_preferences_in(&dir);
         assert_eq!(legacy.mode, Mode::Capsule);
         assert!(!legacy.hover_expand);
-        assert!(legacy.show_issue_indicator);
+        assert!(
+            serde_json::to_value(legacy)
+                .unwrap()
+                .get("show_issue_indicator")
+                .is_none()
+        );
         assert_eq!(legacy.row_limit, 4);
         assert!(legacy.show_metrics);
 
         // Structured preferences round-trip cleanly and sync legacy files.
         let custom = Preferences {
             mode: Mode::Auto,
-            show_issue_indicator: false,
             row_limit: 8,
             show_metrics: false,
             hover_expand: true,
@@ -959,7 +877,12 @@ mod tests {
         let partial = load_preferences_in(&dir);
         assert_eq!(partial.mode, Mode::Menu);
         assert!(!partial.hover_expand);
-        assert!(!partial.show_issue_indicator);
+        assert!(
+            serde_json::to_value(partial)
+                .unwrap()
+                .get("show_issue_indicator")
+                .is_none()
+        );
         assert_eq!(partial.row_limit, 6);
         assert!(partial.show_metrics);
 
@@ -972,8 +895,8 @@ mod tests {
     }
 
     #[test]
-    fn live_counts_and_running_order_match_summary_contract() {
-        use super::live_counts;
+    fn live_count_and_running_order_match_summary_contract() {
+        use super::live_count;
         use aitm::{Phase, Run};
 
         let mut older = session("run-old", AgentState::Working, true);
@@ -1005,8 +928,8 @@ mod tests {
             vec!["paused-run".into()],
         );
 
-        assert_eq!(live_counts(&feed.data, false), (3, 1));
-        assert_eq!(live_counts(&feed.data, true), (0, 0));
+        assert_eq!(live_count(&feed.data, false), 3);
+        assert_eq!(live_count(&feed.data, true), 0);
 
         let data = summarize_with_prefs(
             &feed,
@@ -1018,7 +941,7 @@ mod tests {
             Locale::En,
         );
         assert_eq!(data["runningCount"], 3);
-        assert_eq!(data["issueCount"], 1);
+        assert!(data.get("issueCount").is_none());
         let rows = data["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0]["session"], "run-new");
@@ -1060,13 +983,13 @@ mod tests {
             "explorerLabel",
             "openExplorer",
             "quitAitm",
-            "issueTooltip",
-            "issueA11y",
         ];
 
         for loc in Locale::ALL {
             let data = summarize_with_prefs(&feed, Preferences::default(), false, loc);
             assert_eq!(data["locale"], loc.code());
+            assert!(data["strings"].get("issueTooltip").is_none());
+            assert!(data["strings"].get("issueA11y").is_none());
             let strings = data["strings"]
                 .as_object()
                 .expect("top_bar payload must include strings object");

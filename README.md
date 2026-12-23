@@ -8,7 +8,9 @@ AITM brings Chrome chats, terminal agents, local models, and bots into one deskt
 
 ![AITM desktop displaying 9 sample sessions in timeline view](docs/screens/gpui/monitor.png)
 
-**Session Explorer** groups sessions by status. Approval and input requests are handled in the original session. AITM shows where to respond and offers a shortcut when it has a supported target. **Mark matching results as read** affects the current unread-results group after search and source filters. Undo restores that batch. **Acknowledge issues** is separate and leaves results untouched. Select a session to open **Session Detail** on the right and inspect tool calls, approval waits, and completed responses. The collector keeps monitoring in the background after you close the window.
+**Session Explorer** has three filters, **Needs Response**, **Unread Results** and **Running**. Select a session to inspect tool calls, approval waits and results in **Session Detail**. Handle approvals and input in the original session using the shortcut when available. **Mark matching results as read** applies to the unread group after search and source filters. **Undo** restores just that batch. Clear the status filters to find idle, paused, failed or unavailable sessions. The collector continues working after you close the window.
+
+**Status unavailable** means AITM cannot verify the current task. Look for its last confirmed state and time. Select **Diagnose** on the row to check that session without starting a repair. **Tracking paused** means AITM has stopped collecting from that source. The task may continue in the original app. When the collector is unreachable, dashes replace live counts and confirmed results and failures stay available. See [session status and connections](docs/session-status.md).
 
 **[AI work summaries](docs/work-summaries.md)** are off by default. In **Settings → General**, enable **AI work summary**, then choose **Generate summary** in Session Detail or enable automatic updates. **Sources & display → AI summary settings** opens the preferences without changing them. For eligible live Codex and Claude Code sessions, the same model summarizes short request and public reply excerpts and the kind of action. Generation uses your signed-in plan and may cost extra.
 
@@ -36,7 +38,7 @@ The current GitHub build uses an ad hoc signature and ships without Apple notari
 
 The app starts the user collector automatically, and in-app updates can also install directly into **Applications** if launched from another folder. Open **AITM Demo.command** to explore the session list and right-side session detail sidebar with 9 sample sessions. Standard runs and demos from a release bundle do not require Rust or Python.
 
-On macOS, enable **Settings → General → Top-bar Task Status** to display task status alongside the notch or in the menu bar. Select a status card to filter sessions, and keep tracking status even after closing the Monitor window. Demo mode starts with `Auto` enabled. To end a demo session, right-click the AITM icon in the menu bar and choose **Quit AITM**. [Top-bar Task Status Design](docs/macos-top-bar.md)
+On macOS, choose a display mode under **Settings → Top Bar** to see running sessions by the notch or in the menu bar. The panel stays available after you close the Monitor window. Demo mode starts with `Auto` enabled. To end a demo session, right-click the AITM icon in the menu bar and choose **Quit AITM**. [Top-bar Task Status Design](docs/macos-top-bar.md)
 
 On macOS, press **Control+Option+Command+A** to view `Needs Response` and `Unread Results` in the **Needs Attention** list. Navigate with `↑`/`↓` or `j`/`k` and press `Enter` to open the original session. Press `R` to acknowledge the selected session's latest unread result, or `Shift+Enter` to inspect and acknowledge or unacknowledge individual results in Session Detail. Press `Esc` to close the list. For Chrome, AITM opens the exact tab matching both the observed profile's tab ID and conversation URL. For terminals, it opens the Terminal.app tab or tmux pane matched by the running process; the first jump to Terminal may prompt for macOS Automation permission. If returning to the origin fails, the list shows the reason and an option to open Session Detail. The shortcut works even when the Monitor window is closed and can be disabled under **Settings → General → Global Attention Shortcut**.
 
@@ -90,11 +92,11 @@ python3 scripts/start.py
 
 Normal runs store data in the user's application data directory. On Windows, you can use `py` instead of `python3` in the commands above. To run the collector and desktop app in separate terminals, use `cargo run --bin aitm-daemon` and `cargo run --bin aitm-desktop`, respectively. Setting `AITM_HOME` connects processes that share the same directory.
 
-### Observation Doctor
+### Connection Doctor
 
-Open **Settings → Observation · Doctor** or click the connection indicator in the top bar. A read-only diagnosis starts automatically. You can also choose **Run Doctor** in the **Observation Issues** strip in Tree List or Timeline, **Source Doctor** beside a source, or **Doctor** in Session Detail. The scope appears beside the Doctor heading.
+Open **Doctor** in the main toolbar or **Settings → Doctor** for a read-only check. Choose **Source Doctor** beside a source or **Doctor** in Session Detail to narrow the scope. Review the scope beside the heading before choosing a repair.
 
-Doctor checks the collector, version and build, source discovery, and sessions with active observation issues. For Chrome it checks host registration separately from a profile response, matching tab, and observed traffic. Older extensions can answer a profile ping without identifying a tab. **Copy report** copies the same redacted fields as CLI JSON, including timestamps in Unix milliseconds.
+Doctor checks the collector, version and build, source discovery, and source and session connectivity. Connection history shows interruptions, their source, evidence, possible next steps and the next confirmed state where available. For Chrome it checks host registration separately from a profile response, matching tab, and observed traffic. Older extensions can answer a profile ping without identifying a tab. **Copy report** copies the same redacted fields as CLI JSON, including timestamps in Unix milliseconds.
 
 Run the read-only Doctor command for your installation. On Windows, open PowerShell in the extracted ZIP folder containing `aitm.exe` and `Start AITM.cmd`.
 
@@ -123,7 +125,7 @@ In the desktop app, review the target, changes and impact before choosing **Appl
 
 The CLI runs **Doctor Fix** (`--fix`) directly in the requested scope. Doctor checks local sessions against saved provider records and requests snapshots from matching Chrome tabs that are already open. Global and source checks can also restart an offline or replaceable collector and re-register the Chrome host when a relevant extension ID is known. The repair summary shows verified results, unchanged or failed attempts, and remaining session issues. A batch exits with status 0 if at least one repair was verified, even when other issues remain. It exits with status 2 if none were verified.
 
-Doctor Fix never resumes paused sources, clears failed runs, or opens browser tabs. A newer, authoritative idle record can move a session out of Observation Issues while keeping its Gap marks. A confirmed completion or failure keeps its own outcome. Missing tabs, quiet hooks, and missing files cannot establish what happened during a gap.
+Doctor Fix never resumes paused sources, clears failed runs, or opens browser tabs. A newer, authoritative idle record can confirm that work is idle while keeping its connection history. A confirmed completion or failure keeps its own outcome. Missing tabs, quiet hooks, and missing files cannot establish what happened during a gap.
 
 For a newly created `codex exec --json` thread whose stream to `aitm codex` ends early, Doctor can verify the original run's completion from its local Codex rollout. The rollout must establish a single, matching turn that completed after the stream disconnected. Repair preserves the run and its Gap history.
 
@@ -282,7 +284,7 @@ Sessions from Codex, OpenCode, or Hermes whose local metadata includes a parent 
 - **Codex** matches open rollouts against thread IDs to show context usage percentage, input/output/cache tokens, account limits, and reset times.
 - **Antigravity** aggregates per-response usage from open conversation databases while deduplicating repeated records for the same response.
 - **Hermes** displays sessions registered with the current Gateway connection. When an active turn can be confirmed, it is shown as running; otherwise, the last activity timestamp and status verification state are shown.
-- **Copilot CLI, Gemini CLI, Cursor IDE, Droid, Pi, Qwen CLI, Grok Build, and others** are detected from session files correlated with running client processes. For clients that only keep files open briefly, AITM checks session files updated within the last 2 minutes after process startup. Sessions identified only through files are labeled `Observed`.
+- **Copilot CLI, Gemini CLI, Cursor IDE, Droid, Pi, Qwen CLI, Grok Build, and others** are detected from session files correlated with running client processes. For clients that only keep files open briefly, AITM checks session files updated within the last 2 minutes after process startup. A file alone provides no proof of an active turn. Such sessions display **Status unavailable**.
 - When **Orca** reports a client's sessions and task states, AITM displays them in Monitor under that client's name, distinguishes running from waiting states, and reflects termination signals for already-observed sessions.
 - When a single process can be attributed to a single session, AITM displays its PID, child processes, and listening TCP ports. Resource usage for shared processes is shown per source in Performance.
 

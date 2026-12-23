@@ -57,6 +57,9 @@ pub(super) fn steps(s: &Session) -> Vec<Step<'_>> {
     let mut marks = s.activity_marks().peekable();
     let mut steps = Vec::new();
     while let Some((index, m)) = marks.next() {
+        if m.phase == Phase::Gap {
+            continue;
+        }
         let end = marks
             .peek()
             .map(|(_, m)| *m)
@@ -80,6 +83,9 @@ pub(super) fn steps(s: &Session) -> Vec<Step<'_>> {
     }
     for (run_id, run) in &s.runs {
         for (call_id, span) in &run.spans {
+            if span.phase == Phase::Gap {
+                continue;
+            }
             steps.push(Step {
                 id: StepId::Span(run_id.clone(), call_id.clone()),
                 name: if span.name.is_empty() {
@@ -117,9 +123,7 @@ fn track(phase: Phase) -> (&'static str, u32) {
         Phase::Generating => (tr(Msg::CommonModel), 0x82adf5),
         Phase::Waiting | Phase::AgentWaiting | Phase::Blocked => (tr(Msg::CommonWaiting), 0xeab16e),
         Phase::Completed | Phase::Ready => (tr(Msg::DetailResults), 0x70cfb2),
-        Phase::Failed | Phase::Interrupted | Phase::Gap => {
-            (tr(Msg::DetailTimelineIssues), 0xed8d9b)
-        }
+        Phase::Failed | Phase::Interrupted => (tr(Msg::DetailTimelineIssues), 0xed8d9b),
         _ => (tr(Msg::CommonSession), 0xb0b8c5),
     }
 }
@@ -575,9 +579,11 @@ mod tests {
             },
         );
         let steps = steps(&session);
+        assert!(steps.iter().all(|step| step.phase != Phase::Gap));
+        assert_eq!(session.marks.last().unwrap().phase, Phase::Gap);
         assert_eq!(
             steps.iter().map(|s| s.end).collect::<Vec<_>>(),
-            [None, None, None, Some(4000), None]
+            [None, None, None, None]
         );
     }
 

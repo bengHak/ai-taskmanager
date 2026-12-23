@@ -237,7 +237,7 @@ mod tests {
                 Msg::DoctorSummaryIssuesOther,
                 1
             ),
-            "1 problème d'observation"
+            "1 session à vérifier"
         );
         assert_eq!(
             plural_for(
@@ -246,7 +246,7 @@ mod tests {
                 Msg::DoctorSummaryIssuesOther,
                 2
             ),
-            "2 problèmes d'observation"
+            "2 sessions à vérifier"
         );
     }
 

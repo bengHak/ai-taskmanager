@@ -1,6 +1,5 @@
 use super::*;
 use aitm::navigation::BrowserPrompt;
-use aitm::setup::{ChromeHostBinaryStatus, ChromeHostStatus};
 
 type PromptTarget = (Key, String);
 mod history;
@@ -60,7 +59,7 @@ impl HistoryFilter {
         match self {
             Self::Waiting => matches!(phase, Phase::Waiting | Phase::Blocked),
             Self::Results => matches!(phase, Phase::Ready | Phase::Completed),
-            Self::Issues => matches!(phase, Phase::Failed | Phase::Gap | Phase::Interrupted),
+            Self::Issues => matches!(phase, Phase::Failed | Phase::Interrupted),
         }
     }
 }
@@ -88,8 +87,10 @@ fn observed_transition(mark: &aitm::Mark, next: &aitm::Mark) -> bool {
     timed_phase(mark.phase)
         && mark.at > 0
         && next.at > mark.at
-        && ((!mark.run.is_empty() && mark.run == next.run && mark.call == next.call)
-            || (next.phase == Phase::Gap && next.run.is_empty()))
+        && next.phase != Phase::Gap
+        && !mark.run.is_empty()
+        && mark.run == next.run
+        && mark.call == next.call
 }
 
 fn event_timing(mark: &aitm::Mark, newer: Option<&aitm::Mark>, recovered: bool) -> String {
@@ -107,9 +108,7 @@ fn event_timing_for(
         && next.at - mark.at >= 1000
     {
         let span = elapsed_for(next.at.saturating_sub(mark.at), loc);
-        return if next.phase == Phase::Gap {
-            format!("{} {span}", tr_for(loc, Msg::DetailBeforeGap))
-        } else if recovered {
+        return if recovered {
             format!("{} {span}", tr_for(loc, Msg::DetailAfterReconnect))
         } else {
             span
@@ -124,7 +123,8 @@ impl Board {
         if !self.show_prompts
             || !self.detail
             || self.status.is_some()
-            || !s.connected()
+            || !s.has_live_observer_at(now())
+            || self.data.is_paused(&s.source)
             || s.browser_site() != Some("ChatGPT")
         {
             return None;
@@ -431,7 +431,11 @@ impl Board {
         ))
     }
     fn details(&self, s: &Session, c: &Context<Self>) -> Div {
-        let mut body = local::summary(s, c);
+        let mut body = local::summary(
+            s,
+            self.status.is_none() && !self.data.is_paused(&s.source),
+            c,
+        );
         if self
             .expanded
             .contains(&format!("children-{}-{}", s.source, s.id))
@@ -491,6 +495,10 @@ impl Board {
                         .tooltip(tip(id.clone())),
                 );
             }
+            if self.status.is_some() {
+                review = review.when(position > 0, |p| p.child(line())).child(card);
+                continue;
+            }
             let (key, id, value) = ((s.source.clone(), s.id.clone()), id.clone(), !*ack);
             let action = if value {
                 tr(Msg::DetailAcknowledgeResult)
@@ -515,57 +523,14 @@ impl Board {
         review
     }
 
-    fn chrome_host_summary(&self) -> String {
-        match &self.chrome_host {
-            ChromeHostStatus::Registered {
-                binary_status: ChromeHostBinaryStatus::Ready,
-                ..
-            } => tr(Msg::DetailRegisteredOk).into(),
-            ChromeHostStatus::Registered {
-                binary_status: ChromeHostBinaryStatus::NotExecutable,
-                ..
-            } => tr(Msg::DetailExecPermMissing).into(),
-            ChromeHostStatus::Registered {
-                binary_status: ChromeHostBinaryStatus::Missing,
-                ..
-            } => tr(Msg::DetailBinaryReregisterNeeded).into(),
-            ChromeHostStatus::InvalidTransport { .. } => {
-                tr(Msg::DetailBridgeReregisterNeeded).into()
-            }
-            ChromeHostStatus::Invalid(reason) => {
-                format!(
-                    "{} · {}",
-                    tr(Msg::DetailConfigError),
-                    reason.message_for(locale())
-                )
-            }
-            ChromeHostStatus::NotRegistered => tr(Msg::DetailNotRegistered).into(),
-        }
-    }
-
     fn session_status(&self, s: &Session, c: &Context<Self>) -> Div {
         let phase = s.phase();
         let offline = self.status.is_some();
-        let lost = self.observation_lost(s);
-        let acked_issue = !self.collector_lost(s) && s.issue_acknowledged();
+        let confidence = self.confidence(s);
+        let lost = confidence != monitor::Confidence::Known;
         let paused = self.data.is_paused(&s.source);
-        let cause = self.issue_cause(s);
-        let status = if lost {
-            self.observation_issue(s)
-        } else if acked_issue {
-            monitor::acknowledged_issue_label(s)
-        } else if phase == Phase::Discovered {
-            tr(Msg::DetailStatusUnverified)
-        } else {
-            phase.label()
-        };
-        let color = if lost {
-            if !offline && paused { AMBER } else { RED }
-        } else if acked_issue {
-            SUB
-        } else {
-            tone(phase)
-        };
+        let status = confidence.label(s);
+        let color = if lost { SUB } else { tone(phase) };
         let at = now();
         let mut marks = s.activity_marks().rev();
         let mark = marks.next().map(|(_, m)| m).filter(|m| {
@@ -578,13 +543,10 @@ impl Board {
                             && s.agent_state.is_some_and(|state| state.phase() == phase))
                 })
         });
-        let has_gap_state = lost || (acked_issue && s.observation_lost());
-        let timing = if has_gap_state && !offline {
-            monitor::last_signal(s, at)
-        } else if !has_gap_state && !s.connected() && s.last > 0 {
-            Some(format!("{} {}", tr(Msg::DetailLastObserved), clock(s.last)))
+        let timing = if lost {
+            monitor::last_confirmed(s, at, locale())
         } else if let Some(mark) =
-            mark.filter(|_| !has_gap_state && !offline && s.connected() && timed_phase(phase))
+            mark.filter(|_| !lost && !offline && s.connected() && timed_phase(phase))
             && mark.at > 0
             && mark.at <= at
         {
@@ -600,27 +562,19 @@ impl Board {
                 },
                 elapsed(at - mark.at)
             ))
-        } else if let Some(mark) = mark.filter(|_| phase.settled() && !has_gap_state && !offline) {
+        } else if let Some(mark) = mark.filter(|_| phase.settled() && !lost && !offline) {
             Some(clock(mark.at))
-        } else if phase == Phase::Discovered
-            && !has_gap_state
-            && !offline
-            && let Some(activity) = s.local.as_ref().and_then(|d| d.activity_at)
-        {
-            let span = elapsed(at - activity);
-            Some(fmt(Msg::DetailLastActiveAgo, &[("span", &span)]))
-        } else if s.last > 0 {
-            Some(format!("{} {}", tr(Msg::MonitorLastSignal), clock(s.last)))
         } else {
-            None
+            s.confirmed_at()
+                .map(|at| format!("{} {}", tr(Msg::DetailLastObserved), clock(at)))
         };
         let mut card = col()
             .gap(px(3.))
             .p(px(density::CARD_PAD))
             .rounded(px(density::CARD_RADIUS))
             .border_1()
-            .border_color(if has_gap_state {
-                tint(RED, 0.38)
+            .border_color(if lost {
+                rgb(BORDER_CARD)
             } else if !s.results.is_empty() && unread_count(s) > 0 {
                 tint(BLUE, 0.35)
             } else if monitor::waiting_reason(s).is_some() {
@@ -641,16 +595,10 @@ impl Board {
                     )
                     .when_some(timing, |r, timing| r.child(mono(timing, 10.5, MUTED))),
             );
-        if has_gap_state {
-            card = card.child(pair(tr(Msg::DetailLastState), phase.label()));
-            if s.last > 0 && !offline {
-                card = card.child(pair(tr(Msg::MonitorLastSignal), clock(s.last)));
-            }
-        }
-        if let Some(reason) = monitor::waiting_reason(s) {
+        if !lost && let Some(reason) = monitor::waiting_reason(s) {
             card =
                 card.child(pair(tr(Msg::DetailWaitReason), reason.to_owned()).whitespace_normal());
-        } else if !has_gap_state
+        } else if !lost
             && let Some(operation) = s.local.as_ref().and_then(|d| d.last_operation.as_ref())
         {
             card = card.child(
@@ -661,195 +609,15 @@ impl Board {
                 .whitespace_normal(),
             );
         }
-        if has_gap_state
-            && s.observation_lost()
-            && let Some((_, mark)) = s
-                .activity_marks()
-                .rev()
-                .find(|(_, m)| m.phase == Phase::Gap)
-        {
-            card = card.child(
-                pair(
-                    tr(Msg::DetailConnection),
-                    format!(
-                        "{} · {}",
-                        display_service_name(&s.source),
-                        display_evidence(&mark.evidence)
-                    ),
-                )
-                .whitespace_normal(),
-            );
-        }
-        if cause == Some(monitor::IssueCause::BrowserLost) {
-            card = card.child(
-                pair(tr(Msg::DetailChromeBridge), self.chrome_host_summary()).whitespace_normal(),
-            );
-        }
-        if acked_issue {
-            card = card.child(txt(tr(Msg::DetailIssueAckedBanner), 11., MUTED).whitespace_normal());
-        }
-        if let Some(cause) = cause {
-            let key = (s.source.clone(), s.id.clone());
-            let mut actions = row().mt(px(5.)).flex_wrap().gap(px(6.));
-            match cause {
-                monitor::IssueCause::CollectorOffline => {
-                    actions = actions.child(button(
-                        "detail-restart-collector",
-                        tr(Msg::CommonRestartCollector),
-                        true,
-                        c,
-                        |b, _, c| b.restart_collector(c),
-                    ));
-                }
-                monitor::IssueCause::Paused => {
-                    let resume_source = s.source.clone();
-                    let ack_key = key.clone();
-                    actions = actions
-                        .child(button(
-                            "detail-resume-observe",
-                            tr(Msg::CommonResume),
-                            true,
-                            c,
-                            move |b, _, c| b.resume_observation(resume_source.clone(), c),
-                        ))
-                        .child(button(
-                            "detail-ack-issue",
-                            if acked_issue {
-                                tr(Msg::DetailUndoIssueAck)
-                            } else {
-                                tr(Msg::CommonAckIssue)
-                            },
-                            false,
-                            c,
-                            move |b, _, c| b.ack_issue(&ack_key, !acked_issue, c),
-                        ));
-                }
-                monitor::IssueCause::BrowserLost => {
-                    let host_ready = self.chrome_host.is_ready();
-                    let can_repair = self.chrome_host.extension_id().is_some()
-                        && self.aitm_binary_path().is_some();
-                    if !host_ready {
-                        if can_repair {
-                            actions = actions.child(button(
-                                "detail-repair-chrome-host",
-                                tr(Msg::DetailReregisterBridge),
-                                true,
-                                c,
-                                |b, w, c| b.review_chrome_host(w, c),
-                            ));
-                        } else {
-                            actions = actions.child(button(
-                                "detail-chrome-setup",
-                                tr(Msg::DetailChromeSetup),
-                                true,
-                                c,
-                                |b, _, _| {
-                                    b.open_settings(SettingsSection::Connections);
-                                    b.expanded.insert("chrome".into());
-                                },
-                            ));
-                        }
-                    }
-                    let sync_key = key.clone();
-                    let reopen_key = key.clone();
-                    let ack_key = key.clone();
-                    actions = actions
-                        .child(button(
-                            "detail-resync-browser",
-                            if self.browser_syncing.as_ref() == Some(&key) {
-                                tr(Msg::DetailRequestingSnapshot)
-                            } else {
-                                tr(Msg::DetailResyncSnapshot)
-                            },
-                            host_ready && !acked_issue,
-                            c,
-                            move |b, _, c| b.resync_browser(sync_key.clone(), c),
-                        ))
-                        .when(Self::original(s).is_some(), |r| {
-                            r.child(button(
-                                "detail-reopen-browser",
-                                tr(Msg::DetailReopenChat),
-                                false,
-                                c,
-                                move |b, _, c| b.reopen_browser(reopen_key.clone(), c),
-                            ))
-                        })
-                        .child(button(
-                            "detail-ack-issue",
-                            if acked_issue {
-                                tr(Msg::DetailUndoIssueAck)
-                            } else {
-                                tr(Msg::CommonAckIssue)
-                            },
-                            false,
-                            c,
-                            move |b, _, c| b.ack_issue(&ack_key, !acked_issue, c),
-                        ));
-                }
-                monitor::IssueCause::LocalLost => {
-                    let ack_key = key.clone();
-                    actions = actions
-                        .child(button(
-                            "detail-rescan-local",
-                            if self.rescanning {
-                                tr(Msg::DetailRescanning)
-                            } else {
-                                tr(Msg::DetailRescan)
-                            },
-                            !acked_issue,
-                            c,
-                            |b, _, c| b.rescan_local(c),
-                        ))
-                        .child(button(
-                            "detail-ack-issue",
-                            if acked_issue {
-                                tr(Msg::DetailUndoIssueAck)
-                            } else {
-                                tr(Msg::CommonAckIssue)
-                            },
-                            false,
-                            c,
-                            move |b, _, c| b.ack_issue(&ack_key, !acked_issue, c),
-                        ));
-                }
-                monitor::IssueCause::Failed => {
-                    if !offline {
-                        let ack_key = key.clone();
-                        actions = actions.child(button(
-                            "detail-ack-issue",
-                            if acked_issue {
-                                tr(Msg::DetailUndoIssueAck)
-                            } else {
-                                tr(Msg::CommonAckIssue)
-                            },
-                            !acked_issue,
-                            c,
-                            move |b, _, c| b.ack_issue(&ack_key, !acked_issue, c),
-                        ));
-                        if s.browser_site().is_none() {
-                            actions = actions.child(button(
-                                "detail-rescan-local",
-                                if self.rescanning {
-                                    tr(Msg::DetailRescanning)
-                                } else {
-                                    tr(Msg::DetailRescan)
-                                },
-                                false,
-                                c,
-                                |b, _, c| b.rescan_local(c),
-                            ));
-                        }
-                    }
-                }
-            }
-            actions = actions.child(button(
-                "review-source",
-                tr(Msg::DetailCheckConnection),
+        if paused && !offline {
+            let source = s.source.clone();
+            card = card.child(button(
+                "detail-resume",
+                tr(Msg::CommonResume),
                 false,
                 c,
-                move |b, _, c| b.open_doctor(key.0.clone(), Some(key.1.clone()), c),
+                move |b, _, c| b.resume_observation(source.clone(), c),
             ));
-            card = card.child(actions);
         }
         if !s.results.is_empty() {
             card = card.child(self.result_review(s, c));
@@ -905,39 +673,25 @@ impl Board {
         let width = width.min(1320.);
         let phase = s.phase();
         let offline = self.status.is_some();
-        let lost = self.observation_lost(s);
-        let acked_issue = !self.collector_lost(s) && s.issue_acknowledged();
+        let confidence = self.confidence(s);
+        let lost = confidence != monitor::Confidence::Known;
         let paused = self.data.is_paused(&s.source);
-        let cause = self.issue_cause(s);
-        let unread = unread_count(s);
         let status_label = if lost {
-            self.observation_issue(s)
-        } else if acked_issue {
-            monitor::acknowledged_issue_label(s)
-        } else if let Some(reason) = monitor::waiting_reason(s) {
-            reason
-        } else if unread > 0 && monitor::category(s) == 2 {
-            tr(Msg::CommonUnreadResult)
-        } else if phase == Phase::Discovered {
-            tr(Msg::DetailStatusUnverified)
+            confidence.label(s)
         } else {
-            phase.label()
+            monitor::waiting_reason(s).unwrap_or_else(|| confidence.label(s))
         };
-        let status_color = if lost {
-            if !offline && paused { AMBER } else { RED }
-        } else if acked_issue {
-            SUB
-        } else if unread > 0 && monitor::category(s) == 2 {
-            BLUE
-        } else {
-            tone(phase)
-        };
+        let status_color = if lost { SUB } else { tone(phase) };
         let source_text = branch_label(s).map_or_else(
             || display_service_name(source_label(s)).into_owned(),
             |b| format!("{} · {b}", display_service_name(source_label(s))),
         );
-        let observed_clock =
-            (s.last > 0).then(|| format!("{} {}", tr(Msg::MonitorObserved), clock(s.last)));
+        let observed_clock = if lost {
+            monitor::last_confirmed(s, now(), locale())
+        } else {
+            s.confirmed_at()
+                .map(|at| format!("{} {}", tr(Msg::MonitorObserved), clock(at)))
+        };
 
         let mut chrome = row().gap(px(6.));
         if !compact_window {
@@ -1132,6 +886,34 @@ impl Board {
             .px(px(pad))
             .pt(px(if wide { 22. } else { 10. }))
             .pb(px(6.));
+        if phase == Phase::Failed {
+            let evidence = s
+                .marks
+                .iter()
+                .rev()
+                .find(|m| {
+                    m.phase == Phase::Failed
+                        && s.current().is_none_or(|run| {
+                            s.runs.get(&m.run).is_some_and(|r| std::ptr::eq(run, r))
+                        })
+                })
+                .map(|m| m.evidence.trim())
+                .filter(|e| !e.is_empty() && *e != "구조화 이벤트");
+            let reason = evidence.map_or_else(
+                || tr(Msg::DetailFailureUnspecified).to_owned(),
+                |e| display_evidence(e).into_owned(),
+            );
+            body = body.child(
+                col()
+                    .w_full()
+                    .gap(px(4.))
+                    .child(
+                        txt(tr(Msg::DetailFailureReason), 11.5, SUB)
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(txt(reason, 12.5, TEXT).whitespace_normal()),
+            );
+        }
         body = body.children(self.summary_detail(s, c));
         let jump = self
             .return_notice
@@ -1164,15 +946,10 @@ impl Board {
             body = body.child(row().flex_wrap().flex_none().child(fb));
         }
 
-        // Contextual diagnostic / result review card when attention, recovery,
-        // results, inactive history, or unverified status exist.
-        let needs_status_card = lost
-            || acked_issue
-            || cause.is_some()
+        let needs_status_card = paused
             || !s.results.is_empty()
-            || !s.connected()
-            || phase == Phase::Discovered
-            || monitor::waiting_reason(s).is_some()
+            || (!s.connected() && phase.settled() && phase != Phase::Failed)
+            || (!lost && monitor::waiting_reason(s).is_some())
             || (s.source == "Claude Code"
                 && !s.id.is_empty()
                 && s.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
@@ -1183,7 +960,7 @@ impl Board {
             width - pad * 2. - CARD_CONTENT_INSET,
         );
         body = body.child(chart.render(self, w, c));
-        let prompt = if self.show_prompts && self.status.is_none() && s.connected() && !paused {
+        let prompt = if self.show_prompts && !lost && !offline && s.connected() && !paused {
             if s.browser_site() == Some("ChatGPT") {
                 Some(self.chrome_prompt_section(s, c))
             } else {
@@ -1278,9 +1055,13 @@ impl Board {
                         ))
                         .child(txt(name, 12., TEXT).flex_1().truncate())
                         .child(txt(
-                            child.phase().label(),
+                            self.confidence(child).label(child),
                             11.,
-                            tone(child.phase()),
+                            if self.confidence(child) == monitor::Confidence::Known {
+                                tone(child.phase())
+                            } else {
+                                SUB
+                            },
                         )),
                     );
                 }
@@ -1328,13 +1109,13 @@ mod tests {
     }
 
     #[test]
-    fn durations_end_at_the_gap_and_restart_after_reconnection() {
+    fn durations_require_verified_transitions_and_restart_after_reconnection() {
         aitm::locale::with_thread_locale(aitm::locale::Locale::Ko, || {
             let waiting = mark(Phase::Waiting, 1_000, "run");
             let gap = mark(Phase::Gap, 26_000, "");
             let recovered = mark(Phase::Generating, 86_000, "run");
             let finished = mark(Phase::Completed, 96_000, "run");
-            assert_eq!(event_timing(&waiting, Some(&gap), false), "공백 전 25초");
+            assert_eq!(event_timing(&waiting, Some(&gap), false), clock(waiting.at));
             assert_eq!(event_timing(&gap, Some(&recovered), false), clock(gap.at));
             assert_eq!(
                 event_timing(&recovered, Some(&finished), true),
@@ -1364,14 +1145,14 @@ mod tests {
     }
 
     #[test]
-    fn event_timing_for_english_formats_gap_and_reconnect_durations() {
+    fn english_never_extends_elapsed_work_to_an_unverified_disconnect() {
         let waiting = mark(Phase::Waiting, 1_000, "run");
         let gap = mark(Phase::Gap, 26_000, "");
         let recovered = mark(Phase::Generating, 86_000, "run");
         let finished = mark(Phase::Completed, 96_000, "run");
         assert_eq!(
             super::event_timing_for(&waiting, Some(&gap), false, aitm::locale::Locale::En),
-            "Before gap 25s"
+            clock(waiting.at)
         );
         assert_eq!(
             super::event_timing_for(&recovered, Some(&finished), true, aitm::locale::Locale::En),

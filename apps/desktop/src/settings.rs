@@ -242,19 +242,7 @@ impl Board {
             let selected = self.settings_section == section;
             let show_update_dot =
                 section == SettingsSection::General && self.update_status.has_available_update();
-            let show_issue_dot = section == SettingsSection::Observation
-                && (self.status.is_some()
-                    || self.data.sessions.iter().any(|s| {
-                        s.has_unacknowledged_issue()
-                            && !(self.data.is_paused(&s.source) && aitm::doctor::pause_only(s))
-                    }));
-            let nav_dot = if show_update_dot {
-                Some(ACCENT)
-            } else if show_issue_dot {
-                Some(RED)
-            } else {
-                None
-            };
+            let nav_dot = show_update_dot.then_some(ACCENT);
             nav = nav.child(
                 control(
                     format!("settings-{}", section.name()),
@@ -321,7 +309,7 @@ impl Board {
             format!("‹  {}", Page::Monitor.name()),
             false,
             c,
-            |b, _, _| b.back_from_doctor(),
+            |b, w, c| b.back_from_doctor(w, c),
         ));
         if self.settings_section == SettingsSection::Observation {
             route = route.child(button(
@@ -1014,38 +1002,15 @@ impl Board {
 
         let prefs = top_bar::preferences();
         let selected = prefs.mode;
-        let (live_running, live_issues) = top_bar::live_counts(&self.data, self.status.is_some());
-        let is_sample_preview = live_running == 0 && live_issues == 0;
+        let live_running = top_bar::live_count(&self.data, self.status.is_some());
+        let offline = self.status.is_some();
+        let is_sample_preview = !offline && live_running == 0;
         let preview_running = if live_running > 0 { live_running } else { 3 };
-        let preview_issues = if live_issues > 0 { live_issues } else { 1 };
 
-        let live_running_s = live_running.to_string();
+        let live_running_s = monitor::count_text(monitor::RUNNING_GROUP, live_running, offline);
+        let preview_running_s =
+            monitor::count_text(monitor::RUNNING_GROUP, preview_running, offline);
         let running_chip_text = fmt(Msg::TopBarHeaderRunningCount, &[("count", &live_running_s)]);
-        let issue_chip_text = plural(
-            Msg::TopBarIssueLabelOne,
-            Msg::TopBarIssueLabelOther,
-            live_issues,
-        );
-        let preview_issue_pill_label = plural(
-            Msg::TopBarIssueLabelOne,
-            Msg::TopBarIssueLabelOther,
-            preview_issues,
-        );
-
-        let compact_issue_badge = |count: usize| {
-            row()
-                .flex_none()
-                .h(px(18.))
-                .px(px(6.))
-                .gap(px(4.))
-                .rounded_full()
-                .bg(tint(RED, 0.20))
-                .border_1()
-                .border_color(tint(RED, 0.48))
-                .child(div().flex_none().size(px(6.)).rounded_full().bg(rgb(RED)))
-                .child(mono(count.to_string(), 10.5, RED).font_weight(FontWeight::BOLD))
-        };
-
         let collapsed_stage = match selected {
             Mode::Auto => row()
                 .w_full()
@@ -1088,12 +1053,9 @@ impl Board {
                             row()
                                 .gap(px(6.))
                                 .child(
-                                    mono(preview_running.to_string(), 11.5, GREEN)
+                                    mono(preview_running_s.clone(), 11.5, GREEN)
                                         .font_weight(FontWeight::BOLD),
                                 )
-                                .when(prefs.show_issue_indicator, |r| {
-                                    r.child(compact_issue_badge(preview_issues))
-                                })
                                 .child(glyph("chevron-down", SUB, 10.5)),
                         ),
                 ),
@@ -1128,13 +1090,10 @@ impl Board {
                                 .rounded(px(7.))
                                 .bg(tint(GREEN, 0.16))
                                 .child(
-                                    mono(preview_running.to_string(), 11., GREEN)
+                                    mono(preview_running_s.clone(), 11., GREEN)
                                         .font_weight(FontWeight::BOLD),
                                 ),
                         )
-                        .when(prefs.show_issue_indicator, |r| {
-                            r.child(compact_issue_badge(preview_issues))
-                        })
                         .child(glyph("chevron-down", SUB, 10.5)),
                 ),
             Mode::Menu => row()
@@ -1159,20 +1118,9 @@ impl Board {
                         .border_color(rgb(LINE))
                         .child(glyph("activity", GREEN, 13.))
                         .child(
-                            mono(preview_running.to_string(), 11.5, TEXT)
+                            mono(preview_running_s.clone(), 11.5, TEXT)
                                 .font_weight(FontWeight::SEMIBOLD),
-                        )
-                        .when(prefs.show_issue_indicator, |r| {
-                            r.child(
-                                row()
-                                    .gap(px(3.))
-                                    .child(div().size(px(6.)).rounded_full().bg(rgb(RED)))
-                                    .child(
-                                        mono(preview_issues.to_string(), 11., RED)
-                                            .font_weight(FontWeight::BOLD),
-                                    ),
-                            )
-                        }),
+                        ),
                 ),
             Mode::Off => row()
                 .w_full()
@@ -1188,7 +1136,6 @@ impl Board {
         };
 
         let mut preview_rows: Vec<(String, String, String, Option<String>)> = Vec::new();
-        let offline = self.status.is_some();
         if !offline {
             let mut running: Vec<&Session> = self
                 .data
@@ -1212,7 +1159,7 @@ impl Board {
                 preview_rows.push((session_label(s), meta, s.phase().label().to_owned(), metric));
             }
         }
-        if preview_rows.is_empty() {
+        if is_sample_preview {
             preview_rows.push((
                 tr(Msg::SettingsPreviewRowPayments).into(),
                 "Codex · main".into(),
@@ -1227,7 +1174,6 @@ impl Board {
             ));
         }
 
-        let preview_running_s = preview_running.to_string();
         let limit_s = prefs.row_limit.to_string();
         let expanded_header_label = fmt(
             Msg::SettingsPreviewExpandedHeader,
@@ -1250,25 +1196,7 @@ impl Board {
                     .gap(px(8.))
                     .child(row().gap(px(6.)).child(dot(GREEN)).child(
                         txt(expanded_header_label, 11.5, SUB).font_weight(FontWeight::SEMIBOLD),
-                    ))
-                    .when(prefs.show_issue_indicator, |r| {
-                        r.child(
-                            row()
-                                .flex_none()
-                                .px(px(8.))
-                                .py(px(2.))
-                                .gap(px(5.))
-                                .rounded_full()
-                                .bg(tint(RED, 0.16))
-                                .border_1()
-                                .border_color(tint(RED, 0.45))
-                                .child(glyph("unplug", RED, 11.))
-                                .child(
-                                    txt(preview_issue_pill_label.clone(), 11., RED)
-                                        .font_weight(FontWeight::SEMIBOLD),
-                                ),
-                        )
-                    }),
+                    )),
             );
         for (title, meta, phase, metric) in preview_rows {
             expanded_preview = expanded_preview.child(
@@ -1344,7 +1272,6 @@ impl Board {
                                 running_chip_text,
                                 if live_running > 0 { GREEN } else { SUB },
                             ))
-                            .when(live_issues > 0, |r| r.child(tag(issue_chip_text, RED)))
                             .when(is_sample_preview, |r| {
                                 r.child(tag(tr(Msg::SettingsSamplePreview), MUTED))
                             }),
@@ -1452,10 +1379,6 @@ impl Board {
                 .py(px(10.))
                 .child(txt(tr(Msg::SettingsInactiveSaved), 12., SUB).whitespace_normal());
             for (label, state) in [
-                (
-                    Msg::SettingsShowIssueIndicator,
-                    value(prefs.show_issue_indicator),
-                ),
                 (Msg::SettingsMaxRunningSessions, prefs.row_limit.to_string()),
                 (Msg::SettingsShowLiveMetrics, value(prefs.show_metrics)),
                 (Msg::SettingsExpandNotchHover, value(prefs.hover_expand)),
@@ -1469,32 +1392,6 @@ impl Board {
             return body.child(saved);
         }
         body.child(
-            row()
-                .py(px(8.))
-                .gap(px(16.))
-                .border_b_1()
-                .border_color(rgb(BORDER_SUBTLE))
-                .child(preference_title(
-                    tr(Msg::SettingsShowIssueIndicator),
-                    tr(Msg::SettingsShowIssueIndicatorDesc),
-                ))
-                .child(setting_switch(
-                    "top-bar-issue-indicator",
-                    tr(Msg::SettingsShowIssueIndicator),
-                    prefs.show_issue_indicator,
-                    c,
-                    |b, _, c| {
-                        let next = !top_bar::preferences().show_issue_indicator;
-                        b.notice = top_bar::set_show_issue_indicator(next, c)
-                            .err()
-                            .map_or_else(String::new, |e| {
-                                let err_s = e.to_string();
-                                fmt(Msg::SettingsSaveIssueIndicatorFailed, &[("err", &err_s)])
-                            });
-                    },
-                )),
-        )
-        .child(
             txt(tr(Msg::SettingsExpandedPanelOptions), 11., MUTED)
                 .font_weight(FontWeight::SEMIBOLD)
                 .pt(px(8.))

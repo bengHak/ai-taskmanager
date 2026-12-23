@@ -28,7 +28,7 @@ Codex / bengHak/pencilstudio-app-redesign
 | Active request detected, but input cannot be linked | Existing metadata | `Unable to inspect input for the current request` |
 | Collection disabled for a supported source | Existing metadata | Shown only while active: `Prompt preview is off` with link to Settings |
 | Source or version does not provide input | Existing metadata | Shown only while active: `This source does not provide request previews` |
-| Observation lost or paused | Corresponding observation status | Connection guidance; clears previously displayed request input from screen |
+| Connection lost or source paused | Status unavailable or Paused | Clear the previous request input until the session can be verified again |
 
 When opening a run from a historical timeline bar or from History, Detail displays that run's evidence and metrics. Attachment-only inputs display `Attachment-only request` only when explicitly confirmed by the provider.
 
