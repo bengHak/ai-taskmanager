@@ -225,6 +225,11 @@ pub struct Metrics {
     pub cache_hit_rate: Option<f64>,
     pub unknown_cache_records: usize,
 }
+fn has_cache_split(v: &Record) -> bool {
+    matches!(v.client.as_str(), "codex" | "claude" | "pi" | "gemini")
+        || (v.cache_read > 0 && v.cache_write > 0)
+}
+
 impl Metrics {
     pub fn observed_sessions(&self) -> Option<usize> {
         (self.sessions > 0 || (!self.unidentified_session && self.requests.is_none()))
@@ -283,9 +288,7 @@ impl Metrics {
             let denom = self.input.unwrap_or(0) as f64
                 + self.cache_read.unwrap_or(0) as f64
                 + self.cache_write.unwrap_or(0) as f64;
-            let split = matches!(v.client.as_str(), "codex" | "claude" | "pi" | "gemini")
-                || (v.cache_read > 0 && v.cache_write > 0);
-            if !split {
+            if !has_cache_split(v) {
                 self.unknown_cache_records += 1;
             }
             self.cache_hit_rate = (denom > 0. && self.unknown_cache_records == 0)
@@ -796,10 +799,12 @@ pub use series::{CategoryGrid, CategorySeries, Interval, SeriesCell};
 /// Scriptable consumer of the same immutable observations as the desktop.
 pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     use anyhow::{Context, bail, ensure};
-    const HELP: &str = "usage: aitm usage dashboard [--query JSON] [--all] [--refresh [--wait SECONDS]] [--compare-models | --compare-sessions] [--json]
+    use comparison::Mode;
+    const HELP: &str = "usage: aitm usage dashboard [--query JSON] [--all] [--refresh [--wait SECONDS]] [--compare-models | --compare-sessions | --compare-components] [--json]
 --compare-models ranks provider/model pairs by signed token change.
 --compare-sessions ranks sessions for one pair, e.g. --query '{\"models\":[[\"openai\",\"gpt-5\"]]}'.
-Both compare the preceding equal number of local dates. Use a finite period (default:
+--compare-components compares fresh input and output for one pair with cache and reasoning separate.
+Each compares the preceding equal number of local dates. Use a finite period (default:
 Week) without a date scope. Filters apply to both periods. Add --json for comparison JSON.";
     let mut compare = None;
     let mut json = false;
@@ -816,12 +821,12 @@ Week) without a date scope. Filters apply to both periods. Add --json for compar
                 all = true;
                 query.period = Period::All;
             }
-            "--compare-models" | "--compare-sessions" => {
+            "--compare-models" | "--compare-sessions" | "--compare-components" => {
                 ensure!(compare.is_none(), "choose only one comparison");
-                compare = Some(if arg == "--compare-models" {
-                    Group::Model
-                } else {
-                    Group::Session
+                compare = Some(match arg.as_str() {
+                    "--compare-models" => Mode::Models,
+                    "--compare-sessions" => Mode::Sessions,
+                    _ => Mode::Components,
                 });
             }
             "--json" => json = true,
@@ -850,12 +855,15 @@ Week) without a date scope. Filters apply to both periods. Add --json for compar
     }
     ensure!(
         !json || compare.is_some(),
-        "--json requires --compare-models or --compare-sessions (ordinary dashboard output is already JSON)"
+        "--json requires --compare-models, --compare-sessions or --compare-components (ordinary dashboard output is already JSON)"
     );
-    if let Some(group) = compare {
-        query.group = group;
+    if let Some(mode) = compare {
+        query.group = match mode {
+            Mode::Sessions => Group::Session,
+            Mode::Models | Mode::Components => Group::Model,
+        };
         ensure!(!all, "comparison requires a finite period");
-        comparison::validate(&query)?;
+        comparison::validate(&query, mode)?;
     }
     let zone = system_zone().context("local time zone unavailable")?;
     let (page, fallback) = match wait {
@@ -880,14 +888,14 @@ Week) without a date scope. Filters apply to both periods. Add --json for compar
     let index = page
         .revision
         .map(|_| Index::with_workspaces(page.rows, zone, workspaces));
-    if compare.is_some() {
+    if let Some(mode) = compare {
         return comparison::Snapshot {
             status: page.status,
             collected_at_ms: page.revision,
             local_fallback: fallback,
             timezone: zone.name(),
         }
-        .print(&query, index.as_ref(), today, json);
+        .print(&query, index.as_ref(), today, mode, json);
     }
     let report = index.map(|index| index.report(&query, today));
     println!(

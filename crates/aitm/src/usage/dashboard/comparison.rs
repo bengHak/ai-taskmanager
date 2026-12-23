@@ -1,5 +1,5 @@
 //! Compare two filtered reports from one immutable dashboard snapshot.
-use super::{Group, Index, Key, NaiveDate, Period, Query, Serialize};
+use super::{Index, Key, NaiveDate, Period, Query, Serialize};
 use crate::{
     tool_calls::{redact_summary, session_reference},
     usage::Status,
@@ -7,7 +7,16 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 
-pub(super) fn validate(q: &Query) -> Result<()> {
+mod components;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Models,
+    Sessions,
+    Components,
+}
+
+pub(super) fn validate(q: &Query, mode: Mode) -> Result<()> {
     ensure!(
         q.period != Period::All,
         "comparison requires a finite period"
@@ -19,10 +28,14 @@ pub(super) fn validate(q: &Query) -> Result<()> {
         )),
         "remove date-specific scope filters before comparing periods"
     );
-    if q.group == Group::Session {
+    if mode != Mode::Models {
+        let flag = match mode {
+            Mode::Sessions => "--compare-sessions",
+            _ => "--compare-components",
+        };
         ensure!(
             q.models.len() == 1,
-            "--compare-sessions requires exactly one provider/model pair in the query models filter"
+            "{flag} requires exactly one provider/model pair in the query models filter"
         );
         let (provider, model) = q.models.first().unwrap();
         ensure!(
@@ -129,6 +142,13 @@ struct Comparison {
     rows: Vec<Row>,
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Report {
+    Ranked(Comparison),
+    Components(components::Comparison),
+}
+
 fn compare(index: &Index, q: &Query, today: NaiveDate, previous: Period) -> Comparison {
     let mut total = Change::default();
     let mut unattributed = None;
@@ -193,6 +213,7 @@ impl Snapshot {
         q: &Query,
         index: Option<&Index>,
         today: NaiveDate,
+        mode: Mode,
         json: bool,
     ) -> Result<()> {
         let previous = q
@@ -201,7 +222,10 @@ impl Snapshot {
             .context("no representable preceding date range")?;
         let current_dates = q.period.dates(today).unwrap();
         let previous_dates = previous.dates(today).unwrap();
-        let report = index.map(|index| compare(index, q, today, previous));
+        let report = index.map(|index| match mode {
+            Mode::Components => Report::Components(components::compare(index, q, today, previous)),
+            _ => Report::Ranked(compare(index, q, today, previous)),
+        });
         // Never echo free text, session identifiers or workspace labels.
         let scope: Vec<_> = q
             .scope
@@ -223,7 +247,7 @@ impl Snapshot {
             })
             .collect();
         let search = !q.search.trim().is_empty();
-        let sessions = q.group == Group::Session;
+        let sessions = mode == Mode::Sessions;
         if json {
             #[derive(Serialize)]
             struct Document<'a> {
@@ -235,7 +259,7 @@ impl Snapshot {
                 previous_dates: (NaiveDate, NaiveDate),
                 current_dates: (NaiveDate, NaiveDate),
                 filters: serde_json::Value,
-                report: Option<Comparison>,
+                report: Option<Report>,
             }
             let filters = serde_json::json!({"clients":q.clients,"providers":q.providers,"models":q.models,
                 "scope":scope,"search_applied":search});
@@ -243,7 +267,11 @@ impl Snapshot {
                 "{}",
                 serde_json::to_string(&Document {
                     version: 1,
-                    comparison: sessions.then_some("sessions"),
+                    comparison: match mode {
+                        Mode::Models => None,
+                        Mode::Sessions => Some("sessions"),
+                        Mode::Components => Some("components"),
+                    },
                     snapshot: self,
                     previous_dates,
                     current_dates,
@@ -255,7 +283,11 @@ impl Snapshot {
         }
         println!(
             "Observed tokens by {} ({}, {:?}{})",
-            if sessions { "session" } else { "model" },
+            match mode {
+                Mode::Models => "model",
+                Mode::Sessions => "session",
+                Mode::Components => "component",
+            },
             self.timezone,
             self.status,
             if self.local_fallback {
@@ -272,7 +304,9 @@ impl Snapshot {
             "Clients: {:?}  Providers: {:?}  Models: {:?}  Scope: {:?}  Search applied: {search}  (empty = all)",
             q.clients, q.providers, q.models, scope
         );
-        if let Some(report) = report {
+        if let Some(Report::Components(report)) = report {
+            report.print();
+        } else if let Some(Report::Ranked(report)) = report {
             println!(
                 "{:>12} {:>12} {:>12}  {}",
                 "Previous",
@@ -314,7 +348,7 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::usage::events::Record;
+    use crate::usage::{dashboard::Group, events::Record};
     use chrono::DateTime;
 
     #[test]

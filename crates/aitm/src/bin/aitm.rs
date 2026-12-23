@@ -5,7 +5,7 @@ use std::io::{self, BufRead, Read, Write};
 #[path = "aitm/snapshot.rs"]
 mod snapshot;
 
-const HELP: &str = "Usage: aitm doctor [--source SOURCE] [--session ID] [--json] [--fix | --repair ACTION] | chrome unregister | snapshot [--running-models | --running-sessions | --waiting-models | --waiting-sessions] [--json] | rescan | monitor-clients | usage [dashboard [--compare-models | --compare-sessions] [--json] | subscriptions | --client ID] [--search TEXT] [--page N] [--refresh] | tool-calls [--help] | replay [--client ID] < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT | ack-issue/undo-issue SOURCE SESSION | ack-all-issues | focus/refresh-browser/reopen-browser SOURCE SESSION | update [--check] [--json] [--yes]";
+const HELP: &str = "Usage: aitm doctor [--source SOURCE] [--session ID] [--json] [--fix | --repair ACTION] | chrome unregister | snapshot [--running-models | --running-sessions | --waiting-models | --waiting-sessions] [--json] | rescan | monitor-clients | usage [dashboard [--compare-models | --compare-sessions | --compare-components] [--json] | subscriptions | --client ID] [--search TEXT] [--page N] [--refresh] | tool-calls [--help] | replay [--client ID] < events.jsonl | hook | demo | observe/unobserve SOURCE | ack/undo SOURCE SESSION RESULT | ack-issue/undo-issue SOURCE SESSION | ack-all-issues | focus/refresh-browser/reopen-browser SOURCE SESSION | update [--check] [--json] [--yes]";
 
 #[cfg(windows)]
 #[path = "aitm/windows_preview.rs"]

@@ -157,6 +157,101 @@ def exercise_session_changes(cli, env, codex):
     print("Packaged session comparison passed date boundaries, filters, new and missing sessions, and privacy.")
 
 
+def exercise_component_changes(cli, env, codex):
+    """Use real Codex nested counters, including both edges of each Seoul period."""
+    model = "gpt-5.1"
+    query = dict(period={"Custom": ["2026-12-10", "2026-12-11"]}, clients=["codex"],
+                 models=[["openai", model]])
+    command = [cli, "usage", "dashboard", "--compare-components"]
+    other = THREAD[:-1] + "2"
+
+    def seed(thread, events):
+        rows = [dict(type="session_meta", payload=dict(id=thread, model_provider="openai",
+                                                       cwd="/private-workspace"))]
+        for stamp, name, usage in events:
+            t = f"2026-12-{stamp}Z"
+            rows.extend([
+                dict(type="turn_context", timestamp=t, payload=dict(model=name)),
+                dict(type="event_msg", timestamp=t, payload=dict(type="token_count", info=dict(
+                    last_token_usage=usage))),
+            ])
+        put(codex.with_name(codex.name.replace(THREAD, thread)), "".join(json.dumps(r) + "\n" for r in rows))
+
+    def read(*flags, **filters):
+        args = [*command, "--query", json.dumps(dict(query, **filters)), *flags]
+        raw = subprocess.check_output(args, env=env, timeout=20).decode()
+        assert all(s not in raw for s in [THREAD, other, "private-workspace", "PRIVATE_SEARCH"])
+        return raw
+
+    def compare(*flags, **filters):
+        return json.loads(read("--json", *flags, **filters))
+
+    def usage(fresh, output, cached=250, reasoning=80):
+        return dict(input_tokens=fresh+cached, cached_input_tokens=cached,
+                    output_tokens=output+reasoning, reasoning_output_tokens=reasoning,
+                    total_tokens=fresh+cached+output+reasoning)
+
+    def counts(report):
+        return {r["component"]: (r["previous"], r["current"], r["delta"]) for r in report["rows"]}
+
+    zero = usage(0, 0, 50, 20)
+    seed(other, [("09T14:59:59", model, zero), ("11T14:59:59", model, zero)])
+    for fresh, output, leader in [(1400, 700, "fresh_input"), (1100, 1000, "output")]:
+        seed(THREAD, [
+            ("07T14:59:59", model, usage(9000, 1)),
+            ("07T15:00:00", model, usage(1000, 600)),
+            ("09T15:00:00", model, usage(fresh, output)),
+            ("10T12:00:00", "gpt-5-mini", usage(9500, 1)),
+            ("11T15:00:00", model, usage(9000, 1)),
+        ])
+        doc = compare("--refresh", "--wait", "15")
+        assert doc["comparison"] == "components" and doc["status"] == "ready" and not doc["local_fallback"]
+        assert doc["timezone"] == "Asia/Seoul" and doc["previous_dates"] == ["2026-12-08", "2026-12-09"]
+        assert doc["current_dates"] == query["period"]["Custom"] and doc["filters"]["models"] == query["models"]
+        report = doc["report"]
+        assert report["total"] == dict(previous=2000, current=2500, delta=500), report
+        assert report["previous_records"] == report["current_records"] == 2
+        assert counts(report) == dict(fresh_input=(1000, fresh, fresh-1000), output=(600, output, output-600),
+                                      cache_read=(300, 300, 0), reasoning=(100, 100, 0),
+                                      cache_write=(None, None, None)), report
+        assert report["rows"][0]["component"] == leader
+        assert all(r["previous_coverage"] == r["current_coverage"] ==
+                   ("missing" if r["component"] == "cache_write" else "complete") for r in report["rows"])
+        text = " ".join(read().split())
+        for line in ["2000 2500 +500 Total", f"1000 {fresh} {fresh-1000:+} Fresh input",
+                     f"600 {output} {output-600:+} Output", "300 300 +0 Cache reads",
+                     "100 100 +0 Reasoning", "complete / complete", "missing / missing"]:
+            assert line in text, text
+        assert (text.index("Fresh input") < text.index("Output")) == (leader == "fresh_input"), text
+        print(f"Component changes: openai/{model} 2000 -> 2500, fresh input {fresh-1000:+}, "
+              f"output {output-600:+}, cache reads 300 -> 300, reasoning 100 -> 100, leader {leader}.", flush=True)
+
+    filtered = compare(scope=[{"Session": ["codex", other]}], search="GPT-5.1", providers=["openai"])
+    assert filtered["filters"]["scope"] == ["Session"] and filtered["filters"]["search_applied"]
+    for key in ["fresh_input", "output"]:
+        assert counts(filtered["report"])[key] == (0, 0, 0), filtered
+    for filters in [dict(providers=["google"]), dict(clients=["claude"]), dict(search="PRIVATE_SEARCH"),
+                    dict(scope=[{"Agent": "claude"}]), dict(models=[["other", model]])]:
+        empty = compare(**filters)["report"]
+        assert empty["total"] == dict(previous=None, current=None, delta=None), empty
+        assert all(n == (None, None, None) for n in counts(empty).values())
+    seed(other, [("09T14:59:59", model, zero), ("11T14:59:59", model, dict(output_tokens=20))])
+    partial = compare("--refresh", "--wait", "15")["report"]
+    assert counts(partial)["fresh_input"] == (1000, 1100, None), partial
+    assert "complete / partial" in read()
+    missing = compare(scope=[{"Session": ["codex", other]}])["report"]
+    assert counts(missing)["fresh_input"] == (0, None, None), missing
+    assert counts(missing)["output"] == (0, 20, 20), missing
+    for filters, flags in [({}, []), (dict(query, models=[["openai", model], ["other", model]]), []),
+                           (dict(query, models=[["unknown", model]]), []), (query, ["--compare-sessions"]),
+                           (query, ["--all"]), (dict(query, scope=[{"Day": "2026-12-10"}]), []),
+                           (dict(query, models=[["openai", "ns/sk-PRIVATE_SEARCH"]]), [])]:
+        result = subprocess.run([*command, "--query", json.dumps(filters), *flags],
+                                env=env, capture_output=True, timeout=10)
+        assert result.returncode and not result.stdout and b"PRIVATE_SEARCH" not in result.stderr, result
+    print("Packaged component comparison passed boundaries, filters, zero, missing, partial, overlap and privacy.")
+
+
 def exercise(package, bins, root):
     home = root / "profile"
     stamp = "2026-11-01T16:30:00Z"  # November 2 in the CLI's display zone.
@@ -352,6 +447,7 @@ def exercise(package, bins, root):
                 assert (row["tokens"], row["sessions"], row["messages"]) == (112, 1, 1), row
             exercise_model_changes(cli, env, codex)
             exercise_session_changes(cli, env, codex)
+            exercise_component_changes(cli, env, codex)
             assert settings.read_bytes() == original
             print("Bundled helper found historical Orca Neon usage twice in the selected profile only.")
         finally:

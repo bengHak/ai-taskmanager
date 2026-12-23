@@ -275,6 +275,22 @@ Add `--json` for scripts. The session with the largest signed increase appears f
 
 Each row shows the client and a stable `session_ref`. To match a session privately, take the first 24 hexadecimal digits of the SHA-256 hash of the compact UTF-8 JSON pair `[client,session_id]` from the ordinary Session dashboard. Use the original ID for search. Identical IDs from different clients stay separate. When a client or session cannot be identified, its observed tokens appear in `report.unattributed` and the total, outside the ranking. This field is omitted when all observed tokens are attributed. Account aggregates without measured tokens are excluded.
 
+#### Compare fresh input and output for one model
+
+After spotting an increase, keep the same period and select one known provider/model pair. Run
+
+```sh
+aitm usage dashboard --compare-components --query '{"period":{"Custom":["2026-12-10","2026-12-11"]},"clients":["codex"],"models":[["openai","gpt-5"]]}'
+```
+
+For example, a rise from 2,000 to 2,500 tokens could include 400 more fresh input tokens and 100 more output tokens, with cache reads and reasoning unchanged. In that case, check prompt context first. If the changes switch, check response length first. When both changes are available, the larger signed change appears first. The same model-label search, scope and filters apply to both periods.
+
+The total counts each normalized token once. Fresh input excludes cache reads and writes. Output excludes separately reported reasoning. The three remaining rows show those counters separately. For example, Codex can report 100 input tokens including 20 cached reads, and 30 output tokens including 8 reasoning tokens. That contributes 80 fresh input, 22 output, 20 cache reads and 8 reasoning tokens to a total of 130.
+
+Add `--json` to read `report.total` and `report.rows` with `previous`, `current` and `delta`. Each row identifies its `component` and gives `previous_coverage` and `current_coverage` across matching local records. A complete count covers every record for that period. A partial count sums only the known values. Missing counts appear as a dash (`null`). Component changes require complete counts on both sides. A period without records also leaves the total change unavailable.
+
+Coverage describes the normalized records in this snapshot. Some clients omit counters or combine cached and fresh input. Input without a known cache split stays in the total but is excluded from fresh input. When the parser cannot distinguish zero from an omitted counter, the comparison leaves that count unavailable. A fully cached Codex input or an output consisting entirely of reported reasoning establishes a zero remainder. These observations cannot establish a cause or measure provider quota.
+
 ## Viewing Already-Running Sessions
 
 Open **AITM → Monitor** to see local sessions and sessions observed through Orca. Select a row and inspect **Local Session Tracking** for the project, model, last action, or token counts reported by the client. You can search by project name, model, or Git branch. Press `⌘K` to search, then `↓` to jump to the first session. Press `Enter` to open the Session Detail sidebar.
