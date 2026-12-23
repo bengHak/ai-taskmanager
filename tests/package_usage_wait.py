@@ -14,6 +14,76 @@ from subscription_freshness import exercise_subscription_freshness
 from usage_dashboard import EXE, ROOT, THREAD, antigravity_db, logs, orca_session_root, put
 
 
+def exercise_model_changes(cli, env, codex):
+    """Use the bundled collector and events helper. The top absolute model never changes."""
+    query = {"period": {"Custom": ["2026-12-10", "2026-12-11"]}, "clients": ["codex"]}
+    dashboard = [cli, "usage", "dashboard"]
+
+    def read(*flags, **filters):
+        args = [*dashboard, "--query", json.dumps(dict(query, **filters)), *flags]
+        raw = subprocess.check_output(args, env=env, timeout=20).decode()
+        assert all(secret not in raw for secret in [THREAD, "PRIVATE_SEARCH", "private-workspace"])
+        return raw
+
+    def compare(*flags, **filters):
+        return json.loads(read("--compare-models", "--json", *flags, **filters))
+
+    a, b = "gpt-5", "gpt-5-mini"
+    for first, second, leader in [(3700, 800, a), (2800, 1700, b)]:
+        rows = [dict(type="session_meta", payload=dict(id=THREAD, model_provider="openai",
+                                                       cwd="/private-workspace"))]
+        for stamp, model, tokens in [
+            ("07T14:59:59", "outside", 9000),
+            ("07T15:00:00", a, 3000),  # Dec 8 at midnight in Seoul
+            ("09T14:59:59", b, 1000),
+            ("09T15:00:00", a, first),
+            ("11T14:59:59", b, second),
+            ("11T15:00:00", "outside", 9000),
+        ]:
+            t = f"2026-12-{stamp}Z"
+            rows.extend([
+                dict(type="turn_context", timestamp=t, payload=dict(model=model)),
+                dict(type="event_msg", timestamp=t, payload=dict(type="token_count", info=dict(
+                    last_token_usage=dict(input_tokens=tokens - 10, output_tokens=10)))),
+            ])
+        put(codex, "".join(json.dumps(row) + "\n" for row in rows))
+        doc = compare("--refresh", "--wait", "15")
+        assert doc["status"] == "ready" and not doc["local_fallback"] and doc["collected_at_ms"], doc
+        assert doc["timezone"] == "Asia/Seoul" and doc["filters"]["clients"] == ["codex"], doc
+        assert doc["previous_dates"] == ["2026-12-08", "2026-12-09"], doc
+        assert doc["current_dates"] == query["period"]["Custom"], doc
+        report = doc["report"]
+        assert report["total"] == dict(previous=4000, current=4500, delta=500), report
+        expected = [dict(provider="openai", model=model, previous=old, current=new, delta=new-old)
+                    for model, old, new in [(a, 3000, first), (b, 1000, second)]]
+        assert report["rows"] == sorted(expected, key=lambda row: -row["delta"]), report
+        assert report["rows"][0]["model"] == leader
+        text = read("--compare-models")
+        assert all(s in text for s in ["2026-12-08", "2026-12-11", "Asia/Seoul", "codex", "+500", "+700", "-200"])
+        assert text.index(f'"{leader}"') < text.index(f'"{b if leader == a else a}"'), text
+        default = json.loads(read(group="Model"))
+        assert set(default) == {"version", "timezone", "status", "local_fallback", "collected_at_ms", "report"}
+        assert [r["tokens"] for r in default["report"]["rows"]] == [first, second], default
+        assert default["collected_at_ms"] == doc["collected_at_ms"]
+        print(f"Model changes: {a} {first-3000:+}, {b} {second-1000:+}, total +500, leader {leader}.", flush=True)
+
+    filtered = compare(search="MINI", scope=[{"Agent": "codex"}], providers=["openai"])
+    assert filtered["report"]["total"] == dict(previous=1000, current=1700, delta=700), filtered
+    assert filtered["filters"]["search_applied"] and filtered["filters"]["scope"] == ["Agent"]
+    empty = compare(search="PRIVATE_SEARCH", scope=[{"Session": ["codex", THREAD]}])
+    assert empty["report"] == dict(rows=[], total=dict(previous=None, current=None, delta=None)), empty
+    read("--compare-models", search="PRIVATE_SEARCH", scope=[{"Session": ["codex", THREAD]}])
+    # One-day windows isolate a newly observed and a disappeared model.
+    one = compare(period={"Custom": ["2026-12-10", "2026-12-10"]})["report"]
+    assert [(r["previous"], r["current"], r["delta"]) for r in one["rows"]] == [
+        (None, 2800, 2800), (1000, None, -1000)], one
+    for args in [["--all"], ["--query", '{"period":"All"}'],
+                 ["--query", '{"scope":[{"Day":"2026-12-10"}]}']]:
+        result = subprocess.run([*dashboard, "--compare-models", *args], env=env, capture_output=True, timeout=10)
+        assert result.returncode and not result.stdout, result
+    print("Packaged model comparison passed local date boundaries, filters, missing counts and privacy.")
+
+
 def exercise(package, bins, root):
     home = root / "profile"
     stamp = "2026-11-01T16:30:00Z"  # November 2 in the CLI's display zone.
@@ -207,6 +277,7 @@ def exercise(package, bins, root):
                 row, = value["report"]["rows"]
                 assert row["key"] == {"Model": ["google", "gemini-4-neon"]}, row
                 assert (row["tokens"], row["sessions"], row["messages"]) == (112, 1, 1), row
+            exercise_model_changes(cli, env, codex)
             assert settings.read_bytes() == original
             print("Bundled helper found historical Orca Neon usage twice in the selected profile only.")
         finally:

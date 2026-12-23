@@ -246,6 +246,21 @@ For a source build, run `python3 scripts/install_tokscale.py target/debug` to in
 
 For scripts that need a fresh report, run `aitm usage dashboard --all --refresh --wait 30`. `--wait` requires `--refresh` and accepts 1 to 240 whole seconds for collection and snapshot retrieval. The command prints one complete JSON report with status `ready` after collection succeeds. If collection fails, is unavailable, or exceeds the deadline, the command exits nonzero with a diagnostic on stderr and empty stdout. With a compatible daemon, `--refresh` alone returns immediately with the current status and any cached report.
 
+#### Compare model token usage from the CLI
+
+Run `aitm usage dashboard --compare-models` to see which model had the largest increase in observed tokens over the last seven local dates, including today. The previous period covers the seven dates immediately before them. To narrow both periods to Codex or choose an inclusive date range, use the dashboard query.
+
+```sh
+aitm usage dashboard --compare-models --query '{"clients":["codex"]}'
+aitm usage dashboard --compare-models --json --query '{"period":{"Custom":["2026-12-10","2026-12-11"]},"clients":["codex"]}'
+```
+
+The second command compares December 10–11 with December 8–9 in the displayed time zone. Both periods use one snapshot. Add `--refresh --wait 30` to wait for fresh data. All-time periods and date-specific scope filters are incompatible with comparison.
+
+Each row groups one provider and model. The largest signed change comes first, even when another model used more tokens. For example, if A goes from 3,000 to 2,800 and B goes from 1,000 to 1,700, B ranks first at +700 and the overall change is +500. The comparison sets grouping and order. Client, provider, model, scope and model-label search filters apply to both rows and totals. The output lists scope types and whether a search was used, omitting private scope values and search text.
+
+In JSON, `previous_dates` and `current_dates` give the inclusive bounds. Each entry in `report.rows` and the overall `report.total` contain `previous`, `current` and `delta` in tokens. A dash (`null`) means no observation. A missing side contributes zero to the change, while two missing sides leave the change unavailable. A measured zero stays 0. A null `report` means no snapshot is available. These local observations cannot establish quota use or explain why activity changed.
+
 ## Viewing Already-Running Sessions
 
 Open **AITM → Monitor** to see local sessions and sessions observed through Orca. Select a row and inspect **Local Session Tracking** for the project, model, last action, or token counts reported by the client. You can search by project name, model, or Git branch. Press `⌘K` to search, then `↓` to jump to the first session. Press `Enter` to open the Session Detail sidebar.

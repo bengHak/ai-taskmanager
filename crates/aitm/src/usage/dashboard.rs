@@ -782,6 +782,7 @@ fn compare_rows(a: &Row, b: &Row, sort: Sort, asc: bool) -> Ordering {
 }
 
 mod cache;
+mod comparison;
 mod export;
 mod matrix;
 mod series;
@@ -795,6 +796,13 @@ pub use series::{CategoryGrid, CategorySeries, Interval, SeriesCell};
 /// Scriptable consumer of the same immutable observations as the desktop.
 pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     use anyhow::{Context, bail, ensure};
+    const HELP: &str = "usage: aitm usage dashboard [--query JSON] [--all] [--refresh [--wait SECONDS]] [--compare-models [--json]]
+--compare-models ranks provider/model pairs by signed token change from the preceding
+equal number of local dates. Use a finite period (default: Week) without a date scope.
+Filters apply to both periods. Add --json for machine-readable comparison output.";
+    let mut compare = false;
+    let mut json = false;
+    let mut all = false;
     let mut query = Query::default();
     let mut refresh = false;
     let mut wait = None;
@@ -803,7 +811,16 @@ pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()
             "--query" => {
                 query = serde_json::from_str(&args.next().context("missing dashboard query JSON")?)?
             }
-            "--all" => query.period = Period::All,
+            "--all" => {
+                all = true;
+                query.period = Period::All;
+            }
+            "--compare-models" => compare = true,
+            "--json" => json = true,
+            "--help" | "-h" => {
+                println!("{HELP}");
+                return Ok(());
+            }
             "--refresh" => refresh = true,
             "--wait" => {
                 ensure!(wait.is_none(), "--wait can only be specified once");
@@ -814,9 +831,7 @@ pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()
                     .context("--wait requires a whole number of seconds from 1 to 240")?;
                 wait = Some(Duration::from_secs(seconds));
             }
-            _ => bail!(
-                "usage: aitm usage dashboard [--query JSON] [--all] [--refresh [--wait SECONDS]]"
-            ),
+            _ => bail!("{HELP}"),
         }
     }
     ensure!(wait.is_none() || refresh, "--wait requires --refresh");
@@ -824,6 +839,15 @@ pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()
         && end < start
     {
         bail!("Custom date range end ({end}) must be on or after start ({start})");
+    }
+    ensure!(
+        !json || compare,
+        "--json requires --compare-models (ordinary dashboard output is already JSON)"
+    );
+    if compare {
+        ensure!(!all, "--compare-models requires a finite period");
+        comparison::validate(&query)?;
+        query.group = Group::Model;
     }
     let zone = system_zone().context("local time zone unavailable")?;
     let (page, fallback) = match wait {
@@ -844,10 +868,20 @@ pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()
     } else {
         Arc::new(WorkspaceLookup::default())
     };
-    let report = page.revision.map(|_| {
-        Index::with_workspaces(page.rows, zone, workspaces)
-            .report(&query, chrono::Utc::now().with_timezone(&zone).date_naive())
-    });
+    let today = Utc::now().with_timezone(&zone).date_naive();
+    let index = page
+        .revision
+        .map(|_| Index::with_workspaces(page.rows, zone, workspaces));
+    if compare {
+        return comparison::Snapshot {
+            status: page.status,
+            collected_at_ms: page.revision,
+            local_fallback: fallback,
+            timezone: zone.name(),
+        }
+        .print(&query, index.as_ref(), today, json);
+    }
+    let report = index.map(|index| index.report(&query, today));
     println!(
         "{}",
         serde_json::to_string(
