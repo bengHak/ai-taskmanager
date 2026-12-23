@@ -11,9 +11,11 @@ use std::{
 };
 
 const HELP: &str =
-    "Usage: aitm snapshot [--running-models | --waiting-models | --waiting-sessions] [--json]
+    "Usage: aitm snapshot [--running-models | --running-sessions | --waiting-models | --waiting-sessions] [--json]
 Print the full collector snapshot as JSON by default.
   --running-models    Count running sessions by provider and model.
+  --running-sessions  List each running session with its provider, model and ID
+                      (or private reference). Search Monitor by ID.
   --waiting-models    Count waiting sessions by provider, model and reason.
   --waiting-sessions  List each waiting session with its provider, model, ID
                       (or private reference) and reason. Search Monitor by ID.
@@ -40,6 +42,10 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<()> {
                 return Ok(());
             }
             "--running-models" if view.is_none() => view = Some(View::Running),
+            "--running-sessions" if view.is_none() => {
+                view = Some(View::Running);
+                by_session = true;
+            }
             "--waiting-models" if view.is_none() => view = Some(View::Waiting),
             "--waiting-sessions" if view.is_none() => {
                 view = Some(View::Waiting);
@@ -65,7 +71,7 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<()> {
         })?;
     let now = chrono::Utc::now().timestamp_millis();
     if by_session {
-        return waiting_sessions(&snapshot, now).print(json);
+        return session_report(&snapshot, now, view).print(json);
     }
     let report = summarize(&snapshot, now, view);
     if json {
@@ -249,19 +255,28 @@ fn summarize(snapshot: &Snapshot, now: i64, view: View) -> Report<'_> {
 }
 
 #[derive(Serialize)]
-struct WaitingReport<'a> {
+struct SessionReport<'a> {
     scope: &'static str,
-    waiting_sessions: usize,
-    sessions: Vec<WaitingSession<'a>>,
+    #[serde(flatten)]
+    count: SessionCount,
+    sessions: Vec<SessionRow<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SessionCount {
+    RunningSessions(usize),
+    WaitingSessions(usize),
 }
 
 #[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
-struct WaitingSession<'a> {
+struct SessionRow<'a> {
     provider: &'a str,
     model: Option<&'a str>,
     #[serde(flatten)]
     identifier: SessionIdentifier,
-    reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
 }
 
 // Keep recognizable credentials and shell syntax out of the session list.
@@ -275,15 +290,15 @@ fn detail_label(label: &str) -> bool {
         })
 }
 
-fn waiting_sessions(snapshot: &Snapshot, now: i64) -> WaitingReport<'_> {
-    let mut sessions: Vec<_> = live_sessions(snapshot, now, View::Waiting)
+fn session_report(snapshot: &Snapshot, now: i64, view: View) -> SessionReport<'_> {
+    let mut sessions: Vec<_> = live_sessions(snapshot, now, view)
         .map(|(session, provider, model)| {
             let provider = if detail_label(provider) {
                 provider
             } else {
                 "Other"
             };
-            WaitingSession {
+            SessionRow {
                 provider,
                 model: model.filter(|m| detail_label(m)),
                 identifier: session_identifier(
@@ -291,32 +306,38 @@ fn waiting_sessions(snapshot: &Snapshot, now: i64) -> WaitingReport<'_> {
                     &session.id,
                     session.source == provider,
                 ),
-                reason: wait_reason(session),
+                reason: (view == View::Waiting).then(|| wait_reason(session)),
             }
         })
         .collect();
     sessions.sort_unstable();
-    WaitingReport {
+    SessionReport {
         scope: "now",
-        waiting_sessions: sessions.len(),
+        count: match view {
+            View::Running => SessionCount::RunningSessions(sessions.len()),
+            View::Waiting => SessionCount::WaitingSessions(sessions.len()),
+        },
         sessions,
     }
 }
 
-impl WaitingReport<'_> {
+impl SessionReport<'_> {
     fn print(&self, json: bool) -> Result<()> {
         if json {
             println!("{}", serde_json::to_string_pretty(self)?);
         } else {
-            println!("Waiting sessions now: {}", self.waiting_sessions);
+            match self.count {
+                SessionCount::RunningSessions(n) => println!("Running sessions now: {n}"),
+                SessionCount::WaitingSessions(n) => println!("Waiting sessions now: {n}"),
+            }
             for row in &self.sessions {
                 let id = &row.identifier;
-                println!(
-                    "  {}  model={}  {id}  reason={}",
-                    row.provider,
-                    model_label(row.model),
-                    row.reason
-                );
+                let model = model_label(row.model);
+                let line = format!("  {}  model={model}  {id}", row.provider);
+                match row.reason {
+                    Some(reason) => println!("{line}  reason={reason}"),
+                    None => println!("{line}"),
+                }
             }
         }
         Ok(())
@@ -357,12 +378,13 @@ mod tests {
             assert_eq!(live[field], 1);
             assert_eq!(live["groups"][0]["sessions"], 1);
             assert_eq!(report(&snapshot, 45_002)[field], 0);
-            if view == View::Waiting {
-                let rows = waiting_sessions(&snapshot, 45_001);
-                assert_eq!(rows.waiting_sessions, 1);
-                assert_eq!(rows.sessions[0].reason, "unreported");
-                assert!(waiting_sessions(&snapshot, 45_002).sessions.is_empty());
-            }
+            let rows = session_report(&snapshot, 45_001, view);
+            assert_eq!(rows.sessions.len(), 1);
+            assert_eq!(
+                rows.sessions[0].reason,
+                (view == View::Waiting).then_some("unreported")
+            );
+            assert!(session_report(&snapshot, 45_002, view).sessions.is_empty());
             snapshot.sessions[0].observers.insert("lost".into(), true);
             assert_eq!(report(&snapshot, 45_002)[field], 1);
         }

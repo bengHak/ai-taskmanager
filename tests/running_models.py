@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import time
 
-REPORTS = ("--running-models", "--waiting-models", "--waiting-sessions")
+REPORTS = ("--running-models", "--waiting-models", "--waiting-sessions", "--running-sessions")
 
 
 def exercise_running_models(cli, daemon, env):
@@ -91,10 +91,16 @@ def expect_waiting(run, *rows, expected_hashes=None):
     return json.loads(data)
 
 
-def expect_sessions(run, *rows):
+def expect_sessions(run, *rows, running=False):
+    state = "running" if running else "waiting"
+    flag = f"--{state}-sessions"
     sessions = []
-    for provider, model, identifier, reason in rows:
-        row = dict(provider=provider, model=model, reason=reason)
+    for provider, model, identifier, *reasons in rows:
+        row = dict(provider=provider, model=model)
+        if running:
+            assert not reasons
+        else:
+            row["reason"], = reasons
         if isinstance(identifier, tuple):
             pair = json.dumps(identifier, ensure_ascii=False, separators=(",", ":")).encode()
             row["session_ref"] = hashlib.sha256(pair).hexdigest()[:24]
@@ -103,15 +109,17 @@ def expect_sessions(run, *rows):
         sessions.append(row)
     sessions.sort(key=lambda s: (s["provider"], s["model"] or "", "session_ref" in s,
                                  s.get("session_id") or s.get("session_ref")))
-    data = run("snapshot", "--waiting-sessions", "--json").stdout
-    assert json.loads(data) == dict(scope="now", waiting_sessions=len(rows), sessions=sessions), data
-    assert run("snapshot", "--json", "--waiting-sessions").stdout == data
-    lines = [f"Waiting sessions now: {len(rows)}"]
+    data = run("snapshot", flag, "--json").stdout
+    expected = {"scope": "now", f"{state}_sessions": len(rows), "sessions": sessions}
+    assert json.loads(data) == expected, data
+    assert run("snapshot", "--json", flag).stdout == data
+    lines = [f"{state.title()} sessions now: {len(rows)}"]
     for row in sessions:
         model = json.dumps(row["model"]) if row["model"] is not None else "unreported"
         label = f'session="{row["session_id"]}"' if "session_id" in row else f'ref={row["session_ref"]}'
-        lines.append(f'  {row["provider"]}  model={model}  {label}  reason={row["reason"]}')
-    output = run("snapshot", "--waiting-sessions").stdout.decode().splitlines()
+        suffix = "" if running else f'  reason={row["reason"]}'
+        lines.append(f'  {row["provider"]}  model={model}  {label}{suffix}')
+    output = run("snapshot", flag).stdout.decode().splitlines()
     assert output == lines, output
 
 
@@ -200,6 +208,8 @@ def check_waiting_replay(run, expect_running):
         expect_sessions(run, *((p, None, (p, f"PRIVATE_{p}"), r)
                                for p, (phase, r) in states.items() if phase == "Waiting"))
         active = expect_running(*sorted(running))
+        expect_sessions(run, *((p, None, (p, f"PRIVATE_{p}"))
+                               for p, (phase, _) in states.items() if phase == "Generating"), running=True)
         print(f"Replay {stage + 1} (text, JSON and full state): waiting={report['waiting_sessions']} "
               f"approval={report['reasons']['approval']} input={report['reasons']['input']} "
               f"running={active['running_sessions']}", flush=True)
@@ -238,8 +248,33 @@ def check_snapshots(run, db):
         return data
 
     expect()
+    expect_sessions(run, running=True)
     expect_waiting(run)
     expect_sessions(run)
+    # Captured from the v0.1.99 package. All three older reports are identical
+    # across this swap, even though the session to inspect changes.
+    legacy = {
+        "--running-models": ("7d393823e317da9a9ef788db462890a921123754e54b10908b835aab428df872",
+                             "a83269e58a2c31277bb3c11859392dc68b803347bd1223d708ffb1c6c39aa1e5"),
+        "--waiting-models": ("057e04ac69942e8b91de01a55a0d2b7ec87ef2cc48de7150d9f51d08550ff0de",
+                             "8df837bbc7bb31a97de6ae87f860053d25c739075ac5d0ac4f80db7e7416e85a"),
+        "--waiting-sessions": ("87f648c27ba67615e670226e20b25826a92353f5f9c91253c665814aa680b692",
+                               "1c18169ac9f81f7c4dff75d7aa97e7a5d2197e6138d6006f26e9df50721c39af"),
+    }
+    for active, idle in (("sample-A", "sample-B"), ("sample-B", "sample-A")):
+        save(session("Codex", active, "fixture-mini", "Generating", "Tool", id=active),
+             session("Codex", idle, "fixture-mini", "Inactive", id=idle))
+        full = json.loads(run("snapshot").stdout)["sessions"]
+        actual = {s["id"]: sorted(r["phase"] for r in s["runs"].values()) for s in full}
+        assert actual == {active: ["Generating", "Tool"], idle: ["Inactive"]}, actual
+        expect(("Codex", "fixture-mini", 1))
+        expect_sessions(run, ("Codex", "fixture-mini", active), running=True)
+        for flag, digests in legacy.items():
+            for options, digest in zip(((), ("--json",)), digests, strict=True):
+                assert hashlib.sha256(run("snapshot", flag, *options).stdout).hexdigest() == digest
+        print(f"Running sessions (text, JSON and full snapshot): Codex fixture-mini, {active} once "
+              f"across two runs, {idle} idle. Six v0.1.99 summary digests matched.", flush=True)
+
     save(*(session("Codex", sid, "fixture-mini", id=sid) for sid in ("sample-B", "sample-A")))
     check_same_model(run, expect)
     with db:
@@ -253,15 +288,20 @@ def check_snapshots(run, db):
     save(codex, claude, session("Codex", "done", "PRIVATE_OLD", "Completed"),
          session("Codex", "unknown", "PRIVATE_UNKNOWN", agent_state="unknown"))
     expect(("Claude Code", "beta", 1), ("Codex", "alpha", 1))
+    expect_sessions(run, ("Claude Code", "beta", ("Claude Code", "PRIVATE_shared")),
+                    ("Codex", "alpha", ("Codex", "PRIVATE_shared")), running=True)
     codex["local"]["model"] = "alpha-next"
     save(codex)
     expect(("Claude Code", "beta", 1), ("Codex", "alpha-next", 1))
+    expect_sessions(run, ("Claude Code", "beta", ("Claude Code", "PRIVATE_shared")),
+                    ("Codex", "alpha-next", ("Codex", "PRIVATE_shared")), running=True)
     claude["runs"]["PRIVATE_RUN_0"]["phase"] = "Completed"
     save(claude)
     expect(("Codex", "alpha-next", 1))
     codex["runs"]["PRIVATE_RUN_0"]["phase"] = "Completed"
     save(codex)
     expect()
+    expect_sessions(run, running=True)
     for args in ((), ("--json",)):
         full = json.loads(run("snapshot", *args).stdout)
         assert set(full) == {"sessions", "paused", "services", "resources", "processes", "memory", "cpu", "total"}
@@ -302,6 +342,19 @@ def check_snapshots(run, db):
     expect(("ChatGPT", None, 1), ("Claude Code", "quiet", 1), ("Claude Code", "shared", 1),
            ("Codex", None, 2), ("Codex", "shared", 2), ("Codex", "unreported", 1),
            ("Ollama", None, 2), ("Other", "safe", 1))
+
+    expect_sessions(run,
+                    ("ChatGPT", None, ("ChatGPT · a1b2c3d4", "PRIVATE_tab")),
+                    ("Claude Code", "quiet", ("Claude Code", "PRIVATE_quiet")),
+                    ("Claude Code", "shared", ("Claude Code", "PRIVATE_first")),
+                    ("Codex", None, ("Codex", "PRIVATE_absent")),
+                    ("Codex", None, ("Codex", "PRIVATE_blank")),
+                    ("Codex", "shared", ("Codex", "PRIVATE_first")),
+                    ("Codex", "shared", ("Codex", "PRIVATE_second")),
+                    ("Codex", "unreported", ("Codex", "PRIVATE_literal")),
+                    ("Ollama", None, ("Ollama", "PRIVATE_unsafe")),
+                    ("Ollama", None, ("Ollama", "PRIVATE_escape")),
+                    ("Other", "safe", ("PRIVATE\x1b[2J", "PRIVATE_source")), running=True)
 
     def waiting(source, name, model, reason, **fields):
         row = session(source, name, model, "Waiting", **fields)
@@ -378,3 +431,15 @@ def check_snapshots(run, db):
                     ("Codex", None, public, "approval"), ("Codex", None, "command", "input"))
     print("Waiting sessions passed: shared IDs across providers and browser profiles, concurrent waits, "
           "model changes, blocked agents, lost and expired leases, unsafe labels and stable references.", flush=True)
+
+    save(*(session(p, "tab", None, "Active", id="tab") for p in profiles),
+         *(session("Codex", "hidden", None, "Active", id=sid) for sid in hidden),
+         session("Codex", "uuid", "provider/sk-proj-PRIVATE-model", "Active", id=public),
+         session("Codex", "command", "$(echo PRIVATE)", "Active", id="command"),
+         session("Claude Code", "command", None, "Active", id="command"))
+    expect_sessions(run, *(("ChatGPT", None, (p, "tab")) for p in profiles),
+                    *(("Codex", None, ("Codex", sid)) for sid in hidden),
+                    ("Codex", None, public), ("Codex", None, "command"),
+                    ("Claude Code", None, "command"), running=True)
+    print("Running sessions passed: provider and model changes, unreported models, exclusions, "
+          "shared browser IDs, private references and unsafe labels.", flush=True)
