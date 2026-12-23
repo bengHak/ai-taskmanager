@@ -1132,6 +1132,7 @@ impl Board {
             .px(px(pad))
             .pt(px(if wide { 22. } else { 10. }))
             .pb(px(6.));
+        body = body.children(self.summary_detail(s, c));
         let jump = self
             .return_notice
             .as_ref()

@@ -50,7 +50,14 @@ pub const CANONICAL_EVIDENCE_TOKENS: &[&str] = &[
 type Rows = BTreeMap<String, InventoryRow>;
 type OrcaSessions = BTreeSet<(&'static str, String)>;
 
+pub fn summary_child(p: &Process) -> bool {
+    p.environ().iter().any(|v| v == "AITM_SUMMARY_CHILD=1")
+}
+
 pub fn application(p: &Process) -> Option<&'static str> {
+    if summary_child(p) {
+        return None;
+    }
     let name = p
         .name()
         .to_str()?
@@ -224,6 +231,7 @@ pub struct Candidate {
     source: &'static str,
     pid: u32,
     managed: Option<String>,
+    native_login: bool,
     home: Option<PathBuf>,
     session_roots: Vec<PathBuf>,
     start: u64,
@@ -246,7 +254,7 @@ impl Candidate {
                 .or_else(|| base_home().map(|h| h.join(".hermes"))),
             "Codex" => env_path(p, "CODEX_HOME=")
                 .map(PathBuf::from)
-                .or_else(|| base_home().map(|h| h.join(".codex"))),
+                .or_else(|| account_home.as_ref().map(|h| h.join(".codex"))),
             "Antigravity" => {
                 let gemini_env = env_path(p, "GEMINI_CLI_HOME=").map(PathBuf::from);
                 let fallback_home = account_home.clone().or_else(base_home);
@@ -283,6 +291,41 @@ impl Candidate {
             children: vec![],
             cwd: p.cwd().map(|s| s.display().to_string()),
             managed,
+            native_login: !p.environ().is_empty()
+                && !p.environ().iter().any(|v| {
+                    let key = v.to_str().and_then(|v| v.split_once('=')).map(|v| v.0);
+                    matches!(
+                        (source, key),
+                        (
+                            "Codex",
+                            Some(
+                                "OPENAI_API_KEY"
+                                    | "CODEX_API_KEY"
+                                    | "OPENAI_BASE_URL"
+                                    | "CODEX_ACCESS_TOKEN"
+                            )
+                        ) | (
+                            "Claude Code",
+                            Some(
+                                "ANTHROPIC_API_KEY"
+                                    | "ANTHROPIC_AUTH_TOKEN"
+                                    | "ANTHROPIC_BASE_URL"
+                                    | "CLAUDE_CODE_OAUTH_TOKEN"
+                                    | "CLAUDE_CODE_USE_BEDROCK"
+                                    | "CLAUDE_CODE_USE_FOUNDRY"
+                                    | "CLAUDE_CODE_USE_VERTEX"
+                            )
+                        )
+                    )
+                })
+                && !p.cmd().iter().any(|arg| {
+                    matches!(
+                        arg.to_str().unwrap_or_default().split('=').next(),
+                        Some(
+                            "--settings" | "--profile" | "--provider" | "--oss" | "--config" | "-c"
+                        )
+                    )
+                }),
             home,
             session_roots: files::roots(p, source, account_home.as_deref()),
             gateway: source == "Hermes" && gateway_args(p),
@@ -604,7 +647,17 @@ fn collect(
         if ids.is_empty()
             && let Some(id) = candidate_orca_id
         {
-            ids.insert(id.to_owned());
+            // A managed Orca ID and its adopted provider thread ID differ.
+            // Only follow a corroborated native mapping in this process's home.
+            let native = orca_domain
+                .and_then(|d| d.native_id_for_orca(p.source, id))
+                .filter(|native| {
+                    p.source == "Codex"
+                        && p.home
+                            .as_ref()
+                            .is_some_and(|home| cache.codex(home, native).is_ok())
+                });
+            ids.insert(native.unwrap_or(id).to_owned());
         }
         group.present |= !ids.is_empty();
         if files.is_err() && p.source != "Hermes" {
@@ -700,6 +753,14 @@ fn collect(
             {
                 details.last_prompt =
                     cache.claude_code_prompt(home, details.project.as_deref(), &id);
+            }
+            if p.native_login
+                && ((p.source == "Codex"
+                    && details.codex_home == p.home
+                    && details.model.is_some())
+                    || (p.source == "Claude Code" && details.last_prompt.is_some()))
+            {
+                details.summary_profile.clone_from(&p.home);
             }
             if single && !p.gateway {
                 details.process = Some(ProcessKey {
@@ -799,6 +860,7 @@ fn collect(
             }
             let group = out.entry(source).or_insert_with(ProviderRows::default);
             group.present = true;
+            let adopted = resolved_native.is_some();
             let row_id = resolved_native.unwrap_or_else(|| id.clone());
             let title = label(r.workspace.as_deref(), &row_id);
             let mut entry = row(row_id.clone(), r.state, title);
@@ -839,6 +901,22 @@ fn collect(
                 }
                 _ => crate::telemetry::LocalDetails::default(),
             };
+            // A listing alone cannot authorize inference. For adopted native
+            // threads, require one home and a matching user AND workspace at send time.
+            if source == "Codex"
+                && adopted
+                && r.state != Some(AgentState::Done)
+                && details.model.is_some()
+                && provider_homes
+                    .codex
+                    .iter()
+                    .filter(|h| cache.codex(h, &row_id).is_ok())
+                    .count()
+                    == 1
+            {
+                details.summary_profile.clone_from(&details.codex_home);
+                details.summary_owner_required = true;
+            }
             if details.project.is_none() {
                 details.project.clone_from(&r.workspace);
             }
@@ -2192,6 +2270,46 @@ mod tests {
     use chrono::{Duration, Utc};
     use rusqlite::Connection;
 
+    #[cfg(unix)]
+    #[test]
+    fn summary_subprocess_is_excluded_after_environment_refresh() {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
+        // A system binary such as /bin/sleep may have its environment
+        // hidden by macOS. Run a private copy of this test as a CLI child.
+        if std::env::var_os("AITM_SUMMARY_CHILD").is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let cli = tmp.path().join("codex");
+        std::fs::copy(std::env::current_exe().unwrap(), &cli).unwrap();
+        let mut child = Command::new(cli)
+            .args([
+                "--exact",
+                "discovery::tests::summary_subprocess_is_excluded_after_environment_refresh",
+            ])
+            .env_clear()
+            .env("AITM_SUMMARY_CHILD", "1")
+            .env("HOME", tmp.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let pid = Pid::from_u32(child.id());
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            false,
+            ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        let process = sys.process(pid).unwrap();
+        assert!(summary_child(process));
+        assert_eq!(application(process), None);
+    }
+
     #[test]
     fn codex_recovery_uses_a_newer_terminal_record_without_reconnecting() {
         let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
@@ -2296,6 +2414,7 @@ mod tests {
             start: 17,
             managed: None,
             home: None,
+            native_login: false,
             session_roots: vec![],
             gateway: false,
             session: Some("local-example".into()),
@@ -2329,6 +2448,7 @@ mod tests {
             start: 17,
             managed: None,
             home: None,
+            native_login: false,
             session_roots: vec![],
             gateway: false,
             session: None,
@@ -2425,6 +2545,7 @@ mod tests {
             start: 17,
             managed: Some(Uuid::new_v4().to_string()),
             home: None,
+            native_login: false,
             session_roots: vec![root.clone()],
             gateway: false,
             session: None,
@@ -2949,6 +3070,7 @@ mod tests {
             start: 123,
             managed: None,
             home: None,
+            native_login: false,
             session_roots: vec![],
             gateway: false,
             session: None,
@@ -3235,6 +3357,7 @@ mod tests {
             start: 100,
             managed: None,
             home: Some(ext_home.clone()),
+            native_login: false,
             session_roots: vec![],
             gateway: false,
             session: None,
@@ -3438,6 +3561,23 @@ mod tests {
         let codex_row = &groups["Codex"].rows[&native_codex_id];
         let cd = codex_row.details.as_ref().unwrap();
         assert_eq!(cd.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(cd.summary_profile.as_ref(), Some(&codex_home));
+        assert!(cd.summary_owner_required);
+        let adopted = Session {
+            source: "Codex".into(),
+            id: native_codex_id.clone(),
+            local: Some(cd.clone()),
+            observers: BTreeMap::from([("local-discovery".into(), true)]),
+            ..Default::default()
+        };
+        let summary =
+            crate::usage::subscriptions::summary::Scope::new(&adopted, crate::locale::Locale::En)
+                .unwrap();
+        // A legacy DB without creator information cannot authorize a listing-only route.
+        assert_eq!(
+            summary.inspect().err(),
+            Some(crate::usage::subscriptions::summary::Issue::Profile)
+        );
         assert_eq!(cd.input, Some(9000));
         assert_eq!(cd.output, Some(350));
         assert_eq!(cd.cached, Some(6000));

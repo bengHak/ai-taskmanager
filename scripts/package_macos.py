@@ -183,6 +183,7 @@ def main():
             "In chrome://extensions, remove the AITM extension if you're finished with it.\n"
             "If you register again, reload the extension and open or reload a conversation.\n\n"
             "When a new release is available, in-app updates can replace AITM.app in place or install directly into Applications.\n"
+            "Settings > General > AI work summary is off by default. Refresh sends short request and public reply excerpts and action type to the same model in eligible Codex or Claude Code profiles. Calls use plan quota and may cost extra.\n"
             "View local token usage and estimated costs per client in the Usage tab.\n"
             "Enable the notch panel and menu bar status under Settings -> General -> Top-bar Task Status.\n"
             "Press Control+Option+Command+A to check sessions waiting for a response or with unread results. Press Enter to open the original session and R to acknowledge the latest result.\n"

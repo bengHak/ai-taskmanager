@@ -28,9 +28,19 @@ fn start(mut cmd: Command) -> Result<(Running, ChildStdout), Failure> {
     Ok((child, stdout))
 }
 pub(super) fn output(cmd: Command, budget: &Budget) -> Result<(bool, Vec<u8>), Failure> {
+    output_with_input(cmd, budget, &[])
+}
+
+pub(super) fn output_with_input(
+    cmd: Command,
+    budget: &Budget,
+    input: &[u8],
+) -> Result<(bool, Vec<u8>), Failure> {
     budget.check()?;
     let (mut child, stdout) = start(cmd)?;
-    drop(child.0.stdin.take());
+    if let Some(mut pipe) = child.0.stdin.take() {
+        pipe.write_all(input).map_err(|_| Failure::Request)?;
+    }
     let read = thread::spawn(move || {
         let mut bytes = vec![];
         stdout.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
@@ -91,6 +101,17 @@ impl Rpc {
             .and_then(|_| pipe.flush())
             .map_err(|_| Failure::Request)
     }
+    pub(super) fn next(&self, budget: &Budget) -> Result<Value, Failure> {
+        loop {
+            budget.check()?;
+            match self.lines.recv_timeout(Duration::from_millis(40)) {
+                Ok(value) => return Ok(value),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Failure::Request),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
     pub fn response(
         &self,
         id: i32,

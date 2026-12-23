@@ -48,6 +48,7 @@ def main():
                    '    exit /b 1\r\n'
                    ')\r\n')
         z.writestr("README.txt", "Unzip the entire folder and run Start AITM.cmd. The collector stays running after the desktop closes.\r\n"
+                   "Settings > General > AI work summary is off by default. Refresh sends short request and public reply excerpts and action type to the same model in eligible Codex or Claude Code profiles. Calls use plan quota and may cost extra.\r\n"
                    "The Usage tab shows local token usage and estimated costs by client.\r\n\r\n"
                    "Preview Monitor\r\n"
                    "Run Preview AITM Monitor.cmd from the extracted folder and select Explorer to see nine sample sessions.\r\n"

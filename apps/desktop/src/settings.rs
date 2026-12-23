@@ -189,6 +189,7 @@ impl Board {
                 self.show_prompts = on;
                 if !on {
                     self.chrome_prompt = None;
+                    self.summaries.clear();
                 }
                 self.notice.clear();
             }
@@ -515,6 +516,7 @@ impl Board {
                         |b, _, _| b.set_show_prompts(!b.show_prompts),
                     )),
             )
+            .child(self.summary_settings(c))
             .child(
                 row()
                     .py(px(9.))

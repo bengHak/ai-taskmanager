@@ -895,6 +895,7 @@ fn sample(
         .with_cmd(UpdateKind::OnlyIfNotSet)
         .with_exe(UpdateKind::OnlyIfNotSet);
     let candidate_refresh = ProcessRefreshKind::nothing()
+        .with_cmd(UpdateKind::OnlyIfNotSet)
         .with_cwd(UpdateKind::Always)
         .with_environ(UpdateKind::OnlyIfNotSet);
     loop {
@@ -980,7 +981,9 @@ fn sample(
                 candidate_refresh,
             );
             for (pid, source) in candidate_targets {
-                if let Some(p) = sys.process(pid) {
+                if let Some(p) = sys.process(pid)
+                    && !discovery::summary_child(p)
+                {
                     candidates.push(discovery::Candidate::new(p, source));
                 }
             }

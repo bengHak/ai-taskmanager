@@ -524,7 +524,7 @@ impl Board {
             fmt(Msg::CommonAgo, &[("span", &span)])
         };
         let display_name = session_label(s);
-        let row_label = format!(
+        let mut row_label = format!(
             "{display_name} · {source} · {status}{}{}{} · {} {ctx} · TPS {tps}",
             branch.map_or_else(String::new, |branch| format!(" · {branch}")),
             parent
@@ -546,7 +546,15 @@ impl Board {
             .then(|| monitor::row_prompt_text(self.session_prompt(s)))
             .flatten();
         let has_meta = root_hint.is_some() || node.total_children > 0 || node.context_only;
-        let (row_height, connector_top) = explorer_row_height(prompt.is_some(), has_meta);
+        let summary = (!node.context_only).then(|| self.summary_line(s)).flatten();
+        let (mut row_height, mut connector_top) = explorer_row_height(prompt.is_some(), has_meta);
+        if let Some(text) = &summary {
+            row_label.push_str(&format!(" · {}", text.text));
+            if !text.inline {
+                row_height += 16.;
+                connector_top += 8.;
+            }
+        }
         let label = col()
             .flex_1()
             .min_w_0()
@@ -556,14 +564,27 @@ impl Board {
                 1.5
             }))
             .child(
-                txt(
-                    name.to_owned(),
-                    13.,
-                    if node.context_only { SUB } else { TEXT },
-                )
-                .font_weight(FontWeight::SEMIBOLD)
-                .min_w_0()
-                .truncate(),
+                row()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .child(
+                        txt(
+                            name.to_owned(),
+                            13.,
+                            if node.context_only { SUB } else { TEXT },
+                        )
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .min_w_0()
+                        .flex_shrink_1()
+                        .truncate(),
+                    )
+                    .when_some(summary.as_ref().filter(|s| s.inline), |r, line| {
+                        r.child(
+                            txt(line.text.clone(), 10.5, line.color)
+                                .max_w(relative(0.48))
+                                .truncate(),
+                        )
+                    }),
             )
             .when_some(prompt, |label, text| {
                 label.child(txt(text, 11.5, PROMPT).min_w_0().w_full().truncate())
@@ -617,6 +638,16 @@ impl Board {
         let entity = c.weak_entity();
         let mut primary = row()
             .id(format!("session-{}-{}", s.source, s.id))
+            .when_some(summary.as_ref().filter(|s| !s.inline), |r, line| {
+                r.relative().pb(px(16.)).child(
+                    txt(line.text.clone(), 11.5, line.color)
+                        .absolute()
+                        .bottom(px(3.))
+                        .left_0()
+                        .right_0()
+                        .truncate(),
+                )
+            })
             .role(Role::Button)
             .aria_label(row_label.clone())
             .tooltip(tip(format!("{row_label}\n{}", observation_time(s))))

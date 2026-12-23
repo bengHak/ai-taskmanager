@@ -1250,6 +1250,16 @@ impl Board {
                     c,
                     |b, _, _| b.set_show_prompts(!b.show_prompts),
                 ))
+                .child(button(
+                    "display-summary-settings",
+                    tr(Msg::SummarySettings),
+                    false,
+                    c,
+                    |b, _, _| {
+                        b.display = false;
+                        b.open_settings(SettingsSection::General);
+                    },
+                ))
                 .child(div().h(px(16.)).w(px(1.)).bg(rgb(LINE)))
                 .child(button(
                     "all-sources",
@@ -1793,10 +1803,24 @@ impl Board {
             label.push_str(" · ");
             label.push_str(parent);
         }
+        let summary = self.summary_line(s);
+        if let Some(text) = &summary {
+            label.push_str(&format!(" · {}", text.text));
+        }
         let ax_key = key.clone();
         let entity = c.weak_entity();
         let primary = row()
             .id(format!("session-{}-{}", s.source, s.id))
+            .when_some(summary.as_ref().filter(|s| !s.inline), |r, line| {
+                r.relative().pb(px(16.)).child(
+                    txt(line.text.clone(), 11.5, line.color)
+                        .absolute()
+                        .bottom(px(3.))
+                        .left_0()
+                        .right_0()
+                        .truncate(),
+                )
+            })
             .role(Role::Button)
             .aria_label(label)
             .on_a11y_action(AccessibleAction::Click, move |_, w, c| {
@@ -1856,7 +1880,13 @@ impl Board {
                 c.notify();
             }));
         let prompt = row_prompt_text(self.session_prompt(s));
-        let layout = RowLayout::for_lines(prompt.is_some(), parent.is_some());
+        let mut layout = RowLayout::for_lines(prompt.is_some(), parent.is_some());
+        if summary.as_ref().is_some_and(|s| !s.inline) {
+            layout.height += 16.;
+            layout.bar_top += 8.;
+            layout.dot_top += 8.;
+            layout.accent_top += 8.;
+        }
         let compact_gap = prompt.is_some() || parent.is_some();
         let identity = col()
             .flex_1()
@@ -1880,7 +1910,14 @@ impl Board {
                             .flex_1()
                             .min_w_0()
                             .truncate(),
-                    ),
+                    )
+                    .when_some(summary.as_ref().filter(|s| s.inline), |r, line| {
+                        r.child(
+                            txt(line.text.clone(), 10.5, line.color)
+                                .max_w(relative(0.48))
+                                .truncate(),
+                        )
+                    }),
             )
             .when_some(prompt, |col, text| {
                 col.child(

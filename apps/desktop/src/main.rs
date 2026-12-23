@@ -20,6 +20,7 @@ mod performance;
 mod provider_icon;
 mod settings;
 mod style;
+mod summary;
 mod tool_calls;
 #[cfg(target_os = "macos")]
 mod top_bar;
@@ -109,6 +110,7 @@ struct Board {
     source: Option<String>,
     display: bool,
     show_prompts: bool,
+    summaries: summary::State,
     show_tool_targets: bool,
     timeline: bool,
     span: i64,
@@ -197,6 +199,11 @@ impl Board {
                     b.show_collector_error = false;
                 }
                 b.received = feed.received;
+                if b.status.is_some() {
+                    b.summaries.clear();
+                } else {
+                    b.summaries.retain(&b.data, locale());
+                }
                 if reconnected {
                     b.tool_calls.on_collector_reconnected();
                     b.usage.on_collector_reconnected();
@@ -249,6 +256,7 @@ impl Board {
             c.subscribe(&observation_search, |_, _, _: &InputEvent, c| c.notify()),
         ];
         let root = c.focus_handle();
+        Self::start_summary_queue(c);
         root.focus(w, c);
         let feed = feed.read(c);
         let update_status = updater.read(c).status.clone();
@@ -289,6 +297,7 @@ impl Board {
             source: None,
             display: false,
             show_prompts: settings::prompts_enabled(),
+            summaries: summary::State::load(),
             show_tool_targets: settings::tool_targets_enabled(),
             timeline: settings::timeline_enabled(),
             span: 900000,
@@ -601,6 +610,7 @@ impl Board {
             Ok(_) => {
                 self.notice.clear();
                 self.collector_notice_active = false;
+                self.summaries.retain(&self.data, locale());
                 self.refresh_localized_placeholders(w, c);
                 #[cfg(target_os = "macos")]
                 {
@@ -1025,6 +1035,7 @@ impl Board {
         let feed = c.global::<Desktop>().feed.clone();
         feed.update(c, |feed, c| {
             feed.data = Rc::new(feed.data.set_paused(source, paused));
+            self.summaries.retain(&feed.data, locale());
             self.data = feed.data.clone();
             c.notify();
         });

@@ -39,6 +39,12 @@ pub struct LocalDetails {
     pub activity_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codex_home: Option<PathBuf>,
+    // Set only by live discovery. Never inherit from sticky display metadata.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary_profile: Option<PathBuf>,
+    // An adopted thread without a native process requires both owner IDs.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub summary_owner_required: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub antigravity_home: Option<PathBuf>,
     // Origin time of a local provider's idle evidence. Used only while applying
@@ -369,7 +375,7 @@ fn line_has_codex_prompt_tag(line: &[u8]) -> bool {
         || text.contains("\"role\": \"user\"")
 }
 
-fn codex_prompt_from_line(line: &[u8]) -> Option<crate::prompt::PromptPreview> {
+pub(crate) fn codex_prompt_from_line(line: &[u8]) -> Option<crate::prompt::PromptPreview> {
     if line.len() > MAX_CODEX_PROMPT_LINE_BYTES || !line_has_codex_prompt_tag(line) {
         return None;
     }
@@ -2059,7 +2065,7 @@ fn claude_project_slug(project: &str) -> String {
         .collect()
 }
 
-fn claude_prompt_from_line(line: &[u8]) -> Option<crate::prompt::PromptPreview> {
+pub(crate) fn claude_prompt_from_line(line: &[u8]) -> Option<crate::prompt::PromptPreview> {
     if line.len() > MAX_CODEX_PROMPT_LINE_BYTES {
         return None;
     }

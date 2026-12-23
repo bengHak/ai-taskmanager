@@ -20,6 +20,7 @@ mod codex;
 mod copilot;
 mod grok;
 mod process;
+pub mod summary;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
