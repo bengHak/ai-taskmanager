@@ -5,6 +5,8 @@ pub mod ipc;
 pub mod locale;
 pub mod model;
 pub mod monitor_clients;
+#[cfg(target_os = "macos")]
+pub mod permission;
 pub mod store;
 pub use model::*;
 pub mod discovery;

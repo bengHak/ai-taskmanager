@@ -288,7 +288,8 @@ fn parse_used_percent(metric: &Value) -> Option<f64> {
     if let Some(used) = metric
         .get("used_percent")
         .or_else(|| metric.get("usedPercent"))
-        .and_then(percent)
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.)
     {
         return Some(used);
     }
@@ -660,6 +661,21 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn explicit_overages_remain_measured_but_invalid_remaining_is_not_a_reading() {
+        assert_eq!(
+            parse_used_percent(&serde_json::json!({"usedPercent":112.5})),
+            Some(112.5)
+        );
+        assert_eq!(
+            parse_used_percent(&serde_json::json!({"remainingPercent":112.5})),
+            None
+        );
+        assert_eq!(
+            parse_used_percent(&serde_json::json!({"usedPercent":-1})),
+            None
+        );
+    }
     #[test]
     fn bucket_coverage_bank_and_expiry_are_independent() {
         let v = json!({"rateLimits":{"limitId":"codex","primary":{"usedPercent":7}},"rateLimitsByLimitId":{

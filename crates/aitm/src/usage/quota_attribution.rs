@@ -235,6 +235,8 @@ pub struct LocalWindowTotals {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowLocalActivity {
+    #[serde(skip)]
+    pub local_sessions: LocalSessions,
     pub window_key: String,
     pub scope: Option<String>,
     pub duration_minutes: Option<i64>,
@@ -469,6 +471,7 @@ pub fn analyze_window_local_activity(
                 fallback_reason: None,
             },
             local_totals: empty_totals,
+            local_sessions: LocalSessions::default(),
             unpriced_records: 0,
             undated_excluded_records: 0,
             excluded_non_native_records: 0,
@@ -492,6 +495,7 @@ pub fn analyze_window_local_activity(
                 fallback_reason: None,
             },
             local_totals: empty_totals,
+            local_sessions: LocalSessions::default(),
             unpriced_records: 0,
             undated_excluded_records: 0,
             excluded_non_native_records: 0,
@@ -569,6 +573,7 @@ pub fn analyze_window_local_activity(
             bounds: Some(bounds),
             basis,
             local_totals: empty_totals,
+            local_sessions: LocalSessions::default(),
             unpriced_records: 0,
             undated_excluded_records,
             excluded_non_native_records,
@@ -585,6 +590,8 @@ pub fn analyze_window_local_activity(
     let mut repo_map: HashMap<String, RepoAcc<'_>> = HashMap::new();
     let mut folder_map: HashMap<Option<String>, FolderAcc<'_>> = HashMap::new();
 
+    let mut local_sessions = session_totals(&matched, lookup);
+    local_sessions.partial |= undated_excluded_records > 0 || total_tokens == i64::MAX;
     for rec in matched {
         let weight = match basis.effective {
             AttributionBasis::EstimatedCost => rec.cost.unwrap_or(0.0).max(0.0),
@@ -889,6 +896,7 @@ pub fn analyze_window_local_activity(
         scope_status,
         bounds: Some(bounds),
         basis,
+        local_sessions,
         local_totals: LocalWindowTotals {
             tokens: total_tokens,
             cost_usd: any_priced.then_some(total_cost),
@@ -900,6 +908,127 @@ pub fn analyze_window_local_activity(
         excluded_non_native_records,
         repos,
         folders,
+    }
+}
+
+/// Desktop-only projection. The offline parser deduplicates provider response
+/// IDs before producing records. Equal projected amounts/times are *not* IDs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LocalSessions {
+    pub rows: Vec<SessionTokens>,
+    pub partial: bool,
+    pub components: Option<[i64; 3]>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionTokens {
+    pub client: String,
+    pub id: String,
+    pub tokens: i64,
+    pub project_hash: Option<String>,
+    pub linkable: bool,
+}
+impl SessionTokens {
+    pub fn matches(&self, session: &crate::Session) -> bool {
+        self.linkable
+            && session.id == self.id
+            && crate::monitor_clients::source(&self.client) == Some(session.source.as_str())
+            && self.project_hash.as_ref().is_none_or(|hash| {
+                session
+                    .local
+                    .as_ref()
+                    .and_then(|d| d.project.as_deref())
+                    .and_then(crate::workspace::normalize_path)
+                    .is_some_and(|path| crate::workspace::cwd_hash(&path) == *hash)
+            })
+    }
+}
+fn session_totals(records: &[&Record], lookup: &WorkspaceLookup) -> LocalSessions {
+    use crate::tool_calls::{SessionIdentifier, session_identifier};
+    let mut map = HashMap::new();
+    let mut components = Some([0i64; 3]);
+    let mut partial = false;
+    for &r in records {
+        // Keep the legacy local total, but an unknown billing route cannot
+        // establish that this individual session used the selected provider.
+        if r.provider.trim().is_empty() || r.provider.eq_ignore_ascii_case("unknown") {
+            partial = true;
+            components = None;
+            continue;
+        }
+        let counts = [r.input, r.cache_read, r.output];
+        if counts.iter().any(|n| *n < 0)
+            || r.cache_write < 0
+            || r.reasoning.is_some_and(|n| n < 0)
+            || record_tokens(r) == i64::MAX
+            || r.unknown_requests
+        {
+            partial = true;
+        }
+        // Same coverage rule as dashboard/component comparison. Never turn
+        // omitted counters into measured zero or subtract a cache read twice.
+        let codex = r.client == "codex";
+        if !super::dashboard::has_cache_split(r)
+            || r.cache_read <= 0
+            || !(r.input > 0 || codex && r.cache_read > 0)
+            || !(r.output > 0 || codex && r.reasoning.is_some_and(|n| n > 0))
+        {
+            components = None;
+        }
+        if let Some(v) = &mut components {
+            for (sum, value) in v.iter_mut().zip(counts) {
+                *sum = sum.saturating_add(value);
+            }
+        }
+        let Some(id) = r
+            .session
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != "unknown")
+        else {
+            continue;
+        };
+        let Some(source) = crate::monitor_clients::source(&r.client) else {
+            continue;
+        };
+        if !matches!(
+            session_identifier(source, id, true),
+            SessionIdentifier::SessionId(Some(_))
+        ) {
+            continue;
+        }
+        let resolved = lookup.resolve_record(r).map(|v| v.0);
+        let raw = r.project.as_ref().map(|v| &v.0);
+        let consistent = resolved.is_none_or(|e| {
+            !e.deleted
+                && raw.is_none_or(|h| {
+                    h == &e.cwd_hash
+                        || (r.client == "claude" && e.claude_slug_hash.as_ref() == Some(h))
+                })
+        });
+        let project = resolved.map(|e| &e.cwd_hash).or(raw);
+        let row = map
+            .entry((r.client.as_str(), id))
+            .or_insert_with(|| SessionTokens {
+                client: r.client.clone(),
+                id: id.to_owned(),
+                tokens: 0,
+                project_hash: project.cloned(),
+                linkable: true,
+            });
+        row.linkable &= consistent && row.project_hash.as_ref() == project;
+        row.tokens = row.tokens.saturating_add(record_tokens(r));
+    }
+    let mut rows: Vec<_> = map.into_values().filter(|r| r.tokens > 0).collect();
+    rows.sort_unstable_by(|a, b| {
+        b.tokens
+            .cmp(&a.tokens)
+            .then_with(|| a.client.cmp(&b.client))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    rows.truncate(3);
+    LocalSessions {
+        rows,
+        partial,
+        components,
     }
 }
 
@@ -1033,7 +1162,12 @@ fn compute_window_bounds(
             } else {
                 checked_at.max(now_sec.min(reset))
             };
-            let end_ms = upper_sec.saturating_mul(1000).saturating_add(999);
+            // Reset belongs to the next cycle, including the first millisecond.
+            let end_ms = upper_sec
+                .min(now_sec)
+                .saturating_mul(1000)
+                .saturating_add(999)
+                .min(reset.saturating_mul(1000).saturating_sub(1));
             Some(WindowBounds {
                 start_ms,
                 end_ms: end_ms.max(start_ms),
@@ -2147,6 +2281,93 @@ mod tests {
         }
     }
 
+    #[test]
+    fn top_sessions_use_exact_observed_tokens_and_exclude_the_reset_instant() {
+        let reset = 1_800_000_000;
+        let start = (reset - 18000) * 1000;
+        let w = Window {
+            scope: Some("codex".into()),
+            duration_minutes: Some(300),
+            used_percent: Some(40.),
+            resets_at: Some(reset),
+        };
+        let record = |id, at, n: i64| Record {
+            cache_read: n * 3,
+            ..make_record(
+                "codex",
+                "openai",
+                "gpt-5",
+                id,
+                None,
+                Some(at),
+                n * 5,
+                n * 2,
+                None,
+            )
+        };
+        let mut records = vec![
+            record(Some("first"), start, 20),
+            record(Some("first"), start + 10, 40),
+            record(Some("second"), reset * 1000 - 1, 30),
+            record(None, start + 20, 10),
+            record(Some("early"), start - 1, 900),
+            record(Some("next"), reset * 1000, 900),
+            Record {
+                aggregate: true,
+                ..record(Some("summary"), start, 1500)
+            },
+            Record {
+                provider: "other".into(),
+                ..record(Some("foreign"), start, 1000)
+            },
+            Record {
+                client: "claude".into(),
+                ..record(Some("first"), start, 1000)
+            },
+        ];
+        let collect = |records: &[Record]| {
+            analyze_window_local_activity(
+                records,
+                &WorkspaceLookup::default(),
+                Provider::Codex,
+                &w,
+                reset - 1,
+                false,
+                AttributionBasis::EstimatedCost,
+                reset,
+            )
+        };
+        let a = collect(&records);
+        assert_eq!(a.bounds.unwrap().end_ms, reset * 1000 - 1);
+        assert_eq!(a.local_totals.tokens, 1000);
+        assert_eq!(a.local_sessions.rows.len(), 2);
+        assert_eq!(
+            (
+                a.local_sessions.rows[0].id.as_str(),
+                a.local_sessions.rows[0].tokens
+            ),
+            ("first", 600)
+        );
+        assert_eq!(a.local_sessions.rows[1].tokens, 300);
+        assert_eq!(a.local_sessions.components, Some([500, 300, 200]));
+        assert!(!a.local_sessions.partial);
+        records[1].cache_read = 0;
+        records[0].project = Some(("folder-a".into(), "same".into()));
+        records[1].project = Some(("folder-b".into(), "same".into()));
+        records.push(Record {
+            at: None,
+            ..record(Some("second"), start, 50)
+        });
+        let b = collect(&records);
+        assert!(b.local_sessions.partial && b.local_sessions.components.is_none());
+        assert!(!b.local_sessions.rows[0].linkable);
+        assert!(
+            serde_json::to_value(&b)
+                .unwrap()
+                .get("local_sessions")
+                .is_none()
+        );
+    }
     #[test]
     fn strictly_separates_40pct_provider_quota_from_75pct_repo_local_activity_without_deriving_30pct()
      {

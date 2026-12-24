@@ -301,6 +301,10 @@ impl Board {
     ) {
         self.clear_return_notice();
         let generation = self.return_generation;
+        #[cfg(target_os = "macos")]
+        if !browser {
+            self.return_permissions(&key);
+        }
         let pending = if browser {
             tr(Msg::DetailOpeningChromeTab)
         } else {
@@ -771,6 +775,13 @@ impl Board {
             );
         } else {
             let name = s.name().to_string();
+            // A live card displays the full stable ID, including in a narrow pane.
+            // Avoid repeating a truncated ID in the heading above it.
+            let heading = if self.live_permission_label(s).is_some() && s.name() == s.id {
+                session_folder_prefix(s).unwrap_or(&s.source).to_owned()
+            } else {
+                session_label(s)
+            };
             let return_cta = self.return_button(s, "inspector-return", true, c);
             let source_tip = source_text.clone();
             let chips = row()
@@ -805,22 +816,24 @@ impl Board {
                 .flex_wrap()
                 .gap(px(5.))
                 .children(return_cta)
-                .child(
-                    button(
-                        "rename",
-                        tr(Msg::DetailEditName),
-                        false,
-                        c,
-                        move |b, w, c| {
-                            b.editing = true;
-                            b.rename.update(c, |s, c| {
-                                s.set_value(name.clone(), w, c);
-                                s.focus(w, c);
-                            });
-                        },
+                .when(!s.observers.contains_key("live-permission"), |actions| {
+                    actions.child(
+                        button(
+                            "rename",
+                            tr(Msg::DetailEditName),
+                            false,
+                            c,
+                            move |b, w, c| {
+                                b.editing = true;
+                                b.rename.update(c, |s, c| {
+                                    s.set_value(name.clone(), w, c);
+                                    s.focus(w, c);
+                                });
+                            },
+                        )
+                        .h(px(density::CONTROL_H)),
                     )
-                    .h(px(density::CONTROL_H)),
-                )
+                })
                 .child(
                     button(
                         "detail-doctor",
@@ -850,7 +863,7 @@ impl Board {
                                     .min_w_0()
                                     .gap(px(8.))
                                     .child(
-                                        txt(session_label(s), if wide { 25. } else { 18. }, TEXT)
+                                        txt(heading, if wide { 25. } else { 18. }, TEXT)
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .max_w_full()
                                             .min_w_0()
@@ -864,8 +877,9 @@ impl Board {
                     )
                     .child(chips)
                     .when_some(
-                        Self::response_instruction(s, locale())
-                            .filter(|_| !lost && !paused && !offline),
+                        Self::response_instruction(s, locale()).filter(|_| {
+                            !lost && !paused && !offline && self.live_permission_label(s).is_none()
+                        }),
                         |p, line| {
                             p.child(
                                 txt(line, 12.5, AMBER_SOFT)
@@ -914,7 +928,13 @@ impl Board {
                     .child(txt(reason, 12.5, TEXT).whitespace_normal()),
             );
         }
-        body = body.children(self.summary_detail(s, c));
+        #[cfg(target_os = "macos")]
+        if self.inspected_step.is_none() {
+            body = body.children(self.permission_detail(s, c));
+        }
+        if !s.observers.contains_key("live-permission") {
+            body = body.children(self.summary_detail(s, c));
+        }
         let jump = self
             .return_notice
             .as_ref()

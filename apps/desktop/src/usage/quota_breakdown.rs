@@ -274,6 +274,12 @@ mod copy {
     }
 }
 
+pub(super) fn countdown(ts: i64, now: i64) -> String {
+    copy::countdown(ts, now)
+}
+pub(super) fn duration_badge(duration: Option<i64>) -> String {
+    copy::window_duration_badge(duration)
+}
 fn bar_color(status: ReportedWindowStatus, used_percent: Option<f64>) -> u32 {
     match status {
         ReportedWindowStatus::Unavailable => MUTED,
@@ -890,7 +896,160 @@ impl Board {
             }
         }
 
+        if act.bounds.as_ref().is_some_and(|b| {
+            !b.used_rolling_fallback && !b.elapsed && b.start_ms <= now.saturating_mul(1000)
+        }) && active_reported.status == ReportedWindowStatus::Measured
+            && sample.checked_at <= now
+        {
+            out = out.child(self.quota_sessions(provider, &act, c));
+        }
         out.child(self.quota_breakdown_table(provider, &act, width, c))
+    }
+
+    fn quota_sessions(
+        &self,
+        provider: Provider,
+        act: &WindowLocalActivity,
+        c: &Context<Self>,
+    ) -> Div {
+        let totals = &act.local_sessions;
+        let denominator = act.local_totals.tokens;
+        let complete =
+            self.usage.status == Some(Status::Ready) && !totals.partial && self.status.is_none();
+        let mut out = col()
+            .w_full()
+            .min_w_0()
+            .gap(px(4.))
+            .px(px(density::PAGE_PAD_X))
+            .py(px(7.))
+            .bg(rgb(SURFACE_DIM));
+        let mut header = row()
+            .flex_wrap()
+            .gap(px(7.))
+            .child(txt(tr(Msg::QuotaSessions), 12., TEXT).font_weight(FontWeight::SEMIBOLD))
+            .child(mono(
+                format!(
+                    "{} {}",
+                    exact_amount(Some(denominator)),
+                    tr(Msg::UsageTableTokensLower)
+                ),
+                11.,
+                SUB,
+            ));
+        if !complete {
+            header = header.child(tag(tr(Msg::QuotaPartial), AMBER));
+        }
+        out = out.child(header).child(
+            txt(tr(Msg::QuotaScopeNote), 11., SUB)
+                .w_full()
+                .whitespace_normal(),
+        );
+        let amount = |tokens: i64| {
+            let mut label = exact_amount(Some(tokens));
+            if complete && denominator > 0 {
+                label.push_str(&format!(
+                    " · {:.1}%",
+                    tokens as f64 * 100. / denominator as f64
+                ));
+            }
+            label
+        };
+        let mut rest = denominator;
+        for (idx, item) in totals.rows.iter().enumerate() {
+            let Some(source) = aitm::monitor_clients::source(&item.client) else {
+                continue;
+            };
+            if self.data.is_paused(source) {
+                continue;
+            }
+            rest = rest.saturating_sub(item.tokens);
+            let linked = self
+                .data
+                .get_session(source, &item.id)
+                .filter(|s| item.matches(s));
+            let id = format!("quota-session-{provider:?}-{idx}");
+            let numbers = amount(item.tokens);
+            let label = linked.map_or_else(
+                || format!("{source} · {}", item.id),
+                |s| format!("{} · {}", session_label(s), s.id),
+            );
+            if let Some(session) = linked {
+                let key = (session.source.clone(), session.id.clone());
+                let expected = item.clone();
+                let ax = format!(
+                    "{} · {source} · {label} · {numbers}",
+                    tr(Msg::DetailSessionDetail)
+                );
+                out = out.child(
+                    raw_control(id.clone(), ax.clone(), false, c, move |b, w, c| {
+                        if !b.data.is_paused(&key.0)
+                            && b.data
+                                .get_session(&key.0, &key.1)
+                                .is_some_and(|s| expected.matches(s))
+                        {
+                            b.open_session_detail_from_usage(key.clone());
+                            b.root.focus(w, c);
+                        }
+                    })
+                    .debug_selector(move || id.clone())
+                    .tooltip(tip(ax))
+                    .w_full()
+                    .px(px(6.))
+                    .gap(px(6.))
+                    .child(txt(label, 11.5, TEXT).flex_1().min_w_0().truncate())
+                    .child(mono(numbers, 11.5, ACCENT))
+                    .child(glyph("chevron-right", ACCENT, 12.)),
+                );
+            } else {
+                out = out.child(
+                    row()
+                        .w_full()
+                        .px(px(6.))
+                        .gap(px(6.))
+                        .child(txt(label, 11.5, SUB).flex_1().min_w_0().truncate())
+                        .child(mono(numbers, 11.5, TEXT_SOFT)),
+                );
+            }
+        }
+        if rest > 0 {
+            out = out.child(
+                row()
+                    .w_full()
+                    .px(px(6.))
+                    .justify_between()
+                    .flex_wrap()
+                    .child(
+                        txt(tr(Msg::QuotaOther), 11., SUB)
+                            .whitespace_normal()
+                            .max_w_full(),
+                    )
+                    .child(mono(amount(rest), 11., SUB)),
+            );
+        }
+        if complete && let Some([input, read, output]) = totals.components {
+            out = out.child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child(
+                        txt(tr(Msg::QuotaComponents), 11., SUB)
+                            .whitespace_normal()
+                            .max_w_full(),
+                    )
+                    .child(mono(
+                        format!(
+                            "{} / {} / {}",
+                            exact_amount(Some(input)),
+                            exact_amount(Some(read)),
+                            exact_amount(Some(output))
+                        ),
+                        11.,
+                        TEXT_SOFT,
+                    )),
+            );
+        }
+        out
     }
 
     fn quota_breakdown_table(
@@ -2504,6 +2663,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[core::prelude::v1::test]
+    fn escape_from_a_local_session_preserves_the_selected_subscription() {
+        let mut app = TestAppContext::single();
+        app.update(gpui::init);
+        let window = app.open_window(size(px(820.), px(540.)), |w, c| {
+            let feed = c.new(|_| Feed::new());
+            let updater = c.new(|_| update::Updater::new());
+            let mut b = Board::new(w, c, &feed, &updater);
+            seed_board(&mut b);
+            b.data = Rc::new(feed::FeedSnapshot::from_snapshot(Snapshot {
+                sessions: vec![Session {
+                    source: "Codex".into(),
+                    id: "s-main".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }));
+            b.usage
+                .quota
+                .set_selected_window(Provider::Codex, "Codex:10080".into());
+            b.open_session_detail_from_usage(("Codex".into(), "s-main".into()));
+            b
+        });
+        let board = window.root(&mut app).unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), &app);
+        draw(&mut cx);
+        assert!(app.read(|c| board.read(c).detail));
+        cx.simulate_keystrokes("escape");
+        draw(&mut cx);
+        app.read(|c| {
+            let b = board.read(c);
+            assert!(
+                !b.detail
+                    && b.page == Page::Usage
+                    && b.usage.location.screen == Screen::Subscriptions
+            );
+            assert_eq!(
+                b.usage.quota.selected_window(Provider::Codex),
+                Some("Codex:10080")
+            );
+        });
     }
 
     #[core::prelude::v1::test]

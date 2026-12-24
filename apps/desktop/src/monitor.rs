@@ -1699,7 +1699,9 @@ impl Board {
         } else {
             tone(phase)
         };
-        let reason = (!lost).then(|| waiting_reason(s)).flatten();
+        let reason = (!lost)
+            .then(|| self.live_permission_label(s).or_else(|| waiting_reason(s)))
+            .flatten();
         let last = last_signal(s, at);
         let confirmation = lost.then(|| last_confirmed(s, at, locale())).flatten();
         let mut observation = confidence.label(s).to_owned();

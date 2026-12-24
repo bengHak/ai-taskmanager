@@ -225,7 +225,7 @@ pub struct Metrics {
     pub cache_hit_rate: Option<f64>,
     pub unknown_cache_records: usize,
 }
-fn has_cache_split(v: &Record) -> bool {
+pub(super) fn has_cache_split(v: &Record) -> bool {
     matches!(v.client.as_str(), "codex" | "claude" | "pi" | "gemini")
         || (v.cache_read > 0 && v.cache_write > 0)
 }

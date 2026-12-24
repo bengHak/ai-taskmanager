@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "aitm"
-version = "0.1.106"
+version = "0.1.107"
 dependencies = [
  "anyhow",
  "chrono",
@@ -149,6 +149,7 @@ dependencies = [
  "rusqlite",
  "rustls",
  "schemars",
+ "security-framework",
  "semver",
  "serde",
  "serde_json",
@@ -168,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "aitm-desktop"
-version = "0.1.106"
+version = "0.1.107"
 dependencies = [
  "aitm",
  "anyhow",

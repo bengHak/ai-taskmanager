@@ -336,6 +336,12 @@ fn main() -> Result<()> {
                 )?
             );
         }
+        #[cfg(target_os = "macos")]
+        Some("permission-claude") => {
+            if args.next().is_none() {
+                aitm::permission::run_hook();
+            }
+        }
         Some("hook") => {
             let mut hook: aitm::hooks::Hook =
                 serde_json::from_reader(io::stdin().take(4 * 1024 * 1024))?;

@@ -504,7 +504,10 @@ impl Board {
                         |b, _, _| b.set_show_prompts(!b.show_prompts),
                     )),
             )
-            .child(self.summary_settings(c))
+            .child(self.summary_settings(c));
+        #[cfg(target_os = "macos")]
+        let body = body.child(self.permission_settings(c));
+        let body = body
             .child(
                 row()
                     .py(px(9.))

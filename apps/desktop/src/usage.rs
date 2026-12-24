@@ -953,7 +953,8 @@ impl Board {
         w: &mut Window,
         c: &mut Context<Self>,
     ) -> bool {
-        if self.usage.show_legacy {
+        // Close the session inspector before consuming subscription history.
+        if self.usage.show_legacy || (self.detail && e.keystroke.key == "escape") {
             return false;
         }
         let k = e.keystroke.key.as_str();

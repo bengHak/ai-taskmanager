@@ -17,6 +17,8 @@ mod monitor;
 mod motion;
 mod onboarding;
 mod performance;
+#[cfg(target_os = "macos")]
+mod permission;
 mod provider_icon;
 mod settings;
 mod style;
@@ -111,6 +113,8 @@ struct Board {
     source: Option<String>,
     display: bool,
     show_prompts: bool,
+    #[cfg(target_os = "macos")]
+    permissions: permission::State,
     summaries: summary::State,
     show_tool_targets: bool,
     timeline: bool,
@@ -192,6 +196,8 @@ impl Board {
                 let feed = feed.read(c);
                 let reconnected = b.status.is_some() && feed.status.is_none();
                 b.data = feed.data.clone();
+                #[cfg(target_os = "macos")]
+                b.project_permissions();
                 b.prompts = feed.prompts.clone();
                 b.tool_calls_revision = feed.tool_calls_revision;
                 b.status = feed.status.clone();
@@ -261,6 +267,8 @@ impl Board {
         ];
         let root = c.focus_handle();
         Self::start_summary_queue(c);
+        #[cfg(target_os = "macos")]
+        Self::start_permission_queue(c);
         root.focus(w, c);
         let feed = feed.read(c);
         let update_status = updater.read(c).status.clone();
@@ -302,6 +310,8 @@ impl Board {
             source: None,
             display: false,
             show_prompts: settings::prompts_enabled(),
+            #[cfg(target_os = "macos")]
+            permissions: permission::State::load(),
             summaries: summary::State::load(),
             show_tool_targets: settings::tool_targets_enabled(),
             timeline: settings::timeline_enabled(),
@@ -842,6 +852,13 @@ impl Board {
         let k = self.selected.as_ref()?;
         self.data.get_session(&k.0, &k.1)
     }
+    fn live_permission_label(&self, _session: &Session) -> Option<&'static str> {
+        #[cfg(target_os = "macos")]
+        if self.has_permission(_session) {
+            return Some(tr(Msg::PermissionLive));
+        }
+        None
+    }
     fn chosen_rc(&self) -> Option<Rc<Session>> {
         let k = self.selected.as_ref()?;
         self.data.get_session_rc(&k.0, &k.1)
@@ -914,7 +931,7 @@ impl Board {
         self.detail = false;
         self.show_all_events = false;
         self.editing = false;
-        if matches!(self.page, Page::History | Page::ToolCalls) {
+        if matches!(self.page, Page::History | Page::ToolCalls | Page::Usage) {
             // The focused row may have been virtualized out of the tree.
             self.root.focus(w, c);
         } else {

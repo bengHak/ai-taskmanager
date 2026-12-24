@@ -56,6 +56,220 @@ struct ActivityKey {
     now: i64,
 }
 
+// Current account only. Historical rollouts have no independently verified
+// account identity and can draw the curve but never raise an alert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Risk {
+    Reached,
+    BeforeReset(i64),
+    High,
+    Insufficient,
+    Measured,
+}
+
+fn assessment(
+    provider: Provider,
+    sample: &Sample,
+    win: &api::Window,
+    history: &[QuotaSnapshot],
+    now: i64,
+) -> Option<(Risk, Option<quota_history::QuotaProjection>)> {
+    use quota_history::ProjectionKind;
+    let (duration, reset) = win.duration_minutes.zip(win.resets_at)?;
+    let start = reset.checked_sub(duration.checked_mul(60)?)?;
+    let pct = win.used_percent.filter(|v| v.is_finite() && *v >= 0.)?;
+    if duration <= 0
+        || sample.stale
+        || !(start..reset).contains(&sample.checked_at)
+        || sample.checked_at > now
+        || now >= reset
+        || now.saturating_sub(sample.checked_at) > 300
+        || sample
+            .windows
+            .iter()
+            .filter(|other| {
+                quota_attribution::window_key(other) == quota_attribution::window_key(win)
+            })
+            .count()
+            != 1
+    {
+        return None;
+    }
+    if pct >= 100. {
+        return Some((Risk::Reached, None));
+    }
+    let fallback = if pct >= 80. {
+        Risk::High
+    } else {
+        Risk::Insufficient
+    };
+    let Some(key) = sample.account_key.as_deref().filter(|s| !s.is_empty()) else {
+        return Some((fallback, None));
+    };
+    let scope = normalize_scope(win.scope.as_deref());
+    let mut points: Vec<_> = history
+        .iter()
+        .filter(|p| {
+            p.provider == provider_key(provider)
+                && p.account_key == key
+                && p.scope == scope
+                && p.duration_minutes == duration
+                && p.resets_at_sec == reset
+                && !p.stale
+                && p.provenance == QuotaProvenance::ProviderRpc
+                && (start..=sample.checked_at).contains(&p.observed_at_sec)
+        })
+        .cloned()
+        .collect();
+    points.push(QuotaSnapshot {
+        provider: provider_key(provider).into(),
+        account_key: key.into(),
+        scope,
+        duration_minutes: duration,
+        resets_at_sec: reset,
+        observed_at_sec: sample.checked_at,
+        used_percent: pct,
+        stale: false,
+        provenance: QuotaProvenance::ProviderRpc,
+    });
+    points.sort_unstable_by_key(|p| p.observed_at_sec);
+    if points
+        .iter()
+        .any(|p| !p.used_percent.is_finite() || !(0.0..=100.0).contains(&p.used_percent))
+        || points.windows(2).any(|w| {
+            w[0].used_percent > w[1].used_percent
+                || w[0].observed_at_sec == w[1].observed_at_sec
+                    && w[0].used_percent != w[1].used_percent
+        })
+        || sample.checked_at.saturating_sub(points[0].observed_at_sec) < 300
+    {
+        return Some((fallback, None));
+    }
+    let projection = build_trajectory(duration, reset, now, &points)?.projection;
+    if !matches!(
+        projection.kind,
+        ProjectionKind::RecentBurnRate | ProjectionKind::FlatNoRecentBurn
+    ) {
+        return Some((fallback, None));
+    }
+    let risk = match projection.projected_exhaustion_sec {
+        Some(t) if t <= now => return Some((fallback, None)),
+        Some(t) if t < reset => Risk::BeforeReset(t),
+        _ if pct >= 80. => Risk::High,
+        _ => Risk::Measured,
+    };
+    Some((risk, Some(projection)))
+}
+
+struct Priority {
+    provider: Provider,
+    index: usize,
+    identity: (Option<String>, Option<String>),
+    checked: i64,
+    window: api::Window,
+    risk: Risk,
+}
+impl Priority {
+    fn render(self, c: &Context<Board>) -> Div {
+        let Self {
+            provider,
+            index,
+            identity,
+            checked,
+            window,
+            risk,
+        } = self;
+        let name = quota_attribution::provider_label(provider);
+        let pct = window.used_percent.unwrap_or_default();
+        let reset = window.resets_at.unwrap_or_default();
+        let display = identity
+            .1
+            .as_ref()
+            .map(|v| v.chars().take(6).collect::<String>())
+            .unwrap_or_else(|| tr(Msg::UsageSubCurrentAccount).into());
+        let scope = window
+            .scope
+            .as_deref()
+            .filter(|v| !v.eq_ignore_ascii_case(provider_key(provider)))
+            .unwrap_or("");
+        let window_name = super::quota_breakdown::duration_badge(window.duration_minutes);
+        let (title, color) = match risk {
+            Risk::Reached => (Msg::QuotaReached, RED),
+            Risk::BeforeReset(_) => (Msg::QuotaExpected, AMBER),
+            Risk::High => (Msg::QuotaHigh, AMBER),
+            Risk::Insufficient => (Msg::QuotaInsufficient, SUB),
+            Risk::Measured => (Msg::QuotaMeasured, SUB),
+        };
+        let now = chrono::Utc::now().timestamp();
+        let when = |ts| {
+            format!(
+                "{} ({})",
+                local_time(ts),
+                super::quota_breakdown::countdown(ts, now)
+            )
+        };
+        let label = format!("{name} · {display} · {scope} {window_name} · {pct:.1}%");
+        let mut details = fmt(Msg::UsageQuotaResetAtLine, &[("ts", &when(reset))]);
+        if let Risk::BeforeReset(ts) = risk {
+            details = format!("{}   ·   {details}", when(ts));
+        }
+        let checked_label = format!("{} {}", tr(Msg::UsageSubLastChecked), local_time(checked));
+        let ax = format!("{} · {label} · {details} · {checked_label}", tr(title));
+        let tip_text = ax.clone();
+        let btn = raw_control("quota-priority", ax, false, c, move |b, _, _| {
+            let card = b.usage.quota.card(provider);
+            if !card.last.as_ref().is_some_and(|o| {
+                o.failure.is_none()
+                    && o.sample.as_ref().is_some_and(|s| {
+                        account(s) == identity
+                            && s.checked_at == checked
+                            && s.windows.contains(&window)
+                            && assessment(provider, s, &window, &[], chrono::Utc::now().timestamp())
+                                .is_some()
+                    })
+            }) {
+                return;
+            }
+            b.usage
+                .quota
+                .set_selected_window(provider, quota_attribution::window_key(&window));
+            b.usage.location.quota_provider = Some(provider);
+            b.usage.quota_chart_mut(provider).hovered_point = None;
+            b.usage.sub_scroll.scroll_to_top_of_item(index);
+            b.usage.chart_scroll.scroll_to_top_of_item(index);
+        })
+        .debug_selector(|| "quota-priority".into())
+        .w_full()
+        .h_auto()
+        .px(px(10.))
+        .py(px(5.))
+        .gap(px(8.))
+        .tooltip(tip(tip_text))
+        .child(
+            col()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .w_full()
+                        .flex_wrap()
+                        .child(tag(tr(title), color))
+                        .child(txt(label, 11.5, TEXT).whitespace_normal().max_w_full())
+                        .child(
+                            txt(checked_label, 10.5, SUB)
+                                .whitespace_normal()
+                                .max_w_full(),
+                        ),
+                )
+                .child(txt(details, 11., TEXT_SOFT).w_full().whitespace_normal()),
+        )
+        .child(glyph("arrow-down", ACCENT, 14.));
+        col().w_full().flex_none().px(px(12.)).pb(px(5.)).child(btn)
+    }
+}
+
 type Overlay = (i64, i64, i64, Vec<(f32, f32)>);
 
 #[derive(Default)]
@@ -81,6 +295,8 @@ impl Drop for Card {
 }
 #[derive(Default)]
 pub(super) struct State {
+    // Schedule only a redraw. Provider checks remain opt-in at the existing cadence.
+    boundary: Option<(i64, Task<()>)>,
     codex: Card,
     claude: Card,
     antigravity: Card,
@@ -619,10 +835,29 @@ impl Board {
             .get(&active_key)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let traj = active_win
+        let mut traj = active_win
             .duration_minutes
             .zip(active_win.resets_at)
             .and_then(|(dur, resets)| build_trajectory(dur, resets, now, snaps));
+        if let Some(t) = &mut traj {
+            let projection = self
+                .usage
+                .quota
+                .card(provider)
+                .last
+                .as_ref()
+                .filter(|o| o.failure.is_none())
+                .and_then(|o| o.sample.as_ref())
+                .and_then(|s| assessment(provider, s, active_win, snaps, now))
+                .and_then(|v| v.1);
+            t.projection = projection.unwrap_or(quota_history::QuotaProjection {
+                kind: quota_history::ProjectionKind::TooEarly,
+                slope_pct_per_hour: None,
+                projected_exhaustion_sec: None,
+                projected_end_percent: None,
+                sample_count: 0,
+            });
+        }
         let local_bins = if self.usage.quota_chart_mut(provider).show_local_overlay
             && let Some(tr) = &traj
             && let Some((rev, _)) = &self.usage.index
@@ -726,6 +961,76 @@ impl Board {
                 sample,
             ));
         }
+        let mut best: Option<Priority> = None;
+        for (index, (provider, _, _, _, _, failure, sample)) in visible.iter().enumerate() {
+            let Some(sample) = sample.as_ref().filter(|_| failure.is_none()) else {
+                continue;
+            };
+            for win in sample
+                .windows
+                .iter()
+                .filter(|w| self.usage.quota.window_filter.matches(w.duration_minutes))
+            {
+                let key = history_window_key(win.scope.as_deref(), win.duration_minutes);
+                let history = self
+                    .usage
+                    .quota
+                    .card(*provider)
+                    .history
+                    .get(&key)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let Some((risk, _)) = assessment(*provider, sample, win, history, now) else {
+                    continue;
+                };
+                if best.as_ref().is_none_or(|prior| {
+                    risk < prior.risk
+                        || risk == prior.risk && win.used_percent > prior.window.used_percent
+                }) {
+                    best = Some(Priority {
+                        provider: *provider,
+                        index,
+                        identity: account(sample),
+                        checked: sample.checked_at,
+                        window: win.clone(),
+                        risk,
+                    });
+                }
+            }
+        }
+        let deadline = visible
+            .iter()
+            .filter_map(|row| row.6.as_ref())
+            .flat_map(|s| {
+                std::iter::once(s.checked_at.saturating_add(301))
+                    .chain(s.windows.iter().filter_map(|w| w.resets_at))
+            })
+            .chain(best.as_ref().and_then(|v| match v.risk {
+                Risk::BeforeReset(t) => Some(t),
+                _ => None,
+            }))
+            .filter(|t| *t > now)
+            .min();
+        if self.usage.quota.boundary.as_ref().map(|v| v.0) != deadline {
+            self.usage.quota.boundary = deadline.map(|at| {
+                (
+                    at,
+                    c.spawn(async move |this, c| {
+                        c.background_executor()
+                            .timer(Duration::from_secs(at.saturating_sub(now).min(86400) as u64))
+                            .await;
+                        let _ = this.update(c, |board, c| {
+                            board.usage.quota.boundary = None;
+                            if board.page == Page::Usage
+                                && board.usage.location.screen == Screen::Subscriptions
+                            {
+                                c.notify();
+                            }
+                        });
+                    }),
+                )
+            });
+        }
         let untouched = !visible.is_empty() && visible.iter().all(|v| v.2.is_none() && !v.4);
         let selected = self
             .usage
@@ -815,6 +1120,23 @@ impl Board {
             };
             let mut head = provider_header(false);
             let plot_head = chart_width.map(|_| provider_header(true));
+            if let Some(s) = &sample
+                && (s.stale || s.checked_at > now || now.saturating_sub(s.checked_at) > 300)
+            {
+                head = head.child(
+                    txt(
+                        format!(
+                            "{} · {}",
+                            tr(Msg::UsageSubStaleResult),
+                            local_time(s.checked_at)
+                        ),
+                        11.,
+                        AMBER,
+                    )
+                    .whitespace_normal()
+                    .max_w_full(),
+                );
+            }
             if let Some(ts) = checked_at
                 && has_no_sample
             {
@@ -956,6 +1278,7 @@ impl Board {
             .bg(rgb(BG))
             .child(self.usage_header(false, c))
             .child(self.quota_controls(c))
+            .children(best.map(|v| v.render(c)))
             .child(line())
             .child(panes)
     }
@@ -981,23 +1304,25 @@ impl Board {
                 )
             })
             .unwrap_or_else(|| tr(Msg::UsageSubCurrentAccount).into());
-        let stale = s.stale || now.saturating_sub(s.checked_at) > 300;
+        let stale = s.stale || s.checked_at > now || now.saturating_sub(s.checked_at) > 300;
         let mut meta = strip()
             .child(txt(account, 12., TEXT))
             .children(s.plan.as_ref().map(|v| tag(v.clone(), SUB)))
-            .child(txt(
-                format!(
-                    "{} · {}",
-                    if stale {
-                        tr(Msg::UsageSubStaleResult)
-                    } else {
-                        tr(Msg::UsageSubLastChecked)
-                    },
-                    local_time(s.checked_at)
-                ),
-                11.,
-                if stale { AMBER } else { SUB },
-            ));
+            .when(!stale, |row| {
+                row.child(
+                    txt(
+                        format!(
+                            "{} · {}",
+                            tr(Msg::UsageSubLastChecked),
+                            local_time(s.checked_at)
+                        ),
+                        11.,
+                        SUB,
+                    )
+                    .whitespace_normal()
+                    .max_w_full(),
+                )
+            });
 
         // Keep banked resets and `Details (N)` on the summary line so they remain
         // immediately visible above the breakdown table even at 820x540 compact height.
@@ -1113,5 +1438,120 @@ impl Board {
             out = out.child(self.quota_windows_and_breakdown(p, s, now, pair, w, c));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use super::*;
+    const NOW: i64 = 1_800_000_000;
+
+    fn report(duration: i64, used: f64, reset: i64) -> Sample {
+        Sample {
+            account: None,
+            account_key: Some("team".into()),
+            plan: None,
+            checked_at: NOW,
+            stale: false,
+            windows: vec![api::Window {
+                scope: Some("base".into()),
+                duration_minutes: Some(duration),
+                used_percent: Some(used),
+                resets_at: Some(reset),
+            }],
+            banked: Some(3),
+            credits: None,
+            extra_credits: Some(api::ExtraCredits {
+                has_credits: true,
+                unlimited: false,
+                balance: Some(50.),
+            }),
+        }
+    }
+    fn prior(provider: Provider, s: &Sample, used: f64) -> QuotaSnapshot {
+        QuotaSnapshot {
+            provider: provider_key(provider).into(),
+            account_key: "team".into(),
+            scope: "base".into(),
+            duration_minutes: s.windows[0].duration_minutes.unwrap(),
+            resets_at_sec: s.windows[0].resets_at.unwrap(),
+            observed_at_sec: NOW - 1800,
+            used_percent: used,
+            stale: false,
+            provenance: QuotaProvenance::ProviderRpc,
+        }
+    }
+    fn risk(p: Provider, s: &Sample, h: &[QuotaSnapshot]) -> Option<Risk> {
+        assessment(p, s, &s.windows[0], h, NOW).map(|v| v.0)
+    }
+    #[core::prelude::v1::test]
+    fn fresh_confirmed_then_earliest_depletion_then_high_usage_across_providers() {
+        let short = report(300, 90., NOW + 300);
+        let weekly = report(10080, 60., NOW + 86400);
+        for p in Provider::ALL {
+            let high = risk(p, &short, &[prior(p, &short, 89.)]).unwrap();
+            let early = risk(p, &weekly, &[prior(p, &weekly, 40.)]).unwrap();
+            assert_eq!(high, Risk::High);
+            assert_eq!(early, Risk::BeforeReset(NOW + 3600));
+            assert!(Risk::Reached < early && early < Risk::BeforeReset(NOW + 7200) && early < high);
+            for pct in [100., 127.] {
+                assert_eq!(
+                    risk(p, &report(300, pct, NOW + 1), &[]),
+                    Some(Risk::Reached)
+                );
+            }
+            assert_eq!(
+                risk(p, &report(300, 0., NOW + 1), &[]),
+                Some(Risk::Insufficient)
+            );
+        }
+    }
+    #[core::prelude::v1::test]
+    fn priority_expires_between_manual_and_background_checks() {
+        let sample = report(10080, 100., NOW + 86400);
+        for age in [0, 300, 301, 899, 900] {
+            let result = assessment(
+                Provider::Claude,
+                &sample,
+                &sample.windows[0],
+                &[],
+                NOW + age,
+            );
+            assert_eq!(result.is_some(), age <= 300);
+        }
+    }
+    #[core::prelude::v1::test]
+    fn missing_mixed_declining_stale_and_reset_samples_do_not_predict() {
+        let p = Provider::Codex;
+        let s = report(10080, 60., NOW + 86400);
+        for i in 0..10 {
+            let mut point = prior(p, &s, 40.);
+            match i {
+                0 => point.provider = "claude".into(),
+                1 => point.account_key = "other".into(),
+                2 => point.scope = "model".into(),
+                3 => point.resets_at_sec -= 1,
+                4 => point.observed_at_sec = NOW - 299,
+                5 => point.observed_at_sec = NOW + 1,
+                6 => point.stale = true,
+                7 => point.provenance = QuotaProvenance::CodexRollout,
+                8 => point.used_percent = 80.,
+                _ => point.duration_minutes = 300,
+            }
+            assert_eq!(risk(p, &s, &[point]), Some(Risk::Insufficient), "{i}");
+        }
+        for i in 0..7 {
+            let mut changed = s.clone();
+            match i {
+                0 => changed.stale = true,
+                1 => changed.checked_at = NOW - 301,
+                2 => changed.checked_at += 1,
+                3 => changed.windows[0].used_percent = None,
+                4 => changed.windows[0].resets_at = Some(NOW),
+                5 => changed.windows[0].resets_at = None,
+                _ => changed.windows.push(s.windows[0].clone()),
+            }
+            assert_eq!(risk(p, &changed, &[]), None);
+        }
     }
 }

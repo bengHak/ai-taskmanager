@@ -320,7 +320,7 @@ pub fn render_quota_trajectory(
     // Projection status pill
     let (proj_label, proj_color) = match traj.projection.kind {
         ProjectionKind::Unavailable => (copy::trajectory_empty().to_owned(), SUB),
-        ProjectionKind::TooEarly => (copy::trajectory_too_early().to_owned(), SUB),
+        ProjectionKind::TooEarly => (tr(Msg::QuotaInsufficient).to_owned(), SUB),
         ProjectionKind::FlatNoRecentBurn => (copy::trajectory_flat_burn().to_owned(), GREEN),
         ProjectionKind::SingleSampleWindowAvg | ProjectionKind::RecentBurnRate => {
             if let Some(ex_sec) = traj.projection.projected_exhaustion_sec

@@ -430,7 +430,7 @@ impl Board {
         let confidence = self.confidence(s);
         let lost = confidence != monitor::Confidence::Known;
         let unread = unread_count(s);
-        let reason = waiting_reason(s);
+        let reason = self.live_permission_label(s).or_else(|| waiting_reason(s));
         let (status, color) = if lost {
             (confidence.label(s).to_owned(), SUB)
         } else if s.phase() == Phase::Failed {
