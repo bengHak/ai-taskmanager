@@ -800,9 +800,10 @@ pub use series::{CategoryGrid, CategorySeries, Interval, SeriesCell};
 pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     use anyhow::{Context, bail, ensure};
     use comparison::Mode;
-    const HELP: &str = "usage: aitm usage dashboard [--query JSON] [--all] [--refresh [--wait SECONDS]] [--compare-models | --compare-sessions | --compare-components] [--json]
+    const HELP: &str = "usage: aitm usage dashboard [--query JSON] [--all] [--refresh [--wait SECONDS]] [--compare-models | --compare-sessions | --compare-session-averages | --compare-components] [--json]
 --compare-models ranks provider/model pairs by signed token change.
 --compare-sessions ranks sessions for one pair, e.g. --query '{\"models\":[[\"openai\",\"gpt-5\"]]}'.
+--compare-session-averages compares distinct sessions and tokens per session for one pair.
 --compare-components compares fresh input and output for one pair with cache and reasoning separate.
 Each compares the preceding equal number of local dates. Use a finite period (default:
 Week) without a date scope. Filters apply to both periods. Add --json for comparison JSON.";
@@ -821,11 +822,15 @@ Week) without a date scope. Filters apply to both periods. Add --json for compar
                 all = true;
                 query.period = Period::All;
             }
-            "--compare-models" | "--compare-sessions" | "--compare-components" => {
+            "--compare-models"
+            | "--compare-sessions"
+            | "--compare-session-averages"
+            | "--compare-components" => {
                 ensure!(compare.is_none(), "choose only one comparison");
                 compare = Some(match arg.as_str() {
                     "--compare-models" => Mode::Models,
                     "--compare-sessions" => Mode::Sessions,
+                    "--compare-session-averages" => Mode::SessionAverages,
                     _ => Mode::Components,
                 });
             }
@@ -855,11 +860,11 @@ Week) without a date scope. Filters apply to both periods. Add --json for compar
     }
     ensure!(
         !json || compare.is_some(),
-        "--json requires --compare-models, --compare-sessions or --compare-components (ordinary dashboard output is already JSON)"
+        "--json requires --compare-models, --compare-sessions, --compare-session-averages or --compare-components (ordinary dashboard output is already JSON)"
     );
     if let Some(mode) = compare {
         query.group = match mode {
-            Mode::Sessions => Group::Session,
+            Mode::Sessions | Mode::SessionAverages => Group::Session,
             Mode::Models | Mode::Components => Group::Model,
         };
         ensure!(!all, "comparison requires a finite period");

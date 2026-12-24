@@ -252,6 +252,81 @@ def exercise_component_changes(cli, env, codex):
     print("Packaged component comparison passed boundaries, filters, zero, missing, partial, overlap and privacy.")
 
 
+def exercise_session_averages(cli, env, codex):
+    """Hold growth at +500 while changing the number of distinct sessions."""
+    model = "gpt-5"
+    query = dict(period={"Custom": ["2026-12-10", "2026-12-11"]}, clients=["codex"],
+                 models=[["openai", model]])
+    command = [cli, "usage", "dashboard", "--compare-session-averages"]
+    threads = [THREAD[:-1] + str(i) for i in range(1, 6)]
+
+    def read(*flags, **filters):
+        args = [*command, "--query", json.dumps(dict(query, **filters)), *flags]
+        raw = subprocess.check_output(args, env=env, timeout=20).decode()
+        assert all(s not in raw for s in [*threads, "PRIVATE SESSION", "private-workspace",
+                                           "PRIVATE_SEARCH", "session_ref"])
+        return raw
+
+    def compare(*flags, **filters):
+        return json.loads(read("--json", *flags, **filters))
+
+    def change(a, b):
+        return dict(previous=a, current=b, delta=b-a if a is not None and b is not None else None)
+
+    for count, mean in [(5, 500), (4, 625)]:
+        for i, thread in enumerate(threads[:4]):
+            write_rollout(codex, thread, [
+                ("07T14:59:59", model, 9000),
+                (f"07T15:00:0{i}", model, 200),
+                (f"09T14:59:5{i+6}", model, 300),
+                (f"09T15:00:0{i}", model, 150),
+                (f"11T14:59:5{i+6}", model, mean-150),
+                ("11T15:00:00", model, 9000),
+            ])
+        write_rollout(codex, threads[4], [("10T03:30:00", model if count == 5 else "gpt-5-mini", 500)])
+        doc = compare("--refresh", "--wait", "15")
+        assert doc["comparison"] == "session_averages" and doc["version"] == 1
+        assert doc["status"] == "ready" and not doc["local_fallback"] and doc["collected_at_ms"]
+        assert doc["timezone"] == "Asia/Seoul" and doc["previous_dates"] == ["2026-12-08", "2026-12-09"]
+        assert doc["current_dates"] == query["period"]["Custom"] and doc["filters"]["models"] == query["models"]
+        expected = dict(sessions=change(4, count), attributed_tokens=change(2000, 2500),
+                        tokens_per_session=change(500, mean), unattributed_tokens=change(0, 0))
+        assert doc["report"] == expected, doc
+        text = " ".join(read().split())
+        assert all(s in text for s in ["2026-12-08", "2026-12-11", "Asia/Seoul", "codex", "openai", model,
+                                       f"4 {count} {count-4:+} Distinct attributed sessions",
+                                       "2000 2500 +500 Attributed tokens",
+                                       f"500.00 {mean:.2f} {mean-500:+.2f} Tokens per attributed session",
+                                       "0 0 +0 Unattributed tokens (excluded)"]), text
+        if count == 5:
+            new = compare(search=threads[4])["report"]
+            assert new["sessions"] == change(None, 1) and new["tokens_per_session"] == change(None, 500)
+        print(f"Session averages: openai/{model} 2000 -> 2500, sessions 4 -> {count}, "
+              f"tokens/session 500 -> {mean} ({mean-500:+}).", flush=True)
+
+    # The events helper drops the unsafe session key while preserving measured usage.
+    write_rollout(codex, "PRIVATE SESSION", [("08T09:19:00", model, 75), ("10T09:22:45", model, 125)])
+    mixed = compare("--refresh", "--wait", "15")
+    assert mixed["report"] == dict(expected, unattributed_tokens=change(75, 125)), mixed
+    assert "75 125 +50 Unattributed tokens (excluded)" in " ".join(read().split())
+    unknown = compare(scope=[{"Session": ["codex", None]}])["report"]
+    assert unknown == dict(sessions=change(0, 0), attributed_tokens=change(0, 0),
+                           tokens_per_session=change(None, None), unattributed_tokens=change(75, 125)), unknown
+    scoped = compare(search=THREAD, providers=["openai"], scope=[{"Session": ["codex", THREAD]}])
+    assert scoped["filters"]["search_applied"] and scoped["filters"]["scope"] == ["Session"]
+    assert scoped["report"]["sessions"] == change(1, 1) and scoped["report"]["attributed_tokens"] == change(500, 625)
+    for filters in [dict(search="PRIVATE_SEARCH"), dict(clients=["claude"]), dict(providers=["other"])]:
+        assert compare(**filters)["report"] == {key: change(None, None) for key in expected}
+    for filters, flags in [({}, []), (dict(query, models=[["openai", model], ["other", model]]), []),
+                           (dict(query, models=[["unknown", model]]), []), (query, ["--compare-sessions"]),
+                           (query, ["--all"]), (dict(query, scope=[{"Day": "2026-12-10"}]), []),
+                           (dict(query, models=[["openai", "ns/sk-PRIVATE_SEARCH"]]), [])]:
+        result = subprocess.run([*command, "--query", json.dumps(filters), *flags],
+                                env=env, capture_output=True, timeout=10)
+        assert result.returncode and not result.stdout and b"PRIVATE_SEARCH" not in result.stderr, result
+    print("Packaged session averages passed repeated events, boundaries, filters, missing data, exclusions and privacy.")
+
+
 def exercise(package, bins, root):
     home = root / "profile"
     stamp = "2026-11-01T16:30:00Z"  # November 2 in the CLI's display zone.
@@ -448,6 +523,7 @@ def exercise(package, bins, root):
             exercise_model_changes(cli, env, codex)
             exercise_session_changes(cli, env, codex)
             exercise_component_changes(cli, env, codex)
+            exercise_session_averages(cli, env, codex)
             assert settings.read_bytes() == original
             print("Bundled helper found historical Orca Neon usage twice in the selected profile only.")
         finally:

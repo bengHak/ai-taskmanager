@@ -277,6 +277,25 @@ Add `--json` for scripts. The session with the largest signed increase appears f
 
 Each row shows the client and a stable `session_ref`. To match a session privately, take the first 24 hexadecimal digits of the SHA-256 hash of the compact UTF-8 JSON pair `[client,session_id]` from the ordinary Session dashboard. Use the original ID for search. Identical IDs from different clients stay separate. When a client or session cannot be identified, its observed tokens appear in `report.unattributed` and the total, outside the ranking. This field is omitted when all observed tokens are attributed. Account aggregates without measured tokens are excluded.
 
+#### Compare session counts and average tokens for one model
+
+Use the same provider/model pair, local dates and session filters as `--compare-sessions` to decide what to inspect next.
+
+```sh
+aitm usage dashboard --compare-session-averages --query '{"period":{"Custom":["2026-12-10","2026-12-11"]},"clients":["codex"],"models":[["openai","gpt-5"]]}'
+```
+
+Both examples show a rise from 2,000 to 2,500 attributed tokens.
+
+| Distinct sessions | Tokens per session | What to inspect next |
+| --- | --- | --- |
+| 4 → 5 | 500 → 500 | Look for newly observed sessions in `--compare-sessions`. |
+| 4 → 4 | 500 → 625 | Check which sessions had the largest token increases. |
+
+Each period counts a client and session ID once across all matching days and projects. The same session can count once in each period. Equal counts can include different sessions. The average divides attributed tokens by distinct attributed sessions. Tokens without a usable client or session ID appear separately and contribute to neither figure. Local events lack consistent request boundaries, so these averages describe sessions. They cannot establish a cause or measure provider quota.
+
+Add `--json` for `report.sessions`, `attributed_tokens`, `tokens_per_session` and `unattributed_tokens`, each with `previous`, `current` and `delta`. Text displays averages to two decimal places. Changes use unrounded values and require both sides. A measured zero stays zero. A period with only unattributed usage has zero attributed sessions and tokens, with no average. A period without matching measurements shows dashes (`null`) throughout. A missing snapshot leaves `report` null. Neither format lists session IDs or references.
+
 #### Compare fresh input and output for one model
 
 After spotting an increase, keep the same period and select one known provider/model pair. Run

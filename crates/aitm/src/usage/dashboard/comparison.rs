@@ -8,11 +8,13 @@ use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 
 mod components;
+mod session_averages;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Models,
     Sessions,
+    SessionAverages,
     Components,
 }
 
@@ -31,6 +33,7 @@ pub(super) fn validate(q: &Query, mode: Mode) -> Result<()> {
     if mode != Mode::Models {
         let flag = match mode {
             Mode::Sessions => "--compare-sessions",
+            Mode::SessionAverages => "--compare-session-averages",
             _ => "--compare-components",
         };
         ensure!(
@@ -89,10 +92,10 @@ fn safe_label(s: &str) -> bool {
 }
 
 #[derive(Serialize, Default)]
-struct Change {
-    previous: Option<i128>,
-    current: Option<i128>,
-    delta: Option<i128>,
+struct Change<T = i128> {
+    previous: Option<T>,
+    current: Option<T>,
+    delta: Option<T>,
 }
 
 impl Change {
@@ -147,6 +150,11 @@ struct Comparison {
 enum Report {
     Ranked(Comparison),
     Components(components::Comparison),
+    SessionAverages(session_averages::Comparison),
+}
+
+fn attributed_session(client: &str, id: &str) -> bool {
+    known(client) && safe_label(client) && known(id)
 }
 
 fn compare(index: &Index, q: &Query, today: NaiveDate, previous: Period) -> Comparison {
@@ -170,16 +178,12 @@ fn compare(index: &Index, q: &Query, today: NaiveDate, previous: Period) -> Comp
                         model: model.clone(),
                     })
                     .or_default(),
-                Key::Session(client, Some(id))
-                    if known(client) && safe_label(client) && known(id) =>
-                {
-                    pairs
-                        .entry(Identity::Session {
-                            client: client.clone(),
-                            session_ref: session_reference(client, id),
-                        })
-                        .or_default()
-                }
+                Key::Session(client, Some(id)) if attributed_session(client, id) => pairs
+                    .entry(Identity::Session {
+                        client: client.clone(),
+                        session_ref: session_reference(client, id),
+                    })
+                    .or_default(),
                 Key::Session(..) => unattributed.get_or_insert_with(Change::default),
                 _ => continue,
             };
@@ -223,6 +227,9 @@ impl Snapshot {
         let current_dates = q.period.dates(today).unwrap();
         let previous_dates = previous.dates(today).unwrap();
         let report = index.map(|index| match mode {
+            Mode::SessionAverages => {
+                Report::SessionAverages(session_averages::compare(index, q, today, previous))
+            }
             Mode::Components => Report::Components(components::compare(index, q, today, previous)),
             _ => Report::Ranked(compare(index, q, today, previous)),
         });
@@ -270,6 +277,7 @@ impl Snapshot {
                     comparison: match mode {
                         Mode::Models => None,
                         Mode::Sessions => Some("sessions"),
+                        Mode::SessionAverages => Some("session_averages"),
                         Mode::Components => Some("components"),
                     },
                     snapshot: self,
@@ -282,11 +290,12 @@ impl Snapshot {
             return Ok(());
         }
         println!(
-            "Observed tokens by {} ({}, {:?}{})",
+            "{} ({}, {:?}{})",
             match mode {
-                Mode::Models => "model",
-                Mode::Sessions => "session",
-                Mode::Components => "component",
+                Mode::Models => "Observed tokens by model",
+                Mode::Sessions => "Observed tokens by session",
+                Mode::SessionAverages => "Observed session counts and token averages",
+                Mode::Components => "Observed tokens by component",
             },
             self.timezone,
             self.status,
@@ -304,7 +313,9 @@ impl Snapshot {
             "Clients: {:?}  Providers: {:?}  Models: {:?}  Scope: {:?}  Search applied: {search}  (empty = all)",
             q.clients, q.providers, q.models, scope
         );
-        if let Some(Report::Components(report)) = report {
+        if let Some(Report::SessionAverages(report)) = report {
+            report.print();
+        } else if let Some(Report::Components(report)) = report {
             report.print();
         } else if let Some(Report::Ranked(report)) = report {
             println!(
