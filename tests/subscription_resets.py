@@ -34,6 +34,10 @@ def provider():
             switched = request["id"] == 4 and response.get("switch")
             result = dict(account=dict(type="chatgpt", planType="pro"),
                           userId="fixture-second" if switched else "fixture-first")
+            if "identity" in response:
+                result = response["identity"]
+                if request["id"] == 4:
+                    result = response.get("identity_after", result)
             if "--signed-out" in sys.argv:
                 result = dict(account=None)
         else:
@@ -81,6 +85,9 @@ def exercise_subscription_resets(cli, env):
                                   check=True, timeout=25)
             assert b"fixture-" not in done.stdout + done.stderr
             return done.stdout.decode().replace("\r\n", "\n")
+
+        from subscription_changes import exercise_subscription_changes
+        exercise_subscription_changes(cli, env)
 
         primary = dict(windowDurationMins=300, usedPercent=40, resetsAt=1797433500)
         weekly = dict(windowDurationMins=10080, usedPercent=65, resetsAt=1797811200)

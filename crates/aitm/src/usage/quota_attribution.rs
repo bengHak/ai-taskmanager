@@ -120,6 +120,16 @@ pub struct ReportedWindowSummary {
     pub remaining_percent: Option<f64>,
     pub status: ReportedWindowStatus,
     pub resets_at: Option<i64>,
+    #[serde(default)]
+    pub observed_change: Option<ObservedChange>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ObservedChange {
+    pub previous_checked_at: i64,
+    pub previous_used_percent: f64,
+    pub elapsed_seconds: i64,
+    pub percentage_points: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,6 +351,7 @@ pub fn summarize_reported_window(
         remaining_percent,
         status,
         resets_at: window.resets_at,
+        observed_change: None,
     }
 }
 
@@ -1778,7 +1789,10 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
         match arg.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: aitm usage subscriptions [--provider codex|claude|antigravity|agy|grok|copilot|all] [--window 5h|weekly|all] [--by repo|worktree|folder] [--basis cost|tokens] [--refresh [--wait SECONDS]] [--json]"
+                    "Usage: aitm usage subscriptions [--provider codex|claude|antigravity|agy|grok|copilot|all] [--window 5h|weekly|all] [--by repo|worktree|folder] [--basis cost|tokens] [--refresh [--wait SECONDS]] [--json]\n\n\
+                     Codex saves the latest verified reading for each selected window locally.\n\
+                     The first check sets a baseline. Check again before reset to see the change\n\
+                     in percentage points (pp) since the previous matching check."
                 );
                 return Ok(());
             }
@@ -1858,16 +1872,17 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
     // Load durable WorkspaceCatalog from daemon IPC; fallback to local SQLite store + sidecar.
     let catalog = load_workspace_catalog_for_cli(&local_sidecar_data);
     let lookup = WorkspaceLookup::from_catalog(&catalog);
-    let now_sec = chrono::Utc::now().timestamp();
     let collection = LocalCollection::new(page.status, page.revision);
 
     let mut sections = Vec::with_capacity(providers.len());
     for provider in providers {
-        let outcome = subscriptions::read(provider, None, Cancel::default());
+        let (outcome, keys) =
+            subscriptions::read_with_comparison_keys(provider, None, Cancel::default());
+        let now_sec = chrono::Utc::now().timestamp();
         let request_failed_at =
             (outcome.failure == Some(Failure::Request)).then(|| chrono::Utc::now().timestamp());
         let (reported, local_window_activity) = if let Some(sample) = outcome.sample {
-            let report = analyze_provider(
+            let mut report = analyze_provider(
                 &page.rows,
                 &lookup,
                 provider,
@@ -1876,6 +1891,22 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
                 basis,
                 now_sec,
             );
+            if provider == Provider::Codex && keys.len() == sample.windows.len() {
+                let selected: Vec<_> = sample
+                    .windows
+                    .iter()
+                    .zip(keys)
+                    .filter(|(w, _)| window_filter.matches(w.duration_minutes))
+                    .map(|(_, key)| key)
+                    .collect();
+                if selected.iter().any(Option::is_some) {
+                    let _ = super::quota_history::cli::observe(
+                        &mut report.reported,
+                        &selected,
+                        now_sec,
+                    );
+                }
+            }
             let activity = report
                 .local_window_activity
                 .into_iter()
@@ -1963,6 +1994,30 @@ fn local_time(seconds: Option<i64>, zone: chrono_tz::Tz) -> Option<String> {
         time.with_timezone(&zone)
             .format("%Y-%m-%d %H:%M:%S %:z")
             .to_string(),
+    )
+}
+
+fn describe_change(change: &ObservedChange) -> String {
+    let seconds = change.elapsed_seconds;
+    let interval = match (seconds / 60, seconds % 60) {
+        (0, s) => format!("{s} s"),
+        (m, 0) => format!("{m} min"),
+        (m, s) => format!("{m} min {s} s"),
+    };
+    let pp = change.percentage_points;
+    let points = if pp == 0.0 {
+        "0".into()
+    } else if pp < 0.01 {
+        "<0.01".into()
+    } else {
+        format!("{pp:+.2}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    };
+    format!(
+        "{points} pp over {interval} (from {}% used)",
+        change.previous_used_percent
     )
 }
 
@@ -2108,6 +2163,13 @@ fn print_human_report(doc: &CliSubscriptionsDocument) {
                 used_str,
                 status_str
             );
+            if section.provider == "codex" {
+                let change = rwin.observed_change.as_ref().map(describe_change);
+                println!(
+                    "    observed change: {}",
+                    change.as_deref().unwrap_or("unavailable")
+                );
+            }
             let reset = local_time(rwin.resets_at, zone);
             println!(
                 "    scheduled reset: {}",
@@ -2664,6 +2726,7 @@ mod tests {
                 remaining_percent: Some(100.0),
                 status: ReportedWindowStatus::Measured,
                 resets_at: Some(reset),
+                observed_change: None,
             }],
         };
         let rows = |s: &ReportedSampleSummary| expiring_before_reset(s, &s.windows[0], now);

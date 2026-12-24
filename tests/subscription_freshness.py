@@ -7,6 +7,7 @@ import re
 import subprocess
 import time
 
+from subscription_changes import exercise_subscription_changes
 from subscription_resets import install_provider
 from usage_dashboard import EXE, THREAD, put
 
@@ -145,6 +146,7 @@ def exercise_subscription_freshness(bins, root, base, until):
             fail_refresh(3, 520, good)
             assert check("ready", 720, group="worktree", refresh=4) > good
             check_expiries()
+            exercise_subscription_changes(cli, env)
             limits["primary"]["resetsAt"] = now - 60
             check("ready", 720)
             rollout.unlink()

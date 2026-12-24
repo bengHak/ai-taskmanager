@@ -22,6 +22,8 @@ use std::{
     time::SystemTime,
 };
 
+pub(super) mod cli;
+
 const SALT_FILE: &str = "quota.salt";
 const RETENTION_SECONDS: i64 = 90 * 86_400;
 const CYCLE_MATCH_TOLERANCE_SEC: i64 = 120;

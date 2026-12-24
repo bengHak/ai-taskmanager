@@ -1,7 +1,16 @@
 use super::*;
 use serde_json::json;
 
+/// Only a direct RPC can provide comparison keys. Never infer one from a
+/// display label, a cached helper response or a rollout.
+#[derive(Debug)]
+pub(super) struct CodexRead {
+    pub sample: Sample,
+    pub keys: Vec<Option<String>>,
+}
+
 struct CodexAccountInfo {
+    comparison_account: Option<String>,
     ephemeral_key: Option<String>,
     persistent_key: Option<String>,
     user_hash: Option<String>,
@@ -27,13 +36,38 @@ fn account_info(v: &Value) -> Result<CodexAccountInfo, Failure> {
     let ephemeral_key = parts_opt.and_then(|parts| identity(&parts));
     let persistent_key = parts_opt
         .and_then(|parts| super::super::quota_history::persistent_account_key("codex", &parts));
+    let plan = label(account.get("planType"));
+    let valid = |s: &str| !s.trim().is_empty() && !s.contains('\0');
+    let comparison_account = if user.is_some_and(valid)
+        && (v["userId"].is_null() || v["userId"].is_string())
+        && workspace.is_none_or(valid)
+        && routing.is_none_or(valid)
+        && (account["workspaceName"].is_null() || workspace.is_some())
+        && (v["workspaceRouting"].is_null() || routing.is_some())
+        && plan
+            .as_deref()
+            .is_some_and(|p| !p.eq_ignore_ascii_case("unknown"))
+    {
+        let kind = if v["userId"].is_string() {
+            "id"
+        } else {
+            "email"
+        };
+        super::super::quota_history::persistent_account_key(
+            "codex-cli-v1",
+            &[Some(kind), user, workspace, routing, plan.as_deref()],
+        )
+    } else {
+        None
+    };
     Ok(CodexAccountInfo {
+        comparison_account,
         ephemeral_key,
         persistent_key,
         user_hash: user.and_then(|u| identity(&[Some(u)])),
         workspace_hash: workspace.and_then(|w| identity(&[Some(w)])),
         routing_hash: routing.and_then(|r| identity(&[Some(r)])),
-        plan: label(account.get("planType")),
+        plan,
     })
 }
 
@@ -63,7 +97,7 @@ fn fetch_candidate_with<F>(
     make_cmd: &F,
     budget: &Budget,
     account: &mut Option<String>,
-) -> Result<Sample, Failure>
+) -> Result<CodexRead, Failure>
 where
     F: Fn(&Path) -> Command,
 {
@@ -88,7 +122,7 @@ pub(super) fn fetch_candidates_with<C, T>(
     budget: &Budget,
     account: &mut Option<String>,
     tokscale_fallback: T,
-) -> Result<Sample, Failure>
+) -> Result<CodexRead, Failure>
 where
     C: Fn(&Path) -> Command,
     T: FnOnce(&mut Option<String>) -> Option<Result<Sample, Failure>>,
@@ -139,7 +173,10 @@ where
             match res {
                 Ok(sample) => {
                     *account = tok_account;
-                    return Ok(sample);
+                    return Ok(CodexRead {
+                        sample,
+                        keys: Vec::new(),
+                    });
                 }
                 Err(err @ (Failure::Timeout | Failure::Cancelled)) => {
                     *account = last_account;
@@ -156,7 +193,7 @@ where
     Err(last_err.unwrap_or(Failure::MissingCli))
 }
 
-pub(super) fn fetch(budget: &Budget, account: &mut Option<String>) -> Result<Sample, Failure> {
+pub(super) fn fetch(budget: &Budget, account: &mut Option<String>) -> Result<CodexRead, Failure> {
     let candidates = executables("codex");
     fetch_candidates_with(
         &candidates,
@@ -218,7 +255,7 @@ pub(super) fn fetch_with(
     cmd: Command,
     budget: &Budget,
     account: &mut Option<String>,
-) -> Result<Sample, Failure> {
+) -> Result<CodexRead, Failure> {
     let mut rpc = process::Rpc::open(cmd)?;
     fetch_rpc(&mut rpc, budget, account)
 }
@@ -227,7 +264,7 @@ pub(super) fn fetch_rpc(
     rpc: &mut process::Rpc,
     budget: &Budget,
     account: &mut Option<String>,
-) -> Result<Sample, Failure> {
+) -> Result<CodexRead, Failure> {
     rpc.send(json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"aitm","version":env!("CARGO_PKG_VERSION")},"capabilities":{}}}))?;
     rpc.response(1, budget, false)?;
     rpc.send(json!({"method":"initialized"}))?;
@@ -250,7 +287,34 @@ pub(super) fn fetch_rpc(
         (info.ephemeral_key, info.persistent_key)
     };
     let plan = after.plan.or(info.plan);
-    parse(&response, ephemeral_key, persistent_key, plan)
+    let verified = after
+        .comparison_account
+        .as_deref()
+        .filter(|key| Some(*key) == info.comparison_account.as_deref());
+    parse(&response, ephemeral_key, persistent_key, plan, verified)
+}
+
+// The display parser accepts approximate dates and more aliases. A
+// comparison needs one unambiguous reading and a whole-second reset instant.
+fn comparable_window(win: &Value) -> bool {
+    let field = |a, b| match (win.get(a), win.get(b)) {
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (Some(x), Some(y)) if x == y => Some(x),
+        _ => None,
+    };
+    field("usedPercent", "used_percent")
+        .and_then(percent)
+        .is_some()
+        && field("windowDurationMins", "window_minutes")
+            .and_then(Value::as_i64)
+            .is_some()
+        && field("resetsAt", "resets_at").is_some_and(|reset| {
+            instant(reset).is_some()
+                || reset
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .is_some_and(|time| time.timestamp_subsec_nanos() == 0)
+        })
 }
 
 pub(super) fn parse(
@@ -258,7 +322,8 @@ pub(super) fn parse(
     account: Option<String>,
     account_key: Option<String>,
     plan: Option<String>,
-) -> Result<Sample, Failure> {
+    verified: Option<&str>,
+) -> Result<CodexRead, Failure> {
     let mut buckets = std::collections::BTreeMap::new();
     if let Some(map) = v["rateLimitsByLimitId"].as_object() {
         for (id, b) in map {
@@ -274,6 +339,7 @@ pub(super) fn parse(
         }
     }
     let mut windows = vec![];
+    let mut keys = vec![];
     let mut extra_credits = parse_extra_credits(&v["rateLimits"]["credits"]);
     for (id, b) in buckets {
         if extra_credits.is_none() {
@@ -282,10 +348,34 @@ pub(super) fn parse(
         let scope = label(b.get("normalModelSlug"))
             .or_else(|| label(b.get("limitName")))
             .or_else(|| label(Some(&json!(id))));
-        for win in [&b["primary"], &b["secondary"]]
-            .into_iter()
-            .filter(|w| w.is_object())
-        {
+        // Some app-server versions send the default bucket twice. Keep
+        // displaying the map entry, but never compare conflicting copies.
+        let default = &v["rateLimits"];
+        let consistent = !id.trim().is_empty()
+            && !id.contains('\0')
+            && (b["limitId"].is_null() || b["limitId"].as_str() == Some(id))
+            && (b["planType"].is_null() || b["planType"].as_str() == plan.as_deref())
+            && (default["limitId"].as_str() != Some(id) || default == b);
+        for slot in ["primary", "secondary"] {
+            let win = &b[slot];
+            if !win.is_object() {
+                continue;
+            }
+            let key = verified
+                .filter(|_| {
+                    consistent
+                        && comparable_window(win)
+                        && [v, b, win].iter().all(|value| {
+                            value["stale"] != true && value["freshness"]["stale"] != true
+                        })
+                })
+                .and_then(|account| {
+                    super::super::quota_history::persistent_account_key(
+                        "codex-cli-window-v1",
+                        &[Some(account), Some(id), Some(slot), scope.as_deref()],
+                    )
+                });
+            keys.push(key);
             windows.push(Window {
                 scope: scope.clone(),
                 duration_minutes: win
@@ -308,15 +398,18 @@ pub(super) fn parse(
     }
     let (banked, credits) = parse_reset_credits(bank);
     let plan = plan.or_else(|| label(v.pointer("/rateLimits/planType")));
-    Ok(Sample {
-        account,
-        account_key,
-        plan,
-        windows,
-        checked_at: chrono::Utc::now().timestamp(),
-        stale: false,
-        banked,
-        credits,
-        extra_credits,
+    Ok(CodexRead {
+        keys,
+        sample: Sample {
+            account,
+            account_key,
+            plan,
+            windows,
+            checked_at: chrono::Utc::now().timestamp(),
+            stale: false,
+            banked,
+            credits,
+            extra_credits,
+        },
     })
 }

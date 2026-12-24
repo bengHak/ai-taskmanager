@@ -635,25 +635,38 @@ fn command_for_executable(path: &Path) -> Command {
     command_for_executable_with(path, std::env::var_os("PATH").as_deref(), &fallbacks)
 }
 pub fn read(provider: Provider, previous: Option<Sample>, cancel: Cancel) -> Outcome {
+    read_with_comparison_keys(provider, previous, cancel).0
+}
+
+pub(super) fn read_with_comparison_keys(
+    provider: Provider,
+    previous: Option<Sample>,
+    cancel: Cancel,
+) -> (Outcome, Vec<Option<String>>) {
     let budget = Budget {
         cancel,
         deadline: Instant::now() + Duration::from_secs(18),
     };
     let mut account = None;
+    let mut keys = Vec::new();
     let result = match provider {
-        Provider::Codex => codex::fetch(&budget, &mut account),
+        Provider::Codex => codex::fetch(&budget, &mut account).map(|read| {
+            keys = read.keys;
+            read.sample
+        }),
         Provider::Claude => claude::fetch(&budget, &mut account),
         Provider::Antigravity => antigravity::fetch(&budget, &mut account),
         Provider::Grok => grok::fetch(&budget, &mut account),
         Provider::Copilot => copilot::fetch(&budget, &mut account),
     };
-    match result {
+    let outcome = match result {
         Ok(sample) => Outcome {
             sample: Some(sample),
             failure: None,
         },
         Err(err) => Outcome::failed(err, account.as_deref(), previous),
-    }
+    };
+    (outcome, keys)
 }
 
 #[cfg(test)]
@@ -683,7 +696,7 @@ mod tests {
             "model-scope":{"normalModelSlug":"gpt-fixture","primary":{"usedPercent":37}}},"rateLimitResetCredits":{"availableCount":4,"credits":[
             {"id":"private-id","resetType":"codexRateLimits","status":"available","expiresAt":100},
             {"status":"available","expiresAt":null},{"status":"redeemed","expiresAt":55}]}});
-        let s = codex::parse(&v, None, None, None).unwrap();
+        let s = codex::parse(&v, None, None, None, None).unwrap().sample;
         assert_eq!(s.windows.len(), 3);
         assert_eq!(s.windows[0].used_percent, Some(0.));
         assert_eq!(s.windows[1].duration_minutes, Some(10080));
@@ -703,8 +716,10 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
-            .unwrap();
+            .unwrap()
+            .sample;
             assert_eq!(s.banked, count);
             assert_eq!(s.credits.map(|d| d.len()), details);
             assert_eq!(
@@ -1026,8 +1041,10 @@ mod tests {
             Some("A".into()),
             None,
             None,
+            None,
         )
-        .unwrap();
+        .unwrap()
+        .sample;
         let retry = |failure, account| Outcome::failed(failure, account, Some(s.clone())).sample;
         assert!(retry(Failure::Request, Some("A")).unwrap().stale);
         assert!(retry(Failure::Request, Some("B")).is_none());
@@ -1164,7 +1181,7 @@ else:
                 deadline: Instant::now() + Duration::from_secs(8),
             };
             let mut account = None;
-            let out = codex::fetch_rpc(&mut rpc, &budget, &mut account);
+            let out = codex::fetch_rpc(&mut rpc, &budget, &mut account).map(|read| read.sample);
             let dbg = format!("{out:?} {account:?}");
             assert!(!dbg.contains("example.test"), "{mode}");
             assert!(!dbg.contains("ws-synthetic-0179"), "{mode}");
@@ -1251,7 +1268,9 @@ else:
                 }
             }
         });
-        let s = codex::parse(&payload, None, None, None).unwrap();
+        let s = codex::parse(&payload, None, None, None, None)
+            .unwrap()
+            .sample;
         assert_eq!(s.plan.as_deref(), Some("pro"));
         assert_eq!(s.windows.len(), 1);
         assert_eq!(s.windows[0].duration_minutes, Some(10080));
@@ -1453,7 +1472,8 @@ for line in sys.stdin:
         aug_cmd.args(["-s", "read-only", "-a", "never", "app-server"]);
         let mut aug_account = None;
         let sample = codex::fetch_with(aug_cmd, &budget, &mut aug_account)
-            .expect("augmented PATH must rescue env-based codex wrapper");
+            .expect("augmented PATH must rescue env-based codex wrapper")
+            .sample;
         assert!(aug_account.is_some());
         assert_eq!(sample.plan.as_deref(), Some("pro"));
         assert_eq!(sample.windows.len(), 1);
@@ -1619,7 +1639,8 @@ for line in sys.stdin:
             &mut acct,
             |_| panic!("tokscale fallback must not run when candidate 2 succeeds"),
         )
-        .expect("candidate 2 should succeed");
+        .expect("candidate 2 should succeed")
+        .sample;
         assert!(acct.is_some());
         assert_eq!(s.windows[0].used_percent, Some(19.0));
 
@@ -1629,7 +1650,8 @@ for line in sys.stdin:
             codex::fetch_candidates_with(&[legacy_only], make_cmd, &budget(), &mut acct, |_| {
                 panic!("tokscale fallback must not run when legacy retry succeeds")
             })
-            .expect("legacy app-server retry should succeed");
+            .expect("legacy app-server retry should succeed")
+            .sample;
         assert!(acct.is_some());
         assert_eq!(s.plan.as_deref(), Some("plus"));
         assert_eq!(s.windows[0].used_percent, Some(7.0));
@@ -1649,7 +1671,8 @@ for line in sys.stdin:
         )
         .expect("tokscale fallback should succeed");
         assert!(acct.is_some());
-        assert_eq!(s.windows[0].used_percent, Some(55.0));
+        assert!(s.keys.is_empty());
+        assert_eq!(s.sample.windows[0].used_percent, Some(55.0));
 
         // 4. Unsupported (-32601) is preserved when tokscale returns MissingCli.
         let mut acct = None;
@@ -1710,7 +1733,7 @@ for line in sys.stdin:
             deadline: started + Duration::from_secs(1),
         };
         let mut account = None;
-        let out = codex::fetch_rpc(&mut rpc, &budget, &mut account);
+        let out = codex::fetch_rpc(&mut rpc, &budget, &mut account).map(|read| read.sample);
         drop(rpc);
         let elapsed = started.elapsed();
         assert!(!format!("{out:?}").contains("example.test"));
