@@ -230,14 +230,21 @@ def exercise_component_changes(cli, env, codex):
     assert filtered["filters"]["scope"] == ["Session"] and filtered["filters"]["search_applied"]
     for key in ["fresh_input", "output"]:
         assert counts(filtered["report"])[key] == (0, 0, 0), filtered
+    assert filtered["report"]["cache_read_share"] == dict(previous_percent=100, current_percent=100,
+                                                          delta_percentage_points=0)
     for filters in [dict(providers=["google"]), dict(clients=["claude"]), dict(search="PRIVATE_SEARCH"),
                     dict(scope=[{"Agent": "claude"}]), dict(models=[["other", model]])]:
         empty = compare(**filters)["report"]
         assert empty["total"] == dict(previous=None, current=None, delta=None), empty
         assert all(n == (None, None, None) for n in counts(empty).values())
+        assert all(n is None for n in empty["cache_read_share"].values())
     seed(other, [("09T14:59:59", model, zero), ("11T14:59:59", model, dict(output_tokens=20))])
     partial = compare("--refresh", "--wait", "15")["report"]
     assert counts(partial)["fresh_input"] == (1000, 1100, None), partial
+    assert partial["eligible_input_tokens"] == dict(previous=1300, current=None, delta=None), partial
+    assert partial["cache_read_share"] == dict(previous_percent=30000/1300, current_percent=None,
+                                               delta_percentage_points=None), partial
+    assert "23.08% — — Cache reads as a share" in " ".join(read().split())
     assert "complete / partial" in read()
     missing = compare(scope=[{"Session": ["codex", other]}])["report"]
     assert counts(missing)["fresh_input"] == (0, None, None), missing
@@ -250,6 +257,31 @@ def exercise_component_changes(cli, env, codex):
                                 env=env, capture_output=True, timeout=10)
         assert result.returncode and not result.stdout and b"PRIVATE_SEARCH" not in result.stderr, result
     print("Packaged component comparison passed boundaries, filters, zero, missing, partial, overlap and privacy.")
+
+    # Codex includes the reads in raw input. Give the records different weights
+    # so averaging per-record percentages cannot pass this check.
+    seed(other, [("09T14:59:59", model, usage(0, 10, 100, 2)),
+                 ("11T14:59:59", model, usage(0, 10, 100, 2))])
+    seed(THREAD, [("07T15:00:00", model, usage(200, 10, 700, 2)),
+                  ("09T15:00:00", model, usage(600, 10, 300, 2)),
+                  ("10T12:00:00", "gpt-5-mini", usage(9000, 1))])
+    doc = compare("--refresh", "--wait", "15")
+    assert doc["status"] == "ready" and not doc["local_fallback"]
+    assert doc["timezone"] == "Asia/Seoul" and doc["previous_dates"] == ["2026-12-08", "2026-12-09"]
+    assert doc["current_dates"] == query["period"]["Custom"] and doc["filters"]["models"] == query["models"]
+    report = doc["report"]
+    assert report["total"] == dict(previous=1024, current=1024, delta=0), report
+    assert counts(report)["fresh_input"] == (200, 600, 400) and counts(report)["cache_read"] == (800, 400, -400)
+    assert report["eligible_input_tokens"] == dict(previous=1000, current=1000, delta=0), report
+    assert report["cache_read_share"] == dict(previous_percent=80, current_percent=40,
+                                               delta_percentage_points=-40), report
+    text = " ".join(read().split())
+    for value in ["Asia/Seoul", "2026-12-08 to 2026-12-09", "2026-12-10 to 2026-12-11", "openai", model,
+                  "1000 1000 +0 Eligible input tokens (fresh input + cache reads)",
+                  "80.00% 40.00% -40.00 pp Cache reads as a share of eligible input", "pp = percentage points"]:
+        assert value in text, text
+    print(f"Cache read share: openai/{model}, Asia/Seoul Dec 8-9 -> 10-11, 1000 eligible input tokens each, "
+          "fresh 200 -> 600, reads 800 -> 400, 80% -> 40% (-40 pp).", flush=True)
 
 
 def exercise_session_averages(cli, env, codex):

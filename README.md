@@ -316,7 +316,7 @@ Add `--json` for the following fields under `report`. Each has `previous`, `curr
 
 A measured zero counts toward the mean and median. With zero attributed tokens the share is undefined. A period with only unattributed usage has zero attributed sessions and tokens, with no mean, median or share. Missing or undefined values appear as dashes (`null`). A period without matching measurements has no values. A missing snapshot leaves `report` null.
 
-#### Compare fresh input and output for one model
+#### Compare fresh input, cache reads and output for one model
 
 After spotting an increase, keep the same period and select one known provider/model pair. Run
 
@@ -327,6 +327,12 @@ aitm usage dashboard --compare-components --query '{"period":{"Custom":["2026-12
 For example, a rise from 2,000 to 2,500 tokens could include 400 more fresh input tokens and 100 more output tokens, with cache reads and reasoning unchanged. In that case, check prompt context first. If the changes switch, check response length first. When both changes are available, the larger signed change appears first. The same model-label search, scope and filters apply to both periods.
 
 The total counts each normalized token once. Fresh input excludes cache reads and writes. Output excludes separately reported reasoning. The three remaining rows show those counters separately. For example, Codex can report 100 input tokens including 20 cached reads, and 30 output tokens including 8 reasoning tokens. That contributes 80 fresh input, 22 output, 20 cache reads and 8 reasoning tokens to a total of 130.
+
+If input stays flat while fresh input rises, check the **cache read share** before reviewing repeated prompt context. Suppose the selected model used 1,000 input tokens in each of December 8–9 and December 10–11 in the local time zone. Fresh input rose from 200 to 600 while cache reads fell from 800 to 400. The share fell from 80% to 40%, a change of −40 percentage points (`pp`). This can help you decide what to review without establishing why the share changed.
+
+For each period, AITM divides total cache reads by total eligible input tokens (fresh input plus cache reads) and multiplies by 100. This requires a positive denominator and complete input and read counts across all matching Codex records. A fully cached input counts as zero fresh tokens. The normalized data cannot distinguish an omitted read count from zero reads. Either leaves the share unavailable, as do any cache writes, other clients or missing records for the period.
+
+In `--json`, `report.eligible_input_tokens` gives the previous and current denominators and their token delta. `report.cache_read_share` gives `previous_percent`, `current_percent` and `delta_percentage_points`. The change uses both unrounded percentages. Unavailable values appear as a dash in text and `null` in JSON.
 
 Add `--json` to read `report.total` and `report.rows` with `previous`, `current` and `delta`. Each row identifies its `component` and gives `previous_coverage` and `current_coverage` across matching local records. A complete count covers every record for that period. A partial count sums only the known values. Missing counts appear as a dash (`null`). Component changes require complete counts on both sides. A period without records also leaves the total change unavailable.
 

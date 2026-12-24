@@ -31,6 +31,7 @@ impl Counter {
 struct Counts {
     records: usize,
     total: i128,
+    unsupported_input: bool,
     fresh_input: Counter,
     output: Counter,
     cache_read: Counter,
@@ -61,6 +62,9 @@ impl Counts {
         // each nested counter to its parent, so a positive nested count also
         // establishes the parent and can prove a zero remainder.
         let codex = v.client == "codex";
+        // Only the Codex split has a verified two-part input denominator.
+        // Never silently narrow a period to the subset with usable counters.
+        self.unsupported_input |= !codex || v.cache_write != 0 || v.input < 0;
         if has_cache_split(v) && (v.input > 0 || (codex && v.cache_read > 0)) {
             self.fresh_input.add(v.input);
         }
@@ -77,6 +81,22 @@ impl Counts {
             self.reasoning.add(n);
         }
     }
+
+    fn eligible_input(&self) -> Option<i128> {
+        let tokens = self.fresh_input.tokens + self.cache_read.tokens;
+        (!self.unsupported_input
+            && self.fresh_input.observed == self.records
+            && self.cache_read.observed == self.records
+            && tokens > 0)
+            .then_some(tokens)
+    }
+}
+
+#[derive(Serialize)]
+struct CacheReadShare {
+    previous_percent: Option<f64>,
+    current_percent: Option<f64>,
+    delta_percentage_points: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -94,6 +114,8 @@ pub(super) struct Comparison {
     previous_records: usize,
     current_records: usize,
     rows: Vec<Row>,
+    eligible_input_tokens: Change,
+    cache_read_share: CacheReadShare,
 }
 
 pub(super) fn compare(index: &Index, q: &Query, today: NaiveDate, previous: Period) -> Comparison {
@@ -145,6 +167,10 @@ pub(super) fn compare(index: &Index, q: &Query, today: NaiveDate, previous: Peri
     {
         rows.swap(0, 1);
     }
+    let previous = a.eligible_input();
+    let current = b.eligible_input();
+    let previous_percent = previous.map(|n| 100.0 * a.cache_read.tokens as f64 / n as f64);
+    let current_percent = current.map(|n| 100.0 * b.cache_read.tokens as f64 / n as f64);
     Comparison {
         total: Change {
             previous: (a.records > 0).then_some(a.total),
@@ -154,6 +180,16 @@ pub(super) fn compare(index: &Index, q: &Query, today: NaiveDate, previous: Peri
         previous_records: a.records,
         current_records: b.records,
         rows,
+        eligible_input_tokens: Change {
+            previous,
+            current,
+            delta: previous.zip(current).map(|(a, b)| b - a),
+        },
+        cache_read_share: CacheReadShare {
+            previous_percent,
+            current_percent,
+            delta_percentage_points: previous_percent.zip(current_percent).map(|(a, b)| b - a),
+        },
     }
 }
 
@@ -184,6 +220,23 @@ impl Comparison {
                 row.current_coverage
             );
         }
+        println!(
+            "{}  Eligible input tokens (fresh input + cache reads)",
+            self.eligible_input_tokens.columns()
+        );
+        let share = &self.cache_read_share;
+        let percent = |n: Option<f64>| n.map_or_else(|| "—".into(), |v| format!("{v:.2}%"));
+        println!(
+            "{:>12} {:>12} {:>12}  Cache reads as a share of eligible input",
+            percent(share.previous_percent),
+            percent(share.current_percent),
+            share
+                .delta_percentage_points
+                .map_or_else(|| "—".into(), |v| format!("{v:+.2} pp"))
+        );
+        println!(
+            "pp = percentage points. Share requires complete Codex input and cache reads for the period."
+        );
         println!(
             "Fresh input excludes cache reads and writes. Output excludes separately counted reasoning."
         );
@@ -257,6 +310,74 @@ mod tests {
         assert_eq!(result.rows[0].component, "output");
         assert_eq!(result.rows[0].tokens.delta, Some(-5));
         assert_eq!(result.rows[1].tokens.delta, Some(-40));
+    }
+
+    #[test]
+    fn cache_read_share_uses_period_totals_and_unrounded_changes() {
+        let old = record("2026-10-31T12:00:00Z", 0, 100);
+        let new = record("2026-11-01T12:00:00Z", 2, 10);
+        let result = report(vec![old.clone(), Record { input: 20, ..old }, new]);
+        let input = result.eligible_input_tokens;
+        assert_eq!(
+            (input.previous, input.current, input.delta),
+            (Some(30), Some(7), Some(-23))
+        );
+        let share = result.cache_read_share;
+        assert_eq!(share.previous_percent, Some(100.0 / 3.0));
+        assert_eq!(share.current_percent, Some(500.0 / 7.0));
+        assert_eq!(
+            share.delta_percentage_points,
+            Some(500.0 / 7.0 - 100.0 / 3.0)
+        );
+    }
+
+    #[test]
+    fn one_unusable_record_withholds_the_entire_period_share() {
+        let old = record("2026-10-31T12:00:00Z", 0, 10);
+        let new = record("2026-11-01T12:00:00Z", 10, 10);
+        for invalid in [
+            Record {
+                cache_read: 0,
+                ..new.clone()
+            },
+            Record {
+                input: -1,
+                ..new.clone()
+            },
+            Record {
+                cache_write: 1,
+                ..new.clone()
+            },
+            Record {
+                client: "claude".into(),
+                ..new.clone()
+            },
+            Record {
+                client: "other".into(),
+                cache_write: 2,
+                ..new.clone()
+            },
+        ] {
+            let result = report(vec![old.clone(), new.clone(), invalid]);
+            assert_eq!(result.eligible_input_tokens.previous, Some(5));
+            assert_eq!(result.eligible_input_tokens.current, None);
+            assert_eq!(result.eligible_input_tokens.delta, None);
+            assert_eq!(result.cache_read_share.previous_percent, Some(100.0));
+            assert_eq!(result.cache_read_share.current_percent, None);
+            assert_eq!(result.cache_read_share.delta_percentage_points, None);
+        }
+    }
+
+    #[test]
+    fn missing_period_and_zero_input_have_no_share() {
+        let result = report(vec![Record {
+            cache_read: 0,
+            ..record("2026-11-01T12:00:00Z", 0, 10)
+        }]);
+        assert_eq!(result.total.current, Some(11));
+        assert_eq!(result.cache_read_share.previous_percent, None);
+        assert_eq!(result.cache_read_share.current_percent, None);
+        assert_eq!(result.cache_read_share.delta_percentage_points, None);
     }
 
     #[test]

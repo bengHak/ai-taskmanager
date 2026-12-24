@@ -805,6 +805,7 @@ pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()
 --compare-sessions ranks sessions for one pair, e.g. --query '{\"models\":[[\"openai\",\"gpt-5\"]]}'.
 --compare-session-averages compares session counts, mean and median tokens, and largest session share for one pair.
 --compare-components compares fresh input and output for one pair with cache and reasoning separate.
+Shows the cache read share of input and its percentage-point change for complete Codex records.
 Each compares the preceding equal number of local dates. Use a finite period (default:
 Week) without a date scope. Filters apply to both periods. Add --json for comparison JSON.";
     let mut compare = None;
