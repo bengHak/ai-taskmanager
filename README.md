@@ -277,9 +277,9 @@ Add `--json` for scripts. The session with the largest signed increase appears f
 
 Each row shows the client and a stable `session_ref`. To match a session privately, take the first 24 hexadecimal digits of the SHA-256 hash of the compact UTF-8 JSON pair `[client,session_id]` from the ordinary Session dashboard. Use the original ID for search. Identical IDs from different clients stay separate. When a client or session cannot be identified, its observed tokens appear in `report.unattributed` and the total, outside the ranking. This field is omitted when all observed tokens are attributed. Account aggregates without measured tokens are excluded.
 
-#### Compare session counts and average tokens for one model
+#### Compare session counts, typical usage and the largest session for one model
 
-Use the same provider/model pair, local dates and session filters as `--compare-sessions` to decide what to inspect next.
+Use the same provider/model pair, local dates and session filters as `--compare-sessions`. The command compares your selected dates with the immediately preceding period of equal length in local calendar days.
 
 ```sh
 aitm usage dashboard --compare-session-averages --query '{"period":{"Custom":["2026-12-10","2026-12-11"]},"clients":["codex"],"models":[["openai","gpt-5"]]}'
@@ -287,14 +287,34 @@ aitm usage dashboard --compare-session-averages --query '{"period":{"Custom":["2
 
 Both examples show a rise from 2,000 to 2,500 attributed tokens.
 
-| Distinct sessions | Tokens per session | What to inspect next |
+| Distinct sessions | Mean tokens per session | What to inspect next |
 | --- | --- | --- |
 | 4 → 5 | 500 → 500 | Look for newly observed sessions in `--compare-sessions`. |
 | 4 → 4 | 500 → 625 | Check which sessions had the largest token increases. |
 
-Each period counts a client and session ID once across all matching days and projects. The same session can count once in each period. Equal counts can include different sessions. The average divides attributed tokens by distinct attributed sessions. Tokens without a usable client or session ID appear separately and contribute to neither figure. Local events lack consistent request boundaries, so these averages describe sessions. They cannot establish a cause or measure provider quota.
+Even when the mean stays flat, the distribution can change. In this example, both periods have four sessions, 2,500 attributed tokens and a mean of 625.
 
-Add `--json` for `report.sessions`, `attributed_tokens`, `tokens_per_session` and `unattributed_tokens`, each with `previous`, `current` and `delta`. Text displays averages to two decimal places. Changes use unrounded values and require both sides. A measured zero stays zero. A period with only unattributed usage has zero attributed sessions and tokens, with no average. A period without matching measurements shows dashes (`null`) throughout. A missing snapshot leaves `report` null. Neither format lists session IDs or references.
+| Period | Tokens in each session | Median tokens | Largest session share |
+| --- | --- | --- | --- |
+| Previous | 625, 625, 625, 625 | 625 | 25% |
+| Current | 500, 500, 500, 1,000 | 500 | 40% |
+
+Here the median fell by 125 while the largest share rose by 15 percentage points. Inspect the large session first. If the median rises while the largest share stays steady, review work common to several sessions. Check the sample size before drawing conclusions. A single positive session always has a 100% share. These observations cannot establish a cause or measure provider quota.
+
+Each period totals matching records by client and session ID across days and projects. The same session can count once in each period. Equal counts can represent different sessions. Tokens without a usable client or session ID appear separately and are excluded from all calculations.
+
+Add `--json` for the following fields under `report`. Each has `previous`, `current` and `delta`. Changes require both values and use unrounded figures. Text shows means, medians and percentages to two decimal places. Neither format lists session IDs or references.
+
+| Field | Meaning |
+| --- | --- |
+| `sessions` | Number of distinct attributed sessions with measured tokens |
+| `attributed_tokens` | Sum of those sessions’ token totals |
+| `tokens_per_session` | Attributed tokens divided by the session count |
+| `median_tokens_per_session` | Middle session total in sorted order, or the mean of the two middle totals |
+| `largest_session_share_percent` | Largest single session total divided by attributed tokens, multiplied by 100. The delta is in percentage points (`pp`). |
+| `unattributed_tokens` | Measured tokens excluded from the comparison |
+
+A measured zero counts toward the mean and median. With zero attributed tokens the share is undefined. A period with only unattributed usage has zero attributed sessions and tokens, with no mean, median or share. Missing or undefined values appear as dashes (`null`). A period without matching measurements has no values. A missing snapshot leaves `report` null.
 
 #### Compare fresh input and output for one model
 

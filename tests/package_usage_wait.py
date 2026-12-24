@@ -253,7 +253,7 @@ def exercise_component_changes(cli, env, codex):
 
 
 def exercise_session_averages(cli, env, codex):
-    """Hold growth at +500 while changing the number of distinct sessions."""
+    """Vary session count and concentration independently in the bundled CLI."""
     model = "gpt-5"
     query = dict(period={"Custom": ["2026-12-10", "2026-12-11"]}, clients=["codex"],
                  models=[["openai", model]])
@@ -264,7 +264,7 @@ def exercise_session_averages(cli, env, codex):
         args = [*command, "--query", json.dumps(dict(query, **filters)), *flags]
         raw = subprocess.check_output(args, env=env, timeout=20).decode()
         assert all(s not in raw for s in [*threads, "PRIVATE SESSION", "private-workspace",
-                                           "PRIVATE_SEARCH", "session_ref"])
+                                           "PRIVATE_SEARCH", "session_ref", "private-zero"])
         return raw
 
     def compare(*flags, **filters):
@@ -290,7 +290,8 @@ def exercise_session_averages(cli, env, codex):
         assert doc["timezone"] == "Asia/Seoul" and doc["previous_dates"] == ["2026-12-08", "2026-12-09"]
         assert doc["current_dates"] == query["period"]["Custom"] and doc["filters"]["models"] == query["models"]
         expected = dict(sessions=change(4, count), attributed_tokens=change(2000, 2500),
-                        tokens_per_session=change(500, mean), unattributed_tokens=change(0, 0))
+                        tokens_per_session=change(500, mean), median_tokens_per_session=change(500, mean),
+                        largest_session_share_percent=change(25, 100/count), unattributed_tokens=change(0, 0))
         assert doc["report"] == expected, doc
         text = " ".join(read().split())
         assert all(s in text for s in ["2026-12-08", "2026-12-11", "Asia/Seoul", "codex", "openai", model,
@@ -301,6 +302,8 @@ def exercise_session_averages(cli, env, codex):
         if count == 5:
             new = compare(search=threads[4])["report"]
             assert new["sessions"] == change(None, 1) and new["tokens_per_session"] == change(None, 500)
+            assert new["median_tokens_per_session"] == change(None, 500)
+            assert new["largest_session_share_percent"] == change(None, 100)
         print(f"Session averages: openai/{model} 2000 -> 2500, sessions 4 -> {count}, "
               f"tokens/session 500 -> {mean} ({mean-500:+}).", flush=True)
 
@@ -311,7 +314,8 @@ def exercise_session_averages(cli, env, codex):
     assert "75 125 +50 Unattributed tokens (excluded)" in " ".join(read().split())
     unknown = compare(scope=[{"Session": ["codex", None]}])["report"]
     assert unknown == dict(sessions=change(0, 0), attributed_tokens=change(0, 0),
-                           tokens_per_session=change(None, None), unattributed_tokens=change(75, 125)), unknown
+                           tokens_per_session=change(None, None), median_tokens_per_session=change(None, None),
+                           largest_session_share_percent=change(None, None), unattributed_tokens=change(75, 125)), unknown
     scoped = compare(search=THREAD, providers=["openai"], scope=[{"Session": ["codex", THREAD]}])
     assert scoped["filters"]["search_applied"] and scoped["filters"]["scope"] == ["Session"]
     assert scoped["report"]["sessions"] == change(1, 1) and scoped["report"]["attributed_tokens"] == change(500, 625)
@@ -324,7 +328,48 @@ def exercise_session_averages(cli, env, codex):
         result = subprocess.run([*command, "--query", json.dumps(filters), *flags],
                                 env=env, capture_output=True, timeout=10)
         assert result.returncode and not result.stdout and b"PRIVATE_SEARCH" not in result.stderr, result
-    print("Packaged session averages passed repeated events, boundaries, filters, missing data, exclusions and privacy.")
+
+    # Preserve both the excluded tokens and the fifth session on another model.
+    for i, amount in enumerate([500, 500, 500, 1000]):
+        write_rollout(codex, threads[i], [
+            ("07T14:59:59", model, 9000),
+            (f"07T15:00:0{i}", model, 625),
+            (f"09T15:00:0{i}", model, 200),
+            (f"11T14:59:5{i+6}", model, amount-200),
+            ("11T15:00:00", model, 9000),
+        ])
+    doc = compare("--refresh", "--wait", "15", sort="Name")
+    assert doc["status"] == "ready" and not doc["local_fallback"]
+    assert doc["report"] == dict(sessions=change(4, 4), attributed_tokens=change(2500, 2500),
+                                 tokens_per_session=change(625, 625), median_tokens_per_session=change(625, 500),
+                                 largest_session_share_percent=change(25, 40), unattributed_tokens=change(75, 125)), doc
+    text = " ".join(read().split())
+    assert "625.00 500.00 -125.00 Median tokens per attributed session" in text, text
+    assert "25.00% 40.00% +15.00 pp Largest session share of attributed tokens" in text, text
+    print("Session distribution: 2500 attributed tokens, 4 sessions and mean 625 in both periods, "
+          "median 625 -> 500, largest share 25% -> 40% (+15 pp), excluded 75 -> 125.", flush=True)
+
+    for i, amount in enumerate([501, 500, 750, 29]):
+        write_rollout(codex, threads[i], [
+            (f"08T08:00:0{i}", model, amount),
+            (f"10T08:00:0{i}", model if i < 3 else "gpt-5-mini", amount),
+        ])
+    # The Claude reader retains an explicit all-zero token measurement.
+    zero = dict(type="assistant", sessionId="private-zero", uuid="row-zero", timestamp="2026-12-10T10:00:00Z",
+                requestId="reply-zero", message=dict(role="assistant", id="msg-zero", model="claude-sonnet-4-6",
+                                                     usage=dict(input_tokens=0, output_tokens=0)))
+    put(codex.parents[2]/".claude/projects/private-workspace/private-zero.jsonl", json.dumps(zero)+"\n")
+    report = compare("--refresh", "--wait", "15")["report"]
+    assert report["sessions"] == change(4, 3) and report["median_tokens_per_session"] == change(500.5, 501), report
+    claude = dict(clients=["claude"], models=[["anthropic", "claude-sonnet-4-6"]])
+    measured = compare(**claude)["report"]
+    assert measured["sessions"] == change(None, 1) and measured["attributed_tokens"] == change(None, 0), measured
+    assert measured["median_tokens_per_session"] == change(None, 0), measured
+    assert measured["largest_session_share_percent"] == change(None, None), measured
+    text = " ".join(read(**claude).split())
+    assert "— 0.00 — Median tokens" in text and "— — — Largest session share" in text, text
+    print("Packaged session comparison passed repeated events, local boundaries, model filters, fractional and odd "
+          "medians, single sessions, zero denominator, missing data, exclusions and privacy.")
 
 
 def exercise(package, bins, root):

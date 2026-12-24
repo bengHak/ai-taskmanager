@@ -150,7 +150,7 @@ struct Comparison {
 enum Report {
     Ranked(Comparison),
     Components(components::Comparison),
-    SessionAverages(session_averages::Comparison),
+    SessionAverages(Box<session_averages::Comparison>),
 }
 
 fn attributed_session(client: &str, id: &str) -> bool {
@@ -227,9 +227,9 @@ impl Snapshot {
         let current_dates = q.period.dates(today).unwrap();
         let previous_dates = previous.dates(today).unwrap();
         let report = index.map(|index| match mode {
-            Mode::SessionAverages => {
-                Report::SessionAverages(session_averages::compare(index, q, today, previous))
-            }
+            Mode::SessionAverages => Report::SessionAverages(Box::new(session_averages::compare(
+                index, q, today, previous,
+            ))),
             Mode::Components => Report::Components(components::compare(index, q, today, previous)),
             _ => Report::Ranked(compare(index, q, today, previous)),
         });
@@ -294,7 +294,7 @@ impl Snapshot {
             match mode {
                 Mode::Models => "Observed tokens by model",
                 Mode::Sessions => "Observed tokens by session",
-                Mode::SessionAverages => "Observed session counts and token averages",
+                Mode::SessionAverages => "Observed session counts and token distribution",
                 Mode::Components => "Observed tokens by component",
             },
             self.timezone,
