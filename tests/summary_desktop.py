@@ -196,6 +196,7 @@ def test(bin_dir, captures, loc, size, baseline, extended, native_codex=None):
                 capture("settings")
                 press("Session Explorer")
                 press("session-Codex-"+ids[0])
+                press("chat-activity")
                 capture("manual")
                 assert not calls()
                 press("Settings")
@@ -219,6 +220,8 @@ def test(bin_dir, captures, loc, size, baseline, extended, native_codex=None):
                     print("Real Codex, verified model and owner, tools empty, isolated inputs, independent replies", flush=True)
             capture("list")
             press("session-Codex-"+ids[0])
+            if not baseline:
+                press("chat-activity")
             capture("detail")
             if native:
                 assert len(calls()) == expected
@@ -228,6 +231,7 @@ def test(bin_dir, captures, loc, size, baseline, extended, native_codex=None):
                 if size == "compact":
                     press("dismiss")
                 press("session-Codex-"+ids[2])
+                press("chat-activity")
                 capture("quota")
                 if size == "compact":
                     press("dismiss")
@@ -235,6 +239,7 @@ def test(bin_dir, captures, loc, size, baseline, extended, native_codex=None):
                 assert len(calls()) == expected
                 assert {d["request"] for model,d in calls()} == {"Review quota limits", "Check search sorting", "Add a duplicate charge test for payment retry", "Check monthly invoice export"}
                 assert all(d["language"] == loc for _,d in calls())
+                press("chat-activity")
                 press("summary-refresh")
                 wait(lambda: len(calls()) == expected+1)
                 time.sleep(.6)

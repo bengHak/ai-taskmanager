@@ -505,7 +505,22 @@ impl Board {
                         |b, _, _| b.set_show_prompts(!b.show_prompts),
                     )),
             )
-            .child(self.summary_settings(c));
+            .child(self.summary_settings(c))
+            .child(
+                row()
+                    .py(px(9.))
+                    .gap(px(16.))
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .child(preference_title(tr(Msg::ChatEnable), tr(Msg::ChatPrivacy)))
+                    .child(setting_switch(
+                        "chat-setting",
+                        tr(Msg::ChatEnable),
+                        self.chat.enabled,
+                        c,
+                        |b, _, _| b.set_conversation(!b.chat.enabled),
+                    )),
+            );
         #[cfg(target_os = "macos")]
         let body = body.child(self.permission_settings(c));
         let body = body

@@ -1,5 +1,6 @@
 pub const COLLECTOR_BUILD_ID: &str = env!("AITM_BUILD_ID");
 
+pub mod conversation;
 pub mod hooks;
 pub mod ipc;
 pub mod locale;

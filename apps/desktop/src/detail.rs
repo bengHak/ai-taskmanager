@@ -122,6 +122,7 @@ impl Board {
         let s = self.chosen()?;
         if !self.show_prompts
             || !self.detail
+            || !self.chat.activity
             || self.status.is_some()
             || !s.has_live_observer_at(now())
             || self.data.is_paused(&s.source)
@@ -932,9 +933,6 @@ impl Board {
         if self.inspected_step.is_none() {
             body = body.children(self.permission_detail(s, c));
         }
-        if !s.observers.contains_key("live-permission") {
-            body = body.children(self.summary_detail(s, c));
-        }
         let jump = self
             .return_notice
             .as_ref()
@@ -966,6 +964,26 @@ impl Board {
             body = body.child(row().flex_wrap().flex_none().child(fb));
         }
 
+        let header = header.child(self.chat_tabs(c));
+        if !self.chat.activity {
+            return col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .bg(rgb(CANVAS))
+                .child(header)
+                .child(
+                    body.py_0()
+                        .flex_none()
+                        .max_h(relative(0.35))
+                        .id("detail-alerts")
+                        .overflow_y_scroll(),
+                )
+                .child(self.conversation_panel(s, w, c));
+        }
+        if !s.observers.contains_key("live-permission") {
+            body = body.children(self.summary_detail(s, c));
+        }
         let needs_status_card = paused
             || !s.results.is_empty()
             || (!s.connected() && phase.settled() && phase != Phase::Failed)

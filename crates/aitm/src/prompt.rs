@@ -31,7 +31,7 @@ impl SessionPrompt {
     }
 }
 
-fn is_disruptive_char(ch: char) -> bool {
+pub(crate) fn is_disruptive_char(ch: char) -> bool {
     if ch == '\n' || ch == '\t' {
         return false;
     }

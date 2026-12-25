@@ -7,6 +7,7 @@ mod attention;
 mod charts;
 mod collector;
 mod connections;
+mod conversation;
 mod detail;
 mod doctor;
 mod explorer;
@@ -93,6 +94,7 @@ struct Board {
     detail: bool,
     detail_expanded: bool,
     detail_messages: bool,
+    chat: conversation::State,
     inspected_step: Option<detail::StepId>,
     search: Entity<InputState>,
     usage_search: Entity<InputState>,
@@ -272,6 +274,7 @@ impl Board {
         ];
         let root = c.focus_handle();
         Self::start_summary_queue(c);
+        Self::start_conversation_timer(c);
         #[cfg(target_os = "macos")]
         Self::start_permission_queue(c);
         root.focus(w, c);
@@ -295,6 +298,7 @@ impl Board {
             detail: false,
             detail_expanded: false,
             detail_messages: false,
+            chat: conversation::State::load(),
             inspected_step: None,
             search,
             usage_search,
@@ -894,6 +898,7 @@ impl Board {
             self.chrome_prompt = None;
         }
         if session_changed || !self.detail {
+            self.chat.clear();
             self.tool_calls.on_session_selected(Some(key.clone()));
         }
         if !self.detail {
@@ -1163,7 +1168,8 @@ impl Board {
         } else if !search
             && !k.modifiers.platform
             && !k.modifiers.control
-            && (self.detail && self.tool_calls.session.scroll_key(key, w)
+            && (self.chat_key(key, c)
+                || self.detail && self.chat.activity && self.tool_calls.session.scroll_key(key, w)
                 || list_visible
                     && match self.page {
                         Page::History => self.history.key(key),
@@ -1389,6 +1395,7 @@ impl Board {
 impl Render for Board {
     fn render(&mut self, w: &mut Window, c: &mut Context<Self>) -> impl IntoElement {
         begin_text_frame();
+        self.sync_chat(c);
         self.update_chrome_prompt(c);
         if self.detail && self.page != Page::Onboarding {
             self.sync_session_tool_calls(w, c);

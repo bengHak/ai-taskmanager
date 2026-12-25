@@ -1719,6 +1719,10 @@ impl Board {
             .flex_wrap()
             .gap(px(5.))
             .child(toggle)
+            .when(
+                self.chat.enabled && aitm::conversation::Source::new(s).is_some(),
+                |r| r.child(txt(tr_for(loc, Msg::DoctorMetaCollector), 10.5, SUB)),
+            )
             .when(failed_calls > 0, |r| {
                 r.child(tag(
                     format!("{} {}", tr_for(loc, Msg::CommonFailed), failed_calls),
@@ -4082,6 +4086,7 @@ mod tests {
             board.page = Page::Monitor;
             let key = ("Codex".into(), "sess-1".into());
             board.select(key);
+            board.chat.activity = true;
             board.status = Some("Fixture collector is disconnected".into());
             board.tool_calls.session.list.items = (0..30)
                 .map(|i| make_record(&format!("call-{i}"), "exec_command", Some("git status")))
@@ -4098,7 +4103,10 @@ mod tests {
     #[cfg(debug_assertions)]
     fn toggle_section(cx: &mut VisualTestContext, outer: &ScrollHandle) {
         let toggle = cx.debug_bounds("session-tool-calls-toggle").unwrap();
-        if !outer.bounds().contains(&toggle.center()) {
+        // Leave room for the first virtual row below the fixed inspector tabs.
+        if !outer.bounds().contains(&toggle.center())
+            || outer.bounds().bottom() - toggle.bottom() < px(120.)
+        {
             let offset = outer.offset().y + outer.bounds().center().y - toggle.center().y;
             outer.set_offset(point(px(0.), offset.clamp(-outer.max_offset().y, px(0.))));
             draw(cx);
@@ -4143,6 +4151,7 @@ mod tests {
         cx.update(|_, c| {
             board.update(c, |b, c| {
                 b.select(("Codex".into(), "sess-2".into()));
+                b.chat.activity = true;
                 c.notify();
             });
         });
@@ -4154,6 +4163,7 @@ mod tests {
             board.update(c, |b, c| {
                 b.close_detail(w, c);
                 b.select(("Codex".into(), "sess-2".into()));
+                b.chat.activity = true;
                 c.notify();
             });
         });
