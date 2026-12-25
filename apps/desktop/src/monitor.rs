@@ -1,7 +1,8 @@
 use super::*;
-mod timeline;
+pub(super) mod timeline;
+use timeline::TimelineLayout;
+pub(super) use timeline::project_key;
 pub(super) use timeline::zoom_span;
-use timeline::{TimelineLayout, project_key};
 pub(super) type ResultBatch = Vec<(String, String, Vec<String>)>;
 
 fn unread_batch(group: &[&Session]) -> ResultBatch {
@@ -271,6 +272,7 @@ pub(super) fn group_meta(index: usize, loc: Locale) -> (&'static str, &'static s
         _ => (tr_for(loc, Msg::MonitorIdleOther), "moon", SUB),
     }
 }
+#[cfg(test)]
 pub(super) const GROUP_ORDER: [usize; 5] = [0, 2, 3, 1, 4];
 const FILTERS: [usize; 3] = [0, 2, RUNNING_GROUP];
 
@@ -286,7 +288,6 @@ pub(super) fn show_diagnosis(confidence: Confidence, offline: bool, unread: bool
     confidence == Confidence::Unknown && !offline && !unread
 }
 pub(super) const RUNNING_GROUP: usize = 1;
-pub(super) const DEFAULT_TREE_GROUPS: [bool; 5] = [false; 5];
 pub(super) const DEFAULT_TIMELINE_GROUPS: [bool; 5] = [false, true, false, false, false];
 pub(super) const GROUP_HEADER_HEIGHT: f32 = density::TIMELINE_GROUP_H;
 
@@ -302,7 +303,6 @@ struct TimelineReturn {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct MonitorGroupFilters {
     return_to: Option<TimelineReturn>,
-    pub tree: [bool; 5],
     pub timeline: [bool; 5],
 }
 
@@ -310,58 +310,53 @@ impl Default for MonitorGroupFilters {
     fn default() -> Self {
         Self {
             return_to: None,
-            tree: DEFAULT_TREE_GROUPS,
             timeline: DEFAULT_TIMELINE_GROUPS,
         }
     }
 }
 
 impl MonitorGroupFilters {
-    pub(super) fn for_view(&self, timeline: bool) -> &[bool; 5] {
-        if timeline { &self.timeline } else { &self.tree }
+    pub(super) fn saved_filters(&self) -> [bool; 5] {
+        self.return_to
+            .as_ref()
+            .map_or(self.timeline, |saved| saved.filters)
+    }
+    fn edit(&mut self) -> &mut [bool; 5] {
+        self.return_to = None;
+        &mut self.timeline
     }
 
-    pub(super) fn for_view_mut(&mut self, timeline: bool) -> &mut [bool; 5] {
-        if timeline {
-            self.return_to = None;
-            &mut self.timeline
-        } else {
-            &mut self.tree
-        }
-    }
-
-    pub(super) fn enabled(&self, timeline: bool, group: usize) -> bool {
-        let active = self.for_view(timeline);
+    pub(super) fn enabled(&self, group: usize) -> bool {
+        let active = self.timeline;
         !active.contains(&true) || active[group]
     }
 
-    pub(super) fn has_active(&self, timeline: bool) -> bool {
-        self.for_view(timeline).contains(&true)
+    pub(super) fn has_active(&self) -> bool {
+        self.timeline.contains(&true)
     }
 
-    pub(super) fn is_running_only(&self, timeline: bool) -> bool {
-        *self.for_view(timeline) == DEFAULT_TIMELINE_GROUPS
+    pub(super) fn is_running_only(&self) -> bool {
+        self.timeline == DEFAULT_TIMELINE_GROUPS
     }
 
-    pub(super) fn toggle(&mut self, timeline: bool, group: usize) {
-        let active = self.for_view_mut(timeline);
+    pub(super) fn toggle(&mut self, group: usize) {
+        let active = self.edit();
         active[group] = !active[group];
     }
 
-    pub(super) fn clear_view(&mut self, timeline: bool) {
-        *self.for_view_mut(timeline) = [false; 5];
+    pub(super) fn clear(&mut self) {
+        *self.edit() = [false; 5];
     }
 
-    #[cfg(test)]
-    pub(super) fn select_only(&mut self, timeline: bool, group: usize) {
-        let active = self.for_view_mut(timeline);
+    pub(super) fn select_only(&mut self, group: usize) {
+        let active = self.edit();
         *active = [false; 5];
         active[group] = true;
     }
 
-    pub(super) fn ensure_group_visible(&mut self, timeline: bool, group: usize) -> bool {
-        if !self.enabled(timeline, group) {
-            self.clear_view(timeline);
+    pub(super) fn ensure_group_visible(&mut self, group: usize) -> bool {
+        if !self.enabled(group) {
+            self.clear();
             true
         } else {
             false
@@ -433,7 +428,7 @@ pub(super) fn running_empty_copy(
     }
 }
 
-fn timeline_group_header_shell() -> Div {
+pub(super) fn timeline_group_header_shell() -> Div {
     row()
         .h(px(GROUP_HEADER_HEIGHT))
         .w_full()
@@ -601,11 +596,6 @@ impl Board {
                 groups[self.session_group(s)].push(s.as_ref());
             }
         }
-        if !self.timeline {
-            for group in &mut groups {
-                sort_sessions(group);
-            }
-        }
         groups
     }
 
@@ -615,15 +605,31 @@ impl Board {
     }
 
     pub(super) fn active_groups(&self) -> &[bool; 5] {
-        self.group_filters.for_view(self.timeline)
+        &self.group_filters.timeline
     }
 
     pub(super) fn has_active_group_filter(&self) -> bool {
-        self.group_filters.has_active(self.timeline)
+        self.group_filters.has_active()
     }
 
     pub(super) fn enabled(&self, i: usize) -> bool {
-        self.group_filters.enabled(self.timeline, i)
+        self.group_filters.enabled(i)
+    }
+
+    fn unfold_session(&mut self, key: &Key) {
+        let mut next = self.data.get_session(&key.0, &key.1);
+        let mut seen = BTreeSet::new();
+        while let Some(s) = next {
+            if !seen.insert(&s.id) {
+                break;
+            }
+            self.collapsed_projects.remove(project_key(s));
+            self.collapsed_parents
+                .remove(&(s.source.clone(), s.id.clone()));
+            next = s
+                .parent_id()
+                .and_then(|id| self.data.get_session(&s.source, id));
+        }
     }
 
     pub(super) fn ensure_session_visible(
@@ -638,11 +644,8 @@ impl Board {
         let group = self.session_group(session);
         let query = self.query(c);
         let matches_query = session.matches_search(&query);
-        self.group_filters
-            .ensure_group_visible(self.timeline, group);
-        if self.timeline {
-            self.collapsed_projects.remove(project_key(session));
-        }
+        self.group_filters.ensure_group_visible(group);
+        self.unfold_session(key);
         if self.source.as_ref().is_some_and(|src| src != &key.0) {
             self.source = None;
         }
@@ -651,43 +654,20 @@ impl Board {
         }
     }
 
-    pub(super) fn ensure_session_group_visible(&mut self, key: &Key) {
-        let Some(session) = self.data.get_session(&key.0, &key.1) else {
-            return;
-        };
-        let group = self.session_group(session);
-        self.group_filters
-            .ensure_group_visible(self.timeline, group);
-        if self.timeline {
-            self.collapsed_projects.remove(project_key(session));
-        }
-        if self.source.as_ref().is_some_and(|src| src != &key.0) {
-            self.source = None;
-        }
-    }
     pub(super) fn visible_keys(&self, c: &App) -> Vec<Key> {
-        if !self.timeline {
-            return self.explorer_rows(c).into_iter().map(|r| r.key()).collect();
-        }
         self.timeline_keys(c).map(|(_, key)| key).collect()
     }
     pub(super) fn visible_row_index(&self, key: &Key, c: &App) -> Option<usize> {
-        if !self.timeline {
-            return self
-                .explorer_rows(c)
-                .iter()
-                .position(|r| r.matches_key(key));
-        }
         self.timeline_keys(c)
             .find(|(_, k)| k == key)
             .map(|(i, _)| i)
     }
 
     // Keep the scroll position of each chip combination when a shorter
-    // search result, a source filter or Tree List temporarily replaces it.
+    // search result or source filter temporarily replaces it.
     pub(super) fn monitor_scroll(&self, c: &App) -> &ScrollHandle {
-        if !self.timeline {
-            return &self.board_scroll;
+        if self.bots.active {
+            return self.bots.scroll();
         }
         if self.source.is_some() || !self.search.read(c).value().is_empty() {
             return &self.filtered_scroll;
@@ -716,7 +696,7 @@ impl Board {
     }
 
     pub(super) fn reveal_selected_row(&mut self, c: &App) {
-        if self.page != Page::Monitor {
+        if self.page != Page::Monitor || self.bots.active {
             return;
         }
         if let Some(key) = self.selected.as_ref()
@@ -727,7 +707,7 @@ impl Board {
     }
 
     pub(super) fn sync_selected_row(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        if self.page != Page::Monitor {
+        if self.page != Page::Monitor || self.bots.active {
             return;
         }
         self.ensure_row_focus(c);
@@ -744,115 +724,72 @@ impl Board {
     }
 
     pub(super) fn monitor(&mut self, compact: bool, w: &mut Window, c: &mut Context<Self>) -> Div {
-        if self.bots.active {
-            return self.bot_board(w, c);
-        }
         self.ensure_row_focus(c);
         let data = self.data.clone();
         let query = self.query(c);
-        let groups = self.groups_for(&data, &query);
+        let bots = self.bots.active;
+        let groups = if bots {
+            Default::default()
+        } else {
+            self.groups_for(&data, &query)
+        };
         let viewport_width = f32::from(w.viewport_size().width);
-        let width = board_available_width(viewport_width, self.detail);
-        let narrow_board = compact || width < 880.;
-        let compact_toolbar = narrow_board || (!locale().is_cjk() && width < 1120.);
-        let icon_controls = self.timeline && (width < 760. || (!locale().is_cjk() && width < 960.));
-        let mut top = row()
-            .flex_wrap()
+        let width = board_available_width(viewport_width, self.monitor_detail_open());
+        let narrow_board = width < 900.;
+        #[cfg(target_os = "macos")]
+        let compact_toolbar = width < 1260.;
+        let icon_controls = width < 1260.;
+        let mut switch = row()
             .flex_none()
-            .min_h(px(density::TOOLBAR_H))
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(7.))
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(BORDER_NODE));
+        for (id, label, by_bot) in [
+            ("view-projects", tr(Msg::BotsProjects), false),
+            ("view-bots", tr(Msg::BotsByBot), true),
+        ] {
+            let on = by_bot == bots;
+            switch = switch.child(
+                control(id, label, on, c, move |b, w, c| {
+                    b.switch_grouping(by_bot, w, c)
+                })
+                .debug_selector(|| id.into())
+                .aria_selected(on)
+                .h(px(23.))
+                .w(px(if narrow_board { 91. } else { 105. }))
+                .justify_center()
+                .rounded(px(4.))
+                .border_0()
+                .text_size(px(11.5))
+                .bg(if on {
+                    rgb(SELECTED)
+                } else {
+                    gpui::transparent_black().into()
+                })
+                .text_color(rgb(if on { ACCENT } else { MUTED }))
+                .focus_visible(|s| s.border_1().border_color(rgb(ACCENT)))
+                .child(label),
+            );
+        }
+        let mut top = row()
+            .flex_none()
+            .min_w_0()
+            .h(px(density::TOOLBAR_H + 5.))
             .gap(px(5.))
-            .px(px(if narrow_board {
-                density::PAGE_PAD_X_COMPACT
-            } else {
-                density::PAGE_PAD_X
-            }))
-            .py(px(6.))
+            .px(px(if narrow_board { 12. } else { 20. }))
             .bg(rgb(SURFACE_DIM))
             .border_b_1()
-            .border_color(rgb(BORDER_SUBTLE));
-        let any_active = self.has_active_group_filter();
-        let active_groups = *self.active_groups();
-        if self.timeline {
-            top = self.timeline_filters(top, &groups, c);
-        } else {
-            for i in FILTERS {
-                let (label, icon, color) = group_meta(i, locale());
-                let n = groups[i].len();
-                let count = count_text(i, n, self.status.is_some());
-                let active = active_groups[i];
-                let chip_icon = if active || n > 0 { color } else { DIM };
-                let chip_text = if active {
-                    color
-                } else if any_active {
-                    if n > 0 { SUB } else { DIM }
-                } else if n > 0 {
-                    color
-                } else {
-                    DIM
-                };
-                let chip_bg = if active {
-                    tint(color, 0.24)
-                } else if any_active {
-                    rgb(SURFACE)
-                } else if n > 0 {
-                    tint(color, 0.13)
-                } else {
-                    rgb(SURFACE)
-                };
-                let chip_border = if active {
-                    tint(color, 0.78)
-                } else if any_active {
-                    if n > 0 {
-                        tint(color, 0.24)
-                    } else {
-                        rgb(BORDER_SUBTLE)
-                    }
-                } else if n > 0 {
-                    tint(color, 0.34)
-                } else {
-                    rgb(BORDER_SUBTLE)
-                };
-                top = top.child(
-                    raw_control(
-                        format!("filter-{i}"),
-                        format!("{label}   {count}"),
-                        active,
-                        c,
-                        move |b, _, c| {
-                            b.group_filters.toggle(b.timeline, i);
-                            b.reveal_selected_row(c);
-                        },
-                    )
-                    .aria_selected(active)
-                    .h(px(density::CONTROL_H))
-                    .px(px(if compact_toolbar { 7. } else { 8. }))
-                    .gap(px(5.))
-                    .rounded(px(6.))
-                    .bg(chip_bg)
-                    .border_color(chip_border)
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(chip_text))
-                    .hover(move |s| {
-                        s.bg(if active || n > 0 {
-                            tint(color, 0.24)
-                        } else {
-                            rgb(HOVER)
-                        })
-                        .border_color(if active || n > 0 {
-                            tint(color, 0.60)
-                        } else {
-                            rgb(CONTROL_BORDER)
-                        })
-                        .text_color(rgb(if active || n > 0 { color } else { TEXT }))
-                    })
-                    .child(glyph(icon, chip_icon, 12.5))
-                    .child(label)
-                    .child(mono(count, 11.5, chip_icon).font_weight(FontWeight::SEMIBOLD)),
-                );
-            }
-        }
-        top = top.child(div().flex_1());
+            .border_color(rgb(BORDER_SUBTLE))
+            .child(switch);
+        top = top.child(self.timeline_filters(
+            row().min_w_0().flex_1().gap(px(2.)),
+            &groups,
+            width,
+            c,
+        ));
         #[cfg(target_os = "macos")]
         {
             let entry = attention_entry_copy(compact_toolbar, attention::registered());
@@ -875,78 +812,14 @@ impl Board {
                 .when_some(entry.shortcut, |btn, shortcut| btn.child(kbd(shortcut))),
             );
         }
-        let view_switch = row()
-            .flex_none()
-            .h(px(density::CONTROL_H))
-            .p(px(2.))
-            .gap(px(2.))
-            .rounded(px(6.))
-            .bg(rgb(BG))
-            .border_1()
-            .border_color(rgb(BORDER_NODE))
-            .child(
-                control(
-                    "view-tree",
-                    tr(Msg::MonitorTreeList),
-                    !self.timeline,
-                    c,
-                    |b, _, _| b.set_timeline(false),
-                )
-                .aria_selected(!self.timeline)
-                .h(px(20.))
-                .px(px(8.))
-                .rounded(px(4.))
-                .border_color(if !self.timeline {
-                    tint(ACCENT, 0.35)
-                } else {
-                    gpui::transparent_black().into()
-                })
-                .bg(if !self.timeline {
-                    rgb(SELECTED)
-                } else {
-                    gpui::transparent_black().into()
-                })
-                .text_size(px(11.))
-                .text_color(rgb(if !self.timeline { ACCENT } else { MUTED }))
-                .child(tr(Msg::MonitorTreeList)),
-            )
-            .child(
-                control(
-                    "view-timeline",
-                    tr(Msg::MonitorTimeline),
-                    self.timeline,
-                    c,
-                    |b, _, _| b.set_timeline(true),
-                )
-                .aria_selected(self.timeline)
-                .h(px(20.))
-                .px(px(8.))
-                .rounded(px(4.))
-                .border_color(if self.timeline {
-                    tint(ACCENT, 0.35)
-                } else {
-                    gpui::transparent_black().into()
-                })
-                .bg(if self.timeline {
-                    rgb(SELECTED)
-                } else {
-                    gpui::transparent_black().into()
-                })
-                .text_size(px(11.))
-                .text_color(rgb(if self.timeline { ACCENT } else { MUTED }))
-                .child(tr(Msg::MonitorTimeline)),
-            );
-        top = top.child(view_switch);
-        if self.timeline {
-            top = top.child(
-                button("view-bots", tr(Msg::BotsActivity), false, c, |b, _, c| {
-                    b.show_bots(c)
-                })
-                .text_size(px(11.5))
-                .px(px(8.)),
-            );
-        }
-        let display_label = tr(if self.source.is_some() {
+        let filtered = if bots {
+            self.bots.filtered()
+        } else {
+            self.source.is_some()
+        };
+        let display_label = tr(if bots {
+            Msg::BotsActivity
+        } else if filtered {
             Msg::MonitorDisplayFiltered
         } else {
             Msg::MonitorDisplay
@@ -962,46 +835,77 @@ impl Board {
             .when(icon_controls, |b| {
                 b.child(glyph(
                     "sliders-horizontal",
-                    if self.source.is_some() { ACCENT } else { SUB },
+                    if filtered { ACCENT } else { SUB },
                     14.,
                 ))
             })
-            .when(!icon_controls, |b| b.child(display_label)),
+            .debug_selector(|| "timeline-display".into())
+            .aria_expanded(self.display)
+            .when(!icon_controls, |b| {
+                b.w(px(148.)).justify_center().child(
+                    txt(display_label, 11.5, if filtered { ACCENT } else { SUB })
+                        .min_w_0()
+                        .truncate(),
+                )
+            }),
         );
-        if self.timeline {
-            top = top.child(self.range_button(c));
+        top = top.child(self.range_button(c));
+        let board = panel().relative().flex_1().child(top);
+        let tl = TimelineLayout::compute(width);
+        let mut list = col()
+            .id("board-rows")
+            .debug_selector(|| "board-rows".into())
+            .flex_1()
+            .px(px(tl.pad))
+            .py(px(4.))
+            .gap_0()
+            .overflow_y_scroll()
+            .track_scroll(self.monitor_scroll(c));
+        let menu = if self.range_menu {
+            Some(self.range_options(c))
+        } else if self.display {
+            Some(if bots {
+                self.bot_options(width, c)
+            } else {
+                self.project_options(narrow_board, c)
+            })
+        } else {
+            None
+        };
+        let finish = |board: Div| {
+            board.when_some(menu, |d, menu| {
+                d.child(
+                    col()
+                        .absolute()
+                        .top(px(43.))
+                        .left_0()
+                        .right_0()
+                        .bg(rgb(SURFACE_DIM))
+                        .border_b_1()
+                        .border_color(rgb(CONTROL_BORDER))
+                        .shadow_md()
+                        .occlude()
+                        .child(
+                            div()
+                                .id("timeline-options")
+                                .max_h(px(245.))
+                                .overflow_y_scroll()
+                                .child(menu),
+                        ),
+                )
+            })
+        };
+        if bots {
+            return finish(self.timeline(board, list, tl, &groups, w, c, None));
         }
-        if width < 960. {
-            let warnings = groups
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| self.enabled(*i))
-                .flat_map(|(_, sessions)| sessions)
-                .filter(|s| {
-                    self.confidence(s) == Confidence::Known
-                        && !s.phase().settled()
-                        && percent(s).is_some_and(|p| p >= 80.)
-                })
-                .count();
-            if warnings > 0 {
-                top = top.child(tag(
-                    fmt(Msg::PerfContextWarning, &[("count", &warnings.to_string())]),
-                    AMBER_SOFT,
-                ));
-            }
-        }
-        let mut board = panel().flex_1().child(top);
-        if self.timeline && self.range_menu {
-            board = board.child(self.range_options(c));
-        }
+        let mut notices = Vec::new();
         let batch = if self.enabled(2) {
             unread_batch(&groups[2])
         } else {
             Vec::new()
         };
         let mut batch = batch;
-        let inline_batch = self.timeline
-            && self.status.is_none()
+        let inline_batch = self.status.is_none()
             && !batch.is_empty()
             && self.result_undo.is_empty()
             && !self.result_batch_error;
@@ -1064,69 +968,7 @@ impl Board {
                         },
                     ));
             }
-            board = board.child(bar);
-        }
-        if self.display {
-            let mut display = row()
-                .flex_wrap()
-                .gap(px(6.))
-                .px(px(if narrow_board {
-                    density::PAGE_PAD_X_COMPACT
-                } else {
-                    density::PAGE_PAD_X
-                }))
-                .py(px(5.))
-                .bg(rgb(SURFACE_DIM))
-                .border_b_1()
-                .border_color(rgb(BORDER_SUBTLE))
-                .child(button(
-                    "display-prompts",
-                    tr(Msg::MonitorShowPrompts),
-                    self.show_prompts,
-                    c,
-                    |b, _, _| b.set_show_prompts(!b.show_prompts),
-                ))
-                .child(button(
-                    "display-summary-settings",
-                    tr(Msg::SummarySettings),
-                    false,
-                    c,
-                    |b, _, _| {
-                        b.display = false;
-                        b.open_settings(SettingsSection::General);
-                    },
-                ))
-                .child(div().h(px(16.)).w(px(1.)).bg(rgb(LINE)))
-                .child(button(
-                    "all-sources",
-                    tr(Msg::CommonAllSources),
-                    self.source.is_none(),
-                    c,
-                    |b, _, _| b.source = None,
-                ));
-            for src in self
-                .data
-                .sessions
-                .iter()
-                .map(|s| s.source.clone())
-                .collect::<BTreeSet<_>>()
-            {
-                let v = src.clone();
-                display = display.child(
-                    control(
-                        format!("src-{src}"),
-                        src.clone(),
-                        self.source.as_ref() == Some(&src),
-                        c,
-                        move |b, _, _| b.source = Some(v.clone()),
-                    )
-                    .px(px(8.))
-                    .gap(px(5.))
-                    .children(provider_icon::source_icon_opt(&src, 12.))
-                    .child(src),
-                );
-            }
-            board = board.child(display);
+            notices.push(bar);
         }
         let returned = self
             .return_notice
@@ -1138,7 +980,7 @@ impl Board {
                 .into_iter()
                 .chain((!self.notice.is_empty()).then_some(&self.notice))
             {
-                board = board.child(
+                notices.push(
                     row()
                         .px(px(if narrow_board {
                             density::PAGE_PAD_X_COMPACT
@@ -1157,36 +999,6 @@ impl Board {
             .iter()
             .enumerate()
             .any(|(i, ss)| self.enabled(i) && !ss.is_empty());
-        if !self.timeline && has_rows {
-            return self.explorer(board, &data, &groups, &query, width, w, c);
-        }
-        let tl = TimelineLayout::compute(width);
-        if self.timeline && !has_rows {
-            board = board.children(self.action_shortcuts(&groups, c).map(|r| r.px(px(tl.pad))));
-        }
-        let mut list = col()
-            .id("board-rows")
-            .debug_selector(|| "board-rows".into())
-            .flex_1()
-            .px(px(tl.pad))
-            .py(px(4.))
-            .gap_0()
-            .overflow_y_scroll()
-            .track_scroll(self.monitor_scroll(c));
-        if self.timeline && has_rows {
-            return self.project_timeline(
-                board,
-                list,
-                tl,
-                &groups,
-                w,
-                c,
-                inline_batch.then_some(batch),
-            );
-        }
-        if !self.timeline && !self.data.sessions.is_empty() {
-            board = board.child(explorer::explorer_heading(width, self.detail));
-        }
         if !has_rows {
             let empty = self.data.sessions.is_empty();
             if empty {
@@ -1228,7 +1040,7 @@ impl Board {
                                 )),
                         ),
                 );
-            } else if self.group_filters.is_running_only(self.timeline) && self.source.is_none() {
+            } else if self.group_filters.is_running_only() && self.source.is_none() {
                 let total_sessions = self.data.sessions.len();
                 let running_sessions = self
                     .data
@@ -1262,8 +1074,8 @@ impl Board {
                             true,
                             c,
                             |b, _, c| {
-                                b.group_filters.clear_view(b.timeline);
-                                b.reveal_selected_row(c);
+                                b.group_filters.clear();
+                                b.share_project_status(c);
                             },
                         )
                         .h(px(32.))
@@ -1326,7 +1138,82 @@ impl Board {
                 );
             }
         }
-        board.child(list)
+        finish(
+            self.timeline(
+                board,
+                list,
+                tl,
+                &groups,
+                w,
+                c,
+                inline_batch.then_some(batch),
+            )
+            .children(notices),
+        )
+    }
+    fn project_options(&self, narrow_board: bool, c: &Context<Self>) -> Div {
+        let mut display = row()
+            .flex_wrap()
+            .gap(px(6.))
+            .px(px(if narrow_board {
+                density::PAGE_PAD_X_COMPACT
+            } else {
+                density::PAGE_PAD_X
+            }))
+            .py(px(5.))
+            .bg(rgb(SURFACE_DIM))
+            .border_b_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .child(button(
+                "display-prompts",
+                tr(Msg::MonitorShowPrompts),
+                self.show_prompts,
+                c,
+                |b, _, _| b.set_show_prompts(!b.show_prompts),
+            ))
+            .child(button(
+                "display-summary-settings",
+                tr(Msg::SummarySettings),
+                false,
+                c,
+                |b, _, _| {
+                    b.display = false;
+                    b.open_settings(SettingsSection::General);
+                },
+            ))
+            .child(div().h(px(16.)).w(px(1.)).bg(rgb(LINE)))
+            .child(button(
+                "all-sources",
+                tr(Msg::CommonAllSources),
+                self.source.is_none(),
+                c,
+                |b, _, _| b.source = None,
+            ));
+        for src in self
+            .data
+            .sessions
+            .iter()
+            .map(|s| s.source.clone())
+            .collect::<BTreeSet<_>>()
+        {
+            let v = src.clone();
+            display = display.child(
+                control(
+                    format!("src-{src}"),
+                    src.clone(),
+                    self.source.as_ref() == Some(&src),
+                    c,
+                    move |b, _, _| b.source = Some(v.clone()),
+                )
+                .px(px(8.))
+                .gap(px(5.))
+                .max_w(px(235.))
+                .tooltip(tip(src.clone()))
+                .children(provider_icon::source_icon_opt(&src, 12.))
+                .child(txt(src, 12., SUB).min_w_0().truncate()),
+            );
+        }
+        display
     }
 }
 
@@ -2000,67 +1887,19 @@ mod tests {
     }
 
     #[test]
-    fn monitor_group_filters_default_timeline_to_running_and_tree_to_all() {
-        use super::{
-            DEFAULT_TIMELINE_GROUPS, DEFAULT_TREE_GROUPS, MonitorGroupFilters, RUNNING_GROUP,
-        };
-
-        let mut filters = MonitorGroupFilters::default();
-        assert_eq!(filters.tree, DEFAULT_TREE_GROUPS);
-        assert_eq!(filters.timeline, DEFAULT_TIMELINE_GROUPS);
-
-        // Tree List defaults to All (all 5 groups enabled, no active chip filter).
-        assert!(!filters.has_active(false));
-        assert!(!filters.is_running_only(false));
-        for group in 0..5 {
-            assert!(filters.enabled(false, group));
-        }
-
-        // Timeline defaults strictly to Running (group 1).
-        assert!(filters.has_active(true));
-        assert!(filters.is_running_only(true));
-        for group in 0..5 {
-            assert_eq!(filters.enabled(true, group), group == RUNNING_GROUP);
-        }
-
-        // Adding Needs Response (group 0) in Timeline keeps Running active and leaves Tree List untouched.
-        filters.toggle(true, 0);
-        assert!(!filters.is_running_only(true));
-        assert!(filters.enabled(true, 0));
-        assert!(filters.enabled(true, RUNNING_GROUP));
-        assert!(!filters.enabled(true, 2));
-        assert!(!filters.has_active(false));
-
-        // Toggling both chips off in Timeline restores All sessions.
-        filters.toggle(true, 0);
-        assert!(filters.is_running_only(true));
-        filters.toggle(true, RUNNING_GROUP);
-        assert!(!filters.has_active(true));
-        for group in 0..5 {
-            assert!(filters.enabled(true, group));
-        }
-
-        // Tree List filter edits remain independent from Timeline.
-        filters.toggle(false, 2);
-        assert!(filters.enabled(false, 2));
-        assert!(!filters.enabled(false, 0));
-        assert!(!filters.has_active(true));
-
-        // Jumping to a hidden non-running session clears only the active view's filter.
-        let mut jump_filters = MonitorGroupFilters::default();
-        assert!(!jump_filters.ensure_group_visible(true, RUNNING_GROUP));
-        assert!(jump_filters.is_running_only(true));
-        assert!(jump_filters.ensure_group_visible(true, 0));
-        assert!(!jump_filters.has_active(true));
-        for group in 0..5 {
-            assert!(jump_filters.enabled(true, group));
-        }
-
-        jump_filters.select_only(true, 2);
-        assert!(jump_filters.enabled(true, 2));
-        assert!(!jump_filters.enabled(true, RUNNING_GROUP));
-        jump_filters.clear_view(true);
-        assert!(!jump_filters.has_active(true));
+    fn defaults_to_running_and_reveals_target_without_losing_visible_filters() {
+        let mut filters = super::MonitorGroupFilters::default();
+        assert!(filters.is_running_only());
+        assert!(!filters.ensure_group_visible(super::RUNNING_GROUP));
+        filters.toggle(0);
+        assert!(filters.enabled(0) && filters.enabled(super::RUNNING_GROUP));
+        assert!(!filters.enabled(2));
+        filters.toggle(0);
+        filters.toggle(super::RUNNING_GROUP);
+        assert!(!filters.has_active());
+        filters.select_only(2);
+        assert!(filters.ensure_group_visible(0));
+        assert!(!filters.has_active());
     }
 
     #[test]

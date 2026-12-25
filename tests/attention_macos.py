@@ -107,7 +107,8 @@ def connected(source, session):
         (home / "top-bar").write_text("off")
         try:
             ui.app = ui.start(ui.bins / "aitm-desktop")
-            ui.find(f"explorer-action-{source}-{session}")
+            ui.click("filter-all")
+            ui.find(f"session-{source}-{session}")
             ui.click("attention-open")
             ui.find("attention-web-count")
             ui.click(f"attention:{source}:{session}")

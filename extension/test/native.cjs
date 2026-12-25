@@ -599,6 +599,7 @@ async function test() {
       );
       const reply = JSON.parse(raw);
       assert.ok(reply.ok, JSON.stringify(reply.error));
+      if (action === "click") assert.equal(reply.result.action.delivery, "background");
       return reply.result;
     };
     const pressButton = (label) => {
@@ -623,9 +624,11 @@ async function test() {
       desktop = spawn(
         path.join(root, "target/debug", filename("aitm-desktop")),
         [],
-        { env, stdio: "ignore" },
+        { env: { ...env, AITM_QA_BACKGROUND: "1", AITM_DISABLE_UPDATE_CHECK: "1", AITM_LOCALE: "ko" }, stdio: "ignore" },
       );
+      pressButton("전체   1");
       pressButton(conversationTitle);
+      pressButton("활동·정보");
       desktopAction("wait", "--text", "실행 타임라인");
       assert.notEqual(await activeTab(), observedTab);
       pressButton("크롬 탭으로 이동");

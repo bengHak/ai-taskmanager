@@ -87,7 +87,8 @@ def test(bin_dir, captures, loc, size, baseline, extended, native_codex=None):
 
         def press(identifier):
             ax = fg.accessibility
-            if not identifier.startswith("session-"):
+            # Compact detail replaces the timeline until the next AX frame.
+            if not baseline or not identifier.startswith("session-"):
                 wait(lambda: identifier in [name for name, _ in ax.elements(desktop.pid)])
             with closing(ax.elements(desktop.pid)) as items:
                 for name, element in items:
@@ -248,9 +249,7 @@ def test(bin_dir, captures, loc, size, baseline, extended, native_codex=None):
                 time.sleep(2)
                 if size == "compact":
                     press("dismiss")
-                press("view-timeline")
                 capture("timeline")
-                press("view-tree")
                 if not extended:
                     press("Settings" if loc == "en" else "설정")
                     capture("settings")
@@ -277,11 +276,10 @@ def test(bin_dir, captures, loc, size, baseline, extended, native_codex=None):
                     time.sleep(6)
                     assert len(calls()) == expected+2
                     assert not any("AI ·" in text for text, _ in buttons(fg.accessibility))
-                    print("Verified opt-in, tree/timeline, cooldown, coalesced activity and privacy", flush=True)
+                    print("Verified opt-in, timeline, cooldown, coalesced activity and privacy", flush=True)
             else:
                 if size == "compact":
                     press("dismiss")
-                press("view-timeline")
                 capture("timeline")
                 press("Settings" if loc == "en" else "설정")
                 capture("settings")

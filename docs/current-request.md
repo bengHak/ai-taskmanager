@@ -16,7 +16,7 @@ Find why the payment test is failing…         21%
 Codex / bengHak/pencilstudio-app-redesign
 ```
 
-- In both the Monitor timeline and Session Explorer tree, the latest user prompt appears directly below each session title in subtle secondary text (`11px`, single-line ellipsis). Existing source and branch metadata stay underneath, and in Timeline view the left-column row height and right-hand timeline bar alignment stay synchronized (`52px` / `66px` / `80px`) based on whether a prompt or parent session is present. If no prompt was observed, the prompt line is omitted. Even at `820px` width, text truncates cleanly without wrapping or overlapping status, metric columns, or timeline bars.
+- The project timeline can show a one-line prompt preview below the title when available and enabled. A work summary can occupy the same slot. Provider, model, branch and parent context remain accessible. The activity rail stays centered as rows expand from 36 to 52 pixels. Long labels truncate even at the minimum window size.
 - Prompt previews are enabled by default and can be turned off at any time under **Display Settings → Show Prompt** in Monitor or **Settings → General → Show Last Prompt**. Disabling immediately hides prompt text in both Monitor and Session Detail.
 - Session Detail displays the prompt body as multi-line plain text under **Current Prompt** (while in progress) or **Recent Prompt** (when completed or idle). If the capture limit was reached, it displays a `Partial prompt shown` notice.
 - Prompt text is never placed in hover tooltips; users access Session Detail via row click or `Enter`. Accessibility row button labels remain focused on session name, source, status, and metrics.

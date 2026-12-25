@@ -852,6 +852,7 @@ if ($Action -eq 'Preview') {
         if (!$preview) { throw 'The preview launcher did not start a separate packaged desktop.' }
         $previewDesktopId = $preview.Id
         Click-Button 'Session Explorer'
+        Click-Button -AutomationId 'filter-all'
         foreach ($title in 'Fix login error', 'News digest bot', 'Test hardening', 'Migration review', `
                 'Research gathering', 'Market research', 'Draft docs', 'Code review', 'Competitor analysis') {
             $null = Wait-UI "$title " -Prefix
@@ -928,6 +929,7 @@ if ($Action -eq 'Register') {
     } finally { $base.Dispose() }
 } else {
     Click-Button 'Session Explorer'
+    Click-Button -AutomationId 'filter-all'
     $null = Wait-UI "$SessionTitle " -Prefix
     Stop-TestDesktop
 }

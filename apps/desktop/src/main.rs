@@ -109,7 +109,6 @@ struct Board {
     editing: bool,
     root: FocusHandle,
     row_focus: BTreeMap<Key, FocusHandle>,
-    board_scroll: ScrollHandle,
     inspector_scroll: ScrollHandle,
     group_filters: monitor::MonitorGroupFilters,
     collapsed_projects: BTreeSet<String>,
@@ -124,7 +123,6 @@ struct Board {
     permissions: permission::State,
     summaries: summary::State,
     show_tool_targets: bool,
-    timeline: bool,
     span: i64,
     end: Option<i64>,
     camera: motion::TimeCamera,
@@ -203,6 +201,12 @@ impl Board {
                 let feed = feed.read(c);
                 let reconnected = b.status.is_some() && feed.status.is_none();
                 b.data = feed.data.clone();
+                if b.page == Page::Monitor && b.selected.is_some() && b.chosen().is_none() {
+                    b.selected = None;
+                    b.detail = false;
+                    b.bots.project_detail = false;
+                    b.chat.clear();
+                }
                 #[cfg(target_os = "macos")]
                 b.project_permissions();
                 b.prompts = feed.prompts.clone();
@@ -243,8 +247,9 @@ impl Board {
                         b.page = Page::Monitor;
                     }
                     if b.bots.active {
+                        b.bots.project_detail = false;
                         b.refresh_bot_filter(c);
-                    } else if !b.timeline || !b.search.read(c).value().is_empty() {
+                    } else if !b.search.read(c).value().is_empty() {
                         b.monitor_scroll(c).scroll_to_top_of_item(0);
                     }
                     c.notify();
@@ -316,7 +321,6 @@ impl Board {
             editing: false,
             root,
             row_focus: BTreeMap::new(),
-            board_scroll: ScrollHandle::new(),
             inspector_scroll: ScrollHandle::new(),
             group_filters: monitor::MonitorGroupFilters::default(),
             collapsed_projects: BTreeSet::new(),
@@ -331,7 +335,6 @@ impl Board {
             permissions: permission::State::load(),
             summaries: summary::State::load(),
             show_tool_targets: settings::tool_targets_enabled(),
-            timeline: settings::timeline_enabled(),
             span: 900000,
             end: None,
             camera: Default::default(),
@@ -891,8 +894,18 @@ impl Board {
         self.return_notice = None;
         self.fallback = false;
     }
+    fn open_monitor_session(&mut self, key: Key, w: &mut Window, c: &mut Context<Self>) {
+        if self.data.get_session(&key.0, &key.1).is_some() {
+            self.ensure_session_visible(&key, w, c);
+            self.select(key);
+            self.reveal_selected_row(c);
+        } else {
+            self.notice = tr(Msg::MainNoticeSessionNoLongerObserved).into();
+        }
+    }
     fn select(&mut self, key: Key) {
         self.bots.active = false;
+        self.bots.overview = false;
         self.range_menu = false;
         self.host_review = None;
         self.clear_return_notice();
@@ -931,6 +944,7 @@ impl Board {
     }
     fn go(&mut self, page: Page) {
         self.bots.active = false;
+        self.bots.overview = false;
         self.host_review = None;
         self.clear_return_notice();
         if self.page == Page::Usage && page != Page::Usage {
@@ -1092,7 +1106,8 @@ impl Board {
         }
     }
     fn clear(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        self.group_filters.clear_view(self.timeline);
+        self.group_filters.clear();
+        self.share_project_status(c);
         self.source = None;
         self.search.update(c, |s, c| s.set_value("", w, c));
     }
@@ -1106,6 +1121,9 @@ impl Board {
         if self.detail_expanded || f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
             self.clear_return_notice();
             self.detail = false;
+        }
+        if self.bots.active && f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
+            self.close_bot_detail();
         }
         self.active_search().update(c, |s, c| s.focus(w, c));
     }
@@ -1121,17 +1139,13 @@ impl Board {
         let key = k.key.as_str();
         if self.bots.active
             && self.page == Page::Monitor
-            && !self.search.focus_handle(c).is_focused(w)
+            && !k.modifiers.platform
+            && !k.modifiers.control
+            && self.bot_key(key, self.search.focus_handle(c).is_focused(w), w, c)
         {
-            if key == "escape" {
-                self.bot_escape();
-                c.stop_propagation();
-                c.notify();
-                return;
-            }
-            if !k.modifiers.platform && !k.modifiers.control {
-                return;
-            }
+            c.stop_propagation();
+            c.notify();
+            return;
         }
         if self.host_review.is_some() {
             if key == "escape" {
@@ -1157,7 +1171,7 @@ impl Board {
         let search = self.active_search().focus_handle(c).is_focused(w);
         let extension_focused = self.extension.focus_handle(c).is_focused(w);
         let compact = f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT;
-        let list_visible = !self.detail || (!compact && !self.detail_expanded);
+        let list_visible = !self.monitor_detail_open() || (!compact && !self.detail_expanded);
         if (k.modifiers.platform || k.modifiers.control)
             && key == "k"
             && self.page != Page::Onboarding
@@ -1206,6 +1220,7 @@ impl Board {
             // Keep receiving keys when a focused virtual row leaves the viewport.
             self.root.focus(w, c);
         } else if self.page == Page::Monitor
+            && !self.bots.active
             && list_visible
             && ((search && key == "down") || (!search && matches!(key, "down" | "up" | "j" | "k")))
         {
@@ -1214,9 +1229,7 @@ impl Board {
             let focused = keys
                 .iter()
                 .find(|k| self.row_focus.get(*k).is_some_and(|f| f.is_focused(w)));
-            let first_match = (search && !self.timeline)
-                .then(|| self.first_explorer_match(c))
-                .flatten();
+            let first_match = search.then(|| self.first_timeline_match(c)).flatten();
             if let Some(i) = monitor::next_list_selection(
                 &keys,
                 focused,
@@ -1240,6 +1253,7 @@ impl Board {
             && self.page == Page::Monitor
             && list_visible
             && key == "enter"
+            && !self.bots.active
             && let Some(id) = self
                 .row_focus
                 .iter()
@@ -1252,7 +1266,6 @@ impl Board {
             }
         } else if !search
             && self.page == Page::Monitor
-            && self.timeline
             && list_visible
             && matches!(key, "n" | "+" | "=" | "-")
         {
@@ -1307,6 +1320,10 @@ impl Board {
             bar = bar.child(
                 raw_control(page.name(), page.name(), active, c, move |b, _, c| {
                     b.go(page);
+                    if page == Page::Monitor && b.bots.preferred {
+                        b.bots.project_detail = false;
+                        b.show_bots(c);
+                    }
                     if page == Page::Settings && b.settings_section == SettingsSection::Observation
                     {
                         b.check_doctor(c);
@@ -1490,7 +1507,8 @@ impl Render for Board {
             self.short_search = compact;
             self.refresh_localized_placeholders(w, c);
         }
-        let full_detail = self.detail && (compact || self.detail_expanded);
+        let full_detail = (self.detail && (compact || self.detail_expanded))
+            || (compact && self.bot_detail_open());
         if full_detail && self.row_focus.values().any(|f| f.is_focused(w)) {
             self.root.focus(w, c);
         }
@@ -1508,6 +1526,15 @@ impl Render for Board {
                 Page::Settings => self.settings(compact, c),
             };
             center = center.child(content);
+        }
+        if self.page == Page::Monitor
+            && (self.bot_detail_open() || (self.bots.overview && !compact))
+        {
+            center = center.child(
+                self.monitor_side_panel(c)
+                    .w(px(detail_sidebar_width(viewport_width)))
+                    .flex_none(),
+            );
         }
         if self.detail
             && !(self.page == Page::Usage && self.usage.detail.is_some())
@@ -1658,21 +1685,17 @@ impl Route {
     ) {
         board.go(Page::Monitor);
         match self {
-            Self::Monitor => {}
+            Self::Monitor => {
+                if board.bots.preferred {
+                    board.show_bots(c);
+                }
+            }
             #[cfg(target_os = "macos")]
             Self::TopBarSettings => board.open_settings(SettingsSection::TopBar),
             #[cfg(target_os = "macos")]
             Self::Doctor => board.open_global_doctor(c),
             #[cfg(target_os = "macos")]
-            Self::Session(key) => {
-                if board.data.get_session(&key.0, &key.1).is_some() {
-                    board.ensure_session_visible(&key, w, c);
-                    board.select(key);
-                    board.reveal_selected_row(c);
-                } else {
-                    board.notice = tr(Msg::MainNoticeSessionNoLongerObserved).into();
-                }
-            }
+            Self::Session(key) => board.open_monitor_session(key, w, c),
         }
     }
 }
@@ -1769,8 +1792,13 @@ fn open_new_board(c: &mut App, route: Option<Route>) {
             }
             c.new(|c| {
                 let mut board = Board::new(w, c, &feed, &updater);
+                if route.is_none() || matches!(route, Some(Route::Monitor)) {
+                    board.restore_grouping();
+                }
                 if let Some(route) = route {
                     route.apply(&mut board, w, c);
+                } else if board.page == Page::Monitor && board.bots.preferred {
+                    board.show_bots(c);
                 }
                 board
             })
@@ -2053,7 +2081,7 @@ mod perf_bench {
 
     #[core::prelude::v1::test]
     fn detail_sidebar_and_board_widths_stay_responsive_and_non_overlapping() {
-        // Wide screen (1440px): capped sidebar leaves >= 1060px for Explorer Timeline / Tree.
+        // Wide screen (1440px): capped sidebar leaves >= 1060px for the timeline.
         assert_eq!(detail_sidebar_width(1440.), 380.);
         assert_eq!(board_available_width(1440., true), 1060.);
         assert_eq!(board_available_width(1440., false), 1440.);
@@ -2064,7 +2092,7 @@ mod perf_bench {
         assert!((board_available_width(1280., true) + side_1280 - 1280.).abs() < 1e-3);
 
         // Narrow non-compact screens (1060px and exact 1020px threshold): clamped min width 352px,
-        // leaving >= 668px for Explorer so Timeline and Tree remain usable without crushing.
+        // leaving >= 668px for Explorer so timeline rows remain usable without crushing.
         assert_eq!(detail_sidebar_width(1060.), 352.);
         assert_eq!(board_available_width(1060., true), 708.);
         assert_eq!(detail_sidebar_width(COMPACT_BREAKPOINT), 352.);

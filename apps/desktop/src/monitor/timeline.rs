@@ -16,7 +16,7 @@ pub(crate) fn zoom_span(span: i64, inside: bool) -> i64 {
     }
 }
 
-pub(super) fn project_key(s: &Session) -> &str {
+pub(crate) fn project_key(s: &Session) -> &str {
     let path = s
         .local
         .as_ref()
@@ -49,10 +49,11 @@ fn short_title<'a>(name: &'a str, project: &str) -> &'a str {
     name
 }
 
-struct Project<'a> {
+struct Project<'a, T = &'a Session> {
+    count: usize,
     path: &'a str,
     label: &'a str,
-    rows: Vec<&'a Session>,
+    rows: Vec<T>,
 }
 
 // Use the full observed directory for identity. Two checkouts with the same
@@ -64,7 +65,7 @@ fn projects<'a>(
 ) -> Vec<Project<'a>> {
     let mut grouped = BTreeMap::<_, Vec<_>>::new();
     for (i, rows) in groups.iter().enumerate() {
-        if filters.enabled(true, i) {
+        if filters.enabled(i) {
             for &s in rows {
                 grouped.entry(project_key(s)).or_default().push(s);
             }
@@ -92,15 +93,20 @@ fn projects<'a>(
             } else {
                 basename(path)
             };
-            Project { path, label, rows }
+            Project {
+                path,
+                label,
+                count: rows.len(),
+                rows,
+            }
         })
         .collect()
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct TimelineLayout {
-    pub(super) pad: f32,
-    left: f32,
+pub(crate) struct TimelineLayout {
+    pub pad: f32,
+    pub left: f32,
 }
 impl TimelineLayout {
     pub(super) fn compute(width: f32) -> Self {
@@ -112,11 +118,11 @@ impl TimelineLayout {
 }
 
 #[derive(Clone, Copy)]
-struct WindowRange {
-    start: i64,
-    end: i64,
-    at: i64,
-    following: bool,
+pub(crate) struct WindowRange {
+    pub start: i64,
+    pub end: i64,
+    pub at: i64,
+    pub following: bool,
 }
 
 fn range_label(minutes: i64, following: bool) -> String {
@@ -139,18 +145,58 @@ fn tick(time: i64, span: i64) -> String {
 }
 
 impl Board {
-    pub(super) fn timeline_keys(&self, c: &App) -> impl Iterator<Item = (usize, Key)> {
-        let mut keys = Vec::new();
-        let mut index = 0;
-        for project in projects(
-            &self.groups_of(c),
+    fn project_rows<'a>(
+        &'a self,
+        groups: &[Vec<&'a Session>; 5],
+        c: &App,
+    ) -> Vec<Project<'a, explorer::ExplorerRow<'a>>> {
+        let projects = projects(
+            groups,
             &self.group_filters,
             self.data.sessions.iter().map(Rc::as_ref),
-        ) {
+        );
+        let nodes = explorer::outline_indexed(
+            &self.data,
+            projects.iter().flat_map(|p| p.rows.iter().copied()),
+            &self.collapsed_parents,
+            !self.query(c).is_empty(),
+            |s| matches!(self.session_group(s), 0 | 2),
+        );
+        let mut by_path = BTreeMap::<_, Vec<_>>::new();
+        for node in nodes {
+            by_path
+                .entry(project_key(node.session))
+                .or_default()
+                .push(node);
+        }
+        projects
+            .into_iter()
+            .map(|p| Project {
+                path: p.path,
+                label: p.label,
+                count: p.count,
+                rows: by_path.remove(p.path).unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn first_timeline_match(&self, c: &App) -> Option<Key> {
+        self.project_rows(&self.groups_of(c), c)
+            .into_iter()
+            .filter(|p| !self.collapsed_projects.contains(p.path))
+            .flat_map(|p| p.rows)
+            .find(|node| !node.context_only)
+            .map(|node| node.key())
+    }
+
+    pub(crate) fn timeline_keys(&self, c: &App) -> impl Iterator<Item = (usize, Key)> {
+        let mut keys = Vec::new();
+        let mut index = 0;
+        for project in self.project_rows(&self.groups_of(c), c) {
             index += 1;
             if !self.collapsed_projects.contains(project.path) {
-                for s in project.rows {
-                    keys.push((index, (s.source.clone(), s.id.clone())));
+                for node in project.rows {
+                    keys.push((index, node.key()));
                     index += 1;
                 }
             }
@@ -277,10 +323,16 @@ impl Board {
         &self,
         mut top: Div,
         groups: &[Vec<&Session>; 5],
+        width: f32,
         c: &Context<Self>,
     ) -> Div {
         for id in [None, Some(RUNNING_GROUP), Some(0), Some(2)] {
-            let (name, color, count, active, key) = if let Some(i) = id {
+            let (name, color, count, active, key) = if self.bots.active {
+                let Some(filter) = self.bots.filter(id) else {
+                    continue;
+                };
+                filter
+            } else if let Some(i) = id {
                 let (name, _, color) = group_meta(i, locale());
                 (
                     name,
@@ -302,33 +354,85 @@ impl Board {
                     "filter-all".into(),
                 )
             };
+            let icon = id.map_or(if self.bots.active { "clock" } else { "layers" }, |i| {
+                group_meta(i, locale()).1
+            });
+            // Both groupings use the same slots, even as counts grow and the
+            // range button gains a localized Now action while browsing history.
+            let compact = width < if locale().is_cjk() { 810. } else { 1130. };
+            let slot = if compact {
+                if width < 780. { 53. } else { 62. }
+            } else if locale().is_cjk() {
+                match id {
+                    None => 74.,
+                    Some(1) => 80.,
+                    Some(0) => 98.,
+                    _ => 119.,
+                }
+            } else {
+                match id {
+                    None => 106.,
+                    Some(1) => 103.,
+                    Some(0) => 145.,
+                    _ => 171.,
+                }
+            };
             top = top.child(
                 raw_control(
                     key.clone(),
                     format!("{name}   {count}"),
                     active,
                     c,
-                    move |b, _, _| {
-                        if let Some(i) = id {
-                            b.group_filters.toggle(true, i);
+                    move |b, _, c| {
+                        if b.bots.active {
+                            b.set_bot_status(id, c);
+                        } else if let Some(i) = id {
+                            b.group_filters.toggle(i);
+                            b.share_project_status(c);
                         } else {
-                            b.group_filters.clear_view(true);
+                            b.group_filters.clear();
+                            b.share_project_status(c);
                         }
                     },
                 )
                 .debug_selector(|| key)
+                .w(px(slot))
+                .justify_center()
                 .aria_selected(active)
                 .border_0()
                 .rounded_none()
                 .bg(gpui::transparent_black())
-                .px(px(6.))
+                .px(px(3.))
                 .gap(px(5.))
                 .relative()
                 .text_color(rgb(if active { TEXT } else { MUTED }))
                 .hover(|s| s.bg(rgb(HOVER)))
                 .focus_visible(|s| s.bg(rgb(SELECTED)))
-                .child(name)
-                .child(txt(count, 12., color).font_weight(FontWeight::SEMIBOLD))
+                .tooltip(tip(format!("{name} · {count}")))
+                .when(compact, |el| {
+                    el.child(glyph(icon, if active { color } else { MUTED }, 14.))
+                })
+                .when(!compact, |el| {
+                    el.child(
+                        txt(name, 12., if active { TEXT } else { MUTED })
+                            .min_w_0()
+                            .flex_shrink_1()
+                            .truncate(),
+                    )
+                })
+                .child(
+                    txt(
+                        if count.len() > 4 && count.bytes().all(|b| b.is_ascii_digit()) {
+                            "999+".into()
+                        } else {
+                            count
+                        },
+                        12.,
+                        color,
+                    )
+                    .flex_none()
+                    .font_weight(FontWeight::SEMIBOLD),
+                )
                 .when(active, |el| {
                     el.child(
                         div()
@@ -457,7 +561,13 @@ impl Board {
             ))
         };
         let span = time.end - time.start;
-        let mut axis = div().relative().flex_1().min_w_0().h_full();
+        let mut axis = div()
+            .id("timeline-axis")
+            .debug_selector(|| "timeline-axis".into())
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full();
         for i in 0..=3 {
             let current = i == 3 && time.following;
             let text = if current {
@@ -556,7 +666,7 @@ impl Board {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn project_timeline(
+    pub(super) fn timeline(
         &mut self,
         board: Div,
         mut list: Stateful<Div>,
@@ -582,6 +692,8 @@ impl Board {
             following: self.end.is_none(),
         };
         let mut guides = div()
+            .id("timeline-guides")
+            .debug_selector(|| "timeline-guides".into())
             .absolute()
             .left(px(tl.left + tl.pad))
             .right(px(tl.pad))
@@ -603,76 +715,76 @@ impl Board {
             );
         }
         let mut focused = None;
-        for (i, project) in projects(
-            groups,
-            &self.group_filters,
-            self.data.sessions.iter().map(Rc::as_ref),
-        )
-        .into_iter()
-        .enumerate()
-        {
-            let closed = self.collapsed_projects.contains(project.path);
-            let path = project.path.to_owned();
-            let title = if path.is_empty() {
-                project.label.to_owned()
-            } else {
-                path.clone()
-            };
-            let count = project.rows.len();
-            let label = fmt(
-                Msg::MonitorGroupHeading,
-                &[("name", project.label), ("count", &count.to_string())],
-            );
-            let header = raw_control(format!("project-{i}"), label, false, c, move |b, _, _| {
-                if !b.collapsed_projects.remove(&path) {
-                    b.collapsed_projects.insert(path.clone());
-                }
-            })
-            .debug_selector(|| format!("project-{i}"))
-            .aria_expanded(!closed)
-            .tooltip(tip(title))
-            .border_0()
-            .bg(gpui::transparent_black())
-            .hover(|s| s.bg(rgb(HOVER)))
-            .focus_visible(|s| s.bg(rgb(SELECTED)))
-            .gap(px(7.))
-            .h_full()
-            .max_w(px(tl.left - 10.))
-            .pr(px(8.))
-            .child(glyph(
-                if closed {
-                    "chevron-right"
+        if self.bots.active {
+            list = self.bot_rows(list, tl, time, c);
+        } else {
+            for (i, project) in self.project_rows(groups, c).into_iter().enumerate() {
+                let closed = self.collapsed_projects.contains(project.path);
+                let path = project.path.to_owned();
+                let title = if path.is_empty() {
+                    project.label.to_owned()
                 } else {
-                    "chevron-down"
-                },
-                SUB,
-                15.,
-            ))
-            .child(
-                txt(project.label.to_owned(), 14., TEXT)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .flex_shrink_1()
-                    .min_w_0()
-                    .truncate(),
-            )
-            .child(mono(count.to_string(), 11., MUTED));
-            list = list.child(
-                timeline_group_header_shell()
-                    .when(i != 0, |r| r.mt(px(16.)))
-                    .child(header),
-            );
-            if !closed {
-                for (j, s) in project.rows.into_iter().enumerate() {
-                    if w.last_input_was_keyboard()
-                        && self.row_focus[&(s.source.clone(), s.id.clone())].is_focused(w)
-                    {
-                        let mut info = format!("{} · {}", s.name(), project.path);
-                        if let Some(branch) = branch_label(s) {
-                            info.push_str(&format!(" · {branch}"));
+                    path.clone()
+                };
+                let count = project.count;
+                let label = fmt(
+                    Msg::MonitorGroupHeading,
+                    &[("name", project.label), ("count", &count.to_string())],
+                );
+                let header =
+                    raw_control(format!("project-{i}"), label, false, c, move |b, _, _| {
+                        if !b.collapsed_projects.remove(&path) {
+                            b.collapsed_projects.insert(path.clone());
                         }
-                        focused = Some(info);
+                    })
+                    .debug_selector(|| format!("project-{i}"))
+                    .aria_expanded(!closed)
+                    .tooltip(tip(title))
+                    .border_0()
+                    .bg(gpui::transparent_black())
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .focus_visible(|s| s.bg(rgb(SELECTED)))
+                    .gap(px(7.))
+                    .h_full()
+                    .max_w(px(tl.left - 10.))
+                    .pr(px(8.))
+                    .child(glyph(
+                        if closed {
+                            "chevron-right"
+                        } else {
+                            "chevron-down"
+                        },
+                        SUB,
+                        15.,
+                    ))
+                    .child(
+                        txt(project.label.to_owned(), 14., TEXT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex_shrink_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(mono(count.to_string(), 11., MUTED));
+                list = list.child(
+                    timeline_group_header_shell()
+                        .when(i != 0, |r| r.mt(px(16.)))
+                        .child(header),
+                );
+                if !closed {
+                    let n = project.rows.len();
+                    for (j, node) in project.rows.into_iter().enumerate() {
+                        let s = node.session;
+                        if w.last_input_was_keyboard()
+                            && self.row_focus[&(s.source.clone(), s.id.clone())].is_focused(w)
+                        {
+                            let mut info = format!("{} · {}", s.name(), project.path);
+                            if let Some(branch) = branch_label(s) {
+                                info.push_str(&format!(" · {branch}"));
+                            }
+                            focused = Some(info);
+                        }
+                        list = list.child(self.timeline_row(node, tl, time, j + 1 == n, c));
                     }
-                    list = list.child(self.timeline_row(s, tl, time, j + 1 == count, c));
                 }
             }
         }
@@ -694,8 +806,13 @@ impl Board {
             c.stop_propagation();
             c.notify();
         }));
+        let context = if self.bots.active {
+            Some(self.bot_heading(c))
+        } else {
+            self.action_shortcuts(groups, c)
+        };
         board
-            .child(self.timeline_heading(tl, time, c, batch, self.action_shortcuts(groups, c)))
+            .child(self.timeline_heading(tl, time, c, batch, context))
             .child(
                 col()
                     .relative()
@@ -719,13 +836,14 @@ impl Board {
 
     fn timeline_row(
         &self,
-        s: &Session,
+        node: explorer::ExplorerRow<'_>,
         tl: TimelineLayout,
         time: WindowRange,
         last: bool,
         c: &Context<Self>,
     ) -> Stateful<Div> {
-        let key = (s.source.clone(), s.id.clone());
+        let s = node.session;
+        let key = node.key();
         let focus = &self.row_focus[&key];
         let picked = self.selected.as_ref() == Some(&key)
             && (self.detail
@@ -740,7 +858,23 @@ impl Board {
             self.data.is_paused(&s.source),
             time.at,
         );
-        let summary = self.timeline_summary(s);
+        let summary_state = (!node.context_only).then(|| self.summary_line(s)).flatten();
+        let preview = if confidence == Confidence::Known && !node.context_only {
+            row_prompt_text(self.session_prompt(s))
+        } else {
+            None
+        };
+        let summary = (!node.context_only)
+            .then(|| self.timeline_summary(s))
+            .flatten()
+            .or_else(|| {
+                summary_state
+                    .as_ref()
+                    .filter(|v| !v.inline)
+                    .map(|v| v.text.clone())
+            })
+            .or_else(|| preview.clone());
+        let speed = RowTps::read(s, time.at, confidence == Confidence::Known);
         let height = if summary.is_some() {
             density::TIMELINE_ROW_SUMMARY
         } else {
@@ -751,6 +885,12 @@ impl Board {
         for extra in [s.current_model(), branch_label(s)].into_iter().flatten() {
             metadata.push_str(" · ");
             metadata.push_str(extra);
+        }
+        if let Some(line) = summary_state.as_ref().filter(|v| v.inline) {
+            metadata.push_str(&format!(" · {}", line.text));
+        }
+        if node.context_only {
+            metadata.push_str(tr(Msg::ExplorerParentContextSuffix));
         }
         let project = project_key(s);
         let parent = parent_caption(&self.data, s);
@@ -786,13 +926,83 @@ impl Board {
         if !project.is_empty() {
             label.push_str(&format!(" · {project}"));
         }
+        if node.hidden_attention > 0 {
+            label.push_str(&format!(
+                " · {} {}",
+                tr(Msg::MonitorOpenAttentionList),
+                node.hidden_attention
+            ));
+        }
+        if let Some(speed) = speed {
+            label.push_str(&format!(" · TPS {}", speed.description()));
+        }
+        if let Some(preview) = preview
+            && Some(&preview) != summary.as_ref()
+        {
+            label.push_str(&format!(" · {preview}"));
+        }
         let tooltip = format!("{label}\n{} · {}", s.id, observation_time(s));
         let title = short_title(s.name(), project).to_owned();
+        let indent = (node.depth.min(5) as f32) * 14.;
+        let fold_key = key.clone();
+        let diagnose = show_diagnosis(confidence, self.status.is_some(), s.unread());
+        let browser = confidence == Confidence::Known
+            && Self::original(s).is_some()
+            && self.session_group(s) != 2;
+        let action_key = key.clone();
         let name = row()
             .min_w_0()
             .w_full()
             .gap(px(6.))
-            .when(parent.is_some(), |r| {
+            .when(node.child_count > 0 && self.query(c).is_empty(), |r| {
+                let label = fmt(
+                    if node.open {
+                        Msg::ExplorerCollapseSubsessions
+                    } else {
+                        Msg::ExplorerExpandSubsessions
+                    },
+                    &[("name", s.name())],
+                );
+                r.child(
+                    control(
+                        format!("subsessions-{}-{}", s.source, s.id),
+                        label.clone(),
+                        false,
+                        c,
+                        move |b, _, c| {
+                            c.stop_propagation();
+                            if !b.collapsed_parents.remove(&fold_key) {
+                                b.collapsed_parents.insert(fold_key.clone());
+                            }
+                        },
+                    )
+                    .tooltip(tip(label))
+                    .aria_expanded(node.open)
+                    .bg(gpui::transparent_black())
+                    .border_0()
+                    .gap(px(2.))
+                    .h(px(22.))
+                    .child(glyph(
+                        if node.open {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        SUB,
+                        12.,
+                    ))
+                    .child(mono(
+                        node.total_children.to_string(),
+                        10.5,
+                        if node.hidden_attention > 0 {
+                            AMBER
+                        } else {
+                            MUTED
+                        },
+                    )),
+                )
+            })
+            .when(parent.is_some() && node.depth == 0, |r| {
                 r.child(glyph("git-branch", MUTED, 12.))
             })
             .child(provider_icon::icon_svg(provider_icon::for_session(s), 16.))
@@ -804,18 +1014,63 @@ impl Board {
                     .flex_shrink_1()
                     .truncate(),
             )
-            .child(txt(metadata, 11., MUTED).min_w_0().flex_1().truncate());
+            .child(txt(metadata, 11., MUTED).min_w_0().flex_1().truncate())
+            .when_some(speed.filter(|_| tl.left >= 390.), |r, tps| {
+                let (rate, live) = tps.compact_text();
+                r.child(mono(rate, 10., if live { ACCENT } else { MUTED }))
+            })
+            .when_some(percent(s).filter(|p| *p >= 80.), |r, p| {
+                r.child(mono(format!("{p:.0}%"), 10.5, AMBER))
+            })
+            .when(diagnose || browser, |r| {
+                let action = if diagnose {
+                    tr(Msg::MonitorDiagnose)
+                } else {
+                    tr(Msg::CommonOpenTabArrow)
+                };
+                let id = if diagnose {
+                    format!("explorer-doctor-{}-{}", s.source, s.id)
+                } else {
+                    format!("explorer-action-{}-{}", s.source, s.id)
+                };
+                r.child(
+                    control(
+                        id,
+                        format!("{action} · {} · {}", s.name(), s.source),
+                        false,
+                        c,
+                        move |b, _, c| {
+                            c.stop_propagation();
+                            if diagnose {
+                                b.open_row_doctor(&action_key, c);
+                            } else {
+                                b.select(action_key.clone());
+                                b.open_original(action_key.clone(), c);
+                            }
+                        },
+                    )
+                    .tooltip(tip(action))
+                    .h(px(22.))
+                    .px(px(5.))
+                    .text_size(px(11.))
+                    .child(action),
+                )
+            });
         let identity = col()
             .w(px(tl.left))
             .flex_none()
-            .pl(px(27.))
+            .pl(px(27. + indent))
             .pr(px(18.))
             .gap(px(2.))
             .child(name)
             .when_some(summary, |d, text| {
                 d.child(
                     txt(text, 12., PROMPT)
-                        .pl(px(if parent.is_some() { 40. } else { 22. }))
+                        .pl(px(if parent.is_some() && node.depth == 0 {
+                            40.
+                        } else {
+                            22.
+                        }))
                         .w_full()
                         .min_w_0()
                         .truncate(),
@@ -875,32 +1130,50 @@ impl Board {
             .hover(|r| r.bg(tint(ACCENT, 0.07)))
             .focus_visible(|r| r.bg(rgb(SELECTED)))
             .tooltip(tip(tooltip))
-            .child(
-                div()
-                    .absolute()
-                    .left(px(7.))
-                    .top_0()
-                    .h(px(joint))
-                    .w(px(13.))
-                    .border_l_1()
-                    .border_b_1()
-                    .border_color(rgb(CONTROL_BORDER))
-                    .rounded_bl(px(7.)),
-            )
-            .when(!last, |r| {
-                r.child(
-                    div()
-                        .absolute()
-                        .left(px(7.))
-                        .top(px(joint - 7.))
-                        .bottom_0()
-                        .w(px(1.))
-                        .bg(rgb(CONTROL_BORDER)),
-                )
-            })
+            .child(connector(
+                indent,
+                joint,
+                if node.depth > 0 {
+                    node.last_sibling
+                } else {
+                    last
+                },
+            ))
             .child(identity)
             .child(activity)
     }
+}
+
+pub(crate) fn connector(indent: f32, joint: f32, last: bool) -> Div {
+    div()
+        .absolute()
+        .left(px(7. + indent))
+        .top_0()
+        .bottom_0()
+        .w(px(13.))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .h(px(joint))
+                .w_full()
+                .border_l_1()
+                .border_b_1()
+                .border_color(rgb(CONTROL_BORDER))
+                .rounded_bl(px(7.)),
+        )
+        .when(!last, |r| {
+            r.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(joint - 7.))
+                    .bottom_0()
+                    .w(px(1.))
+                    .bg(rgb(CONTROL_BORDER)),
+            )
+        })
 }
 
 type Hint = (&'static str, String, u32);
@@ -1283,7 +1556,7 @@ mod tests {
             (1, "/repo/dev", 2)
         );
         assert_eq!(rows[0].rows[0].id, "a");
-        filters.clear_view(true);
+        filters.clear();
         let rows = projects(&groups, &filters, [&a, &b, &c].into_iter());
         assert_eq!(rows.len(), 2);
         assert_ne!(rows[0].label, rows[1].label);
@@ -1432,7 +1705,7 @@ mod tests {
                     ..Default::default()
                 }));
                 b.page = Page::Monitor;
-                b.timeline = true;
+
                 b.status = None;
                 b
             });
@@ -1523,7 +1796,7 @@ mod tests {
                             ..Default::default()
                         }));
                         b.page = Page::Monitor;
-                        b.timeline = true;
+
                         b.status = None;
                         b.reduced = true;
                         b

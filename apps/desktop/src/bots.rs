@@ -1,14 +1,14 @@
-//! A separate projection keeps the project timeline's selection and camera intact.
+//! Bot task groups for the shared Explorer clock and inspector.
 use super::*;
 use aitm::bot_activity::{self as activity, Bot, Collector, Kind, Platform, State, Task};
 use std::sync::Arc;
 
-const NOW: u32 = 0x639bff;
+use monitor::timeline::{TimelineLayout, WindowRange};
 const COLORS: [u32; 12] = [
     0x69dfc0, 0xffad76, 0xb39aff, 0x69b6ff, 0xf58ab7, 0xb4da73, 0xf3c460, 0x73d4ec, 0xff8888,
     0x89a7ff, 0xc990e5, 0x75d995,
 ];
-const ROW: f32 = 46.;
+const ROW: f32 = density::TIMELINE_ROW_BASE;
 fn color(b: &Bot) -> u32 {
     COLORS[b
         .key
@@ -128,11 +128,8 @@ struct Event {
     key: Ref,
     at: i64,
     worker: Option<usize>,
-    lane: usize,
-    local_root: bool,
+    depth: usize,
     pinned: bool,
-    terminal: bool,
-    rails: [Option<u32>; 6],
 }
 impl Event {
     fn task(key: Ref, at: i64) -> Self {
@@ -140,11 +137,8 @@ impl Event {
             key,
             at,
             worker: None,
-            lane: 0,
-            local_root: false,
+            depth: 0,
             pinned: false,
-            terminal: false,
-            rails: [None; 6],
         }
     }
 }
@@ -189,8 +183,57 @@ impl Index {
         Self { snapshot, stats }
     }
 }
+// Previous releases stored only the presence of show-timeline. Both legacy
+// states migrate to project/running, leaving the old file intact for rollback.
+// No query, project path, provider account or task identifier is persisted.
+const PREFERENCES: &str = "explorer-v1.json";
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Preferences {
+    by_bot: bool,
+    filters: [bool; 5],
+    platform: Option<usize>,
+    history: bool,
+    review: bool,
+}
+impl Preferences {
+    fn load(dir: &std::path::Path) -> Option<Self> {
+        let prefs: Self =
+            serde_json::from_slice(&std::fs::read(dir.join(PREFERENCES)).ok()?).ok()?;
+        if prefs.platform.is_some_and(|p| p > 1)
+            || prefs.history && prefs.review
+            || prefs.filters[3]
+            || prefs.filters[4]
+        {
+            return None;
+        }
+        Some(prefs)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Line {
+    Header(Ref, usize),
+    Event(usize),
+}
+
 #[derive(Default)]
 pub(super) struct View {
+    pub project_detail: bool,
+    project_focus: Option<Key>,
+    project_anchor: Option<(Key, String, [bool; 5])>,
+    pub overview: bool,
+    pub preferred: bool,
+    review: bool,
+    total: usize,
+    running: usize,
+    lines: Vec<Line>,
+    tops: Rc<Vec<f32>>,
+    collapsed: BTreeSet<String>,
+    cursor: Option<(String, String, Option<String>)>,
+    last_query: String,
+    started: bool,
+    action_revision: u64,
+
     pub active: bool,
     generation: u64,
     sources: [Option<Index>; 2],
@@ -212,6 +255,50 @@ pub(super) struct View {
     failed: bool,
 }
 impl View {
+    pub(super) fn scroll(&self) -> &ScrollHandle {
+        &self.scroll
+    }
+    pub(super) fn filtered(&self) -> bool {
+        self.bot.is_some() || self.platform.is_some()
+    }
+    pub(super) fn filter(
+        &self,
+        id: Option<usize>,
+    ) -> Option<(&'static str, u32, String, bool, String)> {
+        let (msg, ink, n, on, id) = match id {
+            None => (
+                Msg::BotsHistory,
+                SUB,
+                self.total,
+                self.history,
+                "bots-history-1",
+            ),
+            Some(1) => (
+                Msg::CommonRunning,
+                ACCENT,
+                self.running,
+                !self.history && !self.review,
+                "bots-history-0",
+            ),
+            Some(0) => (
+                Msg::BotsReview,
+                AMBER,
+                self.asks.len(),
+                self.review,
+                "bots-review",
+            ),
+            _ => return None,
+        };
+        Some((tr(msg), ink, n.to_string(), on, id.into()))
+    }
+    fn event_id(&self, e: Event) -> (String, String, Option<String>) {
+        let (bot, t) = self.get(e.key);
+        (
+            bot.key.clone(),
+            t.id.clone(),
+            e.worker.map(|i| t.runs[i].id.clone()),
+        )
+    }
     fn index(&self, p: usize) -> &Index {
         self.sources[p].as_ref().unwrap()
     }
@@ -229,10 +316,14 @@ impl View {
     fn reset(&mut self) {
         self.selection = None;
         self.selected_worker = None;
+        self.cursor = None;
         self.scroll.set_offset(Point::default());
         self.failed = false;
     }
     fn select(&mut self, e: Event) {
+        self.cursor = Some(self.event_id(e));
+        self.action_revision += 1;
+        self.overview = false;
         self.selection = Some(e.key);
         self.selected_pin = e.pinned;
         self.selected_worker = e.worker.map(|i| self.get(e.key).1.runs[i].id.clone());
@@ -274,6 +365,9 @@ impl View {
         ))
     }
     fn rebuild(&mut self, query: &str, selected: Option<(String, String)>) {
+        self.last_query = query.into();
+        self.total = 0;
+        self.running = 0;
         let mut rows = vec![];
         let mut asks = vec![];
         let mut cards = vec![];
@@ -316,89 +410,176 @@ impl View {
                             ..Event::task(key, task.at)
                         });
                     }
-                    if !running && !self.history {
+                    self.total += 1;
+                    self.running += usize::from(running);
+                    if self.review || !running && !self.history {
                         continue;
                     }
                     rows.push(Event::task(key, task.at));
                 }
             }
         }
-        rows.sort_by_key(|e| std::cmp::Reverse(e.at));
         asks.sort_by_key(|e| e.at);
-        // Allocate live roots right to left, releasing a lane only after its
-        // whole family. The two rightmost columns are reserved for local
-        // groups and branches. No branch ever crosses another group's rail.
-        let mut live = [None; 6];
-        let mut lanes = vec![None; rows.len()];
-        let mut free = 5usize;
-        for (i, e) in rows.iter().enumerate() {
-            let index = self.index(e.key.p);
-            if free > 0 && index.snapshot.online && index.stats[e.key.b].tasks[e.key.t].0 {
-                free -= 1;
-                lanes[i] = Some(free);
-                live[free] = Some(color(self.get(e.key).0));
+        if self.review {
+            rows.clone_from(&asks);
+        }
+        rows.sort_by_key(|e| (e.key.p, e.key.b, std::cmp::Reverse(e.at)));
+        // Only an explicit session parent within this profile establishes a branch.
+        let mut by_session = BTreeMap::new();
+        for e in &rows {
+            if let Some(id) = self.get(e.key).1.session.as_deref() {
+                by_session.insert((e.key.p, e.key.b, id), e.key.t);
             }
         }
-        let mut grouped = Vec::with_capacity(rows.len());
-        for (mut root, lane) in rows.into_iter().zip(lanes) {
-            let key = root.key;
-            let (bot, task) = self.get(key);
-            root.lane = lane.unwrap_or(5);
-            root.rails = live;
-            root.local_root = lane.is_none();
-            let branch_ink = if self.index(key.p).snapshot.online {
-                color(bot)
+        let mut children = BTreeMap::<_, Vec<_>>::new();
+        let mut roots = vec![];
+        for &e in &rows {
+            let k = e.key;
+            let parent = self
+                .get(k)
+                .1
+                .parent
+                .as_deref()
+                .and_then(|id| by_session.get(&(k.p, k.b, id)))
+                .copied();
+            if let Some(t) = parent.filter(|&t| t != k.t) {
+                children.entry((k.p, k.b, t)).or_default().push(e);
             } else {
-                MUTED
-            };
-            let first = grouped.len();
-            grouped.push(root);
-            if task.kind == Kind::Item && self.bot.as_ref().is_none_or(|k| k == &bot.key) {
-                for (i, r) in task.runs.iter().enumerate() {
-                    if !self.history && !matches!(r.state, State::Running | State::NeedsYou) {
-                        continue;
+                roots.push(e);
+            }
+        }
+        let mut seen = BTreeSet::new();
+        let mut grouped = Vec::with_capacity(rows.len());
+        for root in roots.into_iter().chain(rows) {
+            let mut stack = vec![root];
+            while let Some(e) = stack.pop() {
+                let key = e.key;
+                if !seen.insert((key.p, key.b, key.t)) {
+                    continue;
+                }
+                let (bot, task) = self.get(key);
+                grouped.push(e);
+                if let Some(nodes) = children.get(&(key.p, key.b, key.t)) {
+                    stack.extend(nodes.iter().rev().map(|child| Event {
+                        depth: e.depth + 1,
+                        ..*child
+                    }));
+                }
+                if task.kind == Kind::Item && self.bot.as_ref().is_none_or(|k| k == &bot.key) {
+                    for (i, r) in task.runs.iter().enumerate() {
+                        if !self.history && !matches!(r.state, State::Running | State::NeedsYou) {
+                            continue;
+                        }
+                        if !worker_ids.insert((key.p, key.b, &r.id)) {
+                            continue;
+                        }
+                        grouped.push(Event {
+                            worker: Some(i),
+                            at: r.end.unwrap_or(r.start),
+                            depth: e.depth + 1,
+                            ..e
+                        });
                     }
-                    if !worker_ids.insert((key.p, key.b, &r.id)) {
-                        continue;
-                    }
-                    let mut child = root;
-                    child.worker = Some(i);
-                    child.at = r.end.unwrap_or(r.start);
-                    if lane.is_none() {
-                        child.rails[5] = Some(branch_ink);
-                    }
-                    grouped.push(child);
                 }
             }
-            if grouped.len() > first + 1 && lane.is_none() {
-                grouped[first].rails[5] = Some(branch_ink);
-            }
-            grouped.last_mut().unwrap().terminal = true;
-            if let Some(slot) = lane {
-                live[slot] = None;
-            }
         }
+        grouped.sort_by_key(|e| (e.key.p, e.key.b));
         if let Some(id) = &self.selected_worker
             && !found.is_some_and(|key| self.get(key).1.runs.iter().any(|r| &r.id == id))
         {
             self.selected_worker = None;
+            found = None;
         }
         self.selection = found;
         self.cards = cards;
         self.rows = grouped;
+        self.layout_rows();
         self.asks = asks;
         self.offset = self.offset.min(self.cards.len().saturating_sub(1));
     }
+
+    fn layout_rows(&mut self) {
+        let mut lines = vec![];
+        let mut tops = vec![0.];
+        let mut first = 0;
+        while first < self.rows.len() {
+            let key = self.rows[first].key;
+            let count = self.rows[first..]
+                .iter()
+                .take_while(|e| (e.key.p, e.key.b) == (key.p, key.b))
+                .count();
+            let height = density::TIMELINE_GROUP_H + if first == 0 { 0. } else { 16. };
+            lines.push(Line::Header(key, count));
+            tops.push(tops.last().unwrap() + height);
+            if !self.collapsed.contains(&self.get(key).0.key) {
+                for i in first..first + count {
+                    lines.push(Line::Event(i));
+                    tops.push(tops.last().unwrap() + ROW);
+                }
+            }
+            first += count;
+        }
+        self.lines = lines;
+        self.tops = Rc::new(tops);
+    }
+    fn line_id(&self, line: Line) -> (String, String, Option<String>) {
+        match line {
+            Line::Header(key, _) => (self.get(key).0.key.clone(), String::new(), None),
+            Line::Event(i) => self.event_id(self.rows[i]),
+        }
+    }
 }
 impl Board {
+    pub(super) fn restore_grouping(&mut self) {
+        let Some(prefs) = aitm::ipc::dir().ok().and_then(|d| Preferences::load(&d)) else {
+            return;
+        };
+        self.group_filters.timeline = prefs.filters;
+        self.bots.preferred = prefs.by_bot;
+        self.bots.platform = prefs.platform;
+        self.bots.history = prefs.history;
+        self.bots.review = prefs.review;
+    }
+    pub(super) fn save_grouping(&self) {
+        if cfg!(test) {
+            return;
+        }
+        if let Ok(dir) = aitm::ipc::dir() {
+            let prefs = Preferences {
+                by_bot: self.bots.preferred,
+                filters: self.group_filters.saved_filters(),
+                history: self.bots.history,
+                review: self.bots.review,
+                platform: self.bots.platform,
+            };
+            if let Ok(bytes) = serde_json::to_vec(&prefs) {
+                let _ = std::fs::write(dir.join(PREFERENCES), bytes);
+            }
+        }
+    }
+    pub(super) fn share_project_status(&mut self, c: &Context<Self>) {
+        if !self.bots.review
+            && (self.group_filters.is_running_only() || !self.group_filters.has_active())
+        {
+            let history = !self.group_filters.has_active();
+            if self.bots.history != history {
+                self.bots.history = history;
+                self.refresh_bot_filter(c);
+            }
+        }
+        self.save_grouping();
+    }
     pub(super) fn show_bots(&mut self, c: &mut Context<Self>) {
-        self.detail = false;
-        self.range_menu = false;
-        self.display = false;
         self.bots.active = true;
         self.bots.generation += 1;
+        if self.query(c) != self.bots.last_query {
+            self.refresh_bot_filter(c);
+        }
+        if self.bots.started {
+            return;
+        }
+        self.bots.started = true;
         let generation = self.bots.generation;
-        self.refresh_bot_filter(c);
         for (p, provider) in [Platform::Orca, Platform::Hermes].into_iter().enumerate() {
             c.spawn(async move |this, c| {
                 let mut collector = c
@@ -406,6 +587,12 @@ impl Board {
                     .spawn(async move { Collector::local(provider) })
                     .await;
                 let Some(mut collector) = collector.take() else {
+                    let _ = this.update(c, |b, c| {
+                        if b.bots.sources[p].is_none() {
+                            b.bots.sources[p] = Some(Index::default());
+                            c.notify();
+                        }
+                    });
                     return;
                 };
                 let cached = collector.cached();
@@ -420,19 +607,15 @@ impl Board {
                         .await;
                     let _ = this.update(c, |b, c| b.receive_bots(generation, p, view, c));
                 }
-                loop {
-                    let enabled = this
-                        .update(c, |b, _| {
-                            (
-                                b.bots.active && b.bots.generation == generation,
-                                !b.data.paused_set.contains(provider.name()),
-                            )
-                        })
-                        .unwrap_or_default();
-                    if !enabled.0 {
-                        break;
-                    }
-                    if enabled.1 {
+                while let Ok((active, revision, enabled)) = this.update(c, |b, _| {
+                    (
+                        b.bots.active,
+                        b.bots.generation,
+                        !b.data.paused_set.contains(provider.name()),
+                    )
+                }) {
+                    if active && enabled {
+                        let generation = revision;
                         let (next, view) = c
                             .background_executor()
                             .spawn(async move {
@@ -448,9 +631,15 @@ impl Board {
                             break;
                         }
                     }
-                    c.background_executor()
-                        .timer(Duration::from_secs(if p == 0 { 10 } else { 5 }))
-                        .await;
+                    for _ in 0..if p == 0 { 10 } else { 5 } {
+                        c.background_executor().timer(Duration::from_secs(1)).await;
+                        if this
+                            .update(c, |b, _| b.bots.generation != revision)
+                            .unwrap_or(true)
+                        {
+                            break;
+                        }
+                    }
                 }
             })
             .detach();
@@ -491,9 +680,29 @@ impl Board {
             }
         }
         let selected = self.bots.identity();
+        let v = &self.bots;
+        let y = -f32::from(v.scroll.offset().y);
+        let line = v.tops.partition_point(|&top| top <= y).saturating_sub(1);
+        let anchor = v
+            .lines
+            .get(line)
+            .filter(|_| y > 0.)
+            .map(|&l| (v.line_id(l), y - v.tops[line]));
+        if v.sources[p]
+            .as_ref()
+            .is_some_and(|old| old.snapshot.checked > index.snapshot.checked)
+        {
+            return;
+        }
         self.bots.sources[p] = Some(index);
         let q = self.query(c);
         self.bots.rebuild(&q, selected);
+        let v = &self.bots;
+        if let Some((id, inset)) = anchor
+            && let Some(i) = v.lines.iter().position(|&l| v.line_id(l) == id)
+        {
+            v.scroll.set_offset(point(px(0.), px(-v.tops[i] - inset)));
+        }
         c.notify();
     }
     pub(super) fn refresh_bot_filter(&mut self, c: &Context<Self>) {
@@ -501,35 +710,27 @@ impl Board {
         self.bots.reset();
         self.bots.rebuild(&q, None);
     }
-    pub(super) fn bot_escape(&mut self) {
-        if self.bots.selection.take().is_none() {
-            self.bots.active = false;
+    pub(super) fn set_bot_status(&mut self, id: Option<usize>, c: &Context<Self>) {
+        if (self.bots.history, self.bots.review) == (id.is_none(), id == Some(0)) {
+            return;
         }
+        self.bots.history = id.is_none();
+        self.bots.review = id == Some(0);
+        if self.group_filters.is_running_only() || !self.group_filters.has_active() {
+            if id.is_none() {
+                self.group_filters.clear();
+            }
+            if id == Some(1) {
+                self.group_filters.timeline = monitor::DEFAULT_TIMELINE_GROUPS;
+            }
+        }
+        self.refresh_bot_filter(c);
+        self.save_grouping();
     }
-    fn bot_toolbar(&self, c: &Context<Self>) -> Div {
+
+    pub(super) fn bot_options(&self, width: f32, c: &Context<Self>) -> Div {
         let v = &self.bots;
-        let mut bar = row()
-            .flex_none()
-            .p(px(10.))
-            .gap(px(5.))
-            .bg(rgb(SURFACE_DIM))
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .child(button(
-                "bots-projects",
-                tr(Msg::BotsProjects),
-                false,
-                c,
-                |b, _, _| b.bots.active = false,
-            ))
-            .child(button(
-                "bots-mode",
-                tr(Msg::BotsActivity),
-                true,
-                c,
-                |_, _, _| {},
-            ))
-            .child(div().w(px(8.)));
+        let mut bar = row().px(px(12.)).py(px(6.)).gap(px(6.)).flex_none();
         for (i, label) in [tr(Msg::CommonAll), "Orca", "Hermes"]
             .into_iter()
             .enumerate()
@@ -544,6 +745,7 @@ impl Board {
                     c,
                     move |b, _, c| {
                         b.bots.platform = p;
+                        b.save_grouping();
                         b.bots.bot = None;
                         b.bots.offset = 0;
                         b.refresh_bot_filter(c);
@@ -585,28 +787,9 @@ impl Board {
                 .child(glyph("x", SUB, 12.)),
             );
         }
-        bar = bar.child(div().flex_1());
-        for (i, m) in [Msg::CommonRunning, Msg::BotsHistory]
-            .into_iter()
-            .enumerate()
-        {
-            let history = i == 1;
-            bar = bar.child(
-                button(
-                    format!("bots-history-{i}"),
-                    tr(m),
-                    history == v.history,
-                    c,
-                    move |b, _, c| {
-                        b.bots.history = history;
-                        b.refresh_bot_filter(c);
-                    },
-                )
-                .debug_selector(|| format!("bot-view-{i}"))
-                .aria_selected(history == v.history),
-            );
-        }
-        bar
+        col()
+            .child(bar)
+            .when(!v.cards.is_empty(), |p| p.child(self.bot_cards(width, c)))
     }
     fn bot_cards(&self, width: f32, c: &Context<Self>) -> Div {
         let v = &self.bots;
@@ -743,71 +926,16 @@ impl Board {
     }
 }
 
-fn rail(e: Event, ink: u32, worker: bool) -> Div {
-    let ask = e.pinned;
-    let x = |i: usize| 9. + i as f32 * 16.;
-    let center = if ask {
-        x(4)
-    } else {
-        x(e.lane + usize::from(e.worker.is_some()))
-    };
-    let graph = canvas(
-        |_, _, _| (),
-        move |bounds, _, w, _| {
-            let pt = |x, y| bounds.origin + point(px(x), px(y));
-            let mid = ROW / 2.;
-            if ask {
-                // Review requests have self-contained dashed leaders. They
-                // never touch the time divider or the scrolling live rails.
-                let mut line = PathBuilder::stroke(px(1.6)).dash_array(&[px(4.), px(3.)]);
-                line.move_to(pt(center, mid));
-                line.line_to(pt(113., mid));
-                if let Ok(path) = line.build() {
-                    w.paint_path(path, rgb(ink));
-                }
-                return;
-            }
-            for (i, rail) in e.rails.iter().enumerate() {
-                if let Some(c) = rail {
-                    let mut line = PathBuilder::stroke(px(1.55));
-                    let local = e.local_root && i == e.lane && e.worker.is_none();
-                    line.move_to(pt(x(i), if local { mid } else { 0. }));
-                    if i == e.lane && e.worker.is_some() {
-                        line.line_to(pt(x(i), mid - 10.));
-                        line.curve_to(pt(center, mid), pt(x(i), mid));
-                    }
-                    if i != e.lane || !e.terminal || e.worker.is_none() {
-                        line.move_to(pt(x(i), if local { mid } else { 0. }));
-                        line.line_to(pt(x(i), if e.terminal && i == e.lane { mid } else { ROW }));
-                    }
-                    if let Ok(path) = line.build() {
-                        w.paint_path(path, tint(*c, 0.85));
-                    }
-                }
-            }
-        },
-    )
-    .size_full();
-    div()
-        .relative()
-        .w(px(117.))
-        .flex_none()
-        .h(px(ROW))
-        .child(graph)
-        .child(
-            div()
-                .absolute()
-                .left(px(center - 5.))
-                .top(px(ROW / 2. - 5.))
-                .size(px(10.))
-                .when(!worker, |x| x.rounded_full())
-                .border_2()
-                .border_color(rgb(ink))
-                .bg(rgb(if ask || worker { BG } else { ink })),
-        )
-}
 impl Board {
-    fn bot_row(&self, i: usize, e: Event, ask: bool, c: &Context<Self>) -> Control {
+    fn bot_row(
+        &self,
+        i: usize,
+        e: Event,
+        tl: TimelineLayout,
+        time: WindowRange,
+        c: &Context<Self>,
+    ) -> Control {
+        let ask = e.pinned;
         let v = &self.bots;
         let (b, t) = v.get(e.key);
         let r = e.worker.map(|i| &t.runs[i]);
@@ -842,7 +970,7 @@ impl Board {
             && v.index(e.key.p).stats[e.key.b].tasks[e.key.t].1
             && v.bot.as_ref().is_none_or(|k| k == &b.key)
         {
-            subtitle.push_str(&format!("  ·  {}", tr(Msg::BotsPinned)));
+            subtitle.push_str(&format!("  ·  {}", tr(Msg::BotsReview)));
         }
         let n = v.index(e.key.p).stats[e.key.b].tasks[e.key.t].2;
         let label = if let Some(i) = e.worker {
@@ -873,6 +1001,60 @@ impl Board {
         } else {
             format!("{} · {badge}", tr(Msg::BotsLastKnown))
         };
+        let (start, end, live) = if let Some(run) = r {
+            (run.start, run.end, run.state == State::Running)
+        } else {
+            (
+                if t.kind == Kind::Cron { 0 } else { t.start },
+                t.end,
+                t.state == State::Running,
+            )
+        };
+        let mut activity = bot_track(
+            time,
+            start,
+            end,
+            e.at,
+            live && online,
+            (&status, if online { shade } else { MUTED }),
+        );
+        // A scheduled task is a sequence of runs, not one continuous
+        // interval between the earliest and most recent execution.
+        if t.kind == Kind::Cron {
+            for run in &t.runs {
+                let end = run
+                    .end
+                    .or_else(|| (online && run.state == State::Running).then_some(time.at))
+                    .filter(|&end| end > run.start && end <= time.at);
+                if run.start > 0
+                    && run.start <= time.at
+                    && let Some(g) = monitor::segment_geometry(
+                        run.start,
+                        end.unwrap_or(run.start),
+                        end.is_none(),
+                        time.start,
+                        time.end,
+                    )
+                {
+                    let color = if online { state(run.state).1 } else { MUTED };
+                    activity = activity.child(
+                        div()
+                            .absolute()
+                            .left(relative(g.left))
+                            .top(px(ROW / 2. - 2.))
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(rgb(color))
+                            .when(g.ended, |d| d.size(px(6.)).ml(px(-3.)).mt(px(-1.)))
+                            .when(!g.ended, |d| d.w(relative(g.width)).min_w(px(1.))),
+                    );
+                }
+            }
+        }
+        let node_id = v.event_id(e);
+        let focused = v.cursor.as_ref() == Some(&node_id);
+        let tooltip = format!("{label} · {subtitle} · {status} · {when} {}", date(at));
+        let indent = (e.depth.min(5) as f32) * 14.;
         raw_control(
             format!("bots-{}-{i}", if ask { "ask" } else { "row" }),
             format!(
@@ -883,246 +1065,503 @@ impl Board {
             ),
             active,
             c,
-            move |b, _, _| b.bots.select(e),
+            move |b, w, c| {
+                if let Some(event) = b
+                    .bots
+                    .rows
+                    .iter()
+                    .copied()
+                    .find(|&row| b.bots.event_id(row) == node_id)
+                {
+                    b.bots.select(event);
+                    b.root.focus(w, c);
+                }
+            },
         )
         .debug_selector(|| format!("bot-event-{ask}-{i}"))
         .aria_selected(active)
+        .tooltip(tip(tooltip))
+        .relative()
         .w_full()
         .h(px(ROW))
-        .px(px(14.))
-        .gap(px(9.))
-        .rounded_none()
+        .gap_0()
+        .rounded(px(5.))
         .border_0()
         .bg(if active {
-            tint(ink, 0.18)
+            tint(ACCENT, 0.105)
+        } else if focused {
+            rgb(SELECTED)
         } else if group {
             tint(ink, 0.045)
-        } else if ask {
-            tint(AMBER, 0.035)
         } else {
-            rgb(BG)
+            gpui::transparent_black().into()
         })
-        .hover(|s| s.bg(rgb(HOVER)))
+        .hover(|s| s.bg(tint(ACCENT, 0.07)))
+        .focus_visible(|s| s.bg(rgb(SELECTED)))
+        .child(monitor::timeline::connector(
+            indent,
+            ROW / 2.,
+            v.rows.get(i + 1).is_none_or(|next| {
+                next.key.b != e.key.b || next.key.p != e.key.p || next.depth < e.depth
+            }),
+        ))
         .child(
-            col()
-                .w(px(87.))
+            row()
+                .w(px(tl.left))
                 .flex_none()
-                .gap(px(2.))
-                .child(txt(when, 10., MUTED).truncate())
-                .child(mono(
-                    date(at),
-                    10.5,
-                    if ask && online { AMBER_SOFT } else { SUB },
+                .pl(px(27. + indent))
+                .pr(px(18.))
+                .gap(px(6.))
+                .children(provider_icon::source_icon_opt(b.platform.name(), 16.))
+                .child(
+                    txt(label, 13., TEXT)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .min_w_0()
+                        .flex_shrink_1()
+                        .max_w(relative(0.62))
+                        .truncate(),
+                )
+                .child(truncate(
+                    if n > 0 && r.is_none() && t.kind == Kind::Item {
+                        count(Msg::BotsWorkers, n)
+                    } else {
+                        subtitle
+                    },
+                    11.,
+                    if t.from_bot.is_some() { ink } else { MUTED },
                 )),
         )
-        .child(rail(e, ink, r.is_some() || t.kind == Kind::Worker))
-        .when(r.is_some(), |x| x.child(div().w(px(10.)).flex_none()))
-        .child(avatar(b, 25.))
-        .child(
-            col()
-                .flex_1()
-                .gap(px(2.))
-                .child(truncate(label, 13., TEXT).font_weight(FontWeight::SEMIBOLD))
-                .child(truncate(subtitle, 11.5, ink)),
-        )
-        .when(
-            n > 0
-                && r.is_none()
-                && t.kind == Kind::Item
-                && v.bot.as_ref().is_none_or(|k| k == &b.key),
-            |x| x.child(tag(count(Msg::BotsWorkers, n), ink)),
-        )
-        .when(active, |x| x.child(glyph("check", TEXT, 14.)))
-        .child(status_pill(
-            status,
-            if online { shade } else { MUTED },
-            online,
-        ))
-        .child(glyph("chevron-right", MUTED, 13.))
+        .child(activity)
     }
-    pub(super) fn bot_board(&self, w: &Window, c: &Context<Self>) -> Div {
-        let width = f32::from(w.viewport_size().width);
+    pub(super) fn bot_heading(&self, c: &Context<Self>) -> Div {
         let v = &self.bots;
-        let detail = v.selection.is_some();
-        let narrow = width < COMPACT_BREAKPOINT;
-        let mut center = row().items_stretch().gap_0().flex_1().min_w_0().min_h_0();
-        if !detail || !narrow {
-            let mut timeline = panel().flex_1();
-            if !v.cards.is_empty() {
-                timeline = timeline.child(self.bot_cards(board_available_width(width, detail), c));
-            }
-            let stale = v
-                .asks
-                .iter()
-                .filter(|e| {
-                    !v.index(e.key.p).snapshot.online
-                        || self.data.is_paused(v.get(e.key).0.platform.name())
-                })
-                .count();
-            let mut head = row()
-                .px(px(14.))
-                .h(px(36.))
-                .flex_none()
-                .gap(px(7.))
-                .border_t_1()
-                .border_color(rgb(LINE))
-                .child(glyph("inbox", AMBER, 14.))
-                .child(
-                    txt(count(Msg::BotsRequests, v.asks.len() - stale), 12., TEXT)
-                        .font_weight(FontWeight::SEMIBOLD),
-                );
-            if stale > 0 {
-                head = head.child(tag(
-                    format!(
-                        "{} · {}",
-                        tr(Msg::BotsLastKnown),
-                        count(Msg::BotsRequests, stale)
-                    ),
-                    MUTED,
-                ));
-            }
-            head = head.child(div().flex_1());
-            for (p, provider) in [Platform::Orca, Platform::Hermes].iter().enumerate() {
-                if v.platform.is_some_and(|x| x != p) {
-                    continue;
-                }
-                let source = v.sources[p].as_ref().map(|s| &s.snapshot);
-                let (caption, ink) = if self.data.paused_set.contains(provider.name()) {
-                    (
-                        format!(
-                            "{} · {} {}",
-                            tr(Msg::BotsPaused),
-                            tr(Msg::BotsLast),
-                            date(source.map_or(0, |s| s.checked))
-                        ),
-                        MUTED,
-                    )
-                } else {
-                    match source {
-                        None => (tr(Msg::BotsLoading).to_owned(), MUTED),
-                        Some(s) if s.online => (clock(s.checked), GREEN),
-                        Some(s) => (
-                            format!(
-                                "{} · {} {}",
-                                tr(Msg::BotsOffline),
-                                tr(Msg::BotsLast),
-                                date(s.checked)
-                            ),
-                            AMBER,
-                        ),
-                    }
-                };
-                head = head.child(dot(ink)).child(txt(
-                    format!("{}  {caption}", provider.name()),
-                    10.5,
-                    MUTED,
-                ));
-            }
-            timeline = timeline.child(head);
-            if v.asks.is_empty() {
-                timeline =
-                    timeline.child(txt(tr(Msg::BotsClear), 12., MUTED).px(px(15.)).py(px(7.)));
-            } else {
-                let height = (ROW * v.asks.len() as f32)
-                    .min((f32::from(w.viewport_size().height) * 0.24).max(ROW));
-                timeline = timeline.child(
-                    col()
-                        .id("bots-asks")
-                        .h(px(height))
-                        .flex_none()
-                        .overflow_y_scroll()
-                        .child(virtual_rows::rows(
-                            c,
-                            0..v.asks.len(),
-                            |i| i as f32 * ROW,
-                            |b, range, c| {
-                                col().w_full().children(range.filter_map(|i| {
-                                    b.bots.asks.get(i).map(|e| b.bot_row(i, *e, true, c))
-                                }))
-                            },
-                        )),
-                );
-            }
-            timeline = timeline.child(
-                row()
-                    .relative()
-                    .flex_none()
-                    .h(px(30.))
-                    .gap_0()
-                    .px(px(12.))
-                    .child(
-                        row()
-                            .gap(px(5.))
-                            .rounded(px(5.))
-                            .bg(tint(NOW, 0.18))
-                            .px(px(7.))
-                            .py(px(3.))
-                            .child(txt(tr(Msg::MonitorNow), 11., NOW))
-                            .child(mono(clock(now()), 11., 0x9dbdff)),
-                    )
-                    .child(div().h(px(1.7)).bg(rgb(NOW)).flex_1())
-                    .child(dot(NOW)),
+        let mut head = row().gap(px(8.)).min_w_0();
+        if let Some(bot) = v
+            .cards
+            .iter()
+            .map(|&(p, b)| v.bot_at(p, b))
+            .find(|bot| v.bot.as_ref() == Some(&bot.key))
+        {
+            return head.child(
+                control(
+                    "bots-clear-heading",
+                    format!("{} · {}", bot.name, tr(Msg::BotsClearFilter)),
+                    true,
+                    c,
+                    |b, _, c| {
+                        b.bots.bot = None;
+                        b.refresh_bot_filter(c)
+                    },
+                )
+                .min_w_0()
+                .flex_shrink_1()
+                .gap(px(5.))
+                .px(px(6.))
+                .child(truncate(bot.name.clone(), 11.5, TEXT))
+                .child(glyph("x", SUB, 12.)),
             );
-            if v.rows.is_empty() {
-                timeline = timeline.child(
-                    col()
-                        .flex_1()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(12.))
-                        .child(glyph("activity", MUTED, 23.))
-                        .child(txt(
-                            tr(if v.sources.iter().all(Option::is_none) {
-                                Msg::BotsLoading
-                            } else {
-                                Msg::BotsEmpty
-                            }),
-                            13.,
-                            SUB,
+        }
+        for (p, provider) in [Platform::Orca, Platform::Hermes].iter().enumerate() {
+            if v.platform.is_some_and(|x| x != p) {
+                continue;
+            }
+            let (label, ink) = if self.data.is_paused(provider.name()) {
+                (tr(Msg::BotsPaused).into(), MUTED)
+            } else {
+                match &v.sources[p] {
+                    None => (tr(Msg::BotsLoading).into(), MUTED),
+                    Some(s) if s.snapshot.online => (clock(s.snapshot.checked), GREEN),
+                    Some(s) => (
+                        format!("{} · {}", tr(Msg::BotsOffline), date(s.snapshot.checked)),
+                        AMBER,
+                    ),
+                }
+            };
+            let text = format!("{}  {label}", provider.name());
+            head = head.child(
+                row()
+                    .id(format!("bot-connection-{p}"))
+                    .min_w_0()
+                    .gap(px(4.))
+                    .tooltip(tip(text.clone()))
+                    .child(dot(ink))
+                    .child(txt(text, 11., MUTED).min_w_0().truncate()),
+            );
+        }
+        head
+    }
+    pub(super) fn bot_rows(
+        &self,
+        list: Stateful<Div>,
+        tl: TimelineLayout,
+        time: WindowRange,
+        c: &Context<Self>,
+    ) -> Stateful<Div> {
+        let v = &self.bots;
+        if v.lines.is_empty() {
+            let loading = v.sources.iter().enumerate().any(|(p, s)| {
+                s.is_none()
+                    && v.platform.is_none_or(|x| x == p)
+                    && !self.data.is_paused(if p == 0 { "Orca" } else { "Hermes" })
+            });
+            return list.child(
+                col()
+                    .items_center()
+                    .mt(px(54.))
+                    .gap(px(10.))
+                    .child(glyph("activity", MUTED, 23.))
+                    .child(txt(
+                        tr(if loading {
+                            Msg::BotsLoading
+                        } else if v.review {
+                            Msg::BotsClear
+                        } else {
+                            Msg::BotsEmpty
+                        }),
+                        13.,
+                        SUB,
+                    ))
+                    .when(!v.history, |d| {
+                        d.child(button(
+                            "bots-empty-history",
+                            tr(Msg::BotsHistory),
+                            false,
+                            c,
+                            |b, _, c| b.set_bot_status(None, c),
                         ))
-                        .when(!v.history, |x| {
-                            x.child(button(
-                                "bots-empty-history",
-                                tr(Msg::BotsHistory),
+                    })
+                    .when(v.filtered() || !v.last_query.is_empty(), |d| {
+                        d.child(button(
+                            "clear-filter",
+                            tr(Msg::CommonClearFilters),
+                            false,
+                            c,
+                            |b, w, c| {
+                                b.bots.bot = None;
+                                b.bots.platform = None;
+                                b.save_grouping();
+                                b.search.update(c, |s, c| s.set_value("", w, c));
+                                b.refresh_bot_filter(c);
+                            },
+                        ))
+                    }),
+            );
+        }
+        let tops = v.tops.clone();
+        list.child(virtual_rows::rows(
+            c,
+            0..v.lines.len(),
+            move |i| tops[i],
+            move |b, range, c| {
+                let v = &b.bots;
+                col()
+                    .w_full()
+                    .gap_0()
+                    .children(range.map(|line| match v.lines[line] {
+                        Line::Event(i) => b.bot_row(i, v.rows[i], tl, time, c).into_any_element(),
+                        Line::Header(key, n) => {
+                            let bot = v.get(key).0;
+                            let id = bot.key.clone();
+                            let closed = v.collapsed.contains(&id);
+                            let name = bot.name.clone();
+                            let label = fmt(
+                                Msg::MonitorGroupHeading,
+                                &[("name", &name), ("count", &n.to_string())],
+                            );
+                            let header = raw_control(
+                                format!("bot-group-{}-{}", key.p, key.b),
+                                label,
                                 false,
                                 c,
-                                |b, _, c| {
-                                    b.bots.history = true;
-                                    b.refresh_bot_filter(c);
+                                move |b, _, _| {
+                                    if !b.bots.collapsed.remove(&id) {
+                                        b.bots.collapsed.insert(id.clone());
+                                    }
+                                    b.bots.layout_rows();
                                 },
+                            )
+                            .aria_expanded(!closed)
+                            .tooltip(tip(format!("{} · {}", bot.platform.name(), name)))
+                            .bg(gpui::transparent_black())
+                            .border_0()
+                            .h_full()
+                            .gap(px(7.))
+                            .max_w(px(tl.left - 10.))
+                            .pr(px(8.))
+                            .hover(|s| s.bg(rgb(HOVER)))
+                            .focus_visible(|s| s.bg(rgb(SELECTED)))
+                            .child(glyph(
+                                if closed {
+                                    "chevron-right"
+                                } else {
+                                    "chevron-down"
+                                },
+                                SUB,
+                                15.,
                             ))
-                        }),
-                );
-            } else {
-                timeline = timeline.child(
-                    col()
-                        .flex_1()
-                        .id("bots-feed")
-                        .track_scroll(&v.scroll)
-                        .overflow_y_scroll()
-                        .child(virtual_rows::rows(
-                            c,
-                            0..v.rows.len(),
-                            |i| i as f32 * ROW,
-                            |b, range, c| {
-                                col().w_full().children(range.filter_map(|i| {
-                                    b.bots.rows.get(i).map(|e| b.bot_row(i, *e, false, c))
-                                }))
-                            },
-                        )),
+                            .child(dot(color(bot)))
+                            .child(
+                                txt(name, 14., TEXT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .flex_shrink_1()
+                                    .min_w_0()
+                                    .truncate(),
+                            )
+                            .child(mono(n.to_string(), 11., MUTED));
+                            monitor::timeline_group_header_shell()
+                                .when(line != 0, |d| d.mt(px(16.)))
+                                .child(header)
+                                .into_any_element()
+                        }
+                    }))
+            },
+        ))
+    }
+
+    pub(super) fn monitor_detail_open(&self) -> bool {
+        self.detail
+            || (self.page == Page::Monitor
+                && (self.bots.overview || self.bots.active && self.bots.selection.is_some()))
+    }
+    pub(super) fn bot_detail_open(&self) -> bool {
+        self.bots.active && self.bots.selection.is_some()
+    }
+    pub(super) fn close_bot_detail(&mut self) {
+        self.bots.selection = None;
+        self.bots.overview = false;
+    }
+    pub(super) fn monitor_side_panel(&self, c: &Context<Self>) -> Div {
+        if self.bots.active
+            && let Some(key) = self.bots.selection
+        {
+            return self.bot_detail(key, c);
+        }
+        // An open inspector keeps its width when the other grouping has no selection.
+        // Offer real destinations in the new scope, without guessing which item to open.
+        let mut content = col().gap(px(5.)).p(px(12.));
+        if self.bots.active {
+            let v = &self.bots;
+            for (i, &(p, b)) in v.cards.iter().enumerate() {
+                let bot = v.bot_at(p, b);
+                let id = bot.key.clone();
+                let label = count(Msg::BotsAssigned, v.index(p).stats[b].active);
+                content = content.child(
+                    control(
+                        format!("profile-{i}"),
+                        format!("{} · {label}", bot.name),
+                        v.bot.as_ref() == Some(&id),
+                        c,
+                        move |b, _, c| {
+                            b.bots.bot = if b.bots.bot.as_ref() == Some(&id) {
+                                None
+                            } else {
+                                Some(id.clone())
+                            };
+                            b.refresh_bot_filter(c);
+                        },
+                    )
+                    .h(px(36.))
+                    .px(px(8.))
+                    .gap(px(7.))
+                    .child(avatar(bot, 21.))
+                    .child(truncate(bot.name.clone(), 12., TEXT))
+                    .child(txt(label, 11., SUB)),
                 );
             }
-            center = center.child(timeline);
+            if v.cards.is_empty() {
+                content = content.child(self.bot_heading(c));
+            }
+        } else {
+            content = content.child(button(
+                "overview-all",
+                tr(Msg::MonitorShowAllSessions),
+                !self.has_active_group_filter(),
+                c,
+                |b, w, c| b.clear(w, c),
+            ));
+            for (i, group) in self.groups_of(c).into_iter().enumerate().take(3) {
+                let (name, icon, ink) = monitor::group_meta(i, locale());
+                if group.is_empty() {
+                    continue;
+                }
+                content = content.child(
+                    control(
+                        format!("overview-{i}"),
+                        name,
+                        self.active_groups()[i],
+                        c,
+                        move |b, _, c| {
+                            b.group_filters.select_only(i);
+                            b.share_project_status(c);
+                        },
+                    )
+                    .h(px(36.))
+                    .px(px(8.))
+                    .gap(px(7.))
+                    .child(glyph(icon, ink, 14.))
+                    .child(truncate(name, 12., TEXT))
+                    .child(mono(group.len().to_string(), 11., SUB)),
+                );
+            }
         }
-        if let Some(key) = v.selection {
-            center = center.child(
-                self.bot_detail(key, c)
-                    .w(px(detail_sidebar_width(width)))
-                    .flex_none(),
-            );
-        }
-        panel().flex_1().child(self.bot_toolbar(c)).child(center)
+        col()
+            .bg(rgb(SURFACE))
+            .border_l_1()
+            .border_color(rgb(LINE))
+            .child(
+                row()
+                    .p(px(14.))
+                    .flex_none()
+                    .child(truncate(
+                        tr(if self.bots.active {
+                            Msg::BotsActivity
+                        } else {
+                            Msg::BotsProjects
+                        }),
+                        14.,
+                        TEXT,
+                    ))
+                    .child(button(
+                        "overview-close",
+                        tr(Msg::CommonClose),
+                        false,
+                        c,
+                        |b, w, c| {
+                            b.bots.overview = false;
+                            b.root.focus(w, c);
+                        },
+                    )),
+            )
+            .child(scroll("overview-content", content))
     }
+    fn project_anchor(&self, c: &App) -> Option<(Key, String, [bool; 5])> {
+        let scroll = self.monitor_scroll(c);
+        if scroll.offset().y >= px(0.) {
+            return None;
+        }
+        let top = scroll.top_item();
+        let (_, key) = self.timeline_keys(c).find(|(index, _)| *index == top)?;
+        Some((key, self.query(c), self.group_filters.timeline))
+    }
+
+    pub(super) fn switch_grouping(&mut self, by_bot: bool, w: &mut Window, c: &mut Context<Self>) {
+        if self.bots.active == by_bot {
+            return;
+        }
+        let open =
+            self.monitor_detail_open() && f32::from(w.viewport_size().width) >= COMPACT_BREAKPOINT;
+        self.display = false;
+        self.range_menu = false;
+        self.clear_return_notice();
+        self.bots.preferred = by_bot;
+        self.bots.action_revision += 1;
+        self.bots.overview = false;
+        if by_bot {
+            self.bots.project_focus = self
+                .row_focus
+                .iter()
+                .find(|(_, f)| f.is_focused(w))
+                .map(|(k, _)| k.clone());
+            self.bots.project_anchor = self.project_anchor(c);
+            self.bots.project_detail = self.detail;
+            self.detail = false;
+            self.editing = false;
+            self.show_bots(c);
+        } else {
+            self.bots.active = false;
+            self.detail = self.bots.project_detail
+                && self.chosen().is_some_and(|s| {
+                    s.matches_search(&self.query(c)) && self.enabled(self.session_group(s))
+                });
+            if let Some((key, query, filters)) = self.bots.project_anchor.take()
+                && query == self.query(c)
+                && filters == self.group_filters.timeline
+                && let Some(index) = self.visible_row_index(&key, c)
+            {
+                let scroll = self.monitor_scroll(c);
+                if index != scroll.top_item() {
+                    scroll.scroll_to_top_of_item(index);
+                }
+            }
+        }
+        self.bots.overview = open && !self.monitor_detail_open();
+        self.save_grouping();
+        if !self.search.focus_handle(c).is_focused(w) {
+            if by_bot {
+                self.root.focus(w, c);
+            } else {
+                if let Some(key) = self.bots.project_focus.take()
+                    && self.visible_row_index(&key, c).is_some()
+                    && let Some(handle) = self.row_focus.get(&key)
+                {
+                    handle.focus(w, c);
+                } else {
+                    self.sync_selected_row(w, c);
+                }
+            }
+        }
+    }
+    pub(super) fn bot_key(
+        &mut self,
+        key: &str,
+        search: bool,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) -> bool {
+        let v = &mut self.bots;
+        if key == "escape" && !search && !self.display && !self.range_menu {
+            self.close_bot_detail();
+            self.root.focus(w, c);
+            return true;
+        }
+        if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT && v.selection.is_some() {
+            return false;
+        }
+        if search && key != "down" {
+            return false;
+        }
+        let current = v
+            .cursor
+            .as_ref()
+            .and_then(|id| v.lines.iter().position(|&line| v.line_id(line) == *id));
+        if key == "enter"
+            && self.root.is_focused(w)
+            && let Some(i) = current
+            && let Line::Event(row) = v.lines[i]
+        {
+            v.select(v.rows[row]);
+            self.root.focus(w, c);
+            return true;
+        }
+        if !matches!(key, "j" | "k" | "up" | "down") {
+            return false;
+        }
+        let mut positions = v
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| matches!(l, Line::Event(_)).then_some(i));
+        let next = if search {
+            positions.next()
+        } else if matches!(key, "up" | "k") {
+            current.map_or_else(
+                || positions.next(),
+                |i| (0..i).rev().find(|&j| matches!(v.lines[j], Line::Event(_))),
+            )
+        } else {
+            positions.find(|&i| current.is_none_or(|j| i > j))
+        };
+        if let Some(i) = next {
+            v.cursor = Some(v.line_id(v.lines[i]));
+            let y = -f32::from(v.scroll.offset().y);
+            let h = f32::from(v.scroll.bounds().size.height);
+            let next = y.min(v.tops[i]).max(v.tops[i + 1] + 8. - h);
+            v.scroll.set_offset(point(px(0.), px(-next)));
+            self.root.focus(w, c);
+        }
+        true
+    }
+
     fn session_link(&self, key: &str, source: Option<&str>, id: &str, c: &Context<Self>) -> Div {
         let mut part =
             col()
@@ -1141,7 +1580,7 @@ impl Board {
                 format!("{source}{tokens}  ›"),
                 false,
                 c,
-                move |b, _, _| b.select(target.clone()),
+                move |b, w, c| b.open_monitor_session(target.clone(), w, c),
             ));
         }
         part
@@ -1232,13 +1671,18 @@ impl Board {
                     move |b, _, c| {
                         let (id, chat) = (id.clone(), chat.clone());
                         let selected = b.bots.identity();
+                        b.bots.action_revision += 1;
+                        let revision = b.bots.action_revision;
                         c.spawn(async move |this, c| {
                             let failed = c
                                 .background_executor()
                                 .spawn(async move { activity::open_chat(&id, &chat).is_err() })
                                 .await;
                             let _ = this.update(c, |b, c| {
-                                if b.bots.identity() == selected {
+                                if b.bots.active
+                                    && b.bots.action_revision == revision
+                                    && b.bots.identity() == selected
+                                {
                                     b.bots.failed = failed;
                                     c.notify()
                                 }
@@ -1513,11 +1957,98 @@ impl Board {
                         tr(Msg::CommonClose),
                         false,
                         c,
-                        |b, _, _| b.bots.selection = None,
+                        |b, w, c| {
+                            b.bots.selection = None;
+                            b.root.focus(w, c);
+                        },
                     )),
             )
             .child(content)
     }
+}
+// Observed intervals use exactly the same clipped domain as session marks.
+fn bot_track(
+    time: WindowRange,
+    start: i64,
+    end: Option<i64>,
+    at: i64,
+    live: bool,
+    (status, ink): (&str, u32),
+) -> Div {
+    let mut track = div().relative().flex_1().min_w_0().h_full();
+    let until = end
+        .or_else(|| live.then_some(time.at))
+        .filter(|&t| t > start && t <= time.at);
+    let mark = if start > 0 { start } else { at };
+    let mut visible = false;
+    if mark > 0
+        && mark <= time.at
+        && let Some(g) = monitor::segment_geometry(
+            mark,
+            until.unwrap_or(mark),
+            until.is_none() || start <= 0,
+            time.start,
+            time.end,
+        )
+    {
+        visible = true;
+        track = track.child(
+            div()
+                .absolute()
+                .left(relative(g.left))
+                .top(px(ROW / 2. - 2.))
+                .h(px(4.))
+                .rounded_full()
+                .bg(rgb(if live && time.following { ACCENT } else { ink }))
+                .when(g.ended, |d| d.size(px(6.)).ml(px(-3.)).mt(px(-1.)))
+                .when(!g.ended, |d| d.w(relative(g.width)).min_w(px(1.))),
+        );
+    }
+    if at != mark
+        && at > 0
+        && at <= time.at
+        && let Some(g) = monitor::segment_geometry(at, at, true, time.start, time.end)
+    {
+        visible = true;
+        track = track.child(
+            div()
+                .absolute()
+                .left(relative(g.left))
+                .ml(px(-3.))
+                .top(px(ROW / 2. - 3.))
+                .size(px(6.))
+                .rounded_full()
+                .bg(rgb(ink)),
+        );
+    }
+    if live && time.following {
+        track = track.child(
+            div()
+                .absolute()
+                .right(px(-5.))
+                .top(px(ROW / 2. - 5.))
+                .size(px(10.))
+                .rounded_full()
+                .bg(rgb(BG))
+                .border_2()
+                .border_color(rgb(ACCENT)),
+        );
+    } else {
+        let label = if time.following {
+            status.into()
+        } else {
+            format!("{} · {status}", tr(Msg::MonitorNow))
+        };
+        track = track.child(
+            txt(label, 11.5, ink)
+                .absolute()
+                .right(px(7.))
+                .top(px(if visible { 0. } else { 9. }))
+                .max_w(relative(0.94))
+                .truncate(),
+        );
+    }
+    track
 }
 fn pair(label: &'static str, value: String) -> Div {
     row()
@@ -1644,7 +2175,7 @@ mod tests {
         }
     }
     #[core::prelude::v1::test]
-    fn branch_columns_are_disjoint_even_for_overflow_and_stale_sources() {
+    fn worker_families_stay_together_across_refresh_and_offline_sources() {
         let mut snap = (*projection().snapshot).clone();
         for b in &mut snap.bots {
             b.tasks[1].runs = (0..2)
@@ -1661,17 +2192,12 @@ mod tests {
             v.sources[0] = Some(Index::new(Arc::new(snap.clone())));
             v.rebuild("", None);
             assert_eq!(v.rows.len(), 48);
-            assert!(v.asks.iter().all(|e| e.rails.iter().all(Option::is_none)));
+            assert!(v.asks.iter().all(|e| e.depth == 0));
             for family in v.rows.as_chunks::<3>().0 {
                 assert_eq!(family[0].worker, None);
-                assert!(family[2].terminal);
-                assert!(!family[0].terminal && !family[1].terminal);
+                assert_eq!(family.each_ref().map(|e| e.depth), [0, 1, 1]);
                 for e in family {
                     assert_eq!(e.key, family[0].key);
-                    assert!(e.rails[e.lane + 1..].iter().all(Option::is_none));
-                    if !online {
-                        assert!(e.local_root);
-                    }
                 }
             }
             v.select(v.rows[2]);
@@ -1691,7 +2217,7 @@ mod tests {
                         let updater = c.new(|_| update::Updater::new());
                         let mut b = Board::new(w, c, &feed, &updater);
                         b.page = Page::Monitor;
-                        b.timeline = true;
+
                         b.reduced = true;
                         b.status = None;
                         b.bots.active = true;
@@ -1704,10 +2230,9 @@ mod tests {
                     virtual_rows::GENERATED.with(|x| x.set(0));
                     cx.update(|w, c| w.draw(c).clear(c));
                     for id in [
-                        "bot-view-0",
-                        "bot-view-1",
-                        "bot-card-0",
-                        "bot-event-true-0",
+                        "view-projects",
+                        "view-bots",
+                        "timeline-axis",
                         "bot-event-false-0",
                     ] {
                         let r = cx
@@ -1734,13 +2259,7 @@ mod tests {
                         })
                         .unwrap();
                     cx.update(|w, c| w.draw(c).clear(c));
-                    for id in [
-                        "bot-view-0",
-                        "bot-view-1",
-                        "bot-clear-filter",
-                        "bot-copy-destination",
-                        "bot-open-original",
-                    ] {
+                    for id in ["bot-copy-destination", "bot-open-original"] {
                         let r = cx
                             .debug_bounds(id)
                             .unwrap_or_else(|| panic!("{loc:?} {id}"));
@@ -1756,5 +2275,176 @@ mod tests {
                 }
             });
         }
+    }
+    #[core::prelude::v1::test]
+    fn group_switch_keeps_clock_controls_scroll_focus_and_inspector_geometry() {
+        for loc in Locale::ALL {
+            aitm::locale::with_thread_locale(loc, || {
+                for (width, height) in [(820., 540.), (1020., 640.), (1440., 900.)] {
+                    let mut app = TestAppContext::single();
+                    app.update(gpui::init);
+                    let window = app.open_window(size(px(width), px(height)), |w, c| {
+                        let feed = c.new(|_| Feed::new());
+                        let updater = c.new(|_| update::Updater::new());
+                        let mut b = Board::new(w, c, &feed, &updater);
+                        b.page = Page::Monitor;
+                        b.status = None;
+                        b.reduced = true;
+                        b.end = Some(now() - 600_000);
+                        b.bots.started = true;
+                        b.bots.sources[0] = Some(projection());
+                        b.bots.rebuild("", None);
+                        b.group_filters.clear();
+                        let sessions = (0..120)
+                            .map(|i| Session {
+                                source: "Codex".into(),
+                                id: format!("qa-{i:03}"),
+                                title: Some(format!(
+                                    "{i:03} · {}",
+                                    "Workspace with long names ".repeat(8)
+                                )),
+                                local: Some(aitm::telemetry::LocalDetails {
+                                    project: Some(format!("/sample/project-{:02}", i / 6)),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            })
+                            .collect();
+                        b.data = Rc::new(feed::FeedSnapshot::from_snapshot(Snapshot {
+                            sessions,
+                            ..Default::default()
+                        }));
+                        b
+                    });
+                    let mut cx = VisualTestContext::from_window(window.into(), &app);
+                    let draw = |cx: &mut VisualTestContext| cx.update(|w, c| w.draw(c).clear(c));
+                    let frame = |cx: &mut VisualTestContext| {
+                        [
+                            "view-projects",
+                            "view-bots",
+                            "pan-left",
+                            "time-range",
+                            "timeline-axis",
+                            "timeline-guides",
+                            "board-rows",
+                        ]
+                        .map(|id| {
+                            cx.debug_bounds(id)
+                                .unwrap_or_else(|| panic!("{id} {loc:?} {width}"))
+                        })
+                    };
+                    draw(&mut cx);
+                    let original = frame(&mut cx);
+                    let viewport = original[6];
+                    cx.simulate_event(ScrollEvent {
+                        position: viewport.center(),
+                        delta: ScrollDelta::Pixels(point(px(0.), px(-330.))),
+                        ..Default::default()
+                    });
+                    draw(&mut cx);
+                    let (pinned, offset) = window
+                        .update(&mut app, |b, w, c| {
+                            let k = ("Codex".into(), "qa-010".into());
+                            b.selected = Some(k.clone());
+                            b.row_focus[&k].focus(w, c);
+                            b.collapsed_projects.insert("/sample/project-19".into());
+                            (b.end, b.monitor_scroll(c).offset())
+                        })
+                        .unwrap();
+                    assert!(offset.y < px(0.));
+                    for bots in [true, false, true, false] {
+                        window
+                            .update(&mut app, |b, w, c| {
+                                b.switch_grouping(bots, w, c);
+                                c.notify();
+                            })
+                            .unwrap();
+                        draw(&mut cx);
+                        assert_eq!(frame(&mut cx), original, "{loc:?} {width} bots={bots}");
+                        window
+                            .update(&mut app, |b, w, c| {
+                                assert_eq!(b.end, pinned);
+                                if !bots {
+                                    assert_eq!(b.monitor_scroll(c).offset(), offset);
+                                    assert!(b.collapsed_projects.contains("/sample/project-19"));
+                                    assert!(
+                                        b.row_focus[b.selected.as_ref().unwrap()].is_focused(w)
+                                    );
+                                }
+                            })
+                            .unwrap();
+                    }
+                    println!(
+                        "frame {loc:?} {width}x{height} grouping={:?} range={:?} axis={:?} viewport={viewport:?} restored_y={:?}",
+                        original[0], original[3], original[4], offset.y
+                    );
+                    if width < COMPACT_BREAKPOINT {
+                        continue;
+                    }
+                    window
+                        .update(&mut app, |b, _, c| {
+                            b.select(b.selected.clone().unwrap());
+                            c.notify();
+                        })
+                        .unwrap();
+                    draw(&mut cx);
+                    let inspector = frame(&mut cx);
+                    assert_eq!(
+                        inspector[6].right(),
+                        px(width - detail_sidebar_width(width))
+                    );
+                    for bots in [true, false] {
+                        window
+                            .update(&mut app, |b, w, c| {
+                                b.switch_grouping(bots, w, c);
+                                if bots {
+                                    assert!(
+                                        b.bots.overview && !b.detail && b.bots.selection.is_none()
+                                    );
+                                    b.bots.select(b.bots.rows[0]);
+                                } else {
+                                    assert!(b.detail);
+                                    assert_eq!(b.chosen().unwrap().id, "qa-010");
+                                }
+                                c.notify();
+                            })
+                            .unwrap();
+                        draw(&mut cx);
+                        assert_eq!(frame(&mut cx), inspector, "detail {loc:?} {width}");
+                    }
+                    println!(
+                        "detail {loc:?} {width}x{height} axis={:?} viewport={:?}",
+                        inspector[4], inspector[6]
+                    );
+                }
+            });
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn malformed_preferences_and_legacy_toggle_are_non_destructive() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("show-timeline");
+        assert!(Preferences::load(&dir).is_none());
+        std::fs::write(&legacy, b"1").unwrap();
+        assert!(Preferences::load(&dir).is_none());
+        let path = dir.join(PREFERENCES);
+        std::fs::write(&path, b"{").unwrap();
+        assert!(Preferences::load(&dir).is_none());
+        let mut prefs = Preferences {
+            by_bot: true,
+            history: true,
+            review: false,
+            platform: Some(1),
+            filters: [false; 5],
+        };
+        std::fs::write(&path, serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert!(Preferences::load(&dir).unwrap().by_bot);
+        prefs.platform = Some(8);
+        std::fs::write(&path, serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert!(Preferences::load(&dir).is_none());
+        assert_eq!(std::fs::read(&legacy).unwrap(), b"1");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

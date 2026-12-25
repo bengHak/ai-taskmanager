@@ -355,7 +355,6 @@ def main():
             wait(f"button {codex_label}")
             assert f"button {project.name} / {antigravity_label}" not in tree()
             absent("대기·유휴·기타   2")
-            button("실행 중   1")
             wait(f"button {codex_label}")
             absent("button Example Hermes")
             absent(f"button {antigravity_label}")
@@ -364,7 +363,7 @@ def main():
             button(codex_label)
             wait("세션 상세")
             press("chat-activity")
-            # Right-side sidebar coexists with Tree List and hides the redundant bottom preview bar.
+            # Right-side sidebar coexists with the timeline and hides the redundant bottom preview bar.
             inspector = tree()
             for label in [
                 "세션 상세",
@@ -380,7 +379,7 @@ def main():
                     wait(label)
                     inspector = tree()
                 assert label in inspector, f"Missing {label!r} in inspector:\n{inspector}"
-            assert "도구 / 브랜치" in inspector
+            assert "button 시간 범위" in inspector
             assert "button 상세 열기" not in inspector
             assert "button 실행 흐름 열기" not in inspector
             assert inspector.index("세션 성능") < inspector.index("로컬 세션 추적")
@@ -397,10 +396,10 @@ def main():
             # Keep synthetic Codex lease alive under heavy host load before closing sidebar.
             inventory("Codex", [dict(id="fixture-Codex", state="working", label="Example Codex")])
             button("닫기")
-            wait("button 상세 열기")
+            wait("button 시간 범위")
             inventory("Antigravity", [])
             wait("유휴")
-            button(f"{antigravity_label} · Antigravity · 유휴")
+            press("session-Antigravity-fixture-Antigravity")
             wait("text 유휴")
             wait("text 확인 ")
             assert re.search(r"text 확인 \d{2}:\d{2}:\d{2}", tree())
@@ -474,12 +473,12 @@ def main():
             absent("실행 중인 세션이 없습니다")
             wait("button Codex")
             wait("button Antigravity")
-            # Tree List still shows all sessions, while Timeline defaults to Running and shows 0-running empty state with reset CTA.
+            # The saved All filter survives switching pages. Running has a reset action.
             button("세션 탐색기")
-            wait("도구 / 브랜치")
+            wait("button 시간 범위")
             wait("Example Codex")
             wait(antigravity_label)
-            button("타임라인")
+            press("filter-1")
             wait("button 시간 범위")
             wait("실행 중인 세션이 없습니다")
             wait("전체 세션 3개 중 현재 실행 중인 세션이 없습니다.")
@@ -657,6 +656,7 @@ def main():
 
             # Source outages are visible in All. The header opens the global diagnosis.
             button(tr("세션 탐색기", "Session Explorer"))
+            press("filter-all")
             unavailable_rows(3)
             wait(tr("실행 중   0", "Running   0"))
             capture(f"doctor-monitor-sessions-{loc_tag}")
@@ -727,9 +727,8 @@ def main():
             seed_idle(agy_scoped, 3)
             button(tr("세션 탐색기", "Session Explorer"))
             unavailable_rows(2)
-            press("view-timeline")
+            press("filter-all")
             wait(tr("실행 중   0", "Running   0"))
-            press("filter-1")
             unavailable_rows(2)
             capture(f"doctor-timeline-sessions-{loc_tag}")
             press("top-open-doctor")
@@ -1449,9 +1448,11 @@ def main():
                 seed_scroll_fixture()
             desktop = start("aitm-desktop")
             tree()
+            if args.doctor_only or args.codex_doctor or args.session_tool_calls:
+                press("filter-all")
             if args.timeline_only:
                 wait("표시할 세션이 없습니다")
-                press("view-timeline")
+                wait("button 시간 범위")
                 capture("timeline-empty")
                 cli("demo")
                 wait("9개 세션")
@@ -1559,7 +1560,7 @@ def main():
             wait("표시할 세션이 없습니다")
             wait("button 연결 상태 보기")
             absent("도구 / 브랜치")
-            absent("button 시간 범위")
+            wait("button 시간 범위")
             capture("00-empty-monitor")
             if args.onboarding_only:
                 print("Passed native onboarding journey.")
@@ -1590,6 +1591,7 @@ def main():
             wait("9개 세션")
             for label in ["응답 필요   2", "실행 중   4", "미확인 결과   2"]:
                 wait(label)
+            press("filter-all")
             unavailable_rows(1)
             press("read-results")
             wait("미확인 결과   0")
@@ -1603,14 +1605,9 @@ def main():
             button("응답 필요   2")
             button("미확인 결과   2")
             wait("경쟁 제품 조사 ·")
-            wait("도구 / 브랜치")
-            absent("button 시간 범위")
-            capture("03-monitor-list")
-            button("설정")
-            button("일반")
-            click(r"checkbox .*타임라인")
-            assert re.search(r"타임라인, Value: 1", tree())
-            button("세션 탐색기")
+            wait("button 시간 범위")
+            capture("03-all-sessions")
+            press("filter-1")
             timeline_journey()
             button("성능")
             hotkey("cmd+k")
@@ -1620,9 +1617,7 @@ def main():
             wait("일치하는 세션이 없습니다")
             button("필터 해제")
             wait("문서 초안")
-            button("트리 목록")
-            wait("도구 / 브랜치")
-            absent("button 시간 범위")
+            wait("button 시간 범위")
             button("문서 초안")
             button("이름 편집")
             hotkey("cmd+a")
@@ -1642,9 +1637,10 @@ def main():
             assert "button Draft E2E ·" not in tree()
             button("응답 필요   2")
             wait("button Draft E2E · Gemini · 예시 · 완료")
-            # Arrow navigation continues from the re-sorted selected session ID, not row 0.
-            key("Up")
+            # A Latin initial sorts before the Korean names in this checkout.
+            # Move away from the renamed session and return to its stable ID.
             key("Down")
+            key("Up")
             key("Return")
             press("chat-activity")
             wait("확인 되돌리기")
@@ -1658,7 +1654,7 @@ def main():
             press("chat-activity")
             wait("결과 확인함")
             wait("최근 단계")
-            assert "도구 / 브랜치" in tree()
+            assert "button 시간 범위" in tree()
             assert "세션 성능" not in tree()
             # Web sessions (Gemini/ChatGPT) honestly report unavailable tool calls without fake zeros.
             wait("이 소스는 개별 툴콜 기록을 제공하지 않습니다")
@@ -1740,7 +1736,7 @@ def main():
 
             # Tool Calls: per-session reusable component in Detail sidebar + global Tool Calls tab (51 demo calls).
             button("세션 탐색기")
-            wait("도구 / 브랜치")
+            wait("button 시간 범위")
             button("테스트 보강")
             press("chat-activity")
             wait("툴콜 18")
@@ -1859,7 +1855,7 @@ def main():
             absent("표시 위치")
             absent("관측 문제 인디케이터 표시")
             click(r"checkbox .*움직임 줄이기")
-            click(r"checkbox .*타임라인")
+            assert "show-timeline" not in dict(foreground.accessibility.elements(desktop.pid))
             capture("07-recovery")
             button("상단 바")
             wait("상단 바 미리보기")
@@ -1895,14 +1891,14 @@ def main():
             tree()
             wait("9개 세션")
             wait("button 시간 범위")
-            # Relaunching directly into Timeline also starts with Running filter active by default.
+            # The explicit All filter survives restart alongside the renamed session.
             wait("마이그레이션 검토")
             absent("응답 필요 그룹")
             absent("미확인 결과 그룹")
-            absent("button 문서 초안 ·")
+            wait("button Draft E2E ·")
             button("설정")
             assert re.search(r"움직임 줄이기, Value: 1", tree())
-            assert re.search(r"타임라인, Value: 1", tree())
+            assert "show-timeline" not in dict(foreground.accessibility.elements(desktop.pid))
             button("상단 바")
             wait("상단 바 미리보기")
             wait("상단 바를 켜면 아래에 저장된 설정을 변경할 수 있습니다.")
@@ -1917,10 +1913,9 @@ def main():
             assert re.search(r"마우스 호버로 펼치기, Value: 1", top_bar_tree), top_bar_tree
             button("끔")
             button("일반")
-            click(r"checkbox .*타임라인")
+            assert "show-timeline" not in dict(foreground.accessibility.elements(desktop.pid))
             button("세션 탐색기")
-            wait("도구 / 브랜치")
-            absent("button 시간 범위")
+            wait("button 시간 범위")
             button("설정")
             button("시작 가이드 열기")
             wait("실행 중인 AI 작업을 한눈에 관리하세요")

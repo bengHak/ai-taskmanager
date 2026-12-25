@@ -33,6 +33,8 @@ In an `820px` window, Session Detail scrolled cleanly past charts to display eve
 ```sh
 cargo build --workspace --locked
 cargo build -p aitm-desktop --features visual-tests --locked
+python3 tests/unified_timeline_macos.py --captures /tmp/aitm-grouping-screens
+AITM_QA_CAPTURE=1 python3 tests/desktop_e2e.py --timeline-only --captures /tmp/aitm-timeline-screens
 AITM_QA_CAPTURE=1 python3 tests/desktop_e2e.py --local-only --captures /tmp/aitm-local-screens
 python3 tests/desktop_e2e.py
 ```

@@ -1347,13 +1347,11 @@ impl Board {
             tr(Msg::DetailSessionDetail),
             tr(Msg::OnboardingShortcutDetailDesc),
         ))
-        .when(self.timeline, |shortcuts| {
-            shortcuts.child(shortcut_card(
-                "N / + −",
-                tr(Msg::OnboardingTimelineNavTitle),
-                tr(Msg::OnboardingTimelineNavDesc),
-            ))
-        });
+        .child(shortcut_card(
+            "N / + −",
+            tr(Msg::OnboardingTimelineNavTitle),
+            tr(Msg::OnboardingTimelineNavDesc),
+        ));
 
         let summary = row()
             .flex_wrap()

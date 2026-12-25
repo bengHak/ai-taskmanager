@@ -106,13 +106,8 @@ pub(super) fn setting_switch(
         )
 }
 
-const TIMELINE_SETTING: &str = "show-timeline";
 const HIDE_PROMPTS_SETTING: &str = "hide-prompt-preview";
 const HIDE_TOOL_TARGETS_SETTING: &str = "hide-tool-targets";
-
-pub(super) fn timeline_enabled() -> bool {
-    aitm::ipc::dir().is_ok_and(|dir| dir.join(TIMELINE_SETTING).is_file())
-}
 
 pub(super) fn prompts_enabled() -> bool {
     !aitm::ipc::dir().is_ok_and(|dir| dir.join(HIDE_PROMPTS_SETTING).is_file())
@@ -163,23 +158,6 @@ impl Board {
             Err(e) => {
                 let err_s = e.to_string();
                 self.notice = fmt(Msg::SettingsSaveMotionFailed, &[("err", &err_s)]);
-            }
-        }
-    }
-
-    pub(super) fn set_timeline(&mut self, on: bool) {
-        match save_toggle(TIMELINE_SETTING, on) {
-            Ok(()) => {
-                if self.timeline != on {
-                    self.camera = Default::default();
-                }
-                self.timeline = on;
-                self.range_menu = false;
-                self.notice.clear();
-            }
-            Err(e) => {
-                let err_s = e.to_string();
-                self.notice = fmt(Msg::SettingsSaveTimelineFailed, &[("err", &err_s)]);
             }
         }
     }
@@ -468,24 +446,6 @@ impl Board {
                         tr(Msg::SettingsLanguageDesc),
                     ))
                     .child(locale_choices),
-            )
-            .child(
-                row()
-                    .py(px(9.))
-                    .gap(px(16.))
-                    .border_b_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .child(preference_title(
-                        tr(Msg::SettingsShowTimeline),
-                        tr(Msg::SettingsShowTimelineDesc),
-                    ))
-                    .child(setting_switch(
-                        "show-timeline",
-                        tr(Msg::SettingsShowTimeline),
-                        self.timeline,
-                        c,
-                        |b, _, _| b.set_timeline(!b.timeline),
-                    )),
             )
             .child(
                 row()

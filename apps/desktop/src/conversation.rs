@@ -273,6 +273,9 @@ impl Board {
     }
     pub(super) fn sync_chat(&mut self, c: &mut Context<Self>) {
         if !self.detail {
+            if self.bots.active && self.bots.project_detail {
+                return;
+            }
             self.chat.clear();
             return;
         }
@@ -1136,7 +1139,7 @@ mod tests {
             w.draw(c).clear(c);
         });
         let initial = list.bounds_for_item(1).unwrap().top() + px(DATE);
-        let outer = app.read(|c| board.read(c).board_scroll.offset());
+        let outer = app.read(|c| board.read(c).monitor_scroll(c).offset());
         cx.update(|w, c| {
             board.update(c, |b, c| {
                 let log = b.chat.log.as_mut().unwrap();
@@ -1162,7 +1165,10 @@ mod tests {
             w.draw(c).clear(c);
         });
         assert_eq!(list.bounds_for_item(31).unwrap().top(), after);
-        assert_eq!(outer, app.read(|c| board.read(c).board_scroll.offset()));
+        assert_eq!(
+            outer,
+            app.read(|c| board.read(c).monitor_scroll(c).offset())
+        );
         cx.simulate_keystrokes("end");
         cx.update(|w, c| w.draw(c).clear(c));
         assert_eq!(

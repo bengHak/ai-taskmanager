@@ -354,10 +354,6 @@ pub mod density {
     pub const SECTION_MT: f32 = 8.;
     pub const SECTION_MB: f32 = 2.;
 
-    pub const TREE_ROW_BASE: f32 = 40.;
-    pub const TREE_ROW_2: f32 = 48.;
-    pub const TREE_ROW_3: f32 = 58.;
-
     pub const TIMELINE_GROUP_H: f32 = 30.;
     pub const TIMELINE_RULER_H: f32 = 32.;
     pub const TIMELINE_ROW_BASE: f32 = 36.;
@@ -467,16 +463,6 @@ pub fn tone(p: Phase) -> u32 {
         Phase::Completed | Phase::Ready => BLUE,
         Phase::Gap | Phase::Failed | Phase::Interrupted => RED,
         _ => MUTED,
-    }
-}
-pub fn soft_color(c: u32) -> u32 {
-    match c {
-        GREEN => GREEN_SOFT,
-        VIOLET => VIOLET_SOFT,
-        AMBER => AMBER_SOFT,
-        RED => RED_SOFT,
-        BLUE => BLUE,
-        _ => SUB,
     }
 }
 pub fn tint(c: u32, alpha: f32) -> Rgba {
@@ -617,26 +603,6 @@ pub fn icon_badge(icon: &'static str, color: u32, box_size: f32, icon_size: f32)
         .rounded(px((box_size * 0.27).clamp(5., 8.).round()))
         .bg(tint(color, 0.14))
         .child(glyph(icon, color, icon_size))
-}
-pub fn phase_icon(phase: Phase, lost: bool, unread: bool, s: &Session) -> &'static str {
-    if lost || phase == Phase::Gap {
-        "clock"
-    } else if matches!(
-        phase,
-        Phase::Failed | Phase::Interrupted | Phase::Waiting | Phase::Blocked
-    ) {
-        "circle-alert"
-    } else if unread {
-        "inbox"
-    } else if phase == Phase::Tool {
-        "cpu"
-    } else if matches!(phase, Phase::Active | Phase::Generating | Phase::Submitted) {
-        "activity"
-    } else if s.browser_site().is_some() {
-        "globe"
-    } else {
-        "terminal"
-    }
 }
 pub fn status_pill(label: impl Into<SharedString>, color: u32, with_dot: bool) -> Div {
     row()
@@ -975,9 +941,6 @@ mod tests {
         const { assert!(density::HISTORY_ROW_H >= 30.) };
         const { assert!(density::USAGE_CLIENT_H >= 32.) };
         const { assert!(density::PERF_ROW_H >= 38.) };
-        const { assert!(density::TREE_ROW_BASE >= 40.) };
-        const { assert!(density::TREE_ROW_2 >= 48.) };
-        const { assert!(density::TREE_ROW_3 >= 58.) };
         const { assert!(density::TIMELINE_ROW_BASE >= 36.) };
         const { assert!(density::TIMELINE_ROW_SUMMARY >= 52.) };
 

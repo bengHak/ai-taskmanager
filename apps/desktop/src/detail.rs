@@ -427,11 +427,12 @@ impl Board {
             tr(Msg::DetailOpenParentSession),
             false,
             c,
-            move |b, _, _| {
+            move |b, w, c| {
                 if b.page == Page::Monitor {
-                    b.ensure_session_group_visible(&key);
+                    b.open_monitor_session(key.clone(), w, c);
+                } else {
+                    b.select(key.clone());
                 }
-                b.select(key.clone());
             },
         ))
     }
@@ -1076,11 +1077,12 @@ impl Board {
                             name.clone(),
                             false,
                             c,
-                            move |b, _, _| {
+                            move |b, w, c| {
                                 if b.page == Page::Monitor {
-                                    b.ensure_session_group_visible(&key);
+                                    b.open_monitor_session(key.clone(), w, c);
+                                } else {
+                                    b.select(key.clone());
                                 }
-                                b.select(key.clone());
                             },
                         )
                         .w_full()

@@ -217,6 +217,20 @@ extern "C" fn action(kind: u8, source: *const c_char, session: *const c_char) {
     ACTIONS.with_borrow_mut(|queue| queue.push(action));
 }
 
+// Exercise the AppKit notification callback without showing or clicking the
+// system menu bar. The passive QA window is isolated from live discovery.
+#[cfg(feature = "visual-tests")]
+pub(super) fn qa_session_action(dir: &Path) {
+    let file = dir.join("qa-open-session.json");
+    if let Ok(bytes) = std::fs::read(&file)
+        && let Ok((source, id)) = serde_json::from_slice::<Key>(&bytes)
+        && let (Ok(source), Ok(id)) = (std::ffi::CString::new(source), std::ffi::CString::new(id))
+        && std::fs::remove_file(file).is_ok()
+    {
+        action(3, source.as_ptr(), id.as_ptr());
+    }
+}
+
 pub(super) fn has_pending_actions() -> bool {
     ACTIONS.with_borrow(|queue| !queue.is_empty())
 }

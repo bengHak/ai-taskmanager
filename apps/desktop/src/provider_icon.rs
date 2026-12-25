@@ -490,8 +490,7 @@ fn styled_text(text: impl Into<SharedString>, size: f32, color: u32, mono_style:
     }
 }
 
-/// Shared inline provider/model metadata row used across Timeline, Tree List,
-/// Compact Rail, and Performance session rows.
+/// Shared inline provider/model metadata for compact and Performance rows.
 #[allow(clippy::too_many_arguments)]
 pub fn session_meta_row(
     s: &Session,

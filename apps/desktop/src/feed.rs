@@ -401,6 +401,12 @@ pub(super) fn subscribe(
             c.background_executor()
                 .timer(Duration::from_millis(150))
                 .await;
+            #[cfg(all(target_os = "macos", feature = "visual-tests"))]
+            if background_qa()
+                && let Some(dir) = &capture_dir
+            {
+                top_bar::qa_session_action(dir);
+            }
             #[cfg(target_os = "macos")]
             if top_bar::has_pending_actions() || attention::has_pending_press() {
                 c.update(|c| {

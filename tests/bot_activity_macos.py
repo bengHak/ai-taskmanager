@@ -137,6 +137,9 @@ def main():
                 time.sleep(.15)
             raise AssertionError("timed out")
         def action(key):
+            if key.startswith(("bots-platform-", "bots-card-", "bots-next", "bots-clear")):
+                if "bots-platform-0" not in labels():
+                    action("display")
             def press():
                 with closing(focus.accessibility.elements(desktop.pid)) as items:
                     for ident,elem in items:
@@ -148,6 +151,8 @@ def main():
                 print("missing",key,[i for i,_ in focus.accessibility.elements(desktop.pid) if i.startswith(("bot","view-"))])
                 raise
             time.sleep(.4)
+            if key.startswith(("bots-platform-", "bots-card-", "bots-clear")) and "bots-platform-0" in labels():
+                action("display")
         def labels():
             result={}
             ax=focus.accessibility
@@ -163,6 +168,7 @@ def main():
             return result
         def delegation(scope, expected):
             capture("04-"+scope)
+            action("display")
             wait(lambda:"bots-close" not in labels() and "bots-card-2" in labels())
             controls=labels()
             matches=[k for k,v in controls.items() if k.startswith("bots-row-") and "Atlas → Orbit" in v]
@@ -174,6 +180,7 @@ def main():
                 assert "진행 업무 2건" in controls["bots-card-0"],controls
                 assert "진행 업무 1건" in controls["bots-card-2"],controls
             print(scope,label,controls["bots-card-0"],controls["bots-card-2"],flush=True)
+            action("display")
             action(matches[0])
             capture("04-"+scope+"-detail")
             if scope=="atlas":
@@ -218,7 +225,8 @@ def main():
                 assert len(set(r["run_id"] for r in ledger))==len(ledger)
                 print("Ledger / unconfirmed sessions / linked sessions",key,actual,flush=True)
             capture("01-running")
-            action("bots-ask-0")
+            action("bots-review")
+            action(next(k for k,v in labels().items() if k.startswith("bots-ask-") and "Pico" in v))
             capture("02-review")
             assert "bots-copy-destination" in labels()
             action("bots-open")
@@ -234,13 +242,14 @@ def main():
             (home/"deny").unlink()
             capture("02-open-failed")
             action("bots-close")
+            action("bots-history-0")
             action("bots-platform-1")
             action("bots-card-1")
             capture("02-no-running")
             action("bots-history-1")
-            capture("02-pinned")
+            capture("02-history-review")
             if args.locale=="ko":
-                wait(lambda:"상단에 고정됨" in labels().get("bots-row-0",""))
+                wait(lambda:"내 확인" in labels().get("bots-row-0",""))
             action("bots-history-0")
             action("bots-card-0")
             capture("03-parallel")
@@ -291,6 +300,8 @@ def main():
                 (home/"offline").touch()
                 time.sleep(12)
                 capture("08-offline")
+                action("display")
+                action("bots-review")
                 action("bots-ask-0")
                 capture("08-offline-detail")
                 assert "bots-open" not in labels() and "bots-copy-destination" in labels()
@@ -311,7 +322,7 @@ def main():
                 time.sleep(.8)
                 capture("09-reconnected")
             assert len(calls.read_text().splitlines())==3
-            action("bots-projects")
+            action("view-projects")
             capture("10-return")
         finally:
             for p in reversed(procs):

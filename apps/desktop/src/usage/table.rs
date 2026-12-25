@@ -659,10 +659,7 @@ impl Board {
                     move |b, w, c| {
                         if b.data.get_session(&link.0, &link.1).is_some() {
                             b.go(Page::Monitor);
-                            b.timeline = false;
-                            b.ensure_session_visible(&link, w, c);
-                            b.select(link.clone());
-                            b.reveal_selected_row(c);
+                            b.open_monitor_session(link.clone(), w, c);
                         }
                     },
                 ));
