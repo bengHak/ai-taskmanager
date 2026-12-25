@@ -4,6 +4,7 @@ extern crate gpui_kit as gpui;
 use gpui_macos as _;
 #[cfg(target_os = "macos")]
 mod attention;
+mod bots;
 mod charts;
 mod collector;
 mod connections;
@@ -82,6 +83,7 @@ impl Page {
     }
 }
 struct Board {
+    bots: bots::View,
     data: Rc<feed::FeedSnapshot>,
     prompts: Rc<feed::PromptMap>,
     tool_calls_revision: Option<u64>,
@@ -240,7 +242,9 @@ impl Board {
                     if !matches!(b.page, Page::History | Page::Performance) {
                         b.page = Page::Monitor;
                     }
-                    if !b.timeline || !b.search.read(c).value().is_empty() {
+                    if b.bots.active {
+                        b.refresh_bot_filter(c);
+                    } else if !b.timeline || !b.search.read(c).value().is_empty() {
                         b.monitor_scroll(c).scroll_to_top_of_item(0);
                     }
                     c.notify();
@@ -286,6 +290,7 @@ impl Board {
             Page::Monitor
         };
         Self {
+            bots: bots::View::default(),
             data: feed.data.clone(),
             prompts: feed.prompts.clone(),
             tool_calls_revision: feed.tool_calls_revision,
@@ -887,6 +892,7 @@ impl Board {
         self.fallback = false;
     }
     fn select(&mut self, key: Key) {
+        self.bots.active = false;
         self.range_menu = false;
         self.host_review = None;
         self.clear_return_notice();
@@ -924,6 +930,7 @@ impl Board {
         }
     }
     fn go(&mut self, page: Page) {
+        self.bots.active = false;
         self.host_review = None;
         self.clear_return_notice();
         if self.page == Page::Usage && page != Page::Usage {
@@ -1112,6 +1119,20 @@ impl Board {
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, c: &mut Context<Self>) {
         let k = &e.keystroke;
         let key = k.key.as_str();
+        if self.bots.active
+            && self.page == Page::Monitor
+            && !self.search.focus_handle(c).is_focused(w)
+        {
+            if key == "escape" {
+                self.bot_escape();
+                c.stop_propagation();
+                c.notify();
+                return;
+            }
+            if !k.modifiers.platform && !k.modifiers.control {
+                return;
+            }
+        }
         if self.host_review.is_some() {
             if key == "escape" {
                 self.host_review = None;
@@ -1548,7 +1569,9 @@ impl Render for Board {
         }
         let session_count = {
             let n = self.data.sessions.len();
-            if self.page == Page::Usage {
+            if self.page == Page::Monitor && self.bots.active {
+                fmt(Msg::BotsProjectSessions, &[("n", &n.to_string())])
+            } else if self.page == Page::Usage {
                 let n_s = n.to_string();
                 fmt(Msg::MainFooterMonitorSessions, &[("count", &n_s)])
             } else {

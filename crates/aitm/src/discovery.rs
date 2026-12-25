@@ -354,7 +354,7 @@ struct Listing {
     agents: Vec<OrcaRow>,
     truncated: bool,
 }
-fn orca_executable() -> Option<PathBuf> {
+pub(crate) fn orca_executable() -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
         .unwrap_or_default();
@@ -369,7 +369,7 @@ fn orca_executable() -> Option<PathBuf> {
         .find(|p| p.is_absolute() && p.is_file())
 }
 // A stuck provider must not freeze the UI or hold the SQLite writer lock.
-fn output(cmd: &mut Command) -> Result<Vec<u8>> {
+pub(crate) fn output(cmd: &mut Command) -> Result<Vec<u8>> {
     output_status(cmd, false)
 }
 fn output_status(cmd: &mut Command, allow_empty: bool) -> Result<Vec<u8>> {

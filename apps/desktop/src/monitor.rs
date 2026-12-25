@@ -744,6 +744,9 @@ impl Board {
     }
 
     pub(super) fn monitor(&mut self, compact: bool, w: &mut Window, c: &mut Context<Self>) -> Div {
+        if self.bots.active {
+            return self.bot_board(w, c);
+        }
         self.ensure_row_focus(c);
         let data = self.data.clone();
         let query = self.query(c);
@@ -934,6 +937,15 @@ impl Board {
                 .child(tr(Msg::MonitorTimeline)),
             );
         top = top.child(view_switch);
+        if self.timeline {
+            top = top.child(
+                button("view-bots", tr(Msg::BotsActivity), false, c, |b, _, c| {
+                    b.show_bots(c)
+                })
+                .text_size(px(11.5))
+                .px(px(8.)),
+            );
+        }
         let display_label = tr(if self.source.is_some() {
             Msg::MonitorDisplayFiltered
         } else {

@@ -1,3 +1,4 @@
+pub mod bot_activity;
 pub const COLLECTOR_BUILD_ID: &str = env!("AITM_BUILD_ID");
 
 pub mod conversation;
