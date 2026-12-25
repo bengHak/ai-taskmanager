@@ -255,6 +255,7 @@ pub(super) fn is_running_session(s: &Session, data: &feed::FeedSnapshot, offline
     Confidence::at(s, offline, data.is_paused(&s.source), now()).group(s) == RUNNING_GROUP
 }
 
+#[cfg(any(test, target_os = "macos"))]
 pub(super) fn sort_sessions(sessions: &mut [&Session]) {
     sessions.sort_by(|a, b| {
         b.progress

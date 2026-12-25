@@ -497,7 +497,12 @@ async function test() {
       executablePath: process.env.CHROME_BIN || chromium.executablePath(),
       headless: process.env.AITM_CHROME_HEADFUL !== "1",
       ignoreDefaultArgs: ["--disable-extensions"],
-      args: ["--enable-unsafe-extension-debugging"],
+      // Never let a missed synthetic route reach a real provider.
+      args: [
+        "--enable-unsafe-extension-debugging",
+        "--no-proxy-server",
+        "--host-resolver-rules=MAP * ~NOTFOUND",
+      ],
       env: win ? windowsEnv : { ...env, HOME: dir },
     });
     const control = await ctx.browser().newBrowserCDPSession();
@@ -534,9 +539,19 @@ async function test() {
     // Keep Chromium alive while the last observed conversation is closed.
     if (!ctx.pages().length) await ctx.newPage();
     let chatBody = chatTurn(1, true);
-    await ctx.route(chatURL, (r) =>
-      r.fulfill({ contentType: "text/html; charset=UTF-8", body: conversationHtml(chatBody) }),
+    // chrome.tabs.create can start navigation before Playwright attaches a
+    // page route. Intercept the first request at the browser instead.
+    control.on("Fetch.requestPaused", ({ requestId }) =>
+      control.send("Fetch.fulfillRequest", {
+        requestId,
+        responseCode: 200,
+        responseHeaders: [{ name: "Content-Type", value: "text/html; charset=UTF-8" }],
+        body: Buffer.from(conversationHtml(chatBody)).toString("base64"),
+      }),
     );
+    await control.send("Fetch.enable", {
+      patterns: [{ urlPattern: chatURL, resourceType: "Document" }],
+    });
     const page = await ctx.newPage();
     await page.goto(chatURL);
     await eventually(
@@ -870,29 +885,50 @@ async function test() {
     chatBody = chatTurn(4, true);
     const second = await ctx.newPage();
     await second.goto(chatURL);
-    const observers = () =>
-      Object.values(read("test-chat").observers).filter(Boolean).length;
-    await eventually("second tab", () => observers() === 2);
+    const activeObservers = (id) => Object.entries(read(id).observers)
+      .filter(([, active]) => active)
+      .map(([observerId]) => observerId);
+    await eventually("second tab", () => activeObservers("test-chat").length === 2);
     await page.close();
-    await eventually("one observer remains", () => observers() === 1);
+    await eventually("one observer remains", () => activeObservers("test-chat").length === 1);
     await second.close();
-    await eventually("last tab closed", () => observers() === 0);
+    await eventually("last tab closed", () => activeObservers("test-chat").length === 0);
     // Reopen a closed conversation tab for a verified registered site via the extension.
     const anchorURL = "https://chatgpt.com/c/anchor-chat";
     await ctx.route(anchorURL, (r) =>
       r.fulfill({ contentType: "text/html; charset=UTF-8", body: conversationHtml(chatTurn(1, true)) }),
     );
-    const anchor = await ctx.newPage();
-    await anchor.goto(anchorURL);
-    await eventually("anchor tab connected", () =>
-      Object.values(read("anchor-chat")?.observers || {}).includes(true),
-    );
-    cli("reopen-browser", source, "test-chat");
-    await eventually("reopened closed ChatGPT tab", () => observers() === 1);
-    for (const p of ctx.pages()) {
-      if (p.url() === chatURL || p.url() === anchorURL) await p.close();
+    for (const changeQuery of [false, true]) {
+      const anchor = await ctx.newPage();
+      await anchor.goto(anchorURL);
+      await eventually("anchor tab connected", () =>
+        Object.values(read("anchor-chat")?.observers || {}).includes(true),
+      );
+      const opened = ctx.waitForEvent("page", { timeout: 15000 });
+      cli("reopen-browser", source, "test-chat");
+      const reopened = await opened;
+      await reopened.waitForURL(chatURL, { timeout: 15000 });
+      assert.equal(await reopened.title(), conversationTitle);
+      const tab = await tabId(chatURL);
+      assert.ok(Number.isInteger(tab));
+      await eventually("reopened closed ChatGPT tab", () => {
+        const active = activeObservers("test-chat");
+        return active.length === 1 && active[0].endsWith("-" + tab);
+      });
+      // A same-conversation URL change used to leave the tab open when
+      // cleanup scanned ctx.pages() for an exact URL match.
+      if (changeQuery) {
+        await reopened.evaluate(() => history.replaceState(null, "", "?fixture=1"));
+      }
+      await reopened.close();
+      await anchor.close();
+      await eventually("reopened tabs closed", () =>
+        activeObservers("test-chat").length === 0 && activeObservers("anchor-chat").length === 0,
+      );
+      assert.equal(await tabId(chatURL + "*"), undefined);
+      assert.equal(await tabId(anchorURL), undefined);
     }
-    await eventually("reopened tabs closed", () => observers() === 0);
+    console.log("Passed: reopened synthetic tabs, matched live observers and verified teardown with and without a URL change.");
     assert.deepEqual(Object.keys(read("test-chat").results).sort(), [
       "answer-1",
       "answer-2",
