@@ -11,7 +11,11 @@
     let seq = 0;
     let session = "";
     let previous;
+    let staleAnchor;
+    let staleRequest;
+    let pendingRoute = "";
     let historical = true;
+    let viewed = false;
     let unknownSince = 0;
     let unavailable = false;
     let previousTitle;
@@ -41,27 +45,54 @@
         if (suspended)
             return;
         const conversation = identifyConversation(location.href);
-        const next = conversation?.session ?? "";
+        const nextSite = conversation?.site ?? "";
+        const composer = conversation?.session === "";
+        const current = !conversation ? undefined : nextSite === "ChatGPT"
+            ? detector.inspectChatTurn(document)
+            : detector.inspectOtherTurn(document, nextSite);
+        // SPA history can move before the previous conversation's DOM disappears.
+        // A new, ID-less conversation is scoped to this document and composer.
+        const continuing = composer && pendingRoute === location.pathname;
+        const assigningId = pendingRoute && conversation?.session && previous &&
+            previous.request === current?.request;
+        let next = conversation?.session ?? "";
+        if (composer) {
+            if (continuing)
+                next = session;
+            else if (current?.anchor && current.anchor !== previous?.anchor &&
+                current.anchor !== staleAnchor?.deref())
+                next = "new:" + crypto.randomUUID();
+        }
         if (next !== session) {
             emit("observer.lost");
+            if (!assigningId && previous?.anchor) {
+                staleAnchor = new WeakRef(previous.anchor);
+                staleRequest = previous.request;
+            }
             session = next;
-            site = conversation?.site ?? "";
-            previous = undefined;
+            site = nextSite;
+            pendingRoute = composer && next ? location.pathname : "";
+            if (!assigningId) {
+                previous = undefined;
+                historical = true;
+                viewed = false;
+            }
             previousTitle = undefined;
-            historical = true;
             unknownSince = 0;
             unavailable = false;
             emit("observer.snapshot");
+            refresh = true;
         }
         if (!session)
             return;
+        if (current?.anchor && current.anchor === staleAnchor?.deref() && current.request === staleRequest)
+            return;
+        if (current)
+            staleAnchor = undefined;
         const label = document.title.replace(/\p{Cc}/gu, " ").trim();
         const title = label && label.toLowerCase() !== site.toLowerCase()
             ? [...label].slice(0, 120).join("")
             : undefined;
-        const current = site === "ChatGPT"
-            ? detector.inspectChatTurn(document)
-            : detector.inspectOtherTurn(document, site);
         if (!current) {
             unknownSince ||= Date.now();
             if (!unavailable && Date.now() - unknownSince > 30000) {
@@ -74,8 +105,13 @@
             previous?.state !== current.state ||
             previous?.result !== current.result;
         unknownSince = 0;
-        if (!changed && !unavailable && !refresh && title === previousTitle)
+        const tracksVisit = site === "ChatGPT" || site === "Gemini" || site === "Grok";
+        const foreground = tracksVisit &&
+            document.visibilityState === "visible" && document.hasFocus();
+        if (!changed && !unavailable && !refresh && title === previousTitle &&
+            !(foreground && !viewed))
             return;
+        viewed = foreground;
         // A completed turn discovered on attachment may already be old. A turn
         // following a still-visible predecessor, or observed in flight, is new.
         if (changed) {
@@ -93,13 +129,14 @@
                 state: current.state,
                 result_id: current.result || current.request,
                 historical,
+                viewed: tracksVisit ? viewed : undefined,
                 title,
             }
-            : { state: current.state, title };
+            : { state: current.state, title, viewed: foreground || undefined };
         emit("observer.turn_snapshot", payload);
     }
     let scheduled = false;
-    new MutationObserver(() => {
+    function scheduleScan() {
         if (scheduled)
             return;
         scheduled = true;
@@ -107,7 +144,11 @@
             scheduled = false;
             scan();
         }, 120);
-    }).observe(document.body, {
+    }
+    // pushState/replaceState can assign an ID without a DOM mutation.
+    window.navigation?.addEventListener("currententrychange", scheduleScan);
+    window.addEventListener("popstate", scheduleScan);
+    new MutationObserver(scheduleScan).observe(document.body, {
         subtree: true,
         childList: true,
         attributes: true,
@@ -121,6 +162,10 @@
         suspended = false;
         scan(true);
     }
+    // A focus/visibility change can happen without a DOM mutation. Only the
+    // rendered conversation can carry a positive visit signal.
+    window.addEventListener("focus", () => scan());
+    document.addEventListener("visibilitychange", () => scan());
     document.addEventListener("freeze", suspend);
     document.addEventListener("resume", resume);
     window.addEventListener("pagehide", suspend);
@@ -129,7 +174,15 @@
     chrome.runtime.onMessage.addListener((message, sender, respond) => {
         if (sender.id !== chrome.runtime.id)
             return;
-        if (message.type === "aitm.refresh") {
+        if (message.type === "aitm.visit") {
+            scan(true);
+        }
+        else if (message.type === "aitm.matches") {
+            const route = identifyConversation(location.href);
+            respond(!!pendingRoute && pendingRoute === location.pathname &&
+                route?.session === "" && session === message.session);
+        }
+        else if (message.type === "aitm.refresh") {
             suspended = false;
             scan(true);
             respond({ observing: true });

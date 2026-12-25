@@ -417,6 +417,12 @@
                 "string",
                 "null"
               ]
+            },
+            "viewed": {
+              "type": [
+                "boolean",
+                "null"
+              ]
             }
           },
           "required": [
@@ -433,6 +439,12 @@
             "title": {
               "type": [
                 "string",
+                "null"
+              ]
+            },
+            "viewed": {
+              "type": [
+                "boolean",
                 "null"
               ]
             }
@@ -457,6 +469,12 @@
             "title": {
               "type": [
                 "string",
+                "null"
+              ]
+            },
+            "viewed": {
+              "type": [
+                "boolean",
                 "null"
               ]
             }

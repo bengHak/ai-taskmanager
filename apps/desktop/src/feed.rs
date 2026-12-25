@@ -429,6 +429,10 @@ pub(super) fn subscribe(
                 if outcome.sessions_or_prompts_changed || top_bar::needs_periodic_refresh() {
                     top_bar::refresh(feed.read(c));
                 }
+                #[cfg(target_os = "macos")]
+                if background_qa() {
+                    attention::refresh_passive(c);
+                }
                 if let Some((window, _)) = &c.global::<Desktop>().board {
                     let _ = window.update(c, |_, w, c| {
                         if outcome.attention && !background_qa() {

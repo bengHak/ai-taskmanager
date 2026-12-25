@@ -157,6 +157,20 @@ pub(super) fn connection_step(number: u8, title: &str, detail: &str) -> Div {
         )
 }
 
+fn chrome_test_target(data: &feed::FeedSnapshot) -> Option<&Session> {
+    data.sessions
+        .iter()
+        .filter(|s| s.browser_site().is_some() && s.connected() && !data.is_paused(&s.source))
+        .map(Rc::as_ref)
+        .max_by_key(|s| {
+            s.observers
+                .iter()
+                .filter(|(_, live)| **live)
+                .filter_map(|(id, _)| s.observed.get(id))
+                .max()
+        })
+}
+
 pub(super) fn short_extension_id(id: &str) -> String {
     if id.len() >= 12 {
         format!("{}…{}", &id[..6], &id[id.len() - 6..])
@@ -318,33 +332,18 @@ impl Board {
         body
     }
 
-    fn chatgpt_test_target(&self) -> Option<&Session> {
+    fn chrome_test_target(&self) -> Option<&Session> {
         if self.status.is_some() {
             return None;
         }
-        self.data
-            .sessions
-            .iter()
-            .filter(|s| {
-                s.browser_site() == Some("ChatGPT")
-                    && s.connected()
-                    && !self.data.is_paused(&s.source)
-            })
-            .map(Rc::as_ref)
-            .max_by_key(|s| {
-                s.observers
-                    .iter()
-                    .filter(|(_, live)| **live)
-                    .filter_map(|(id, _)| s.observed.get(id))
-                    .max()
-            })
+        chrome_test_target(&self.data)
     }
 
     fn test_chrome_focus(&mut self, c: &mut Context<Self>) {
         if matches!(self.chrome_check, ChromeCheck::Checking) {
             return;
         }
-        let Some(session) = self.chatgpt_test_target() else {
+        let Some(session) = self.chrome_test_target() else {
             return;
         };
         let (source, session) = (session.source.clone(), session.id.clone());
@@ -370,7 +369,7 @@ impl Board {
     }
 
     pub(super) fn chrome_host_banner(&self, c: &Context<Self>) -> Div {
-        let detected = self.chatgpt_test_target();
+        let detected = self.chrome_test_target();
         let (icon, color, title_text, detail_text) = match &self.chrome_host {
             ChromeHostStatus::Registered {
                 extension_id,
@@ -471,9 +470,9 @@ impl Board {
             )
             .when(registered, |banner| {
                 let (status, color) = match &self.chrome_check {
-                    ChromeCheck::Checking => (tr(Msg::ConnectionsOpeningChatgptTab).into(), SUB),
+                    ChromeCheck::Checking => (tr(Msg::ConnectionsOpeningWebTab).into(), SUB),
                     ChromeCheck::Finished(Ok(())) if detected.is_some() => {
-                        (tr(Msg::ConnectionsVerifiedOpenedChatgpt).into(), GREEN)
+                        (tr(Msg::ConnectionsVerifiedOpenedWebTab).into(), GREEN)
                     }
                     ChromeCheck::Finished(Err(error)) => (
                         format!("{} · {error}", tr(Msg::ConnectionsFocusFailed)),
@@ -482,13 +481,14 @@ impl Board {
                     _ => match detected {
                         Some(s) => (
                             format!(
-                                "{} · {}",
-                                tr(Msg::ConnectionsChatgptTabDetected),
+                                "{} · {} · {}",
+                                tr(Msg::ConnectionsWebTabDetected),
+                                s.browser_site().unwrap_or_default(),
                                 session_label(s)
                             ),
                             BLUE,
                         ),
-                        None => (tr(Msg::ConnectionsChatgptTestHint).into(), SUB),
+                        None => (tr(Msg::ConnectionsWebTestHint).into(), SUB),
                     },
                 };
                 banner.child(
@@ -1255,6 +1255,33 @@ impl Board {
 mod tests {
     use super::{ObservationState, ObservedSource};
     use aitm::{AgentState, Service, Session};
+
+    #[test]
+    fn chrome_guide_targets_the_latest_live_unpaused_web_tab() {
+        let tab = |source: &str, time, live| Session {
+            source: source.into(),
+            observed: [("tab".into(), time)].into(),
+            observers: [("tab".into(), live)].into(),
+            ..Default::default()
+        };
+        for site in ["ChatGPT", "Claude", "Gemini", "Grok"] {
+            let source = format!("{site} · 1234abcd");
+            let data = super::feed::FeedSnapshot::from_snapshot(aitm::Snapshot {
+                sessions: vec![
+                    tab("Claude · 00000000", 1, true),
+                    tab(&source, 2, true),
+                    tab("Gemini CLI", 3, true),
+                    tab("Grok Build", 4, true),
+                    tab("Gemini · 87654321", 5, false),
+                    tab("Grok · 12345678", 6, true),
+                    tab("ChatGPT · 예시", 7, true),
+                ],
+                paused: vec!["Grok · 12345678".into()],
+                ..Default::default()
+            });
+            assert_eq!(super::chrome_test_target(&data).unwrap().source, source);
+        }
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

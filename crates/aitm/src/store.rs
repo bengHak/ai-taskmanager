@@ -22,6 +22,11 @@ fn parse_issue_marker(
 }
 
 fn visible_session(s: &Session) -> bool {
+    // A composer binding has no permanent URL. Retire its projection when
+    // Chrome assigns a conversation ID or the tab disconnects, including in deltas.
+    if s.id.starts_with("new:") && matches!(s.browser_site(), Some("Gemini" | "Grok")) {
+        return s.connected();
+    }
     !(s.source == "Hermes"
         && s.runs.is_empty()
         && s.results.is_empty()

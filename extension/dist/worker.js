@@ -17,6 +17,24 @@ function listenForCommands(profile) {
         if (browserPort === port)
             browserPort = undefined;
     });
+    // Composer URLs are shared by every new chat. Ask the isolated content
+    // script for its document-specific binding before focusing or refreshing.
+    async function matchesTarget(tab, source, session) {
+        const route = tab.url && identifyConversation(tab.url);
+        if (!route || route.site + " · " + profile.slice(0, 8) !== source)
+            return false;
+        if (route.session)
+            return route.session === session;
+        if (tab.id === undefined || tab.discarded || !session.startsWith("new:"))
+            return false;
+        return (await chrome.tabs.sendMessage(tab.id, { type: "aitm.matches", session })
+            .catch(() => false)) === true;
+    }
+    async function findTabs(url, source, session) {
+        const candidates = await chrome.tabs.query({ url });
+        const matches = await Promise.all(candidates.map(t => matchesTarget(t, source, session)));
+        return candidates.filter((_, index) => matches[index]);
+    }
     port.onMessage.addListener(async (command) => {
         let ok = command.kind === "ping";
         let tab;
@@ -25,10 +43,7 @@ function listenForCommands(profile) {
             try {
                 const matches = chrome.runtime.getManifest().content_scripts?.[0]?.matches;
                 if (matches) {
-                    const tabs = (await chrome.tabs.query({ url: matches })).filter((candidate) => {
-                        const route = candidate.url && identifyConversation(candidate.url);
-                        return route && route.session === session && route.site + " · " + profile.slice(0, 8) === source;
-                    });
+                    const tabs = await findTabs(matches, source, session);
                     tab = !tabs.length ? "missing" : tabs.some(t => !t.discarded) ? "matching" : "discarded";
                 }
             }
@@ -47,12 +62,7 @@ function listenForCommands(profile) {
                 const allowed = script?.matches;
                 if (!allowed)
                     throw Error("missing sites");
-                const isTarget = (tab) => {
-                    const route = tab.url && identifyConversation(tab.url);
-                    return (!!route &&
-                        route.session === command.session &&
-                        route.site + " · " + profile.slice(0, 8) === command.source);
-                };
+                const isTarget = (tab) => matchesTarget(tab, command.source, command.session);
                 const refreshTab = async (tabId) => {
                     const response = await chrome.tabs
                         .sendMessage(tabId, { type: "aitm.refresh" })
@@ -78,8 +88,8 @@ function listenForCommands(profile) {
                     focus_issue = !observed ? "tab_missing" : "conversation_changed";
                 }
                 const tabs = command.kind === "focus_tab"
-                    ? (observed && isTarget(observed) ? [observed] : [])
-                    : (await chrome.tabs.query({ url: allowed })).filter(isTarget);
+                    ? (observed && await isTarget(observed) ? [observed] : [])
+                    : await findTabs(allowed, command.source, command.session);
                 tabs.sort((a, b) => Number(b.active) - Number(a.active) ||
                     (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0));
                 const id = tabs[0]?.id;
@@ -97,7 +107,7 @@ function listenForCommands(profile) {
                         if (!response?.text)
                             continue;
                         const current = await chrome.tabs.get(id).catch(() => undefined);
-                        if (current && isTarget(current) && command.expires_at > Date.now()) {
+                        if (current && await isTarget(current) && command.expires_at > Date.now()) {
                             prompt = response;
                             ok = true;
                             break;
@@ -121,7 +131,7 @@ function listenForCommands(profile) {
                                     continue;
                                 await refreshTab(tab.id);
                                 const current = await chrome.tabs.get(tab.id).catch(() => undefined);
-                                if (current && isTarget(current)) {
+                                if (current && await isTarget(current)) {
                                     ok = true;
                                 }
                             }
@@ -133,7 +143,7 @@ function listenForCommands(profile) {
                 else if (command.kind === "reopen") {
                     const url = typeof command.url === "string" ? command.url : "";
                     const route = url ? identifyConversation(url) : undefined;
-                    const validUrl = !!route &&
+                    const validUrl = !!route && !!route.session &&
                         route.session === command.session &&
                         route.site + " · " + profile.slice(0, 8) === command.source &&
                         new URL(url).origin === ALLOWED_ORIGIN[route.site];
@@ -149,7 +159,7 @@ function listenForCommands(profile) {
                                 await refreshTab(id).catch(() => { });
                             }
                             const current = await chrome.tabs.get(id);
-                            ok = current.active && isTarget(current);
+                            ok = current.active && await isTarget(current);
                             if (ok)
                                 void enqueue(drain).catch(() => { });
                         }
@@ -171,7 +181,7 @@ function listenForCommands(profile) {
                 }
                 else if (id !== undefined &&
                     command.expires_at > Date.now() &&
-                    isTarget(await chrome.tabs.get(id))) {
+                    await isTarget(await chrome.tabs.get(id))) {
                     focus_issue = "tab_missing";
                     const tab = await chrome.tabs.update(id, { active: true });
                     if (!tab)
@@ -179,9 +189,10 @@ function listenForCommands(profile) {
                     focus_issue = "window_unavailable";
                     const focused = await focusWindow(tab.windowId);
                     const current = await chrome.tabs.get(id);
+                    const matches = await isTarget(current);
                     ok = !!focused?.focused && current.windowId === tab.windowId &&
-                        current.active && isTarget(current);
-                    if (!isTarget(current))
+                        current.active && matches;
+                    if (!matches)
                         focus_issue = "conversation_changed";
                 }
             }
@@ -219,7 +230,14 @@ chrome.runtime.onMessage.addListener((event, sender, respond) => {
         return;
     const tab = sender.tab.id;
     const key = "tab" + tab;
+    // Chrome can leave a tab active in an unfocused window. Capture its window
+    // state at receipt, before a slow native delivery can delay the queue.
+    const focused = event.payload?.viewed && sender.tab.active
+        ? chrome.windows.get(sender.tab.windowId).then(w => w.focused, () => false)
+        : false;
     void enqueue(async () => {
+        if (event.payload?.viewed)
+            event.payload.viewed = await focused;
         const stored = await chrome.storage.local.get(["profile", "queue", key]);
         const profile = stored.profile ?? crypto.randomUUID();
         const queue = stored.queue ?? [];
@@ -238,6 +256,19 @@ chrome.runtime.onMessage.addListener((event, sender, respond) => {
     }).then(() => respond(true), () => respond(false));
     return true;
 });
+// The window may regain focus while its selected tab remains unchanged.
+async function visitActiveTab(windowId) {
+    if (windowId === chrome.windows.WINDOW_ID_NONE)
+        return;
+    const url = chrome.runtime.getManifest().content_scripts?.[0]?.matches;
+    if (!url)
+        return;
+    const [tab] = await chrome.tabs.query({ windowId, active: true, url });
+    if (tab?.id !== undefined && tab.url && identifyConversation(tab.url))
+        await chrome.tabs.sendMessage(tab.id, { type: "aitm.visit" });
+}
+chrome.windows.onFocusChanged.addListener(id => void visitActiveTab(id).catch(() => { }));
+chrome.tabs.onActivated.addListener(({ windowId }) => void visitActiveTab(windowId).catch(() => { }));
 chrome.tabs.onRemoved.addListener((tab) => {
     void enqueue(async () => {
         const key = "tab" + tab;

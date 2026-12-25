@@ -1,10 +1,12 @@
 use super::*;
 use gpui::component::scroll::{Scrollbar, ScrollbarMode};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 const DISABLED_SETTING: &str = "disable-attention-hotkey";
 
 thread_local! {
+    // The panel can be closed and recreated while the shared feed keeps polling.
+    static CLEARED: RefCell<BTreeMap<Key, Cleared>> = const { RefCell::new(BTreeMap::new()) };
     static HOTKEY: Cell<bool> = const { Cell::new(false) };
     static PRESSED: Cell<bool> = const { Cell::new(false) };
     static ERROR_CODE: Cell<Option<i32>> = const { Cell::new(None) };
@@ -45,6 +47,16 @@ pub(super) fn registration_error() -> Option<String> {
     ERROR_CODE
         .get()
         .map(|code| format_register_error(code, locale()))
+}
+
+pub(super) fn refresh_passive(c: &mut App) {
+    // AppKit can suspend the display link for a window ordered behind Monitor.
+    if let Some(window) = WINDOW.get() {
+        let _ = window.update(c, |_, w, c| {
+            w.refresh();
+            w.draw(c).clear(c);
+        });
+    }
 }
 
 pub(super) fn refresh_locale(c: &mut App) {
@@ -112,10 +124,19 @@ pub(super) fn dispatch(c: &mut App) {
 }
 
 pub(super) fn show(c: &mut App) {
+    let passive = background_qa();
     if let Some(window) = WINDOW.get()
-        && window.update(c, |_, w, _| w.activate_window()).is_ok()
+        && window
+            .update(c, |_, w, _| {
+                if !passive {
+                    w.activate_window()
+                }
+            })
+            .is_ok()
     {
-        c.activate(true);
+        if !passive {
+            c.activate(true);
+        }
         return;
     }
     let feed = c.global::<Desktop>().feed.clone();
@@ -129,22 +150,33 @@ pub(super) fn show(c: &mut App) {
         ),
         c,
     );
-    c.activate(true);
+    if !passive {
+        c.activate(true);
+    }
     let window = gpui::open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
+            focus: !passive,
+            show: !passive,
             is_resizable: false,
             is_minimizable: false,
             ..Default::default()
         },
         c,
-        |w, c| c.new(|c| Attention::new(feed, w, c)),
+        |w, c| {
+            if passive {
+                show_passive_window(w);
+            }
+            c.new(|c| Attention::new(feed, w, c))
+        },
     );
     if let Ok((window, view)) = window {
         WINDOW.set(Some(window));
         let _ = window.update(c, |_, w, c| {
-            w.activate_window();
+            if !passive {
+                w.activate_window();
+            }
             view.update(c, |view, c| view.focus.focus(w, c));
         });
     }
@@ -161,6 +193,7 @@ fn matches_key(s: &Session, key: &Key) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Group {
     Response,
+    Web,
     Result,
 }
 
@@ -174,6 +207,7 @@ impl Group {
     fn label_for(self, loc: Locale) -> &'static str {
         match self {
             Self::Response => tr_for(loc, Msg::CommonNeedsResponse),
+            Self::Web => tr_for(loc, Msg::AttentionUnvisitedWeb),
             Self::Result => tr_for(loc, Msg::CommonUnreadResults),
         }
     }
@@ -181,45 +215,103 @@ impl Group {
     fn badge_label(self) -> &'static str {
         match self {
             Self::Response => tr(Msg::CommonNeedsResponse),
+            Self::Web => tr(Msg::AttentionUnvisited),
             Self::Result => tr(Msg::CommonUnreadResult),
         }
     }
 }
 
+// Clear only the events represented by the rendered rows. Feed timestamps
+// advance on heartbeats, so identify waits by their transition and results by ID.
+#[derive(Default)]
+struct Cleared {
+    wait: Option<(Phase, i64, String)>,
+    results: BTreeSet<String>,
+}
+
+fn wait_key(s: &Session) -> (Phase, i64, String) {
+    let phase = s.phase();
+    let run = s.current().filter(|run| run.phase == phase);
+    (
+        phase,
+        run.map_or(s.progress, |run| run.at),
+        run.map_or_else(String::new, |run| run.request.clone()),
+    )
+}
+
+fn clear_rows(rows: &[Rc<Session>]) {
+    CLEARED.with_borrow_mut(|cleared| {
+        for s in rows {
+            let entry = cleared.entry(key(s)).or_default();
+            entry.wait = Some(wait_key(s));
+            entry.results.extend(s.results.keys().cloned());
+        }
+    });
+}
+
+fn listed_results(s: &Session, web: bool) -> (Option<(&str, i64)>, usize) {
+    CLEARED.with_borrow(|cleared| {
+        let hidden = cleared.get(&key(s));
+        s.results
+            .iter()
+            .filter_map(|(id, ack)| {
+                if hidden.is_some_and(|h| h.results.contains(id)) {
+                    return None;
+                }
+                let result = s.result_observations.get(id);
+                let include = match result.and_then(|r| r.web_visited) {
+                    Some(visited) => web && !visited,
+                    None => !web && !ack,
+                };
+                include.then(|| (id.as_str(), result.map_or(0, |r| r.at)))
+            })
+            .fold((None, 0), |(latest, count), item| {
+                let newest = latest.filter(|(_, at)| *at > item.1).or(Some(item));
+                (newest, count + 1)
+            })
+    })
+}
+
+fn latest_result(s: &Session, web: bool) -> Option<(&str, i64)> {
+    listed_results(s, web).0
+}
+
 fn latest_unread(s: &Session) -> Option<(&str, i64)> {
-    s.results
-        .iter()
-        .filter(|(_, ack)| !**ack)
-        .map(|(id, _)| {
-            (
-                id.as_str(),
-                s.result_observations.get(id).map_or(0, |r| r.at),
-            )
-        })
-        .max_by_key(|(_, at)| *at)
+    latest_result(s, false)
 }
 
 fn entries(feed: &Feed) -> Vec<(Group, &Session)> {
     if feed.status.is_some() {
         return Vec::new();
     }
-    let (mut responses, mut results) = (Vec::new(), Vec::new());
+    let (mut responses, mut web, mut results) = (Vec::new(), Vec::new(), Vec::new());
     for s in feed.data.sessions.iter() {
         if feed.data.is_paused(&s.source) {
             continue;
         }
         let s = s.as_ref();
-        if s.connected() && monitor::category(s) == 0 {
+        if s.connected()
+            && monitor::category(s) == 0
+            && !CLEARED.with_borrow(|map| {
+                map.get(&key(s))
+                    .is_some_and(|h| h.wait.as_ref() == Some(&wait_key(s)))
+            })
+        {
             responses.push(s);
+        } else if let Some((_, at)) = latest_result(s, true) {
+            web.push((at, s));
         } else if let Some((_, at)) = latest_unread(s) {
             results.push((at, s));
         }
     }
     monitor::sort_sessions(&mut responses);
-    results.sort_by(|(a, sa), (b, sb)| b.cmp(a).then_with(|| sa.name().cmp(sb.name())));
+    for group in [&mut web, &mut results] {
+        group.sort_by(|(a, sa), (b, sb)| b.cmp(a).then_with(|| sa.name().cmp(sb.name())));
+    }
     responses
         .into_iter()
         .map(|s| (Group::Response, s))
+        .chain(web.into_iter().map(|(_, s)| (Group::Web, s)))
         .chain(results.into_iter().map(|(_, s)| (Group::Result, s)))
         .collect()
 }
@@ -434,7 +526,9 @@ impl Attention {
                     if this.selected.as_ref() == Some(&id) {
                         this.error = Some(error);
                         c.defer(move |c| {
-                            if window.update(c, |_, w, _| w.activate_window()).is_ok() {
+                            if !background_qa()
+                                && window.update(c, |_, w, _| w.activate_window()).is_ok()
+                            {
                                 c.activate(true);
                             }
                         });
@@ -448,6 +542,18 @@ impl Attention {
             });
         })
         .detach();
+    }
+
+    fn clear_all(&mut self, rows: &[Rc<Session>], c: &mut Context<Self>) {
+        if self.pending {
+            return;
+        }
+        clear_rows(rows);
+        self.error = None;
+        self.feedback = None;
+        self.selected = entries(self.feed.read(c)).first().map(|(_, s)| key(s));
+        self.selected_item = self.selected.as_ref().map(|_| 0);
+        c.notify();
     }
 
     fn confirm_result(&mut self, c: &mut Context<Self>) {
@@ -499,7 +605,7 @@ impl Attention {
                                 if let Some(checked) = s.results.get_mut(&result_id) {
                                     *checked = true;
                                 }
-                                remaining = unread_count(s);
+                                remaining = listed_results(s, false).1;
                             }));
                             c.notify();
                             remaining
@@ -578,13 +684,22 @@ impl Render for Attention {
             .overflow_y_scroll()
             .track_scroll(&self.scroll);
         let at = now();
+        let web_count = entry_keys
+            .iter()
+            .filter(|(group, _)| *group == Group::Web)
+            .count();
+        let mut previous_group = None;
+        let mut displayed = Vec::with_capacity(entry_keys.len());
         for (group, id) in &entry_keys {
-            let Some(s) = feed_data.sessions.iter().find(|s| matches_key(s, id)) else {
+            let Some(session) = feed_data.get_session_rc(&id.0, &id.1) else {
                 continue;
             };
+            displayed.push(session.clone());
+            let s = session.as_ref();
             let group = *group;
             let color = match group {
                 Group::Response => AMBER,
+                Group::Web => ACCENT,
                 Group::Result => BLUE,
             };
             let active = self.selected.as_ref() == Some(id);
@@ -592,18 +707,20 @@ impl Render for Attention {
             let source = source_label(s);
             let branch = branch_label(s);
             let phase = s.phase();
+            let (latest, count) = listed_results(s, group == Group::Web);
             let state = match group {
+                Group::Web => tr(Msg::AttentionUnvisited).to_owned(),
                 Group::Result => plural(
                     Msg::CommonUnreadCountOne,
                     Msg::CommonUnreadCountOther,
-                    unread_count(s),
+                    count,
                 ),
                 Group::Response => monitor::waiting_reason(s)
                     .unwrap_or(phase.label())
                     .to_owned(),
             };
-            let since = if group == Group::Result {
-                latest_unread(s).map_or(0, |(_, at)| at)
+            let since = if group != Group::Response {
+                latest.map_or(0, |(_, at)| at)
             } else {
                 s.current()
                     .filter(|run| run.phase == phase)
@@ -636,12 +753,12 @@ impl Render for Attention {
                     }
                     parts.join(" · ")
                 }
-                Group::Result => {
+                Group::Result | Group::Web => {
                     let mut parts = Vec::new();
                     if let Some(ref age) = age {
                         parts.push(fmt(Msg::AttentionCompletedAgo, &[("age", age)]));
                     }
-                    if unread_count(s) > 1 || parts.is_empty() {
+                    if (group == Group::Result && count > 1) || parts.is_empty() {
                         parts.push(state.clone());
                     }
                     if origin.is_none()
@@ -705,6 +822,7 @@ impl Render for Attention {
                 right_actions = right_actions.child(
                     row()
                         .id("attention-return")
+                        .accessibility_id("attention-return")
                         .role(Role::Button)
                         .aria_label(action)
                         .h(px(density::PRIMARY_CTA_H))
@@ -724,7 +842,7 @@ impl Render for Attention {
                         })
                         .child(txt(cta_label, 12., ACCENT_INK).font_weight(FontWeight::BOLD)),
                 );
-            } else if group == Group::Response {
+            } else if group != Group::Result {
                 let open_id = id.clone();
                 let ax_open_id = id.clone();
                 let open_view = c.weak_entity();
@@ -758,6 +876,7 @@ impl Render for Attention {
 
             let item = row()
                 .id(SharedString::from(format!("attention:{}:{}", id.0, id.1)))
+                .accessibility_id(SharedString::from(format!("attention:{}:{}", id.0, id.1)))
                 .role(Role::Button)
                 .aria_label(format!("{name}, {context}, {state}, {action}"))
                 .tooltip(tip(context))
@@ -838,9 +957,37 @@ impl Render for Attention {
                         }),
                 )
                 .child(right_actions);
-            list = list.child(item);
+            if group == Group::Web && previous_group != Some(group) {
+                // Keep the heading in the row so keyboard and scroll indices match.
+                list = list.child(
+                    col()
+                        .flex_none()
+                        .gap(px(5.))
+                        .child(
+                            txt(
+                                format!("{} · {web_count}", tr(Msg::AttentionUnvisitedWeb)),
+                                12.,
+                                ACCENT,
+                            )
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .id("attention-web-count")
+                            .role(Role::Heading)
+                            .accessibility_id("attention-web-count")
+                            .aria_label(format!(
+                                "{} · {web_count}",
+                                tr(Msg::AttentionUnvisitedWeb)
+                            )),
+                        )
+                        .child(item),
+                );
+            } else {
+                list = list.child(item);
+            }
+            previous_group = Some(group);
         }
 
+        let clear_view = c.weak_entity();
+        let clear_rows_ax = displayed.clone();
         let footer_msg = self.error.as_deref().or(self.feedback.as_deref());
         let item_count_label = plural(
             Msg::AttentionItemCountOne,
@@ -879,6 +1026,10 @@ impl Render for Attention {
                 .when(!entry_keys.is_empty(), |header| {
                     header.child(
                         row()
+                            .id("attention-count")
+                            .role(Role::Label)
+                            .accessibility_id("attention-count")
+                            .aria_label(item_count_label.clone())
                             .h(px(20.))
                             .px(px(7.))
                             .rounded(px(99.))
@@ -891,14 +1042,57 @@ impl Render for Attention {
                     )
                 })
                 .child(div().flex_1())
+                .when(registered(), |header| {
+                    header.child(
+                        row()
+                            .gap(px(3.))
+                            .id("attention-shortcut")
+                            .child(kbd("⌃"))
+                            .child(kbd("⌥"))
+                            .child(kbd("⌘"))
+                            .child(kbd("A"))
+                            .tooltip(tip(tr(Msg::AttentionGlobalShortcut))),
+                    )
+                })
+                .when(!entry_keys.is_empty() && !self.pending, |header| {
+                    header.child(
+                        row()
+                            .id("attention-clear-all")
+                            .accessibility_id("attention-clear-all")
+                            .role(Role::Button)
+                            .aria_label(tr(Msg::AttentionClearAll))
+                            .h(px(density::CONTROL_H))
+                            .px(px(9.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(CONTROL_BORDER))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(HOVER)))
+                            .on_click(
+                                c.listener(move |this, _, _, c| this.clear_all(&displayed, c)),
+                            )
+                            .on_a11y_action(AccessibleAction::Click, move |_, _, c| {
+                                let _ = clear_view
+                                    .update(c, |this, c| this.clear_all(&clear_rows_ax, c));
+                            })
+                            .child(txt(tr(Msg::AttentionClearAll), 12., TEXT)),
+                    )
+                })
                 .child(
                     row()
-                        .gap(px(3.))
-                        .child(kbd("⌃"))
-                        .child(kbd("⌥"))
-                        .child(kbd("⌘"))
-                        .child(kbd("A"))
-                        .child(txt(tr(Msg::AttentionGlobalShortcut), 11., MUTED).ml(px(3.))),
+                        .id("attention-close")
+                        .accessibility_id("attention-close")
+                        .role(Role::Button)
+                        .aria_label(tr(Msg::CommonClose))
+                        .tooltip(tip(tr(Msg::CommonClose)))
+                        .size(px(28.))
+                        .justify_center()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(HOVER)))
+                        .on_click(|_, w, _| w.remove_window())
+                        .on_a11y_action(AccessibleAction::Click, |_, w, _| w.remove_window())
+                        .child(glyph("x", TEXT, 15.)),
                 ),
         )
         .child(if entry_keys.is_empty() {
@@ -1012,6 +1206,92 @@ mod tests {
     use super::{Feed, entries, feed::FeedSnapshot, latest_unread};
     use aitm::{AgentState, Session, Snapshot};
     use std::{collections::BTreeMap, rc::Rc};
+
+    #[test]
+    fn visits_and_clear_are_scoped_to_the_displayed_events() {
+        use super::{Group, clear_rows};
+        use aitm::ResultObservation;
+        let at = super::now();
+        let make = |source: &str, visited: Option<bool>| Session {
+            source: source.into(),
+            id: "same".into(),
+            results: [("first".into(), false), ("second".into(), false)].into(),
+            result_observations: ["first", "second"]
+                .into_iter()
+                .map(|id| {
+                    (
+                        id.into(),
+                        ResultObservation {
+                            at,
+                            evidence: String::new(),
+                            web_visited: visited,
+                        },
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut sessions = vec![
+            make("Gemini · 1234abcd", Some(false)),
+            make("Grok · 1234abcd", Some(false)),
+            make("ChatGPT · 1234abcd", Some(true)),
+            make("Claude · 1234abcd", None),
+            Session {
+                source: "Waiting".into(),
+                id: "same".into(),
+                agent_state: Some(AgentState::Blocked),
+                agent_state_at: at,
+                observers: [("hook".into(), true)].into(),
+                observed: [("hook".into(), at)].into(),
+                ..Default::default()
+            },
+        ];
+        let feed_for = |sessions: Vec<Session>| {
+            let mut feed = Feed::new();
+            feed.status = None;
+            feed.data = Rc::new(FeedSnapshot::from_snapshot(Snapshot {
+                sessions,
+                ..Default::default()
+            }));
+            feed
+        };
+        let feed = feed_for(sessions.clone());
+        let rows = entries(&feed);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.iter().filter(|(g, _)| *g == Group::Web).count(), 2);
+        let visible = rows
+            .iter()
+            .map(|(_, s)| feed.data.get_session_rc(&s.source, &s.id).unwrap())
+            .collect::<Vec<_>>();
+        clear_rows(&visible);
+        assert!(entries(&feed).is_empty());
+        assert!(feed.data.sessions[0].unread());
+        assert_eq!(feed.data.sessions[4].agent_state, Some(AgentState::Blocked));
+        for s in &mut sessions {
+            s.last += 100;
+            s.agent_state_at += 100;
+        }
+        assert!(entries(&feed_for(sessions.clone())).is_empty());
+        let web = &mut sessions[0];
+        web.results.insert("fresh".into(), false);
+        web.result_observations.insert(
+            "fresh".into(),
+            ResultObservation {
+                at: at + 1,
+                evidence: String::new(),
+                web_visited: Some(false),
+            },
+        );
+        sessions[3].results.insert("fresh".into(), false);
+        sessions[4].progress += 1;
+        let next = feed_for(sessions);
+        let rows = entries(&next);
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows[0].0 == Group::Response && rows[1].0 == Group::Web && rows[2].0 == Group::Result
+        );
+        super::CLEARED.with_borrow_mut(|hidden| hidden.clear());
+    }
 
     #[test]
     fn refreshing_the_queue_keeps_identity_then_uses_the_nearest_row() {

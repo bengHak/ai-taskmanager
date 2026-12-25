@@ -57,6 +57,15 @@ bool aitm_show_passive_window(void *nativeView) {
     }
     if (class_getSuperclass(passive) != base) return false;
     object_setClass(window, passive);
+    // GPUI looks up its window state on its own class during deallocation.
+    // Restore that class once this passive window has begun closing.
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    __block __weak id observer;
+    observer = [center addObserverForName:NSWindowWillCloseNotification object:window queue:nil
+                               usingBlock:^(NSNotification *note) {
+        [NSNotificationCenter.defaultCenter removeObserver:observer];
+        if (object_getClass(note.object) == passive) object_setClass(note.object, base);
+    }];
     window.ignoresMouseEvents = YES;
     window.collectionBehavior |= NSWindowCollectionBehaviorIgnoresCycle;
     if (window.canBecomeKeyWindow || window.canBecomeMainWindow || !window.ignoresMouseEvents)

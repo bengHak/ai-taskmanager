@@ -45,9 +45,9 @@ function createTurnDetector() {
             const result = unit("assistant")?.dataset.chatgptSearchMessageIds?.split(",")[0] || "";
             const state = block.dataset.talvtTurnState;
             if (state === "complete" && result)
-                return { request, result, state: "ready" };
+                return { anchor: block, request, result, state: "ready" };
             if (state === "in_progress" || active)
-                return { request, result, state: "generating" };
+                return { anchor: block, request, result, state: "generating" };
             return;
         }
         const turns = [
@@ -70,6 +70,7 @@ function createTurnDetector() {
         const complete = reply?.querySelector('[data-testid="copy-turn-action-button"]');
         return {
             request,
+            anchor: user,
             result: reply?.dataset.turnId || request,
             state: active ? "generating" : complete ? "ready" : "submitted",
         };
@@ -77,21 +78,21 @@ function createTurnDetector() {
     const domIds = new WeakMap();
     // A document-local identity is used where a provider omits a stable response ID.
     // Such requests intentionally remain separate across tab reloads.
-    function observedId(node) {
-        const stable = node.getAttribute("data-message-id") || node.id;
-        if (stable)
-            return stable;
+    function observedId(node, fallback) {
         let id = domIds.get(node);
         if (!id) {
-            id = crypto.randomUUID();
+            id = node.getAttribute("data-message-id") || node.id ||
+                node.closest(".conversation-container[id], [data-scroll-anchor-root][id^='response-']")?.id ||
+                fallback || crypto.randomUUID();
             domIds.set(node, id);
         }
         return id;
     }
     const replySelectors = {
         Gemini: {
+            user: "user-query",
             reply: "model-response",
-            stop: 'button[data-test-id="stop-button"],button.stop',
+            stop: 'button[data-test-id="stop-button"],button.stop,button[aria-label="Stop response"]',
             done: [
                 'button[data-test-id="copy-button"]',
                 'button[aria-label="Copy response"]',
@@ -105,6 +106,7 @@ function createTurnDetector() {
             ].join(","),
         },
         Claude: {
+            user: "",
             reply: "[data-is-streaming],.font-claude-response",
             stop: [
                 'button[aria-label="Stop response"]',
@@ -129,8 +131,10 @@ function createTurnDetector() {
             ].join(","),
         },
         Grok: {
+            user: '[data-message-author-role="user"],[data-testid="user-message"]',
             reply: '[data-message-author-role="assistant"],[data-testid="assistant-message"]',
             stop: [
+                'button[data-testid="stop-button"]',
                 'button[aria-label="Stop generating"]',
                 'button[aria-label="생성 중지"]',
                 'button[aria-label="生成を停止"]',
@@ -142,6 +146,8 @@ function createTurnDetector() {
             done: [
                 'button[aria-label="Copy response"]',
                 'button[data-testid="copy-message"]',
+                'button[data-testid="copy-response"]',
+                '[role="toolbar"] button[aria-label="Copy"]',
                 'button[aria-label="응답 복사"]',
                 'button[aria-label="回答をコピー"]',
                 'button[aria-label="复制回答"]',
@@ -156,15 +162,25 @@ function createTurnDetector() {
         const rules = replySelectors[site];
         if (!rules)
             return;
-        const last = Array.from(root.querySelectorAll(rules.reply)).at(-1);
-        if (!last)
+        // A stop control belongs to the newest submission, even before its reply
+        // mounts. Never reuse the preceding answer's completion controls.
+        const user = rules.user ? [...root.querySelectorAll(rules.user)].at(-1) : undefined;
+        const last = [...root.querySelectorAll(rules.reply)].at(-1);
+        const reply = user && last && !(user.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING)
+            ? undefined : last;
+        const anchor = user ?? reply;
+        if (!anchor)
             return;
-        const id = observedId(last);
-        if (last.getAttribute("data-is-streaming") === "true" ||
+        const request = observedId(anchor);
+        const result = reply ? observedId(reply, request) : "";
+        if (reply?.getAttribute("data-is-streaming") === "true" ||
+            reply?.getAttribute("aria-busy") === "true" ||
             root.querySelector(rules.stop))
-            return { request: id, result: id, state: "generating" };
-        if (last.querySelector(rules.done))
-            return { request: id, result: id, state: "ready" };
+            return { anchor, request, result, state: "generating" };
+        if (reply?.querySelector(rules.done))
+            return { anchor, request, result, state: "ready" };
+        if (user && !reply)
+            return { anchor, request, result, state: "submitted" };
         return;
     }
     function precedesCurrentTurn(root, site, previous, current) {
@@ -186,7 +202,8 @@ function createTurnDetector() {
             const rules = replySelectors[site];
             if (!rules)
                 return false;
-            ids = [...root.querySelectorAll(rules.reply)].map(observedId);
+            const users = rules.user ? [...root.querySelectorAll(rules.user)] : [];
+            ids = (users.length ? users : [...root.querySelectorAll(rules.reply)]).map(node => observedId(node));
         }
         const index = ids.indexOf(previous);
         return index >= 0 && ids.indexOf(current) > index;

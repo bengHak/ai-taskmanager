@@ -1672,6 +1672,23 @@ fn background_qa() -> bool {
         && std::env::var_os("AITM_HOME").is_some_and(|home| !home.is_empty())
 }
 
+#[cfg(target_os = "macos")]
+fn show_passive_window(w: &mut Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    unsafe extern "C" {
+        fn aitm_show_passive_window(view: *mut std::ffi::c_void) -> bool;
+    }
+    let handle = HasWindowHandle::window_handle(w).expect("QA window handle");
+    let RawWindowHandle::AppKit(view) = handle.as_raw() else {
+        panic!("Expected an AppKit QA window");
+    };
+    // The borrowed GPUI view is live on AppKit's main thread.
+    assert!(
+        unsafe { aitm_show_passive_window(view.ns_view.as_ptr()) },
+        "Cannot guarantee a passive QA window"
+    );
+}
+
 fn open_board(c: &mut App, route: Option<Route>) {
     let desktop = c.global::<Desktop>();
     if let Some((window, board)) = desktop.board.clone() {
@@ -1736,19 +1753,7 @@ fn open_new_board(c: &mut App, route: Option<Route>) {
         |w, c| {
             #[cfg(target_os = "macos")]
             if passive {
-                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                unsafe extern "C" {
-                    fn aitm_show_passive_window(view: *mut std::ffi::c_void) -> bool;
-                }
-                let handle = HasWindowHandle::window_handle(w).expect("QA window handle");
-                let RawWindowHandle::AppKit(view) = handle.as_raw() else {
-                    panic!("Expected an AppKit QA window");
-                };
-                // The borrowed GPUI view is live on AppKit's main thread.
-                assert!(
-                    unsafe { aitm_show_passive_window(view.ns_view.as_ptr()) },
-                    "Cannot guarantee a passive QA window"
-                );
+                show_passive_window(w);
             }
             c.new(|c| {
                 let mut board = Board::new(w, c, &feed, &updater);

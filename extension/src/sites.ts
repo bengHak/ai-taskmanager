@@ -1,20 +1,28 @@
-// Shared by the isolated content script and the MV3 worker. Only canonical
-// conversation paths are eligible for observation and tab activation.
+// Shared by the isolated content script and the MV3 worker. An empty session
+// denotes a composer route. Only a rendered turn can create a temporary binding.
 function identifyConversation(
   rawUrl: string,
 ): { site: string; session: string } | undefined {
+  if (!URL.canParse(rawUrl)) return;
   const url = new URL(rawUrl);
-  if (url.protocol !== "https:") return;
-  const sites: Record<string, [string, RegExp]> = {
+  if (url.protocol !== "https:" || url.username || url.password) return;
+  const sites: Record<string, [string, RegExp, RegExp?]> = {
     "chatgpt.com": ["ChatGPT", /^\/c\/([a-zA-Z0-9-]+)\/?$/],
     "gemini.google.com": [
       "Gemini",
       /^\/(?:u\/\d+\/)?app\/([a-zA-Z0-9_-]+)\/?$/,
+      /^\/(?:u\/\d+\/)?app\/?$/,
     ],
     "claude.ai": ["Claude", /^\/chat\/([a-zA-Z0-9-]+)\/?$/],
-    "grok.com": ["Grok", /^\/c(?:hat)?\/([a-zA-Z0-9-]+)\/?$/],
+    "grok.com": [
+      "Grok",
+      /^\/c(?:hat)?\/([a-zA-Z0-9-]+)\/?$/,
+      /^\/(?:chat\/?)?$/,
+    ],
   };
-  const rule = sites[url.host];
-  const session = rule && url.pathname.match(rule[1])?.[1];
-  return session ? { site: rule[0], session } : undefined;
+  if (!Object.hasOwn(sites, url.host)) return;
+  const [site, path, composer] = sites[url.host];
+  if (composer?.test(url.pathname)) return { site, session: "" };
+  const session = url.pathname.match(path)?.[1];
+  if (session && session.length <= 128) return { site, session };
 }

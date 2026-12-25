@@ -177,7 +177,7 @@ def main():
             "   AITM.app in ~/Applications\n"
             "     python3 configure.py chrome --register \\\n"
             '       --binary "$HOME/Applications/AITM.app/Contents/MacOS/aitm" --extension-id EXTENSION_ID\n\n'
-            "After registration, open or reload an existing ChatGPT conversation in Chrome.\n"
+            "After registration, open or reload a ChatGPT, Claude, Gemini or Grok conversation in Chrome.\n"
             "Its title should appear in Monitor.\n"
             "Remove Chrome native host registration without Python\n"
             "In Terminal, run the command for the location where you installed AITM.app.\n"

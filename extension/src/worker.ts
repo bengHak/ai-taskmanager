@@ -7,7 +7,7 @@ interface Wire {
   kind: string;
   session_id: string;
   observed_at: string;
-  payload?: object;
+  payload?: { viewed?: boolean };
 }
 
 declare function importScripts(...urls: string[]): void;
@@ -29,6 +29,21 @@ function listenForCommands(profile: string) {
     void chrome.runtime.lastError;
     if (browserPort === port) browserPort = undefined;
   });
+  // Composer URLs are shared by every new chat. Ask the isolated content
+  // script for its document-specific binding before focusing or refreshing.
+  async function matchesTarget(tab: chrome.tabs.Tab, source: string, session: string) {
+    const route = tab.url && identifyConversation(tab.url);
+    if (!route || route.site + " · " + profile.slice(0, 8) !== source) return false;
+    if (route.session) return route.session === session;
+    if (tab.id === undefined || tab.discarded || !session.startsWith("new:")) return false;
+    return (await chrome.tabs.sendMessage(tab.id, { type: "aitm.matches", session })
+      .catch(() => false)) === true;
+  }
+  async function findTabs(url: string[], source: string, session: string) {
+    const candidates = await chrome.tabs.query({ url });
+    const matches = await Promise.all(candidates.map(t => matchesTarget(t, source, session)));
+    return candidates.filter((_, index) => matches[index]);
+  }
   port.onMessage.addListener(async (command) => {
     let ok = command.kind === "ping";
     let tab: "matching" | "missing" | "discarded" | undefined;
@@ -37,10 +52,7 @@ function listenForCommands(profile: string) {
       try {
         const matches = chrome.runtime.getManifest().content_scripts?.[0]?.matches;
         if (matches) {
-          const tabs = (await chrome.tabs.query({ url: matches })).filter((candidate) => {
-            const route = candidate.url && identifyConversation(candidate.url);
-            return route && route.session === session && route.site + " · " + profile.slice(0, 8) === source;
-          });
+          const tabs = await findTabs(matches, source, session);
           tab = !tabs.length ? "missing" : tabs.some(t => !t.discarded) ? "matching" : "discarded";
         }
       } catch { /* Older or restricted profiles can still answer the bridge ping. */ }
@@ -63,14 +75,8 @@ function listenForCommands(profile: string) {
         const script = chrome.runtime.getManifest().content_scripts?.[0];
         const allowed = script?.matches;
         if (!allowed) throw Error("missing sites");
-        const isTarget = (tab: chrome.tabs.Tab) => {
-          const route = tab.url && identifyConversation(tab.url);
-          return (
-            !!route &&
-            route.session === command.session &&
-            route.site + " · " + profile.slice(0, 8) === command.source
-          );
-        };
+        const isTarget = (tab: chrome.tabs.Tab) =>
+          matchesTarget(tab, command.source, command.session);
         const refreshTab = async (tabId: number) => {
           const response = await chrome.tabs
             .sendMessage(tabId, { type: "aitm.refresh" })
@@ -96,8 +102,8 @@ function listenForCommands(profile: string) {
           focus_issue = !observed ? "tab_missing" : "conversation_changed";
         }
         const tabs = command.kind === "focus_tab"
-          ? (observed && isTarget(observed) ? [observed] : [])
-          : (await chrome.tabs.query({ url: allowed })).filter(isTarget);
+          ? (observed && await isTarget(observed) ? [observed] : [])
+          : await findTabs(allowed, command.source, command.session);
         tabs.sort(
           (a, b) =>
             Number(b.active) - Number(a.active) ||
@@ -115,7 +121,7 @@ function listenForCommands(profile: string) {
             }).catch(() => undefined);
             if (!response?.text) continue;
             const current = await chrome.tabs.get(id).catch(() => undefined);
-            if (current && isTarget(current) && command.expires_at > Date.now()) {
+            if (current && await isTarget(current) && command.expires_at > Date.now()) {
               prompt = response;
               ok = true;
               break;
@@ -134,7 +140,7 @@ function listenForCommands(profile: string) {
                 if (tab.id === undefined) continue;
                 await refreshTab(tab.id);
                 const current = await chrome.tabs.get(tab.id).catch(() => undefined);
-                if (current && isTarget(current)) {
+                if (current && await isTarget(current)) {
                   ok = true;
                 }
               }
@@ -145,7 +151,7 @@ function listenForCommands(profile: string) {
           const url = typeof command.url === "string" ? command.url : "";
           const route = url ? identifyConversation(url) : undefined;
           const validUrl =
-            !!route &&
+            !!route && !!route.session &&
             route.session === command.session &&
             route.site + " · " + profile.slice(0, 8) === command.source &&
             new URL(url).origin === ALLOWED_ORIGIN[route.site];
@@ -160,7 +166,7 @@ function listenForCommands(profile: string) {
                 await refreshTab(id).catch(() => {});
               }
               const current = await chrome.tabs.get(id);
-              ok = current.active && isTarget(current);
+              ok = current.active && await isTarget(current);
               if (ok) void enqueue(drain).catch(() => {});
             } else {
               focus_issue = "window_unavailable";
@@ -179,7 +185,7 @@ function listenForCommands(profile: string) {
         } else if (
           id !== undefined &&
           command.expires_at > Date.now() &&
-          isTarget(await chrome.tabs.get(id))
+          await isTarget(await chrome.tabs.get(id))
         ) {
           focus_issue = "tab_missing";
           const tab = await chrome.tabs.update(id, { active: true });
@@ -187,9 +193,10 @@ function listenForCommands(profile: string) {
           focus_issue = "window_unavailable";
           const focused = await focusWindow(tab.windowId);
           const current = await chrome.tabs.get(id);
+          const matches = await isTarget(current);
           ok = !!focused?.focused && current.windowId === tab.windowId &&
-            current.active && isTarget(current);
-          if (!isTarget(current)) focus_issue = "conversation_changed";
+            current.active && matches;
+          if (!matches) focus_issue = "conversation_changed";
         }
       } catch {
         ok = false;
@@ -229,7 +236,13 @@ chrome.runtime.onMessage.addListener((event: Wire, sender, respond) => {
   if (new URL(sender.url).origin !== ALLOWED_ORIGIN[site]) return;
   const tab = sender.tab.id;
   const key = "tab" + tab;
+  // Chrome can leave a tab active in an unfocused window. Capture its window
+  // state at receipt, before a slow native delivery can delay the queue.
+  const focused = event.payload?.viewed && sender.tab.active
+    ? chrome.windows.get(sender.tab.windowId).then(w => w.focused, () => false)
+    : false;
   void enqueue(async () => {
+    if (event.payload?.viewed) event.payload.viewed = await focused;
     const stored = await chrome.storage.local.get(["profile", "queue", key]);
     const profile =
       (stored.profile as string | undefined) ?? crypto.randomUUID();
@@ -255,6 +268,18 @@ chrome.runtime.onMessage.addListener((event: Wire, sender, respond) => {
   );
   return true;
 });
+
+// The window may regain focus while its selected tab remains unchanged.
+async function visitActiveTab(windowId: number) {
+  if (windowId === chrome.windows.WINDOW_ID_NONE) return;
+  const url = chrome.runtime.getManifest().content_scripts?.[0]?.matches;
+  if (!url) return;
+  const [tab] = await chrome.tabs.query({ windowId, active: true, url });
+  if (tab?.id !== undefined && tab.url && identifyConversation(tab.url))
+    await chrome.tabs.sendMessage(tab.id, { type: "aitm.visit" });
+}
+chrome.windows.onFocusChanged.addListener(id => void visitActiveTab(id).catch(() => {}));
+chrome.tabs.onActivated.addListener(({ windowId }) => void visitActiveTab(windowId).catch(() => {}));
 
 chrome.tabs.onRemoved.addListener((tab) => {
   void enqueue(async () => {

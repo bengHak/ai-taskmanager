@@ -108,9 +108,13 @@ impl AgentState {
 pub enum BrowserTurn {
     Submitted {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        viewed: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
     },
     Generating {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        viewed: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
     },
@@ -118,15 +122,24 @@ pub enum BrowserTurn {
         result_id: String,
         historical: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        viewed: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
     },
 }
 impl BrowserTurn {
+    fn viewed(&self) -> Option<bool> {
+        match self {
+            Self::Submitted { viewed, .. }
+            | Self::Generating { viewed, .. }
+            | Self::Ready { viewed, .. } => *viewed,
+        }
+    }
     fn title(&self) -> Option<&str> {
         match self {
-            Self::Submitted { title } | Self::Generating { title } | Self::Ready { title, .. } => {
-                title.as_deref()
-            }
+            Self::Submitted { title, .. }
+            | Self::Generating { title, .. }
+            | Self::Ready { title, .. } => title.as_deref(),
         }
     }
 }
@@ -313,6 +326,9 @@ pub struct Mark {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResultObservation {
+    /// None for legacy observations and clients without foreground evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_visited: Option<bool>,
     pub at: i64,
     pub evidence: String,
 }
@@ -712,6 +728,17 @@ impl Session {
         }
         self.apply_change(e, &Change::Snapshot);
         let phase = self.runs.get(&e.run_id).map(|run| run.phase);
+        let track_visits = matches!(self.browser_site(), Some("ChatGPT" | "Gemini" | "Grok"));
+        // A visit covers earlier completed answers in the same conversation.
+        // A visit while generating cannot mark the upcoming answer as seen.
+        if track_visits && turn.viewed() == Some(true) {
+            let at = e.observed_at.timestamp_millis();
+            for result in self.result_observations.values_mut() {
+                if result.at <= at && result.web_visited == Some(false) {
+                    result.web_visited = Some(true);
+                }
+            }
+        }
         match turn {
             BrowserTurn::Submitted { .. } if phase.is_none() => {
                 self.apply_change(e, &Change::Submitted)
@@ -722,9 +749,11 @@ impl Session {
             BrowserTurn::Ready {
                 result_id,
                 historical,
+                viewed,
                 ..
             } => {
-                if !self.results.contains_key(result_id) {
+                let fresh = !self.results.contains_key(result_id);
+                if fresh {
                     self.apply_change(
                         e,
                         &Change::Ready {
@@ -739,6 +768,13 @@ impl Session {
                     {
                         mark.evidence = "화면 관측 · 재연결 시 발견".into();
                     }
+                }
+                if fresh
+                    && track_visits
+                    && self.results.get(result_id) == Some(&false)
+                    && let Some(result) = self.result_observations.get_mut(result_id)
+                {
+                    result.web_visited = *viewed;
                 }
                 if phase != Some(Phase::Completed) {
                     self.apply_change(
@@ -831,6 +867,7 @@ impl Session {
                     self.result_observations
                         .entry(result_id.clone())
                         .or_insert_with(|| ResultObservation {
+                            web_visited: None,
                             at,
                             evidence: e.evidence.clone(),
                         });

@@ -275,13 +275,20 @@ fn turn_snapshots_reconcile_without_inventing_progress() {
     db.ingest(&sample(
         0,
         BrowserTurn::Generating {
+            viewed: None,
             title: Some("브라우저 테스트".into()),
         },
     ))
     .unwrap();
     let s = db.session("source", "s").unwrap();
-    db.ingest(&sample(1, BrowserTurn::Generating { title: None }))
-        .unwrap();
+    db.ingest(&sample(
+        1,
+        BrowserTurn::Generating {
+            viewed: None,
+            title: None,
+        },
+    ))
+    .unwrap();
     let same = db.session("source", "s").unwrap();
     assert_eq!(s.progress, same.progress);
     assert_eq!(s.marks.len(), same.marks.len());
@@ -290,6 +297,7 @@ fn turn_snapshots_reconcile_without_inventing_progress() {
     let ready = BrowserTurn::Ready {
         result_id: "response".into(),
         historical: true,
+        viewed: None,
         title: None,
     };
     db.ingest(&sample(3, ready.clone())).unwrap();
@@ -310,23 +318,111 @@ fn turn_snapshots_reconcile_without_inventing_progress() {
 }
 
 #[test]
+fn only_new_browser_results_track_visits_and_replays_never_undo_them() {
+    for site in [
+        "ChatGPT",
+        "Gemini",
+        "Grok",
+        "Claude",
+        "Gemini CLI",
+        "Grok Build",
+    ] {
+        let mut db = memory();
+        let source = format!("{site} · 11223344");
+        let sample = |seq, result: &str, historical, viewed| {
+            let mut e = event(
+                "web",
+                seq,
+                Change::TurnSnapshot(BrowserTurn::Ready {
+                    title: None,
+                    result_id: result.into(),
+                    historical,
+                    viewed,
+                }),
+            );
+            e.source_id.clone_from(&source);
+            e.request_id = result.into();
+            e.run_id = result.into();
+            e
+        };
+        let tracked = matches!(site, "ChatGPT" | "Gemini" | "Grok");
+        db.ingest(&sample(1, "old", true, Some(false))).unwrap();
+        db.ingest(&sample(2, "first", false, Some(false))).unwrap();
+        let before = db.session(&source, "web").unwrap();
+        assert_eq!(before.result_observations["old"].web_visited, None);
+        assert_eq!(
+            before.result_observations["first"].web_visited,
+            tracked.then_some(false)
+        );
+        db.ingest(&sample(3, "first", true, Some(true))).unwrap();
+        db.ingest(&sample(4, "first", false, Some(false))).unwrap();
+        let after = db.session(&source, "web").unwrap();
+        assert_eq!(
+            after.result_observations["first"].web_visited,
+            tracked.then_some(true)
+        );
+        assert_eq!(before.results, after.results);
+        assert_eq!(before.progress, after.progress);
+        assert_eq!(before.marks.len(), after.marks.len());
+        db.ingest(&sample(5, "second", false, Some(false))).unwrap();
+        assert_eq!(
+            db.session(&source, "web").unwrap().result_observations["second"].web_visited,
+            tracked.then_some(false)
+        );
+    }
+}
+
+#[test]
+fn composer_bindings_retire_from_full_and_incremental_snapshots() {
+    let mut db = memory();
+    let mut e = event("new:temp", 1, Change::Generating);
+    e.source_id = "Grok · 1234abcd".into();
+    db.ingest(&e).unwrap();
+    let mut first = Snapshot::default();
+    db.session_changes("qa", None, &mut first).unwrap();
+    assert_eq!(first.sessions.len(), 1);
+    e.seq += 1;
+    e.event_id = "retire".into();
+    e.change = Change::Lost;
+    db.ingest(&e).unwrap();
+    let mut next = Snapshot::default();
+    db.session_changes("qa", Some(&first.sync.unwrap().cursor), &mut next)
+        .unwrap();
+    assert_eq!(next.sync.unwrap().removed, [(e.source_id, e.session_id)]);
+    assert!(db.sessions().unwrap().is_empty());
+}
+
+#[test]
 fn newer_browser_snapshot_can_resume_the_same_turn() {
     let mut db = memory();
     let ready = BrowserTurn::Ready {
         result_id: "response".into(),
         historical: true,
+        viewed: None,
         title: None,
     };
     let sample = |seq, turn| event("s", seq, Change::TurnSnapshot(turn));
     let completion = sample(1, ready.clone());
     db.ingest(&completion).unwrap();
-    let mut stale = sample(2, BrowserTurn::Generating { title: None });
+    let mut stale = sample(
+        2,
+        BrowserTurn::Generating {
+            viewed: None,
+            title: None,
+        },
+    );
     stale.observed_at = completion.observed_at - chrono::Duration::milliseconds(1);
     db.ingest(&stale).unwrap();
     assert_eq!(db.session("source", "s").unwrap().phase(), Phase::Completed);
 
-    db.ingest(&sample(3, BrowserTurn::Generating { title: None }))
-        .unwrap();
+    db.ingest(&sample(
+        3,
+        BrowserTurn::Generating {
+            viewed: None,
+            title: None,
+        },
+    ))
+    .unwrap();
     let active = db.session("source", "s").unwrap();
     assert_eq!(active.phase(), Phase::Generating);
     assert_eq!(active.runs.len(), 1);

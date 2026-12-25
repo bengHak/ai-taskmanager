@@ -239,6 +239,7 @@ fn in_memory_prompts_survive_completion_clear_on_pause_and_never_hit_sqlite_or_s
                     call_id: String::new(),
                     evidence: "화면 관측".into(),
                     change: Change::TurnSnapshot(BrowserTurn::Generating {
+                        viewed: None,
                         title: Some("테스트 대화".into()),
                     }),
                 }),

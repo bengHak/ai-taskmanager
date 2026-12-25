@@ -60,6 +60,149 @@ async function probeNativeHost(worker) {
   });
 }
 
+async function testWebChats({ ctx, worker, cli, snapshot, tabId, activeTab, refresh, chatTurn, env }) {
+  const sw = await worker();
+  const routes = [
+    ["https://gemini.google.com/app", "Gemini", ""],
+    ["https://gemini.google.com/u/11/app/?hl=ko", "Gemini", ""],
+    ["https://gemini.google.com/app/gem_id-4/?hl=en#ref", "Gemini", "gem_id-4"],
+    ["https://grok.com/", "Grok", ""],
+    ["https://grok.com/chat/", "Grok", ""],
+    ["https://grok.com/chat/abc-42?ref=xyz", "Grok", "abc-42"],
+    ["https://chatgpt.com/c/abc-42", "ChatGPT", "abc-42"],
+    ["https://claude.ai/chat/abc-42", "Claude", "abc-42"],
+    ["https://grok.com/share/secret"], ["https://grok.com/c/a/b"],
+    ["https://gemini.google.com/settings"], ["https://gemini.google.com/share/s"],
+    ["http://grok.com/c/id"], ["https://grok.com.evil.test/c/id"],
+    ["https://evil.test@grok.com/c/id"], ["https://grok.com:9999/c/id"],
+    ["https://gemini.google.com/app/a%2Fb"], ["https://grok.com/c/" + "a".repeat(129)],
+    ["https://chatgpt.com/"], ["https://claude.ai/new"], ["bad url"],
+  ];
+  for (const [url, site, session] of routes) {
+    const actual = await sw.evaluate(url => identifyConversation(url), url);
+    assert.deepEqual(actual, site ? { site, session } : undefined, url);
+  }
+  const manifest = await sw.evaluate(() => chrome.runtime.getManifest());
+  assert.deepEqual(manifest.host_permissions.slice().sort(), [
+    "https://chatgpt.com/*", "https://claude.ai/*", "https://gemini.google.com/*", "https://grok.com/*",
+  ]);
+  assert.deepEqual(manifest.content_scripts[0].matches.slice().sort(), manifest.host_permissions.slice().sort());
+  const other = await ctx.newPage();
+  const profiles = [
+    ["Gemini", "https://gemini.google.com/u/2/app", "/u/2/app/", "/app/",
+      '<user-query data-message-id="ask">PRIVATE-PROMPT</user-query>',
+      '<model-response data-message-id="reply">PRIVATE-ANSWER<button data-test-id="copy-button"></button></model-response>',
+      '<button data-test-id="stop-button"></button>'],
+    ["Grok", "https://grok.com/", "/c/", "/chat/",
+      '<article data-testid="user-message" data-message-id="ask">PRIVATE-PROMPT</article>',
+      '<article data-testid="assistant-message" data-message-id="reply">PRIVATE-ANSWER<button data-testid="copy-message"></button></article>',
+      '<button aria-label="Stop generating"></button>'],
+  ];
+  for (const [site, composer, prefix, alternate, user, answer, stop] of profiles) {
+    const sessions = () => snapshot().sessions.filter(s => s.source.startsWith(site + " · "));
+    const read = id => sessions().find(s => s.id === id);
+    const pending = () => sessions().filter(s => s.id.startsWith("new:"));
+    const url = new URL(prefix + "common-id", composer).href;
+    const page = await ctx.newPage();
+    const blank = await ctx.newPage();
+    for (const tab of [page, blank]) {
+      await tab.route(composer, r => r.fulfill({ contentType: "text/html", body: "<title>Fixture</title><body></body>" }));
+      await tab.goto(composer);
+    }
+    await refresh(composer);
+    assert.equal(pending().length, 0, "empty composers must not become sessions");
+    const append = html => page.evaluate(html => document.body.insertAdjacentHTML("beforeend", html), html);
+    await append(user);
+    await eventually(site + " submitted", () => pending()[0]?.runs.ask?.phase === "Submitted");
+    const { source, id } = pending()[0];
+    assert.match(source, new RegExp("^" + site + " · [a-f0-9]{8}$"));
+    await blank.evaluate(html => document.body.innerHTML = html, user);
+    await eventually(site + " separate new tabs", () => pending().length === 2);
+    const otherId = pending().find(s => s.id !== id).id;
+    const pendingTab = Number(Object.keys(read(id).observers)[0].split("-").at(-1));
+    cli("focus", source, id);
+    assert.equal(await activeTab(), pendingTab);
+    assert.ok(await page.evaluate(() => document.hasFocus()));
+    await blank.close();
+    await eventually("new tab closed", () => !read(otherId));
+    await append(stop);
+    await eventually(site + " generating", () => read(id)?.runs.ask.phase === "Generating");
+    await page.evaluate(url => history.replaceState({}, "", url), url);
+    await eventually(site + " assigned ID without DOM mutation", () =>
+      read("common-id")?.runs.ask?.phase === "Generating" && pending().length === 0);
+    const original = await tabId(url);
+    assert.throws(() => cli("focus", source, id));
+    await other.bringToFront();
+    await page.evaluate(html => document.body.lastElementChild.outerHTML = html, answer);
+    const seen = () => read("common-id")?.result_observations?.reply?.web_visited;
+    await eventually(site + " background completion", () => seen() === false);
+    await refresh(url);
+    assert.equal(seen(), false);
+    assert.equal(read("common-id").results.reply, false);
+    assert.equal(read("common-id").discovered_name, "Fixture");
+    if (process.platform === "darwin" && process.env.AITM_PASSIVE_CHROME_QA === "1") {
+      execFileSync("python3", [
+        path.resolve(__dirname, "../../tests/attention_macos.py"), source, "common-id",
+      ], { env, timeout: 45000, stdio: "inherit" });
+    } else {
+      cli("focus", source, "common-id");
+    }
+    await eventually(site + " visited", () => seen() === true);
+    assert.equal(await activeTab(), original);
+    assert.equal(read("common-id").results.reply, false, "visits do not acknowledge");
+    await append(user.replace("ask", "again"));
+    await eventually("next submission ignores prior answer", () => read("common-id").runs.again?.phase === "Submitted");
+    await append(answer.replace("reply", "second"));
+    await eventually("foreground completion", () => read("common-id").result_observations?.second?.web_visited === true);
+    await other.bringToFront();
+    await append(user.replace("ask", "third") + answer.replace("reply", "third-answer"));
+    await eventually("new background answer", () => read("common-id").result_observations?.["third-answer"]?.web_visited === false);
+    await page.evaluate(path => history.pushState({}, "", path), alternate + "different");
+    await eventually("SPA route lost", () => !Object.values(read("common-id").observers).includes(true));
+    assert.deepEqual(read("different").results, {});
+    await page.evaluate(html => document.body.innerHTML = html, user + answer);
+    await eventually("history on new route", () => read("different")?.results.reply === true);
+    await page.bringToFront();
+    assert.throws(() => cli("focus", source, "common-id"));
+    assert.equal(read("common-id").result_observations["third-answer"].web_visited, false);
+    await page.close();
+    await eventually("alternate tab closed", () => !Object.values(read("different").observers).includes(true));
+    assert.ok(!/PRIVATE-(PROMPT|ANSWER)/.test(JSON.stringify(snapshot())));
+    assert.ok(await sw.evaluate(async () => !/PRIVATE-(PROMPT|ANSWER)/.test(JSON.stringify(await chrome.storage.local.get(null)))));
+  }
+  const chat = await ctx.newPage();
+  const url = "https://chatgpt.com/c/visit-test";
+  await chat.route(url, r => r.fulfill({ contentType: "text/html", body: chatTurn(1, false) }));
+  await chat.goto(url);
+  const read = () => snapshot().sessions.find(s => s.id === "visit-test");
+  await eventually("ChatGPT in flight", () => read()?.runs["user-1"]?.phase === "Generating");
+  await other.bringToFront();
+  await chat.evaluate(html => document.body.innerHTML = html, chatTurn(1, true));
+  await eventually("ChatGPT unvisited", () => read().result_observations?.["answer-1"]?.web_visited === false);
+  await chat.bringToFront();
+  await eventually("ChatGPT visited", () => read().result_observations["answer-1"].web_visited === true);
+  const firstWindow = await sw.evaluate(async () => (await chrome.windows.getLastFocused()).id);
+  // Headless Chromium can report all windows focused simultaneously. Override
+  // only that platform bit, keeping real tab selection and native delivery.
+  await sw.evaluate(() => {
+    self.getWindow = chrome.windows.get.bind(chrome.windows);
+    chrome.windows.get = async id => ({ ...await self.getWindow(id), focused: false });
+  });
+  await chat.evaluate(html => document.body.insertAdjacentHTML("beforeend", html), chatTurn(2, true));
+  await eventually("active tab in unfocused window", () =>
+    read().result_observations?.["answer-2"]?.web_visited === false);
+  await sw.evaluate(async id => {
+    chrome.windows.get = self.getWindow;
+    delete self.getWindow;
+    await visitActiveTab(id);
+  }, firstWindow);
+  await eventually("refocused window without switching tabs", () =>
+    read().result_observations?.["answer-2"]?.web_visited === true);
+  await chat.close();
+  await other.close();
+  console.log("Passed: restricted routes, new and existing chats, pending IDs, SPA switches, tab focus and foreground visits.");
+}
+
 async function test() {
   const root = path.resolve(__dirname, "../..");
   const win = process.platform === "win32";
@@ -669,6 +812,7 @@ async function test() {
         () => !Object.values(read(sid).observers).includes(true),
       );
     }
+    await testWebChats({ ctx, worker, cli, snapshot, tabId, activeTab, refresh, chatTurn, env });
     assert.throws(() => cli("focus", source, "test-chat"));
     console.log(
       "Passed: native Chrome delivery on four DOM fixtures, exact focus with a duplicate tab open, fast completion, freeze/resume, extension reload, durable replay, acknowledgements and tab teardown",
