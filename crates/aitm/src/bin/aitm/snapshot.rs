@@ -11,10 +11,14 @@ use std::{
 };
 
 const HELP: &str =
-    "Usage: aitm snapshot [--live-sessions | --running-models | --running-sessions | --waiting-models | --waiting-sessions] [--json]
+    "Usage: aitm snapshot [--live-sessions [--provider NAME] [--model NAME] | --running-models | --running-sessions | --waiting-models | --waiting-sessions] [--json]
 Print the full collector snapshot as JSON by default.
   --live-sessions     List waiting sessions first, then running sessions, with
                       counts and wait reasons from one snapshot.
+  --provider NAME     Match the exact provider shown in --live-sessions.
+  --model NAME        Match the exact current model in --live-sessions.
+                      Both filters are case-sensitive and can be combined.
+                      Missing models never match --model.
   --running-models    Count running sessions by provider and model.
   --running-sessions  List each running session with its provider, model and ID
                       (or private reference). Search Monitor by ID.
@@ -40,10 +44,23 @@ enum Mode {
     Sessions(Option<View>),
 }
 
-pub(super) fn run(args: impl Iterator<Item = String>) -> Result<()> {
+#[derive(Default)]
+struct LiveFilter {
+    provider: Option<String>,
+    model: Option<String>,
+}
+
+fn filter_value(args: &mut impl Iterator<Item = String>) -> Result<String> {
+    args.next()
+        .filter(|value| !value.trim().is_empty() && !value.starts_with("--") && value != "-h")
+        .context(HELP)
+}
+
+pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut mode = None;
     let mut json = false;
-    for arg in args {
+    let mut scope = LiveFilter::default();
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!("{HELP}");
@@ -58,9 +75,18 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<()> {
             "--waiting-sessions" if mode.is_none() => {
                 mode = Some(Mode::Sessions(Some(View::Waiting)));
             }
+            "--provider" if scope.provider.is_none() => {
+                scope.provider = Some(filter_value(&mut args)?)
+            }
+            "--model" if scope.model.is_none() => scope.model = Some(filter_value(&mut args)?),
             "--json" if !json => json = true,
             _ => anyhow::bail!("{HELP}"),
         }
+    }
+    if (scope.provider.is_some() || scope.model.is_some())
+        && !matches!(mode, Some(Mode::Sessions(None)))
+    {
+        anyhow::bail!("{HELP}");
     }
     let reply = send(Request::Snapshot);
     let Some(mode) = mode else {
@@ -85,7 +111,9 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<()> {
         })?;
     let now = chrono::Utc::now().timestamp_millis();
     let report = match mode {
-        Mode::Sessions(filter) => return session_report(&snapshot, now, filter).print(json),
+        Mode::Sessions(filter) => {
+            return session_report(&snapshot, now, filter, &scope).print(json);
+        }
         Mode::Models(view) => summarize(&snapshot, now, view),
     };
     if json {
@@ -313,25 +341,37 @@ fn detail_label(label: &str) -> bool {
         })
 }
 
-fn session_report(snapshot: &Snapshot, now: i64, filter: Option<View>) -> SessionReport<'_> {
+fn session_report<'a>(
+    snapshot: &'a Snapshot,
+    now: i64,
+    filter: Option<View>,
+    scope: &LiveFilter,
+) -> SessionReport<'a> {
     let mut sessions: Vec<_> = live_sessions(snapshot, now, filter)
-        .map(|(session, provider, model, view)| {
+        .filter_map(|(session, provider, model, view)| {
             let provider = if detail_label(provider) {
                 provider
             } else {
                 "Other"
             };
-            SessionRow {
+            // Match only public labels, before deriving identifiers or counting rows.
+            let model = model.filter(|m| detail_label(m));
+            if scope.provider.as_deref().is_some_and(|p| p != provider)
+                || scope.model.as_deref().is_some_and(|m| Some(m) != model)
+            {
+                return None;
+            }
+            Some(SessionRow {
                 status: filter.is_none().then_some(view),
                 provider,
-                model: model.filter(|m| detail_label(m)),
+                model,
                 identifier: session_identifier(
                     &session.source,
                     &session.id,
                     session.source == provider,
                 ),
                 reason: (view == View::Waiting).then(|| wait_reason(session)),
-            }
+            })
         })
         .collect();
     sessions.sort_unstable();
@@ -413,6 +453,11 @@ mod tests {
             sessions: vec![session.clone(), session],
             ..Snapshot::default()
         };
+        let all = LiveFilter::default();
+        let codex = LiveFilter {
+            provider: Some("Codex".into()),
+            model: None,
+        };
         for (view, state, field) in [
             (View::Running, AgentState::Working, "running_sessions"),
             (View::Waiting, AgentState::Blocked, "waiting_sessions"),
@@ -428,21 +473,31 @@ mod tests {
             assert_eq!(live[field], 1);
             assert_eq!(live["groups"][0]["sessions"], 1);
             assert_eq!(report(&snapshot, 45_002)[field], 0);
-            let rows = session_report(&snapshot, 45_001, Some(view));
+            let rows = session_report(&snapshot, 45_001, Some(view), &all);
             assert_eq!(rows.sessions.len(), 1);
             assert_eq!(
                 rows.sessions[0].reason,
                 (view == View::Waiting).then_some("unreported")
             );
             assert!(
-                session_report(&snapshot, 45_002, Some(view))
+                session_report(&snapshot, 45_002, Some(view), &all)
                     .sessions
                     .is_empty()
             );
-            let combined = session_report(&snapshot, 45_001, None);
+            let combined = session_report(&snapshot, 45_001, None, &all);
             assert_eq!(combined.sessions.len(), 1);
+            assert_eq!(
+                session_report(&snapshot, 45_001, None, &codex)
+                    .sessions
+                    .len(),
+                1
+            );
             assert!(combined.sessions[0].status == Some(view));
-            assert!(session_report(&snapshot, 45_002, None).sessions.is_empty());
+            assert!(
+                session_report(&snapshot, 45_002, None, &all)
+                    .sessions
+                    .is_empty()
+            );
             snapshot.sessions[0].observers.insert("lost".into(), true);
             assert_eq!(report(&snapshot, 45_002)[field], 1);
         }

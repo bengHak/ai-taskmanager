@@ -11,6 +11,7 @@ import time
 
 REPORTS = ("--running-models", "--waiting-models", "--waiting-sessions", "--running-sessions",
            "--live-sessions")
+SCOPE = ("--provider", "Codex", "--model", "fixture-mini")
 
 
 def exercise_running_models(cli, daemon, env):
@@ -27,14 +28,21 @@ def exercise_running_models(cli, daemon, env):
             return result
 
         def unavailable():
-            for flag in REPORTS:
+            for report in [(flag,) for flag in REPORTS] + [("--live-sessions", *SCOPE)]:
                 for options in ((), ("--json",)):
-                    result = run("snapshot", flag, *options, check=False)
+                    result = run("snapshot", *report, *options, check=False)
                     assert result.returncode and not result.stdout and b"unavailable" in result.stderr
 
         for args in (("--help",), ("snapshot", "--help")):
             help_text = run(*args).stdout
-            assert all(flag.encode() in help_text for flag in REPORTS)
+            assert all(flag.encode() in help_text for flag in (*REPORTS, "--provider", "--model"))
+        for flag in ("--provider", "--model"):
+            for options in ((), ("",), ("  ",), ("--json",), ("-h",), ("PRIVATE", flag, "again")):
+                invalid = run("snapshot", "--live-sessions", flag, *options, check=False)
+                assert invalid.returncode and not invalid.stdout and b"Usage:" in invalid.stderr
+            for report in [()] + [(other,) for other in REPORTS if other != "--live-sessions"]:
+                invalid = run("snapshot", *report, flag, "PRIVATE", check=False)
+                assert invalid.returncode and not invalid.stdout and b"Usage:" in invalid.stderr
         invalid_options = [(other,) for other in REPORTS] + [("--PRIVATE",), ("--json", "--json")]
         for flag in REPORTS:
             for options in invalid_options:
@@ -131,7 +139,7 @@ def expect_sessions(run, *rows, running=False):
     return sessions
 
 
-def expect_live(run, waiting=(), running=()):
+def expect_live(run, waiting=(), running=(), *, options=()):
     # Both lists are independently built from fixture truth, never CLI output.
     sessions = [dict(row, status="waiting") for row in waiting]
     sessions.extend(dict(row, status="running") for row in running)
@@ -140,14 +148,15 @@ def expect_live(run, waiting=(), running=()):
         reasons[row["reason"]] += 1
     expected = dict(scope="now", running_sessions=len(running), waiting_sessions=len(waiting),
                     reasons=reasons, sessions=sessions)
-    data = run("snapshot", "--live-sessions", "--json").stdout
-    assert json.loads(data) == expected, data
-    assert run("snapshot", "--json", "--live-sessions").stdout == data
+    data = run("snapshot", "--live-sessions", *options, "--json").stdout
+    assert json.loads(data) == expected, (options, data)
+    assert run("snapshot", "--json", *options, "--live-sessions").stdout == data
     counts = " ".join(f"{key}={value}" for key, value in reasons.items())
     lines = [f"Live sessions now: {len(sessions)}  running={len(running)}  waiting={len(waiting)}  {counts}"]
     lines.extend(map(session_line, sessions))
-    output = run("snapshot", "--live-sessions").stdout.decode().splitlines()
-    assert output == lines, output
+    text = run("snapshot", "--live-sessions", *options).stdout
+    assert text.decode().splitlines() == lines, (options, text)
+    return text, data
 
 
 def replay_event(run, provider, session_id, seq, kind, **payload):
@@ -195,6 +204,7 @@ def check_same_model(run, expect_running):
         running_rows = expect_sessions(run, *(("Codex", "fixture-mini", sid)
                                               for sid, r in expected.items() if not r), running=True)
         expect_live(run, waiting_rows, running_rows)
+        expect_live(run, waiting_rows, running_rows, options=SCOPE)
         counts = reasons.count("approval"), reasons.count("input")
         waiting = [("Codex", "fixture-mini", *counts, 0, 0)]
         report = expect_waiting(run, *(waiting if rows else []), expected_hashes=hashes_by_count[counts])
@@ -286,6 +296,7 @@ def check_snapshots(run, db):
     expect_waiting(run)
     expect_sessions(run)
     expect_live(run)
+    expect_live(run, options=SCOPE)
     # Captured from the v0.1.99 package. All three older reports are identical
     # across this swap, even though the session to inspect changes.
     legacy = {
@@ -349,6 +360,7 @@ def check_snapshots(run, db):
           "Claude Code beta -> Codex alpha-next -> none (2 -> 2 -> 1 -> 0).", flush=True)
 
     run("unobserve", "Hermes")
+    now = int(time.time() * 1000)
     save(
         session("Codex", "first", " shared ", "Completed", "Generating", "Tool"),
         session("Codex", "second", "shared", "Submitted"),
@@ -446,16 +458,26 @@ def check_snapshots(run, db):
     ]
     waits = expect_sessions(run, *unchanged, ("Codex", "shared", ("Codex", "PRIVATE_waiting"), "input"))
     expect_live(run, waits, running)
+    shared = ("--model", "shared", "--provider", "Codex")
+    shared_running = [r for r in running if r["provider"] == "Codex" and r["model"] == "shared"]
+    shared_waits = [r for r in waits if r["provider"] == "Codex" and r["model"] == "shared"]
+    expect_live(run, shared_waits, shared_running, options=shared)
+    expect_live(run, [r for r in waits if r["model"] == "unreported"],
+                [r for r in running if r["model"] == "unreported"], options=("--model", "unreported"))
     concurrent["local"]["model"] = "next"
     save(concurrent)
     expect_waiting(run, *fixed, ("Codex", "next", 0, 1, 0, 0), ("Codex", "shared", 1, 0, 2, 0), *tail)
     waits = expect_sessions(run, *unchanged, ("Codex", "next", ("Codex", "PRIVATE_waiting"), "input"))
     expect_live(run, waits, running)
+    expect_live(run, [r for r in waits if r["provider"] == "Codex" and r["model"] == "shared"],
+                shared_running, options=shared)
+    expect_live(run, [r for r in waits if r["model"] == "next"], options=("--model", "next"))
 
     # Keep identical IDs in separate browser profiles distinct. Never shorten a
     # long ID into a misleading common prefix or print untrusted raw data.
     with db:
         db.execute("DELETE FROM sessions")
+    now = int(time.time() * 1000)
     profiles = ["ChatGPT · a1b2c3d4", "ChatGPT · a1b2c3d5"]
     hidden = ["/PRIVATE/path", "echo PRIVATE", "sk-proj-PRIVATE-key", "PRIVATE\x1b[2J",
               "PRIVATE\u202e", "z" * 50 + "A", "z" * 50 + "B"]
@@ -469,6 +491,9 @@ def check_snapshots(run, db):
         *(("Codex", None, ("Codex", sid), "input") for sid in hidden),
         ("Codex", None, public, "approval"), ("Codex", None, "command", "input"))
     expect_live(run, waiting=waits)
+    expect_live(run, [r for r in waits if r["provider"] == "ChatGPT"], options=("--provider", "ChatGPT"))
+    expect_live(run, options=("--provider", profiles[0]))
+    expect_live(run, options=("--model", "provider/sk-proj-PRIVATE-model"))
     print("Waiting sessions passed: shared IDs across providers and browser profiles, concurrent waits, "
           "model changes, blocked agents, lost and expired leases, unsafe labels and stable references.", flush=True)
 
@@ -485,3 +510,34 @@ def check_snapshots(run, db):
     expect_live(run, running=running)
     print("Running sessions passed: provider and model changes, unreported models, exclusions, "
           "shared browser IDs, private references and unsafe labels.", flush=True)
+
+    with db:
+        db.execute("DELETE FROM sessions")
+    now = int(time.time() * 1000)
+    save(session("Codex", "a", "fixture-mini", "Generating", "Tool", id="sample-A"),
+         waiting("Codex", "b", "fixture-mini", "approval", id="sample-B"),
+         waiting("Codex", "c", "fixture-mini-plus", "input", id="sample-C"),
+         session("Claude Code", "a", "fixture-mini", "Active", id="sample-A"),
+         session("Codex", "idle", "fixture-mini", "Inactive"),
+         session("Codex", "ended", "fixture-mini", "Completed"),
+         waiting("Codex", "lost", "fixture-mini", "input", observers={"local-discovery": False}))
+    a = dict(provider="Codex", model="fixture-mini", session_id="sample-A")
+    b = dict(a, session_id="sample-B", reason="approval")
+    c = dict(a, session_id="sample-C", model="fixture-mini-plus", reason="input")
+    other = dict(a, provider="Claude Code")
+    # The unfiltered reports must match the published v0.1.117 CLI byte for byte.
+    reports = expect_live(run, [b, c], [other, a])
+    assert [hashlib.sha256(data).hexdigest() for data in reports] == [
+        "c2d5134eb9af2c7dc2b52a5cb1b930df7a309db9e6ccda2f93d8f77e7a57ce59",
+        "1be042002a435483f4ed82b579416bd9c571252339605e35f5ac85e7c5cfdd42",
+    ]
+    expect_live(run, [b], [a], options=SCOPE)
+    expect_live(run, [b, c], [a], options=("--provider", "Codex"))
+    expect_live(run, [b], [other, a], options=("--model", "fixture-mini"))
+    expect_live(run, running=[other], options=("--provider", "Claude Code"))
+    for flag, value in (("--provider", "Code"), ("--provider", "codex"),
+                        ("--model", "fixture"), ("--model", "Fixture-mini")):
+        expect_live(run, options=(flag, value))
+    print("Live filters passed in text and JSON: v0.1.117 unfiltered digests matched, four rows narrowed "
+          "to Codex fixture-mini sample-B waiting for approval and sample-A running. Verified exact names, "
+          "state swaps, model changes, missing models, private references and exclusions.", flush=True)

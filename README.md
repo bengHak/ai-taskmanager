@@ -366,6 +366,7 @@ Use `--live-sessions` to see which session needs a response while others run the
 ```sh
 aitm snapshot --live-sessions
 aitm snapshot --live-sessions --json
+aitm snapshot --live-sessions --provider Codex --model fixture-mini
 ```
 
 ```text
@@ -375,6 +376,8 @@ Live sessions now: 2  running=1  waiting=1  approval=1 input=0 other=0 unreporte
 ```
 
 Search Monitor for `sample-B` to review the approval. Waiting sessions appear first, followed by running sessions. Each group is sorted by provider, current model and identifier. JSON includes `scope` (`now`), `running_sessions`, `waiting_sessions`, counts by wait reason in `reasons`, and a `sessions` array. Each row has a `status`. Only waiting rows include a `reason`. Inactivity alone never establishes a wait.
+
+With `--live-sessions`, use `--provider` or `--model` alone or together. Both match the displayed names exactly, including case. For example, the last command excludes `fixture-mini-plus` and sessions using `fixture-mini` on other providers. The rows and all counts reflect only the matches, including in JSON. A session leaves the selection when its current model changes. Missing or hidden models never match `--model`. A successful search with no matches prints zero counts. If the collector is unavailable, the command exits nonzero without printing counts.
 
 Use `--running-sessions` to see only running sessions.
 
