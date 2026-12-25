@@ -218,7 +218,7 @@ enum Line {
 
 #[derive(Default)]
 pub(super) struct View {
-    pub project_detail: bool,
+    pub project_detail: Option<(Key, [bool; 5])>,
     project_focus: Option<Key>,
     project_anchor: Option<(Key, String, [bool; 5])>,
     pub overview: bool,
@@ -1463,15 +1463,29 @@ impl Board {
                 .find(|(_, f)| f.is_focused(w))
                 .map(|(k, _)| k.clone());
             self.bots.project_anchor = self.project_anchor(c);
-            self.bots.project_detail = self.detail;
+            self.bots.project_detail = self
+                .selected
+                .clone()
+                .filter(|_| self.detail)
+                .map(|key| (key, self.group_filters.timeline));
             self.detail = false;
             self.editing = false;
             self.show_bots(c);
         } else {
             self.bots.active = false;
-            self.detail = self.bots.project_detail
-                && self.chosen().is_some_and(|s| {
-                    s.matches_search(&self.query(c)) && self.enabled(self.session_group(s))
+            // A turn can finish while the user is inspecting bots. Keep the
+            // exact open session, even if it just left the Running group.
+            self.detail = self
+                .bots
+                .project_detail
+                .take()
+                .is_some_and(|(key, filters)| {
+                    self.selected.as_ref() == Some(&key)
+                        && self.chosen().is_some_and(|s| {
+                            s.matches_search(&self.query(c))
+                                && (filters == self.group_filters.timeline
+                                    || self.enabled(self.session_group(s)))
+                        })
                 });
             if let Some((key, query, filters)) = self.bots.project_anchor.take()
                 && query == self.query(c)
@@ -2419,6 +2433,60 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[core::prelude::v1::test]
+    fn status_change_while_away_does_not_drop_or_retarget_the_inspector() {
+        let mut app = TestAppContext::single();
+        app.update(gpui::init);
+        let window = app.open_window(size(px(1440.), px(900.)), |w, c| {
+            let feed = c.new(|_| Feed::new());
+            let updater = c.new(|_| update::Updater::new());
+            let mut b = Board::new(w, c, &feed, &updater);
+            b.page = Page::Monitor;
+            b.status = None;
+            b.bots.started = true;
+            b
+        });
+        window
+            .update(&mut app, |b, w, c| {
+                let snapshot = |state| {
+                    Rc::new(feed::FeedSnapshot::from_snapshot(Snapshot {
+                        sessions: vec![
+                            Session {
+                                source: "Codex".into(),
+                                id: "same".into(),
+                                observers: [("fixture".into(), true)].into(),
+                                observed: [("fixture".into(), now())].into(),
+                                agent_state: Some(state),
+                                agent_state_at: now(),
+                                ..Default::default()
+                            },
+                            Session {
+                                source: "Hermes".into(),
+                                id: "same".into(),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    }))
+                };
+                let key = ("Codex".into(), "same".into());
+                b.data = snapshot(aitm::AgentState::Working);
+                b.select(key.clone());
+                assert!(b.visible_row_index(&key, c).is_some());
+                b.switch_grouping(true, w, c);
+                b.data = snapshot(aitm::AgentState::Done);
+                b.switch_grouping(false, w, c);
+                assert!(b.visible_row_index(&key, c).is_none());
+                assert!(b.detail && !b.bots.overview);
+                assert_eq!(b.chosen().unwrap().source, "Codex");
+                b.switch_grouping(true, w, c);
+                b.selected = Some(("Hermes".into(), "same".into()));
+                b.switch_grouping(false, w, c);
+                assert!(!b.detail);
+            })
+            .unwrap();
     }
 
     #[core::prelude::v1::test]

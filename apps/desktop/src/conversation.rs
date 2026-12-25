@@ -273,7 +273,7 @@ impl Board {
     }
     pub(super) fn sync_chat(&mut self, c: &mut Context<Self>) {
         if !self.detail {
-            if self.bots.active && self.bots.project_detail {
+            if self.bots.active && self.bots.project_detail.is_some() {
                 return;
             }
             self.chat.clear();

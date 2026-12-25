@@ -204,7 +204,7 @@ impl Board {
                 if b.page == Page::Monitor && b.selected.is_some() && b.chosen().is_none() {
                     b.selected = None;
                     b.detail = false;
-                    b.bots.project_detail = false;
+                    b.bots.project_detail = None;
                     b.chat.clear();
                 }
                 #[cfg(target_os = "macos")]
@@ -247,7 +247,7 @@ impl Board {
                         b.page = Page::Monitor;
                     }
                     if b.bots.active {
-                        b.bots.project_detail = false;
+                        b.bots.project_detail = None;
                         b.refresh_bot_filter(c);
                     } else if !b.search.read(c).value().is_empty() {
                         b.monitor_scroll(c).scroll_to_top_of_item(0);
@@ -1321,7 +1321,7 @@ impl Board {
                 raw_control(page.name(), page.name(), active, c, move |b, _, c| {
                     b.go(page);
                     if page == Page::Monitor && b.bots.preferred {
-                        b.bots.project_detail = false;
+                        b.bots.project_detail = None;
                         b.show_bots(c);
                     }
                     if page == Page::Settings && b.settings_section == SettingsSection::Observation
