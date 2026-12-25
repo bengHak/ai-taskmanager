@@ -245,7 +245,8 @@ async function testWebChats({ ctx, worker, cli, snapshot, tabId, activeTab, refr
     await blank.evaluate(html => document.body.innerHTML = html, user);
     await eventually(site + " separate new tabs", () => pending().length === 2);
     const otherId = pending().find(s => s.id !== id).id;
-    const pendingTab = Number(Object.keys(read(id).observers)[0].split("-").at(-1));
+    const [observerId] = Object.keys(read(id).observers);
+    const pendingTab = Number(observerId.split("-").at(-1));
     cli("focus", source, id);
     assert.equal(await activeTab(), pendingTab);
     assert.ok(await page.evaluate(() => document.hasFocus()));
@@ -284,8 +285,15 @@ async function testWebChats({ ctx, worker, cli, snapshot, tabId, activeTab, refr
     await append(user.replace("ask", "third") + answer.replace("reply", "third-answer"));
     await eventually("new background answer", () => read("common-id").result_observations?.["third-answer"]?.web_visited === false);
     await page.evaluate(path => history.pushState({}, "", path), alternate + "different");
-    await eventually("SPA route lost", () => !Object.values(read("common-id").observers).includes(true));
-    assert.deepEqual(read("different").results, {});
+    // The old route's loss and the new route's snapshot are separate native deliveries.
+    await eventually(site + " SPA route handoff", () => {
+      const rows = sessions();
+      const previous = rows.find(s => s.id === "common-id");
+      const next = rows.find(s => s.id === "different");
+      if (Object.values(previous.observers).includes(true) || next?.observers[observerId] !== true) return false;
+      assert.deepEqual(next.results, {});
+      return true;
+    });
     await page.evaluate(html => document.body.innerHTML = html, user + answer);
     await eventually("history on new route", () => read("different")?.results.reply === true);
     await page.bringToFront();
