@@ -187,13 +187,23 @@ function listenForCommands(profile) {
                     if (!tab)
                         throw Error("closed tab");
                     focus_issue = "window_unavailable";
-                    const focused = await focusWindow(tab.windowId);
-                    const current = await chrome.tabs.get(id);
-                    const matches = await isTarget(current);
-                    ok = !!focused?.focused && current.windowId === tab.windowId &&
-                        current.active && matches;
-                    if (!matches)
-                        focus_issue = "conversation_changed";
+                    await focusWindow(tab.windowId);
+                    // The update can resolve before Chrome reports the new window
+                    // focus. Verify fresh state without activating the tab twice.
+                    for (let attempt = 0; attempt < 6 && Date.now() < command.expires_at; attempt++) {
+                        const [window, current] = await Promise.all([
+                            chrome.windows.get(tab.windowId), chrome.tabs.get(id),
+                        ]);
+                        if (current.windowId !== tab.windowId || !await isTarget(current)) {
+                            focus_issue = "conversation_changed";
+                            break;
+                        }
+                        if (window.focused && current.active) {
+                            ok = true;
+                            break;
+                        }
+                        await new Promise(resolve => setTimeout(resolve, 40));
+                    }
                 }
             }
             catch {

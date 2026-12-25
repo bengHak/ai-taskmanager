@@ -50,12 +50,16 @@
     const composer = conversation?.session === "";
     const current = !conversation ? undefined : nextSite === "ChatGPT"
       ? detector.inspectChatTurn(document)
-      : detector.inspectOtherTurn(document, nextSite);
+      : detector.inspectOtherTurn(document, nextSite,
+        pendingRoute || conversation.session === session ? previous : undefined);
     // SPA history can move before the previous conversation's DOM disappears.
     // A new, ID-less conversation is scoped to this document and composer.
     const continuing = composer && pendingRoute === location.pathname;
+    // URL assignment can fall between the disappearing Stop control and
+    // the first action toolbar. The composer node is not stale during that
+    // gap. Keep the in-flight evidence until the next observable turn.
     const assigningId = pendingRoute && conversation?.session && previous &&
-      previous.request === current?.request;
+      (!current || previous.request === current.request);
     let next = conversation?.session ?? "";
     if (composer) {
       if (continuing) next = session;
@@ -138,6 +142,10 @@
           }
         : { state: current.state, title, viewed: foreground || undefined };
     emit("observer.turn_snapshot", payload);
+  }
+
+  if (location.hostname === "gemini.google.com") {
+    document.addEventListener("click", event => detector.noteStop(event.target, previous?.anchor), true);
   }
 
   let scheduled = false;

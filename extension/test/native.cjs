@@ -60,6 +60,132 @@ async function probeNativeHost(worker) {
   });
 }
 
+// Structural fixtures from the signed-in Korean layouts. No message text.
+async function testResponseControls({ ctx, worker, cli, snapshot, activeTab, tabId, refresh }) {
+  const other = await ctx.newPage();
+  const sw = await worker();
+  for (const site of ["Gemini", "Grok"]) {
+    const gemini = site === "Gemini";
+    const start = gemini ? "https://gemini.google.com/app" : "https://grok.com/chat";
+    const sid = "controls-" + site;
+    const url = new URL((gemini ? "/app/" : "/c/") + sid, start).href;
+    const request = n => gemini ? "turn-" + n : "response-q-" + n;
+    const result = n => gemini ? request(n) : "response-a-" + n;
+    const turn = n => gemini
+      ? `<div class="conversation-container" id="${request(n)}">
+           <user-query><button aria-label="프롬프트 복사"></button></user-query>
+           <model-response><code-block><button aria-label="복사"></button></code-block></model-response>
+         </div>`
+      : `<div id="${request(n)}"><div><div><div data-testid="user-message"></div></div></div></div>
+         <div id="${result(n)}"><div data-testid="assistant-message"><div data-response-markdown></div></div></div>`;
+    const stop = gemini ? '<button aria-label="대답 생성 중지"></button>' : '<button data-testid="composer-stop" aria-label="중지"></button>';
+    const done = gemini
+      ? '<message-actions><div><copy-button><gem-icon-button><button aria-label="복사"></button></gem-icon-button></copy-button></div></message-actions>'
+      : '<div data-testid="response-footer-actions"><div role="toolbar"><button aria-label="응답 복사"></button></div></div>';
+    const read = () => snapshot().sessions.find(s => s.id === sid);
+    const page = await ctx.newPage();
+    await page.route(start, r => r.fulfill({ contentType: "text/html", body: "<body></body>" }));
+    await page.goto(start);
+    const append = html => page.evaluate(html => document.body.insertAdjacentHTML("beforeend", html), html);
+    const complete = () => page.evaluate(({ gemini, done }) => {
+      const row = gemini ? [...document.querySelectorAll("model-response")].at(-1) : document.body.lastElementChild;
+      row.insertAdjacentHTML("beforeend", done);
+    }, { gemini, done });
+    await append(turn(1) + stop);
+    await eventually("temporary generation " + site, () => snapshot().sessions.some(s =>
+      s.id.startsWith("new:") && s.source.startsWith(site + " · ") && s.runs[request(1)]?.phase === "Generating"));
+    await other.bringToFront();
+    // The route can settle while the same user node has neither Stop nor Copy.
+    await page.evaluate(url => {
+      document.body.lastElementChild.remove();
+      history.replaceState({}, "", url);
+    }, url);
+    await eventually("route assigned " + site, () => !!read());
+    assert.deepEqual(read().results, {});
+    await complete();
+    await eventually("background result across route gap " + site, () =>
+      read().result_observations?.[result(1)]?.web_visited === false);
+    const source = read().source;
+    const original = await tabId(url);
+    // A stale windows.update reply must not report failure for a focused tab.
+    await sw.evaluate(() => {
+      self.realUpdate = chrome.windows.update.bind(chrome.windows);
+      chrome.windows.update = async (...args) => ({ ...await self.realUpdate(...args), focused: false });
+    });
+    try {
+      cli("focus", source, sid);
+      assert.equal(await activeTab(true), original);
+    } finally {
+      await sw.evaluate(() => { chrome.windows.update = self.realUpdate; delete self.realUpdate; });
+    }
+    await eventually("visited " + site, () => read().result_observations[result(1)].web_visited);
+    await append(turn(2) + stop);
+    await eventually("follow-up generating " + site, () => read().runs[request(2)]?.phase === "Generating");
+    await other.bringToFront();
+    await page.evaluate(() => document.body.lastElementChild.remove());
+    await refresh(url);
+    assert.equal(read().results[result(2)], undefined, "old toolbar, code copy and silence are not completion");
+    await complete();
+    await eventually("follow-up unvisited " + site, () =>
+      read().result_observations[result(2)]?.web_visited === false);
+    await refresh(url);
+    assert.deepEqual(Object.keys(read().results).sort(), [result(1), result(2)]);
+    assert.equal(snapshot().sessions.filter(s => s.id === sid).length, 1);
+    if (gemini) {
+      // Gemini may defer the animated markdown and footer until foreground.
+      // Its optimistic question can be replaced when the server ID arrives.
+      const mic = '<speech-dictation-mic-button><button></button></speech-dictation-mic-button>';
+      const pending = '<div class="conversation-container"><user-query></user-query></div>';
+      const committed = id => `<div class="conversation-container" id="${id}">
+        <user-query></user-query>
+        <model-response><message-content id="content"><div class="markdown" id="md" aria-busy="true"><response-element class="pending"></response-element></div></message-content></model-response>
+      </div>`;
+      await append(mic + pending + stop);
+      await eventually("provisional request", () => Object.values(read().runs).some(r => r.phase === "Generating"));
+      await page.evaluate(html => {
+        document.querySelector(".conversation-container:not([id])").outerHTML = html;
+      }, committed("final"));
+      await refresh(url);
+      assert.equal(Object.keys(read().runs).length, 3, "replaced user node is still the same generation");
+      assert.equal(read().results.final, undefined, "Stop still present");
+      await page.evaluate(() => document.body.lastElementChild.remove());
+      await eventually("hidden paused animation", () => read().result_observations.final?.web_visited === false);
+      assert.ok(Object.values(read().runs).every(r => r.phase === "Completed"));
+      await complete();
+      await refresh(url);
+      assert.equal(Object.keys(read().results).length, 3, "late footer is not another turn");
+      await append(committed("no-stop"));
+      await refresh(url);
+      assert.equal(read().results["no-stop"], undefined, "historical markup and composer alone are insufficient");
+      await append(stop);
+      await eventually("manual stop test", () => read().runs["no-stop"]?.phase === "Generating");
+      await page.evaluate(() => {
+        document.body.lastElementChild.click();
+        document.body.lastElementChild.remove();
+      });
+      await refresh(url);
+      assert.equal(read().results["no-stop"], undefined, "manual stop is not a background completion");
+    } else {
+      await append(turn(3) + stop);
+      await eventually("provisional Grok response", () => read().runs[request(3)]?.phase === "Generating");
+      await page.evaluate(() => {
+        document.body.lastElementChild.remove();
+        document.body.lastElementChild.id = "response-final";
+      });
+      await complete();
+      await eventually("canonical Grok result", () =>
+        read().result_observations["response-final"]?.web_visited === false);
+      await page.evaluate(() => { document.body.innerHTML = document.body.innerHTML; });
+      await refresh(url);
+      assert.equal(Object.keys(read().results).length, 3, "remount did not duplicate Grok answer");
+      assert.equal(read().results[result(3)], undefined, "ignore the streaming row ID");
+    }
+    await page.close();
+  }
+  await other.close();
+  console.log("Passed: Gemini message-actions, Grok sibling toolbars, URL handoff gap, focus verification and follow-up visits.");
+}
+
 async function testWebChats({ ctx, worker, cli, snapshot, tabId, activeTab, refresh, chatTurn, env }) {
   const sw = await worker();
   const routes = [
@@ -813,6 +939,7 @@ async function test() {
       );
     }
     await testWebChats({ ctx, worker, cli, snapshot, tabId, activeTab, refresh, chatTurn, env });
+    await testResponseControls({ ctx, worker, cli, snapshot, tabId, activeTab, refresh });
     assert.throws(() => cli("focus", source, "test-chat"));
     console.log(
       "Passed: native Chrome delivery on four DOM fixtures, exact focus with a duplicate tab open, fast completion, freeze/resume, extension reload, durable replay, acknowledgements and tab teardown",

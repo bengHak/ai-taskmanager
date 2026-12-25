@@ -82,18 +82,28 @@ function createTurnDetector() {
         let id = domIds.get(node);
         if (!id) {
             id = node.getAttribute("data-message-id") || node.id ||
-                node.closest(".conversation-container[id], [data-scroll-anchor-root][id^='response-']")?.id ||
+                node.closest(".conversation-container[id], [id^='response-']")?.id ||
                 fallback || crypto.randomUUID();
             domIds.set(node, id);
         }
         return id;
     }
+    // The Stop control can precede the reply. Match whole button labels,
+    // never user or assistant text.
+    const stopGeneration = [
+        "Stop generating", "Stop response", "Stop generating response",
+        "대답 생성 중지", "생성 중지", "응답 중지", "응답 생성 중지", "답변 생성 중지",
+        "生成を停止", "回答の生成を停止", "停止生成", "停止回應", "停止回复",
+        "Detener generación", "Detener respuesta", "Generierung stoppen",
+        "Antwort stoppen", "Arrêter la génération", "Arrêter la réponse",
+    ].map(label => 'button[aria-label="' + label + '"]').join(",");
     const replySelectors = {
         Gemini: {
             user: "user-query",
             reply: "model-response",
-            stop: 'button[data-test-id="stop-button"],button.stop,button[aria-label="Stop response"]',
+            stop: 'button[data-test-id="stop-button"],button.stop,' + stopGeneration,
             done: [
+                "message-actions copy-button button",
                 'button[data-test-id="copy-button"]',
                 'button[aria-label="Copy response"]',
                 'button[aria-label="응답 복사"]',
@@ -133,16 +143,7 @@ function createTurnDetector() {
         Grok: {
             user: '[data-message-author-role="user"],[data-testid="user-message"]',
             reply: '[data-message-author-role="assistant"],[data-testid="assistant-message"]',
-            stop: [
-                'button[data-testid="stop-button"]',
-                'button[aria-label="Stop generating"]',
-                'button[aria-label="생성 중지"]',
-                'button[aria-label="生成を停止"]',
-                'button[aria-label="停止生成"]',
-                'button[aria-label="Detener generación"]',
-                'button[aria-label="Generierung stoppen"]',
-                'button[aria-label="Arrêter la génération"]',
-            ].join(","),
+            stop: 'button[data-testid="stop-button"],button[data-testid="stop-generating"],button[data-testid="composer-stop"],' + stopGeneration,
             done: [
                 'button[aria-label="Copy response"]',
                 'button[data-testid="copy-message"]',
@@ -158,27 +159,77 @@ function createTurnDetector() {
             ].join(","),
         },
     };
-    function inspectOtherTurn(root, site) {
+    const cancelled = new WeakSet();
+    const geminiGenerating = new WeakSet();
+    let pendingGemini;
+    function noteStop(target, anchor) {
+        if (anchor && target instanceof Element && target.closest(replySelectors.Gemini.stop))
+            cancelled.add(anchor);
+    }
+    function inspectOtherTurn(root, site, prior) {
         const rules = replySelectors[site];
         if (!rules)
             return;
         // A stop control belongs to the newest submission, even before its reply
         // mounts. Never reuse the preceding answer's completion controls.
-        const user = rules.user ? [...root.querySelectorAll(rules.user)].at(-1) : undefined;
+        const users = rules.user ? [...root.querySelectorAll(rules.user)] : [];
+        const user = users.at(-1);
         const last = [...root.querySelectorAll(rules.reply)].at(-1);
         const reply = user && last && !(user.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING)
             ? undefined : last;
         const anchor = user ?? reply;
         if (!anchor)
             return;
+        // Gemini swaps a provisional user-query for a server-backed element.
+        // Retain the run only in the same slot of the same conversation. A new
+        // submission after the old question must always get a separate run.
+        if (site === "Gemini" && user) {
+            const before = users.at(-2);
+            const preceding = before && observedId(before);
+            const pending = pendingGemini;
+            if (pending && prior?.anchor === pending.anchor && prior.state !== "ready" &&
+                !pending.anchor.isConnected && pending.preceding === preceding) {
+                domIds.set(user, prior.request);
+                if (geminiGenerating.has(pending.anchor))
+                    geminiGenerating.add(user);
+                if (cancelled.has(pending.anchor))
+                    cancelled.add(user);
+            }
+            pendingGemini = user.closest(".conversation-container[id]")?.id
+                ? undefined : { anchor: user, preceding };
+        }
         const request = observedId(anchor);
         const result = reply ? observedId(reply, request) : "";
+        const stop = root.querySelector(rules.stop);
+        if (site === "Gemini" && stop && user)
+            geminiGenerating.add(user);
         if (reply?.getAttribute("data-is-streaming") === "true" ||
             reply?.getAttribute("aria-busy") === "true" ||
-            root.querySelector(rules.stop))
+            stop)
             return { anchor, request, result, state: "generating" };
-        if (reply?.querySelector(rules.done))
-            return { anchor, request, result, state: "ready" };
+        // Grok places the assistant article and its action toolbar side by side.
+        // Scope the toolbar to this one response, never the whole transcript.
+        const grokRow = site === "Grok" && reply?.closest('[id^="response-"]');
+        const toolbar = grokRow && grokRow.querySelectorAll(rules.reply).length === 1
+            ? grokRow.querySelector('[data-testid="response-footer-actions"]')
+            : null;
+        // Hidden Gemini tabs can leave the markdown animation paused (and
+        // message-actions unmounted) until the tab becomes visible. Require a
+        // generation we actually observed on this turn, a committed answer,
+        // and the end of Stop with the regular composer available.
+        const row = site === "Gemini" && reply?.closest(".conversation-container[id]");
+        const resumedComposer = row && row.id && user && row.contains(user) &&
+            geminiGenerating.has(user) && prior?.request === request &&
+            !cancelled.has(user) && !row.querySelector('[role="alert"],model-response-error') &&
+            reply?.querySelector("message-content[id] .markdown[id]:not(:empty)") &&
+            root.querySelector('speech-dictation-mic-button button:enabled:not([aria-disabled="true"])');
+        if (reply?.querySelector(rules.done) || toolbar?.querySelector(rules.done) || resumedComposer) {
+            // The same element can acquire its final server ID mid-stream.
+            // Keep the request stable but deduplicate the answer across reloads.
+            const finalId = reply?.getAttribute("data-message-id") || reply?.id ||
+                (row && row.id) || (grokRow && grokRow.id) || result;
+            return { anchor, request, result: finalId, state: "ready" };
+        }
         if (user && !reply)
             return { anchor, request, result, state: "submitted" };
         return;
@@ -208,5 +259,5 @@ function createTurnDetector() {
         const index = ids.indexOf(previous);
         return index >= 0 && ids.indexOf(current) > index;
     }
-    return { inspectChatTurn, inspectOtherTurn, precedesCurrentTurn, chatPrompt };
+    return { inspectChatTurn, inspectOtherTurn, precedesCurrentTurn, chatPrompt, noteStop };
 }
