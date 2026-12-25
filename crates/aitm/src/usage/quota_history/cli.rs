@@ -9,6 +9,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use std::{collections::HashMap, time::Duration};
 
 const SCOPE: &str = "cli:codex:v1";
+// With whole-percent readings, a one-point step contributes at most 2 pp/h.
+pub(in crate::usage) const MIN_AVERAGE_MINUTES: i64 = 30;
 
 pub(in crate::usage) fn observe(
     report: &mut ReportedSampleSummary,
@@ -130,11 +132,15 @@ fn advance(
             && at > 0
             && (0.0..=used).contains(&previous)
         {
+            let elapsed_seconds = checked - at;
+            let percentage_points = used - previous;
             change = Some(ObservedChange {
                 previous_checked_at: at,
                 previous_used_percent: previous,
-                elapsed_seconds: checked - at,
-                percentage_points: used - previous,
+                elapsed_seconds,
+                percentage_points,
+                percentage_points_per_hour: (elapsed_seconds >= MIN_AVERAGE_MINUTES * 60)
+                    .then(|| percentage_points * 3600.0 / elapsed_seconds as f64),
             });
         }
         db.execute(
@@ -199,6 +205,24 @@ mod tests {
         super::super::init_schema(&db).unwrap();
         assert_eq!(check(&mut db, NOW - 1800, 45.), None);
         db
+    }
+
+    #[test]
+    fn averages_only_over_long_enough_intervals_using_exact_seconds() {
+        for (seconds, used, expected) in [
+            (1, 45., None),
+            (1799, 60., None),
+            (1800, 45., Some(0.)),
+            (1800, 60., Some(30.)),
+            (5400, 60., Some(10.)),
+            (3601, 45.25, Some(900. / 3601.)),
+        ] {
+            let mut db = setup();
+            let change = check(&mut db, NOW - 1800 + seconds, used).unwrap();
+            assert_eq!(change.elapsed_seconds, seconds);
+            assert_eq!(change.percentage_points, used - 45.);
+            assert_eq!(change.percentage_points_per_hour, expected);
+        }
     }
 
     #[test]

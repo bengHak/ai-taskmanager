@@ -2,6 +2,7 @@
 from contextlib import closing
 from datetime import datetime
 import json
+import math
 from pathlib import Path
 import re
 import sqlite3
@@ -19,7 +20,8 @@ def exercise_subscription_changes(cli, env):
                   credits=dict(balance="12.34"))
     response = dict(identity=identity, rateLimits=bucket, rateLimitResetCredits=dict(availableCount=0, credits=[]))
     command = [cli, "usage", "subscriptions", "--provider", "codex"]
-    assert b"first check sets a baseline" in subprocess.check_output([*command, "--help"], env=env, timeout=10)
+    help_text = subprocess.check_output([*command, "--help"], env=env, timeout=10)
+    assert b"first check sets a baseline" in help_text and b"30 minutes" in help_text and b"pp/h" in help_text
 
     def run(*args, **overrides):
         settings = dict(env, TEST_SUBSCRIPTION=json.dumps(dict(response, **overrides)), TZ="Asia/Seoul")
@@ -52,26 +54,59 @@ def exercise_subscription_changes(cli, env):
         assert "fixture-" not in str(db.execute("SELECT * FROM quota_snapshots").fetchall())
         print("Codex CLI first check: 5h 45%, weekly 60%, both changes unavailable, two opaque baselines.", flush=True)
 
-        def age():
+        def age(seconds=1800):
             # Only move the synthetic checks in time. The CLI wrote both values and identities.
-            at = int(time.time()) - 1800
+            at = int(time.time()) - seconds
             db.execute("UPDATE quota_snapshots SET observed_at_sec=? WHERE account_key IN (?,?)", (at, *keys))
             return at
 
-        at = age()
-        short["usedPercent"] = 60
-        text = run()
-        assert text.count("60.0% used (40.0% remaining) (measured)") == 2
-        assert "banked resets: 0" in text and "extra credits: 12.34" in text
-        assert text.count("scheduled reset:") == 2 and text.count("+09:00") >= 3
-        checked = re.search(r"provider last checked: (.*? \+09:00)", text)[1]
-        elapsed = int(datetime.strptime(checked, "%Y-%m-%d %H:%M:%S %z").timestamp()) - at
-        assert 1800 <= elapsed < 1820
-        interval = "30 min" + (f" {elapsed - 1800} s" if elapsed > 1800 else "")
-        changes = [line.strip() for line in text.splitlines() if "observed change:" in line]
-        assert changes == [f"observed change: +15 pp over {interval} (from 45% used)",
-                           f"observed change: 0 pp over {interval} (from 60% used)"], changes
-        print(f"Codex CLI at 60/40 each: 5h {changes[0]}, weekly {changes[1]}.", flush=True)
+        def check_change(current, window, at, previous, points):
+            elapsed = current["checked_at"] - at
+            change = window["observed_change"].copy()
+            rate = change.pop("percentage_points_per_hour")
+            assert change == dict(previous_checked_at=at, previous_used_percent=previous,
+                                  elapsed_seconds=elapsed, percentage_points=points), change
+            if elapsed < 1800:
+                assert rate is None
+            else:
+                assert math.isclose(rate, points * 3600 / elapsed), rate
+            return rate
+
+        def baseline(minutes):
+            # Recreate the same two synthetic RPC readings for each format and interval.
+            db.execute("DELETE FROM quota_snapshots WHERE account_key IN (?,?)", keys)
+            short["usedPercent"] = 45
+            unavailable()
+            at = age(minutes * 60)
+            short["usedPercent"] = 60
+            return at
+
+        for minutes in (30, 90):
+            at = baseline(minutes)
+            text = run()
+            assert text.count("60.0% used (40.0% remaining) (measured)") == 2
+            assert "banked resets: 0" in text and "extra credits: 12.34" in text
+            assert text.count("scheduled reset:") == 2 and text.count("+09:00") >= 3
+            checked = re.search(r"provider last checked: (.*? \+09:00)", text)[1]
+            elapsed = int(datetime.strptime(checked, "%Y-%m-%d %H:%M:%S %z").timestamp()) - at
+            assert minutes * 60 <= elapsed < minutes * 60 + 20
+            interval = f"{minutes} min" + (f" {elapsed % 60} s" if elapsed % 60 else "")
+            average = f"{15 * 3600 / elapsed:.2f}".rstrip("0").rstrip(".")
+            changes = [line.strip() for line in text.splitlines() if "observed change:" in line]
+            assert changes == [
+                f"observed change: +15 pp over {interval} (from 45% used), interval average: {average} pp/h",
+                f"observed change: 0 pp over {interval} (from 60% used), interval average: 0 pp/h",
+            ], changes
+            print(f"Codex CLI at 60/40 each: 5h {changes[0]}, weekly {changes[1]}.", flush=True)
+
+            at = baseline(minutes)
+            current = report()
+            five, weekly = current["windows"]
+            assert all(w["remaining_percent"] == 40 for w in (five, weekly))
+            rate = check_change(current, five, at, 45, 15)
+            assert check_change(current, weekly, at, 60, 0) == 0
+            print(f"Codex CLI JSON: 45% to 60% in {current['checked_at'] - at}s, "
+                  f"5h {rate:g} pp/h, weekly 0 pp/h.", flush=True)
 
         at = age()
         short["usedPercent"] = 65
@@ -89,12 +124,21 @@ def exercise_subscription_changes(cli, env):
             current = report("--window", window)
             w, = current["windows"]
             assert w["duration_minutes"] == duration
-            assert w["observed_change"] == dict(previous_checked_at=at, previous_used_percent=60,
-                                                elapsed_seconds=current["checked_at"] - at,
-                                                percentage_points=points), w
+            check_change(current, w, at, 60, points)
 
-        age()
         only_short = ("--window", "5h")
+        at = age(60)
+        short["usedPercent"] = 66
+        current = report(*only_short)
+        assert check_change(current, current["windows"][0], at, 65, 1) is None
+        age(60)
+        text = run(*only_short)
+        assert "0 pp over 1 min" in text and "interval average: unavailable (minimum 30 min)" in text
+        age(-60)
+        unavailable(*only_short)
+        age()
+        unavailable(rateLimits=dict(bucket, primary=dict(short, windowDurationMins=360), secondary=None))
+        unavailable(*only_short, rateLimits=dict(bucket, primary=None, secondary=short))
         for changed in [dict(identity, userId="fixture-other"),
                         dict(identity, workspaceRouting=dict(chatgptAccountId="fixture-new-route")),
                         dict(identity, account=dict(identity["account"], workspaceName="fixture-other")),
@@ -105,10 +149,12 @@ def exercise_subscription_changes(cli, env):
         unavailable(*only_short, identity_after=dict(identity, account=dict(identity["account"], planType="plus")))
         for different in [dict(bucket, limitId="fixture-new-limit"), dict(bucket, limitId=None),
                           dict(bucket, secondary=short), dict(bucket, primary=dict(short, stale=True)),
+                          dict(bucket, primary=dict(short, usedPercent=None)),
                           dict(bucket, primary=dict(short, resetsAt=None)), dict(bucket, planType="plus")]:
             unavailable(*only_short, rateLimits=different)
         unavailable(*only_short, rateLimitsByLimitId={"fixture-limit": dict(bucket, primary=dict(short, usedPercent=12))})
         # A one-second drift, even inside the desktop rounding tolerance, starts a new baseline.
         unavailable(*only_short, rateLimits=dict(bucket, primary=dict(short, resetsAt=short["resetsAt"] + 1)))
         print("Codex CLI verified JSON, window filter isolation, account, routing, workspace, plan, raw limit, "
-              "duplicate, stale, missing, failed-write and exact-reset boundaries without exposing identifiers.", flush=True)
+              "short and reversed intervals, duplicate, stale, missing, failed-write and exact-reset boundaries "
+              "without exposing identifiers.", flush=True)

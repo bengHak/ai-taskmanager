@@ -15,6 +15,7 @@
 //! or estimated costs (`direct_quota_attribution: false`).
 use super::{
     events::{self, Record},
+    quota_history::cli::MIN_AVERAGE_MINUTES,
     subscriptions::{self, Cancel, Credit, Failure, Provider, Sample, Window},
 };
 use crate::workspace::{WorkspaceCatalog, WorkspaceLookup};
@@ -130,6 +131,8 @@ pub struct ObservedChange {
     pub previous_used_percent: f64,
     pub elapsed_seconds: i64,
     pub percentage_points: f64,
+    #[serde(default)]
+    pub percentage_points_per_hour: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1792,7 +1795,8 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
                     "Usage: aitm usage subscriptions [--provider codex|claude|antigravity|agy|grok|copilot|all] [--window 5h|weekly|all] [--by repo|worktree|folder] [--basis cost|tokens] [--refresh [--wait SECONDS]] [--json]\n\n\
                      Codex saves the latest verified reading for each selected window locally.\n\
                      The first check sets a baseline. Check again before reset to see the change\n\
-                     in percentage points (pp) since the previous matching check."
+                     in percentage points (pp) since the previous matching check.\n\
+                     Checks at least {MIN_AVERAGE_MINUTES} minutes apart also show the interval average (pp/h)."
                 );
                 return Ok(());
             }
@@ -1997,6 +2001,19 @@ fn local_time(seconds: Option<i64>, zone: chrono_tz::Tz) -> Option<String> {
     )
 }
 
+fn format_points(pp: f64) -> String {
+    if pp == 0.0 {
+        "0".into()
+    } else if pp < 0.01 {
+        "<0.01".into()
+    } else {
+        format!("{pp:.2}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    }
+}
+
 fn describe_change(change: &ObservedChange) -> String {
     let seconds = change.elapsed_seconds;
     let interval = match (seconds / 60, seconds % 60) {
@@ -2004,19 +2021,16 @@ fn describe_change(change: &ObservedChange) -> String {
         (m, 0) => format!("{m} min"),
         (m, s) => format!("{m} min {s} s"),
     };
-    let pp = change.percentage_points;
-    let points = if pp == 0.0 {
-        "0".into()
-    } else if pp < 0.01 {
-        "<0.01".into()
-    } else {
-        format!("{pp:+.2}")
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_owned()
+    let mut points = format_points(change.percentage_points);
+    if change.percentage_points >= 0.01 {
+        points.insert(0, '+');
+    }
+    let average = match change.percentage_points_per_hour {
+        Some(rate) => format!("{} pp/h", format_points(rate)),
+        None => format!("unavailable (minimum {MIN_AVERAGE_MINUTES} min)"),
     };
     format!(
-        "{points} pp over {interval} (from {}% used)",
+        "{points} pp over {interval} (from {}% used), interval average: {average}",
         change.previous_used_percent
     )
 }
