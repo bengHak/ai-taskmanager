@@ -1,4 +1,7 @@
 use super::*;
+mod timeline;
+pub(super) use timeline::zoom_span;
+use timeline::{TimelineLayout, project_key};
 pub(super) type ResultBatch = Vec<(String, String, Vec<String>)>;
 
 fn unread_batch(group: &[&Session]) -> ResultBatch {
@@ -160,17 +163,6 @@ pub(super) fn waiting_reason_for(s: &Session, loc: Locale) -> Option<&str> {
     }
 }
 
-pub(super) fn last_signal(s: &Session, at: i64) -> Option<String> {
-    last_signal_for(s, at, locale())
-}
-
-pub(super) fn last_signal_for(s: &Session, at: i64, loc: Locale) -> Option<String> {
-    s.confirmed_at().filter(|t| *t <= at).map(|stamp| {
-        let span = elapsed_for(at - stamp, loc);
-        fmt_for(loc, Msg::CommonAgo, &[("span", &span)])
-    })
-}
-
 /// The source's phase is immutable here. A transport outage only changes
 /// whether we can present ongoing work as current.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,8 +290,18 @@ pub(super) const DEFAULT_TREE_GROUPS: [bool; 5] = [false; 5];
 pub(super) const DEFAULT_TIMELINE_GROUPS: [bool; 5] = [false, true, false, false, false];
 pub(super) const GROUP_HEADER_HEIGHT: f32 = density::TIMELINE_GROUP_H;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
+struct TimelineReturn {
+    filters: [bool; 5],
+    folded: Option<String>,
+    offset: Point<Pixels>,
+    selection: Option<Key>,
+    target: Key,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct MonitorGroupFilters {
+    return_to: Option<TimelineReturn>,
     pub tree: [bool; 5],
     pub timeline: [bool; 5],
 }
@@ -307,6 +309,7 @@ pub(super) struct MonitorGroupFilters {
 impl Default for MonitorGroupFilters {
     fn default() -> Self {
         Self {
+            return_to: None,
             tree: DEFAULT_TREE_GROUPS,
             timeline: DEFAULT_TIMELINE_GROUPS,
         }
@@ -320,6 +323,7 @@ impl MonitorGroupFilters {
 
     pub(super) fn for_view_mut(&mut self, timeline: bool) -> &mut [bool; 5] {
         if timeline {
+            self.return_to = None;
             &mut self.timeline
         } else {
             &mut self.tree
@@ -479,140 +483,6 @@ pub(super) fn segment_geometry(
     })
 }
 
-fn is_east_asian_wide(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x1100..=0x11FF
-            | 0x2E80..=0x9FFF
-            | 0xAC00..=0xD7AF
-            | 0xF900..=0xFAFF
-            | 0xFE10..=0xFE6F
-            | 0xFF01..=0xFF60
-            | 0xFFE0..=0xFFE6
-            | 0x20000..=0x3FFFF
-    )
-}
-
-pub(super) fn estimated_segment_label_width(text: &str) -> f32 {
-    let text_w: f32 = text
-        .chars()
-        .map(|ch| {
-            if ch == ' ' || ch == '·' {
-                3.8
-            } else if is_east_asian_wide(ch) {
-                10.5
-            } else {
-                6.6
-            }
-        })
-        .sum();
-    // 16px horizontal padding (`px(8.) * 2`) + 4px breathing room.
-    text_w + 20.
-}
-
-pub(super) fn segment_label_text(
-    label: &str,
-    duration_ms: i64,
-    pixel_width: f32,
-    loc: Locale,
-) -> Option<String> {
-    if !pixel_width.is_finite() || pixel_width <= 0. || label.is_empty() {
-        return None;
-    }
-    let full = format!("{label} · {}", elapsed_for(duration_ms, loc));
-    if pixel_width >= estimated_segment_label_width(&full) {
-        Some(full)
-    } else if pixel_width >= estimated_segment_label_width(label) {
-        Some(label.to_owned())
-    } else {
-        None
-    }
-}
-fn action_width_for(compact: bool, loc: Locale) -> f32 {
-    if compact {
-        if loc.is_cjk() {
-            76.
-        } else if loc == Locale::En {
-            86.
-        } else {
-            90.
-        }
-    } else if loc.is_cjk() {
-        84.
-    } else if loc == Locale::En {
-        96.
-    } else {
-        104.
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct TimelineLayout {
-    pub dense: bool,
-    pub list_pad: f32,
-    pub left_w: f32,
-    pub status_w: f32,
-    pub action_w: f32,
-    pub track_w: f32,
-}
-
-impl TimelineLayout {
-    pub(super) fn compute(board_width: f32, compact: bool, loc: Locale) -> Self {
-        let board_width = board_width.max(0.);
-        let dense = compact || board_width < 880.;
-        let list_pad = if dense { 6. } else { 10. };
-        let action_w = action_width_for(dense, loc);
-        let left_w = if dense {
-            (board_width * 0.38).clamp(236., 310.)
-        } else {
-            (board_width * 0.33).clamp(310., 410.)
-        };
-        let status_w = if dense { 108. } else { 132. };
-        let track_w = (board_width - list_pad * 2. - 18. - left_w - action_w).max(0.);
-        Self {
-            dense,
-            list_pad,
-            left_w,
-            status_w,
-            action_w,
-            track_w,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct RowLayout {
-    pub height: f32,
-    pub bar_top: f32,
-    pub bar_height: f32,
-    pub dot_top: f32,
-    pub dot_height: f32,
-    pub accent_top: f32,
-}
-
-impl RowLayout {
-    pub(super) fn for_lines(has_prompt: bool, has_parent: bool) -> Self {
-        let height: f32 = match (has_prompt, has_parent) {
-            (false, false) => density::TIMELINE_ROW_BASE,
-            (true, false) | (false, true) => density::TIMELINE_ROW_3,
-            (true, true) => density::TIMELINE_ROW_4,
-        };
-        let bar_height: f32 = density::TIMELINE_BAR_H;
-        let dot_height: f32 = density::TIMELINE_DOT_H;
-        let bar_top = ((height - bar_height) / 2.).round();
-        let dot_top = ((height - dot_height) / 2.).round();
-        let accent_top = bar_top + bar_height - 3.;
-        Self {
-            height,
-            bar_top,
-            bar_height,
-            dot_top,
-            dot_height,
-            accent_top,
-        }
-    }
-}
-
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct AttentionEntryCopy {
@@ -702,26 +572,6 @@ pub(super) fn row_prompt_text(preview: Option<&aitm::prompt::PromptPreview>) -> 
     let text = aitm::prompt::single_line_preview(preview?);
     (!text.is_empty()).then_some(text)
 }
-fn rail_line(at: f32) -> Div {
-    div()
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .left(relative(at))
-        .w(px(1.5))
-        .bg(rgba(0xeaf0f452))
-}
-fn segment(x: f32, w: f32, color: u32) -> Div {
-    div()
-        .absolute()
-        .flex()
-        .items_center()
-        .left(relative(x))
-        .w(relative(w))
-        .min_w(px(3.))
-        .rounded(px(4.))
-        .bg(tint(color, 0.15))
-}
 impl Board {
     pub(super) fn confidence(&self, s: &Session) -> Confidence {
         Confidence::at(
@@ -751,8 +601,10 @@ impl Board {
                 groups[self.session_group(s)].push(s.as_ref());
             }
         }
-        for group in &mut groups {
-            sort_sessions(group);
+        if !self.timeline {
+            for group in &mut groups {
+                sort_sessions(group);
+            }
         }
         groups
     }
@@ -788,7 +640,9 @@ impl Board {
         let matches_query = session.matches_search(&query);
         self.group_filters
             .ensure_group_visible(self.timeline, group);
-        self.collapsed.remove(&group);
+        if self.timeline {
+            self.collapsed_projects.remove(project_key(session));
+        }
         if self.source.as_ref().is_some_and(|src| src != &key.0) {
             self.source = None;
         }
@@ -804,7 +658,9 @@ impl Board {
         let group = self.session_group(session);
         self.group_filters
             .ensure_group_visible(self.timeline, group);
-        self.collapsed.remove(&group);
+        if self.timeline {
+            self.collapsed_projects.remove(project_key(session));
+        }
         if self.source.as_ref().is_some_and(|src| src != &key.0) {
             self.source = None;
         }
@@ -813,12 +669,7 @@ impl Board {
         if !self.timeline {
             return self.explorer_rows(c).into_iter().map(|r| r.key()).collect();
         }
-        let groups = self.groups_of(c);
-        GROUP_ORDER
-            .into_iter()
-            .filter(|i| self.enabled(*i) && !self.collapsed.contains(i))
-            .flat_map(|i| groups[i].iter().map(|s| (s.source.clone(), s.id.clone())))
-            .collect()
+        self.timeline_keys(c).map(|(_, key)| key).collect()
     }
     pub(super) fn visible_row_index(&self, key: &Key, c: &App) -> Option<usize> {
         if !self.timeline {
@@ -827,25 +678,24 @@ impl Board {
                 .iter()
                 .position(|r| r.matches_key(key));
         }
-        let mut n = 0;
-        let groups = self.groups_of(c);
-        for i in GROUP_ORDER {
-            let ss = &groups[i];
-            if ss.is_empty() || !self.enabled(i) {
-                continue;
-            }
-            n += 1;
-            if self.collapsed.contains(&i) {
-                continue;
-            }
-            for s in ss {
-                if key.0 == s.source && key.1 == s.id {
-                    return Some(n);
-                }
-                n += 1;
-            }
+        self.timeline_keys(c)
+            .find(|(_, k)| k == key)
+            .map(|(i, _)| i)
+    }
+
+    // Keep the scroll position of each chip combination when a shorter
+    // search result, a source filter or Tree List temporarily replaces it.
+    pub(super) fn monitor_scroll(&self, c: &App) -> &ScrollHandle {
+        if !self.timeline {
+            return &self.board_scroll;
         }
-        None
+        if self.source.is_some() || !self.search.read(c).value().is_empty() {
+            return &self.filtered_scroll;
+        }
+        let index = FILTERS.iter().fold(0, |mask, &i| {
+            (mask << 1) | usize::from(self.active_groups()[i])
+        });
+        &self.timeline_scroll[index]
     }
 
     pub(super) fn ensure_row_focus(&mut self, c: &mut Context<Self>) {
@@ -872,7 +722,7 @@ impl Board {
         if let Some(key) = self.selected.as_ref()
             && let Some(index) = self.visible_row_index(key, c)
         {
-            self.board_scroll.scroll_to_item(index);
+            self.monitor_scroll(c).scroll_to_item(index);
         }
     }
 
@@ -902,6 +752,7 @@ impl Board {
         let width = board_available_width(viewport_width, self.detail);
         let narrow_board = compact || width < 880.;
         let compact_toolbar = narrow_board || (!locale().is_cjk() && width < 1120.);
+        let icon_controls = self.timeline && (width < 760. || (!locale().is_cjk() && width < 960.));
         let mut top = row()
             .flex_wrap()
             .flex_none()
@@ -918,45 +769,47 @@ impl Board {
             .border_color(rgb(BORDER_SUBTLE));
         let any_active = self.has_active_group_filter();
         let active_groups = *self.active_groups();
-        for i in FILTERS {
-            let (label, icon, color) = group_meta(i, locale());
-            let n = groups[i].len();
-            let count = count_text(i, n, self.status.is_some());
-            let active = active_groups[i];
-            let chip_icon = if active || n > 0 { color } else { DIM };
-            let chip_text = if active {
-                color
-            } else if any_active {
-                if n > 0 { SUB } else { DIM }
-            } else if n > 0 {
-                color
-            } else {
-                DIM
-            };
-            let chip_bg = if active {
-                tint(color, 0.24)
-            } else if any_active {
-                rgb(SURFACE)
-            } else if n > 0 {
-                tint(color, 0.13)
-            } else {
-                rgb(SURFACE)
-            };
-            let chip_border = if active {
-                tint(color, 0.78)
-            } else if any_active {
-                if n > 0 {
+        if self.timeline {
+            top = self.timeline_filters(top, &groups, c);
+        } else {
+            for i in FILTERS {
+                let (label, icon, color) = group_meta(i, locale());
+                let n = groups[i].len();
+                let count = count_text(i, n, self.status.is_some());
+                let active = active_groups[i];
+                let chip_icon = if active || n > 0 { color } else { DIM };
+                let chip_text = if active {
+                    color
+                } else if any_active {
+                    if n > 0 { SUB } else { DIM }
+                } else if n > 0 {
+                    color
+                } else {
+                    DIM
+                };
+                let chip_bg = if active {
                     tint(color, 0.24)
+                } else if any_active {
+                    rgb(SURFACE)
+                } else if n > 0 {
+                    tint(color, 0.13)
+                } else {
+                    rgb(SURFACE)
+                };
+                let chip_border = if active {
+                    tint(color, 0.78)
+                } else if any_active {
+                    if n > 0 {
+                        tint(color, 0.24)
+                    } else {
+                        rgb(BORDER_SUBTLE)
+                    }
+                } else if n > 0 {
+                    tint(color, 0.34)
                 } else {
                     rgb(BORDER_SUBTLE)
-                }
-            } else if n > 0 {
-                tint(color, 0.34)
-            } else {
-                rgb(BORDER_SUBTLE)
-            };
-            top =
-                top.child(
+                };
+                top = top.child(
                     raw_control(
                         format!("filter-{i}"),
                         format!("{label}   {count}"),
@@ -994,6 +847,7 @@ impl Board {
                     .child(label)
                     .child(mono(count, 11.5, chip_icon).font_weight(FontWeight::SEMIBOLD)),
                 );
+            }
         }
         top = top.child(div().flex_1());
         #[cfg(target_os = "macos")]
@@ -1013,7 +867,8 @@ impl Board {
                 .rounded(px(6.))
                 .text_size(px(11.5))
                 .child(glyph("inbox", ACCENT, 12.5))
-                .child(entry.label)
+                .tooltip(tip(tr(Msg::MonitorOpenAttentionList)))
+                .when(!icon_controls, |b| b.child(entry.label))
                 .when_some(entry.shortcut, |btn, shortcut| btn.child(kbd(shortcut))),
             );
         }
@@ -1079,40 +934,30 @@ impl Board {
                 .child(tr(Msg::MonitorTimeline)),
             );
         top = top.child(view_switch);
+        let display_label = tr(if self.source.is_some() {
+            Msg::MonitorDisplayFiltered
+        } else {
+            Msg::MonitorDisplay
+        });
         top = top.child(
-            button(
-                "display",
-                if self.source.is_some() {
-                    tr(Msg::MonitorDisplayFiltered)
-                } else {
-                    tr(Msg::MonitorDisplay)
-                },
-                self.display,
-                c,
-                |b, _, _| b.display = !b.display,
-            )
+            control("display", display_label, self.display, c, |b, _, _| {
+                b.range_menu = false;
+                b.display = !b.display;
+            })
             .px(px(8.))
-            .text_size(px(11.5)),
+            .text_size(px(11.5))
+            .tooltip(tip(display_label))
+            .when(icon_controls, |b| {
+                b.child(glyph(
+                    "sliders-horizontal",
+                    if self.source.is_some() { ACCENT } else { SUB },
+                    14.,
+                ))
+            })
+            .when(!icon_controls, |b| b.child(display_label)),
         );
         if self.timeline {
-            top = top.child(
-                row()
-                    .flex_none()
-                    .gap(px(3.))
-                    .child(button("zoom-out", "−", false, c, |b, _, _| b.zoom(false)).px(px(7.)))
-                    .child(button("zoom-in", "+", false, c, |b, _, _| b.zoom(true)).px(px(7.)))
-                    .child(
-                        button(
-                            "present",
-                            tr(Msg::MonitorNow),
-                            self.end.is_none(),
-                            c,
-                            |b, _, _| b.end = None,
-                        )
-                        .px(px(8.))
-                        .text_size(px(11.5)),
-                    ),
-            );
+            top = top.child(self.range_button(c));
         }
         if width < 960. {
             let warnings = groups
@@ -1133,32 +978,23 @@ impl Board {
                 ));
             }
         }
-        let hidden = groups[0].len() + groups[2].len();
-        if self.group_filters.is_running_only(self.timeline) && hidden > 0 {
-            top = top.child(
-                button(
-                    "show-attention",
-                    fmt(
-                        Msg::MonitorHiddenAttention,
-                        &[("count", &hidden.to_string())],
-                    ),
-                    false,
-                    c,
-                    |b, _, c| {
-                        b.group_filters.clear_view(b.timeline);
-                        b.reveal_selected_row(c);
-                    },
-                )
-                .text_color(rgb(AMBER_SOFT)),
-            );
-        }
         let mut board = panel().flex_1().child(top);
+        if self.timeline && self.range_menu {
+            board = board.child(self.range_options(c));
+        }
         let batch = if self.enabled(2) {
             unread_batch(&groups[2])
         } else {
             Vec::new()
         };
-        if self.status.is_none()
+        let mut batch = batch;
+        let inline_batch = self.timeline
+            && self.status.is_none()
+            && !batch.is_empty()
+            && self.result_undo.is_empty()
+            && !self.result_batch_error;
+        if !inline_batch
+            && self.status.is_none()
             && (!batch.is_empty() || !self.result_undo.is_empty() || self.result_batch_error)
         {
             let mut bar = row()
@@ -1168,7 +1004,10 @@ impl Board {
                 .px(px(12.))
                 .py(px(4.))
                 .bg(tint(BLUE, 0.06));
-            for (read, targets) in [(true, batch), (false, self.result_undo.clone())] {
+            for (read, targets) in [
+                (true, std::mem::take(&mut batch)),
+                (false, self.result_undo.clone()),
+            ] {
                 if targets.is_empty() {
                     continue;
                 }
@@ -1309,141 +1148,33 @@ impl Board {
         if !self.timeline && has_rows {
             return self.explorer(board, &data, &groups, &query, width, w, c);
         }
-        let tl = TimelineLayout::compute(width, compact, locale());
-        let list_pad = tl.list_pad;
-        let action_w = tl.action_w;
-        let left_w = tl.left_w;
-        let status_w = tl.status_w;
-        let right = tl.track_w;
-        let now = now();
-        let (end, span) = if self.timeline {
-            let dt = self.frame.elapsed().as_secs_f32();
-            self.frame = Instant::now();
-            let (end, span, moving) =
-                self.camera
-                    .frame(self.end.unwrap_or(now), self.span, dt, self.reduced);
-            if moving {
-                w.request_animation_frame();
-            }
-            (end, span)
-        } else {
-            (now, self.span)
-        };
-        let start = end - span;
-        let fraction = ((now - start) as f64 / span as f64) as f32;
-        let mut axis = div()
-            .relative()
-            .h_full()
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden();
-        if self.timeline {
-            let step = match span {
-                ..=240000 => 30000,
-                240001..=600000 => 60000,
-                600001..=1200000 => 180000,
-                1200001..=2400000 => 300000,
-                _ => 600000,
-            };
-            for t in ((start.div_euclid(step) + 1) * step..end).step_by(step as usize) {
-                let x = (t - start) as f32 / span as f32;
-                let dx = (x - fraction) * right;
-                if (dx < -66. || dx > 42.) && x < 0.93 {
-                    axis = axis.child(
-                        mono(clock(t)[..5].to_string(), 11., DIM)
-                            .absolute()
-                            .left(relative(x))
-                            .top(px(7.)),
-                    );
-                }
-            }
-            if (0.0..1.).contains(&fraction) {
-                axis = axis.child(
-                    div()
-                        .absolute()
-                        .left(relative(fraction))
-                        .ml(px(-22.))
-                        .top(px(4.))
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(5.))
-                        .bg(rgb(TEXT))
-                        .child(
-                            mono(clock(now)[..5].to_string(), 11., BG)
-                                .font_weight(FontWeight::BOLD),
-                        ),
-                );
-            }
-        } else {
-            axis = axis.child(txt(tr(Msg::MonitorLastActivityObserved), 11., MUTED).mt(px(7.)));
+        let tl = TimelineLayout::compute(width);
+        if self.timeline && !has_rows {
+            board = board.children(self.action_shortcuts(&groups, c).map(|r| r.px(px(tl.pad))));
         }
-        let pan = row()
-            .gap(px(4.))
-            .child(
-                button("pan-left", "‹", false, c, |b, _, _| {
-                    b.end = Some(b.end.unwrap_or_else(style::now) - b.span / 2)
-                })
-                .h(px(20.))
-                .px(px(5.))
-                .text_size(px(11.)),
-            )
-            .child(mono(elapsed(self.span), 11., SUB))
-            .child(
-                button("pan-right", "›", false, c, |b, _, _| {
-                    if let Some(t) = b.end {
-                        let next = t + b.span / 2;
-                        b.end = (next < style::now()).then_some(next);
-                    }
-                })
-                .h(px(20.))
-                .px(px(5.))
-                .text_size(px(11.)),
-            );
-        let timeline_heading = row()
-            .flex_none()
-            .h(px(density::TIMELINE_RULER_H))
-            .px(px(list_pad + 8.))
-            .gap_0()
-            .bg(rgb(SURFACE_DIM))
-            .border_b_1()
-            .border_color(rgb(BORDER_SUBTLE))
-            .child(
-                row()
-                    .w(px(left_w))
-                    .flex_none()
-                    .pr(px(10.))
-                    .child(
-                        txt(tr(Msg::CommonSession), 11., MUTED)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex_1(),
-                    )
-                    .when(self.timeline, |r| r.child(pan)),
-            )
-            .child(axis)
-            .child(
-                row()
-                    .w(px(action_w))
-                    .flex_none()
-                    .justify_end()
-                    .id("tps-heading")
-                    .tooltip(tip(tr(Msg::MonitorTpsTooltip)))
-                    .child(txt(tr(Msg::MonitorAction), 11., DIM)),
-            );
-        board = if self.data.sessions.is_empty() {
-            board
-        } else if self.timeline {
-            board.child(timeline_heading)
-        } else {
-            board.child(explorer::explorer_heading(width, self.detail))
-        };
         let mut list = col()
             .id("board-rows")
+            .debug_selector(|| "board-rows".into())
             .flex_1()
-            .px(px(list_pad))
+            .px(px(tl.pad))
             .py(px(4.))
-            .gap(px(2.))
+            .gap_0()
             .overflow_y_scroll()
-            .track_scroll(&self.board_scroll);
+            .track_scroll(self.monitor_scroll(c));
+        if self.timeline && has_rows {
+            return self.project_timeline(
+                board,
+                list,
+                tl,
+                &groups,
+                w,
+                c,
+                inline_batch.then_some(batch),
+            );
+        }
+        if !self.timeline && !self.data.sessions.is_empty() {
+            board = board.child(explorer::explorer_heading(width, self.detail));
+        }
         if !has_rows {
             let empty = self.data.sessions.is_empty();
             if empty {
@@ -1583,564 +1314,13 @@ impl Board {
                 );
             }
         }
-        for i in GROUP_ORDER {
-            let ss = &groups[i];
-            if ss.is_empty() || !self.enabled(i) {
-                continue;
-            }
-            let (name, icon, color) = group_meta(i, locale());
-            let closed = self.collapsed.contains(&i);
-            let count_s = ss.len().to_string();
-            let heading = raw_control(
-                format!("group-{i}"),
-                fmt(
-                    Msg::MonitorGroupHeading,
-                    &[("name", name), ("count", &count_s)],
-                ),
-                false,
-                c,
-                move |b, _, _| {
-                    if !b.collapsed.remove(&i) {
-                        b.collapsed.insert(i);
-                    }
-                },
-            )
-            .aria_expanded(!closed)
-            .rounded(px(6.))
-            .border_0()
-            .bg(gpui::transparent_black())
-            .hover(|s| s.bg(rgb(SURFACE)))
-            .h(px(GROUP_HEADER_HEIGHT))
-            .flex_1()
-            .min_w_0()
-            .px(px(8.))
-            .gap(px(6.))
-            .child(icon_badge(icon, color, 16., 11.))
-            .child(txt(name, 11.5, SUB).font_weight(FontWeight::SEMIBOLD))
-            .child(mono(ss.len().to_string(), 11., DIM))
-            .child(glyph(
-                if closed {
-                    "chevron-right"
-                } else {
-                    "chevron-down"
-                },
-                DIM,
-                11.5,
-            ));
-            let header = timeline_group_header_shell().child(heading);
-            list = list.child(header);
-            if closed {
-                continue;
-            }
-            for s in ss {
-                list = list.child(self.session_row(
-                    s, tl.dense, left_w, status_w, action_w, right, start, end, now, c,
-                ));
-            }
-        }
-        if self.timeline {
-            list = list.on_scroll(c.listener(|b, e: &ScrollEvent, _, c| {
-                let d = e.delta.pixel_delta(px(24.));
-                if e.modifiers.platform || e.modifiers.control {
-                    b.zoom(d.y > px(0.));
-                } else if d.x.abs() > d.y.abs() || e.modifiers.shift {
-                    let dx = if e.modifiers.shift { d.y } else { d.x };
-                    let t = b.end.unwrap_or_else(style::now)
-                        + (f32::from(dx) * b.span as f32 / 800.) as i64;
-                    b.end = (t < style::now()).then_some(t);
-                } else {
-                    return;
-                }
-                c.stop_propagation();
-                c.notify();
-            }));
-        }
-        let mut viewport = col().relative().flex_1().overflow_hidden().child(list);
-        if self.timeline && has_rows && (0.0..=1.0).contains(&fraction) {
-            viewport = viewport.child(
-                div()
-                    .absolute()
-                    .left(px(list_pad + 9. + left_w))
-                    .right(px(list_pad + 9. + action_w))
-                    .top_0()
-                    .bottom_0()
-                    .child(rail_line(fraction)),
-            );
-        }
-        board.child(viewport)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn session_row(
-        &self,
-        s: &Session,
-        compact: bool,
-        left_w: f32,
-        status_w: f32,
-        action_w: f32,
-        right: f32,
-        start: i64,
-        end: i64,
-        at: i64,
-        c: &Context<Self>,
-    ) -> Stateful<Div> {
-        let key = (s.source.clone(), s.id.clone());
-        let picked = self.selected.as_ref() == Some(&key) && self.detail;
-        let k = key.clone();
-        let display_name = session_label(s);
-        let confidence = self.confidence(s);
-        let lost = confidence != Confidence::Known;
-        let phase = s.phase();
-        let unread_primary = phase != Phase::Failed && self.session_group(s) == 2;
-        let color = if lost {
-            SUB
-        } else if unread_primary {
-            BLUE
-        } else {
-            tone(phase)
-        };
-        let reason = (!lost)
-            .then(|| self.live_permission_label(s).or_else(|| waiting_reason(s)))
-            .flatten();
-        let last = last_signal(s, at);
-        let confirmation = lost.then(|| last_confirmed(s, at, locale())).flatten();
-        let mut observation = confidence.label(s).to_owned();
-        if let Some(text) = &confirmation {
-            observation.push_str(&format!(" · {text}"));
-        }
-        if let Some(reason) = reason {
-            observation.push_str(&format!(" · {reason}"));
-        }
-        let source = s.browser_site().unwrap_or(&s.source);
-        let parent = parent_caption(&self.data, s);
-        let tps = RowTps::read(s, at, !lost && self.status.is_none());
-        let tps_label = tps.map_or_else(|| tr(Msg::CommonUnmeasured).into(), RowTps::description);
-        let ctx = context(s);
-        let mut label = format!(
-            "{} · {} · {} · {} {} · {} · TPS {}",
-            display_name,
-            source,
-            observation,
-            tr(Msg::CommonContext),
-            ctx,
-            if s.unread() {
-                tr(Msg::MonitorUnreadResultsLower)
-            } else {
-                tr(Msg::MonitorNoNewResults)
-            },
-            tps_label,
-        );
-        if let Some(parent) = &parent {
-            label.push_str(" · ");
-            label.push_str(parent);
-        }
-        let summary = self.summary_line(s);
-        if let Some(text) = &summary {
-            label.push_str(&format!(" · {}", text.text));
-        }
-        let ax_key = key.clone();
-        let entity = c.weak_entity();
-        let primary = row()
-            .id(format!("session-{}-{}", s.source, s.id))
-            .when_some(summary.as_ref().filter(|s| !s.inline), |r, line| {
-                r.relative().pb(px(16.)).child(
-                    txt(line.text.clone(), 11.5, line.color)
-                        .absolute()
-                        .bottom(px(3.))
-                        .left_0()
-                        .right_0()
-                        .truncate(),
-                )
-            })
-            .role(Role::Button)
-            .aria_label(label)
-            .on_a11y_action(AccessibleAction::Click, move |_, w, c| {
-                let _ = entity.update(c, |b, c| {
-                    b.select(ax_key.clone());
-                    if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
-                        b.root.focus(w, c);
-                    } else if let Some(focus) = b.row_focus.get(&ax_key) {
-                        focus.focus(w, c);
-                    }
-                    c.notify();
-                });
-            })
-            .aria_selected(picked)
-            .track_focus(&self.row_focus[&key])
-            .tab_stop(true)
-            .h_full()
-            .flex_none()
-            .w(px(left_w))
-            .pr(px(10.))
-            .gap(px(8.))
-            .rounded(px(6.))
-            .tooltip(tip(format!(
-                "{} · {}{}\n{}\n{}",
-                display_name,
-                source,
-                parent
-                    .as_ref()
-                    .map_or_else(String::new, |parent| format!("\n{parent}")),
-                observation,
-                if lost {
-                    format!("TPS {tps_label}")
-                } else {
-                    format!(
-                        "{} · TPS {} · {} {}",
-                        observation_time(s),
-                        tps_label,
-                        tr(Msg::CommonContext),
-                        ctx
-                    )
-                }
-            )))
-            .cursor_pointer()
-            .focus_visible(|s| s.border_1().border_color(rgb(ACCENT)))
-            .on_click(c.listener(move |b, _, w, c| {
-                b.select(k.clone());
-                if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
-                    b.root.focus(w, c);
-                } else if let Some(focus) = b.row_focus.get(&k) {
-                    focus.focus(w, c);
-                }
-                c.notify();
-            }));
-        let prompt = if lost {
-            confirmation.clone()
-        } else {
-            row_prompt_text(self.session_prompt(s))
-        };
-        let mut layout = RowLayout::for_lines(prompt.is_some(), parent.is_some());
-        if summary.as_ref().is_some_and(|s| !s.inline) {
-            layout.height += 16.;
-            layout.bar_top += 8.;
-            layout.dot_top += 8.;
-            layout.accent_top += 8.;
-        }
-        let compact_gap = prompt.is_some() || parent.is_some();
-        let identity = col()
-            .flex_1()
-            .min_w_0()
-            .gap(px(if compact_gap { 1. } else { 1.5 }))
-            .child(
-                row()
-                    .min_w_0()
-                    .gap(px(4.))
-                    .when_some(session_folder_prefix(s), |r, folder| {
-                        r.child(
-                            txt(folder.to_owned(), 11.5, MUTED)
-                                .max_w(relative(0.42))
-                                .truncate(),
-                        )
-                        .child(txt("/", 11.5, DIM))
-                    })
-                    .child(
-                        txt(s.name().to_owned(), if compact { 12.5 } else { 13. }, TEXT)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex_1()
-                            .min_w_0()
-                            .truncate(),
-                    )
-                    .when_some(summary.as_ref().filter(|s| s.inline), |r, line| {
-                        r.child(
-                            txt(line.text.clone(), 10.5, line.color)
-                                .max_w(relative(0.48))
-                                .truncate(),
-                        )
-                    }),
-            )
-            .when_some(prompt, |col, text| {
-                col.child(
-                    txt(text, if compact { 11. } else { 11.5 }, PROMPT)
-                        .min_w_0()
-                        .w_full()
-                        .truncate(),
-                )
-            })
-            .children(parent.map(|p| txt(p, 10., MUTED).min_w_0().truncate()))
-            .child(provider_icon::session_meta_row(
-                s, 11.5, 10.5, DIM, true, true, None,
-            ));
-        let warning = percent(s).is_some_and(|n| n >= 80.);
-        let (status, secondary, secondary_color) = if lost {
-            (confidence.label(s).to_owned(), String::new(), MUTED)
-        } else if unread_primary {
-            let unread = unread_count(s);
-            let headline = if unread > 1 {
-                let unread_s = unread.to_string();
-                fmt(Msg::CommonUnreadCountTitle, &[("count", &unread_s)])
-            } else {
-                tr(Msg::CommonUnreadResult).to_owned()
-            };
-            let metric = last.unwrap_or_else(|| ctx.clone());
-            (headline, metric, PROMPT)
-        } else if let Some(reason) = reason {
-            let metric = if ctx != "—" {
-                if warning {
-                    format!("! {ctx}")
-                } else {
-                    fmt(Msg::MonitorContextShort, &[("ctx", &ctx)])
-                }
-            } else {
-                reason.to_owned()
-            };
-            (
-                phase.label().into(),
-                metric,
-                if warning { AMBER } else { PROMPT },
-            )
-        } else {
-            let metric = match (tps, ctx.as_str()) {
-                (Some(tps_val), "—") => tps_val.compact_text().0,
-                (Some(tps_val), c_str) => {
-                    let (rate_s, live) = tps_val.compact_text();
-                    if live {
-                        if warning {
-                            format!("{rate_s} · ! {c_str}")
-                        } else {
-                            format!("{rate_s} · {c_str}")
-                        }
-                    } else if warning {
-                        format!("! {c_str}")
-                    } else {
-                        format!("{c_str} ctx")
-                    }
-                }
-                (None, "—") => "—".into(),
-                (None, c_str) => {
-                    if warning {
-                        format!("! {c_str}")
-                    } else {
-                        format!("{c_str} ctx")
-                    }
-                }
-            };
-            let metric_color = if warning {
-                AMBER
-            } else if tps.is_some_and(|v| matches!(v, RowTps::Live(..))) {
-                SUB
-            } else {
-                PROMPT
-            };
-            (confidence.label(s).into(), metric, metric_color)
-        };
-        let badge_icon = phase_icon(phase, lost, unread_primary, s);
-        let row_bg = if picked { SELECTED } else { BG };
-        let mut r = row()
-            .id(format!("row-{}-{}", s.source, s.id))
-            .px(px(8.))
-            .h(px(layout.height))
-            .w_full()
-            .flex_none()
-            .gap_0()
-            .rounded(px(7.))
-            .border_1()
-            .border_color(if picked {
-                tint(ACCENT, 0.55)
-            } else {
-                gpui::transparent_black().into()
-            })
-            .bg(rgb(row_bg))
-            .hover(move |r| {
-                if picked {
-                    r.bg(rgb(SELECTED)).border_color(tint(ACCENT, 0.65))
-                } else {
-                    r.bg(rgb(SURFACE)).border_color(rgb(BORDER_SUBTLE))
-                }
-            })
-            .child(
-                primary
-                    .child(icon_badge(
-                        badge_icon,
-                        color,
-                        density::ICON_BADGE_ROW,
-                        density::ICON_GLYPH_ROW,
-                    ))
-                    .child(identity)
-                    .child(
-                        col()
-                            .w(px(status_w))
-                            .flex_none()
-                            .items_end()
-                            .gap(px(1.))
-                            .child(
-                                txt(status, if compact { 11.5 } else { 12. }, color)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .max_w(px(status_w))
-                                    .truncate(),
-                            )
-                            .child(
-                                mono(secondary, if compact { 10.5 } else { 11. }, secondary_color)
-                                    .max_w(px(status_w))
-                                    .truncate(),
-                            ),
-                    ),
-            );
-        if self.timeline {
-            let mut track = div()
-                .relative()
-                .h_full()
-                .min_w_0()
-                .flex_1()
-                .overflow_hidden();
-            let mut marks = s.activity_marks().peekable();
-            let horizon = if lost {
-                s.confirmed_at().unwrap_or(0).min(at)
-            } else {
-                at
-            };
-            // Recessed timeline track well across full row width (video `.tl-track`).
-            track = track.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(layout.bar_top))
-                    .h(px(layout.bar_height))
-                    .rounded(px(5.))
-                    .bg(rgb(SURFACE)),
-            );
-            while let Some((n, m)) = marks.next() {
-                if m.phase == Phase::Gap {
-                    continue;
-                }
-                let ended = m.phase.settled();
-                let until = if ended {
-                    m.at
-                } else {
-                    marks.peek().map_or(horizon, |(_, v)| v.at).min(horizon)
-                };
-                let Some(geom) = segment_geometry(m.at, until, ended, start, end) else {
-                    continue;
-                };
-                let left = geom.left;
-                let frac = geom.width;
-                let color = tone(m.phase);
-                let k = key.clone();
-                let label = m.phase.label();
-                let mut pill = segment(left, frac, color)
-                    .top(px(layout.bar_top))
-                    .h(px(layout.bar_height))
-                    .overflow_hidden()
-                    .id(format!("bar-{}-{}-{n}", s.source, s.id))
-                    .role(Role::Button)
-                    .aria_label(format!("{label} · {}", elapsed(until - m.at)))
-                    .cursor_pointer()
-                    .hover(move |s| s.border_1().border_color(rgb(color)))
-                    .tooltip(tip(if geom.ended {
-                        format!(
-                            "{} · {label}\n{}",
-                            clock(m.at),
-                            display_evidence(&m.evidence)
-                        )
-                    } else {
-                        format!(
-                            "{} – {} · {}\n{label} · {}",
-                            clock(m.at),
-                            clock(until),
-                            elapsed(until - m.at),
-                            display_evidence(&m.evidence)
-                        )
-                    }))
-                    .on_click(c.listener(move |b, _, w, c| {
-                        c.stop_propagation();
-                        b.select(k.clone());
-                        if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
-                            b.root.focus(w, c);
-                        } else if let Some(focus) = b.row_focus.get(&k) {
-                            focus.focus(w, c);
-                        }
-                        c.notify();
-                    }));
-                if geom.ended {
-                    pill = pill
-                        .w(px(8.))
-                        .h(px(layout.dot_height))
-                        .top(px(layout.dot_top))
-                        .rounded(px(4.))
-                        .bg(rgb(color))
-                        .aria_label(format!("{label} · {}", clock(m.at)));
-                } else {
-                    // Flush 3px solid bottom semantic accent strip on every timed segment.
-                    pill = pill.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .bottom_0()
-                            .h(px(3.))
-                            .bg(rgb(color)),
-                    );
-                }
-                if !geom.ended
-                    && let Some(caption) =
-                        segment_label_text(label, until - m.at, frac * right, locale())
-                {
-                    pill = pill.child(
-                        txt(caption, 11., soft_tone(m.phase))
-                            .font_weight(FontWeight::MEDIUM)
-                            .min_w_0()
-                            .flex_shrink_1()
-                            .px(px(6.))
-                            .pb(px(2.))
-                            .truncate(),
-                    );
-                }
-                track = track.child(pill);
-            }
-            r = r.child(track);
-        } else {
-            r = r.child(txt(observation_time(s), 12., SUB).flex_1());
-        }
-        let kind = self.session_group(s);
-        let browser = !lost && Self::original(s).is_some();
-        let diagnose = show_diagnosis(confidence, self.status.is_some(), s.unread());
-        let action = if diagnose {
-            Some(tr(Msg::MonitorDiagnose))
-        } else if kind == 2 {
-            Some(tr(Msg::CommonViewResult))
-        } else if kind == 0 && browser {
-            Some(tr(Msg::CommonOpenTabArrow))
-        } else if kind == 0 {
-            Some(tr(Msg::MonitorReviewWait))
-        } else if kind == 3 {
-            Some(tr(Msg::CommonOpenDetail))
-        } else if browser && !self.detail {
-            Some(tr(Msg::CommonOpenTabArrow))
-        } else {
-            None
-        };
-        let mut actions = row().justify_end().w(px(action_w)).flex_none();
-        if let Some(label) = action {
-            let id = format!("action-{}-{}", s.source, s.id);
-            actions = actions.child(
-                button(id, label, diagnose, c, move |b, w, c| {
-                    if diagnose {
-                        c.stop_propagation();
-                        b.open_row_doctor(&key, c);
-                        return;
-                    }
-                    b.select(key.clone());
-                    if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
-                        b.root.focus(w, c);
-                    }
-                    if browser && matches!(kind, 0 | 1 | 4) {
-                        b.open_original(key.clone(), c);
-                    }
-                })
-                .h(px(24.))
-                .px(px(8.))
-                .text_size(px(11.5))
-                .aria_label(format!("{label} · {display_name}")),
-            );
-        }
-        r.child(actions)
+        board.child(list)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{RowLayout, RowTps, Session, row_prompt_text};
+    use super::{RowTps, Session, row_prompt_text};
     use aitm::{Phase, Run, Sample, prompt::PromptPreview};
 
     #[test]
@@ -2365,37 +1545,6 @@ mod tests {
             evidence: "stream".into(),
         });
         assert_eq!(category(&failed), 3);
-    }
-
-    #[test]
-    fn row_layout_keeps_timeline_elements_synchronized_with_session_row_heights() {
-        let base = RowLayout::for_lines(false, false);
-        assert_eq!(base.height, 44.);
-        assert_eq!(base.bar_height, 22.);
-        assert_eq!(base.bar_top, 11.);
-        assert_eq!(base.dot_height, 12.);
-        assert_eq!(base.dot_top, 16.);
-        assert_eq!(base.accent_top, 30.);
-
-        let with_prompt = RowLayout::for_lines(true, false);
-        assert_eq!(with_prompt.height, 56.);
-        assert_eq!(with_prompt.bar_top, 17.);
-        assert_eq!(with_prompt, RowLayout::for_lines(false, true));
-        assert!(with_prompt.bar_top > base.bar_top);
-        assert_eq!(
-            with_prompt.accent_top + 3.,
-            with_prompt.bar_top + with_prompt.bar_height
-        );
-        assert_eq!(
-            with_prompt.dot_top + with_prompt.dot_height / 2.,
-            with_prompt.bar_top + with_prompt.bar_height / 2.
-        );
-
-        let with_both = RowLayout::for_lines(true, true);
-        assert_eq!(with_both.height, 66.);
-        assert_eq!(with_both.bar_top, 22.);
-        assert!(with_both.bar_top > with_prompt.bar_top);
-        assert!(with_both.accent_top + 3. < with_both.height);
     }
 
     #[test]
@@ -2836,90 +1985,6 @@ mod tests {
         assert!(mid.ended);
         assert!((mid.left - 0.5).abs() < 1e-6);
         assert_eq!(mid.width, 0.0);
-    }
-
-    #[test]
-    fn segment_label_text_fits_korean_and_english_without_clipping_narrow_slices() {
-        use super::{Locale, segment_label_text};
-
-        // Zero, negative, NaN, infinite, and tiny sliver widths never emit a label.
-        for bad_w in [0.0, -10.0, f32::NAN, f32::INFINITY, 3.0, 24.0] {
-            assert_eq!(
-                segment_label_text("실행 중", 5_000, bad_w, Locale::Ko),
-                None
-            );
-            assert_eq!(
-                segment_label_text("Running", 5_000, bad_w, Locale::En),
-                None
-            );
-        }
-
-        // Empty label never renders.
-        assert_eq!(segment_label_text("", 5_000, 300.0, Locale::Ko), None);
-
-        // Longer Korean labels like "에이전트 대기" must stay hidden at 55px (avoids hard clip),
-        // appear as short label around 90px, and include duration when wide enough.
-        assert_eq!(
-            segment_label_text("에이전트 대기", 620_000, 55.0, Locale::Ko),
-            None
-        );
-        assert_eq!(
-            segment_label_text("에이전트 대기", 620_000, 95.0, Locale::Ko).as_deref(),
-            Some("에이전트 대기")
-        );
-        assert_eq!(
-            segment_label_text("에이전트 대기", 620_000, 170.0, Locale::Ko).as_deref(),
-            Some("에이전트 대기 · 10분 20초")
-        );
-
-        // English Observation Gap hides when narrow, shows short label mid-width, full when wide.
-        assert_eq!(
-            segment_label_text("Observation gap", 182_000, 70.0, Locale::En),
-            None
-        );
-        assert_eq!(
-            segment_label_text("Observation gap", 182_000, 125.0, Locale::En).as_deref(),
-            Some("Observation gap")
-        );
-        assert_eq!(
-            segment_label_text("Observation gap", 182_000, 190.0, Locale::En).as_deref(),
-            Some("Observation gap · 3m 2s")
-        );
-    }
-
-    #[test]
-    fn timeline_layout_coexists_cleanly_with_right_detail_sidebar_across_viewports() {
-        use super::{Locale, TimelineLayout};
-        use crate::{COMPACT_BREAKPOINT, board_available_width};
-
-        for loc in [Locale::Ko, Locale::En] {
-            for (viewport, detail_open, min_track) in [
-                (1440., false, 880.),
-                (1440., true, 560.),
-                (1280., true, 460.),
-                (1060., true, 310.),
-                (COMPACT_BREAKPOINT, true, 290.),
-                (820., false, 390.),
-            ] {
-                let compact = viewport < COMPACT_BREAKPOINT;
-                let board_w = board_available_width(viewport, detail_open);
-                let tl = TimelineLayout::compute(board_w, compact, loc);
-                assert!(
-                    tl.track_w >= min_track,
-                    "viewport={viewport} detail={detail_open} loc={loc:?}: track_w {} < {min_track}",
-                    tl.track_w
-                );
-                let used = tl.list_pad * 2. + 18. + tl.left_w + tl.action_w + tl.track_w;
-                assert!(
-                    (used - board_w).abs() < 1e-3,
-                    "columns must partition board width without overflow (used={used}, board={board_w})"
-                );
-                assert!(
-                    tl.status_w < tl.left_w * 0.55,
-                    "identity column must keep room beside status column"
-                );
-            }
-        }
     }
 
     #[test]

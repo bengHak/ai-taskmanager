@@ -6,7 +6,7 @@ use super::{
 
 pub(super) const PAGE: usize = 40;
 
-pub(super) fn icon(key: &Bucket) -> Svg {
+pub(super) fn icon(key: &Bucket) -> AnyElement {
     let (source, p, m) = match key {
         Bucket::Model(p, m) => ("", Some(p.as_str()), Some(m.as_str())),
         Bucket::ClientModel(c, p, m) => (c.as_str(), Some(p.as_str()), Some(m.as_str())),
@@ -14,18 +14,19 @@ pub(super) fn icon(key: &Bucket) -> Svg {
         Bucket::Agent(c) | Bucket::Session(c, _) | Bucket::Account(c, _) => {
             (c.as_str(), None, None)
         }
-        Bucket::Project(_) => return glyph("folder", VIOLET, 13.),
+        Bucket::Project(_) => return glyph("folder", VIOLET, 13.).into_any_element(),
         Bucket::Repo(Some((id, _))) if id != aitm::usage::quota_attribution::NON_GIT_REPO_ID => {
-            return glyph("git-branch", ACCENT, 13.);
+            return glyph("git-branch", ACCENT, 13.).into_any_element();
         }
-        Bucket::Repo(_) => return glyph("folder", SUB, 13.),
+        Bucket::Repo(_) => return glyph("folder", SUB, 13.).into_any_element(),
         Bucket::Worktree(_, _, deleted) => {
-            return glyph("git-branch", if *deleted { MUTED } else { VIOLET }, 13.);
+            return glyph("git-branch", if *deleted { MUTED } else { VIOLET }, 13.)
+                .into_any_element();
         }
         Bucket::Folder(_, deleted) => {
-            return glyph("folder", if *deleted { MUTED } else { VIOLET }, 13.);
+            return glyph("folder", if *deleted { MUTED } else { VIOLET }, 13.).into_any_element();
         }
-        _ => return glyph("clock", SUB, 13.),
+        _ => return glyph("clock", SUB, 13.).into_any_element(),
     };
     provider_icon::icon_svg(provider_icon::resolve_with_provider(source, p, m), 13.)
 }

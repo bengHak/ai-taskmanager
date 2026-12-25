@@ -1,47 +1,76 @@
-//! Time-camera coordinates stay in f64 until converted to local screen pixels.
+//! Pan and zoom interpolate from the last rendered window over 180ms.
+//! Ordinary updates of the live clock follow the right edge immediately.
 #[derive(Default)]
 pub struct TimeCamera {
-    center: f64,
-    span: f64,
-    initialized: bool,
+    current: (i64, i64),
+    from: (i64, i64),
+    target: (i64, i64),
+    elapsed: f32,
+    pinned: bool,
 }
 impl TimeCamera {
-    pub fn frame(&mut self, focus: i64, span: i64, dt: f32, direct: bool) -> (i64, i64, bool) {
-        let target = focus as f64;
-        let width = span as f64;
-        let blend = if direct || !self.initialized {
-            1.
+    // Never show "Now" on a historical grid, including the first frame
+    // after pressing N while a previous pan or zoom is still in flight.
+    pub fn window(
+        &mut self,
+        pinned: Option<i64>,
+        now: i64,
+        span: i64,
+        dt: f32,
+        direct: bool,
+    ) -> (i64, i64, bool) {
+        let returning = self.pinned && pinned.is_none();
+        self.pinned = pinned.is_some();
+        self.frame(pinned.unwrap_or(now), span, dt, direct || returning)
+    }
+
+    fn frame(&mut self, end: i64, span: i64, dt: f32, direct: bool) -> (i64, i64, bool) {
+        const DURATION: f32 = 0.18;
+        if direct || self.current.1 == 0 {
+            self.elapsed = DURATION;
+        } else if self.target.1 != span || self.target.0.abs_diff(end) > 2_000 {
+            self.from = self.current;
+            self.elapsed = 0.;
         } else {
-            1. - (-f64::from(dt.clamp(0., 0.1)) / 0.060).exp()
-        };
-        self.center += (target - self.center) * blend;
-        self.span += (width - self.span) * blend;
-        self.initialized = true;
-        let moving = (target - self.center).abs() > width / 2000.
-            || (width - self.span).abs() > width / 2000.;
-        (
-            (self.center + self.span * 0.14).round() as i64,
-            self.span.round() as i64,
-            moving,
-        )
+            self.elapsed += dt.max(0.);
+        }
+        self.target = (end, span);
+        if self.elapsed >= DURATION {
+            self.current = self.target;
+            return (end, span, false);
+        }
+        let progress = 1. - (1. - f64::from(self.elapsed / DURATION)).powi(3);
+        let blend = |a: i64, b: i64| a + ((b - a) as f64 * progress).round() as i64;
+        self.current = (blend(self.from.0, end), blend(self.from.1, span));
+        (self.current.0, self.current.1, true)
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn pan_and_zoom_move_together_without_overshoot() {
+    fn live_edge_pan_zoom_and_reduced_motion() {
         let mut c = TimeCamera::default();
         let origin = 1_795_000_000_000;
-        let (a, _, _) = c.frame(origin, 900000, 0.016, false);
-        let (b, w, m) = c.frame(origin - 450000, 300000, 0.016, false);
-        assert!(b < a && b > origin - 450000 + 42000 && w > 300000 && m);
-        for _ in 0..120 {
-            c.frame(origin - 450000, 300000, 0.016, false);
-        }
         assert_eq!(
-            c.frame(origin - 450000, 300000, 0.016, false),
-            (origin - 450000 + 42000, 300000, false)
+            c.frame(origin, 900000, 0.016, false),
+            (origin, 900000, false)
         );
+        assert_eq!(
+            c.frame(origin + 500, 900000, 0.016, false),
+            (origin + 500, 900000, false)
+        );
+        let target = origin - 450000;
+        assert!(c.window(Some(target), origin, 60000, 0.01, false).2);
+        assert_eq!(
+            c.window(None, origin, 60000, 0.0, false),
+            (origin, 60000, false)
+        );
+        c.frame(origin, 900000, 0., true);
+        assert!(c.frame(target, 300000, 1., false).2);
+        let (b, w, m) = c.frame(target, 300000, 0.09, false);
+        assert!(b < origin && b > target && w > 300000 && m);
+        assert_eq!(c.frame(target, 300000, 0.1, false), (target, 300000, false));
+        assert_eq!(c.frame(origin, 900000, 0., true), (origin, 900000, false));
     }
 }

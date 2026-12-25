@@ -38,6 +38,7 @@ def main():
             z.write(f, f.relative_to(ROOT))
         z.write(ROOT/"LICENSE","licenses/AITM.txt")
         z.write(ROOT/"apps/desktop/assets/Lucide-LICENSE","licenses/Lucide.txt")
+        z.write(ROOT/"apps/desktop/assets/providers/ORCA-LICENSE.txt","licenses/Orca.txt")
         z.write(ROOT/"scripts/configure.py","configure.py")
         z.writestr("Start AITM.cmd",'@echo off\r\ncd /d "%~dp0"\r\nstart "" aitm-desktop.exe\r\n')
         z.writestr("Preview AITM Monitor.cmd", '@echo off\r\n'

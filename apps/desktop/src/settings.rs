@@ -174,6 +174,7 @@ impl Board {
                     self.camera = Default::default();
                 }
                 self.timeline = on;
+                self.range_menu = false;
                 self.notice.clear();
             }
             Err(e) => {

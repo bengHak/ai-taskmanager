@@ -1,5 +1,5 @@
 use super::*;
-use std::borrow::Cow;
+use std::{borrow::Cow, cell::RefCell, collections::HashMap, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProviderIcon {
@@ -76,20 +76,20 @@ impl ProviderIcon {
         match self {
             Self::Anthropic => "providers/anthropic.svg",
             Self::OpenAi => "providers/openai.svg",
-            Self::Google => "providers/google.svg",
+            Self::Google => "providers/google.png",
             Self::Xai => "providers/xai.svg",
-            Self::DeepSeek => "providers/deepseek.svg",
+            Self::DeepSeek => "providers/deepseek.png",
             Self::Perplexity => "providers/perplexity.svg",
             Self::Meta => "providers/meta.svg",
-            Self::Qwen => "providers/qwen.svg",
-            Self::Mistral => "providers/mistral.svg",
-            Self::Kimi => "providers/kimi.svg",
-            Self::MiniMax => "providers/minimax.svg",
-            Self::Antigravity => "providers/antigravity.svg",
-            Self::Cursor => "providers/cursor.svg",
+            Self::Qwen => "providers/qwen.png",
+            Self::Mistral => "providers/mistral.png",
+            Self::Kimi => "providers/kimi.png",
+            Self::MiniMax => "providers/minimax.png",
+            Self::Antigravity => "providers/antigravity.png",
+            Self::Cursor => "providers/cursor.png",
             Self::OpenCode => "providers/opencode.svg",
-            Self::Hermes => "providers/hermes.svg",
-            Self::OpenClaw => "providers/openclaw.svg",
+            Self::Hermes => "providers/hermes.png",
+            Self::OpenClaw => "providers/openclaw.png",
             Self::Copilot => "providers/copilot.svg",
             Self::Orca => "providers/orca.svg",
             Self::Generic => "providers/generic.svg",
@@ -99,10 +99,10 @@ impl ProviderIcon {
     /// Subtle, high-contrast brand accent tuned for AITM's dark obsidian surfaces.
     pub const fn color(self) -> u32 {
         match self {
-            Self::Anthropic => 0xe89268,
-            Self::OpenAi => 0x67d4ad,
+            Self::Anthropic => 0xd97757,
+            Self::OpenAi => TEXT,
             Self::Google => 0x7daeff,
-            Self::Xai => 0xdce5ee,
+            Self::Xai => TEXT,
             Self::DeepSeek => 0x6c8cff,
             Self::Perplexity => 0x4bc8d4,
             Self::Meta => 0x5aa6ff,
@@ -112,33 +112,33 @@ impl ProviderIcon {
             Self::MiniMax => 0xf472b6,
             Self::Antigravity => 0x79b8ff,
             Self::Cursor => 0xcad5e0,
-            Self::OpenCode => 0xb4c2cf,
+            Self::OpenCode => TEXT,
             Self::Hermes => 0xd9b36c,
             Self::OpenClaw => 0xe87b7b,
-            Self::Copilot => 0x93c5fd,
+            Self::Copilot => TEXT,
             Self::Orca => ACCENT,
             Self::Generic => MUTED,
         }
     }
 
-    pub const fn svg_bytes(self) -> &'static [u8] {
+    pub const fn asset_bytes(self) -> &'static [u8] {
         match self {
             Self::Anthropic => include_bytes!("../assets/providers/anthropic.svg"),
             Self::OpenAi => include_bytes!("../assets/providers/openai.svg"),
-            Self::Google => include_bytes!("../assets/providers/google.svg"),
+            Self::Google => include_bytes!("../assets/providers/google.png"),
             Self::Xai => include_bytes!("../assets/providers/xai.svg"),
-            Self::DeepSeek => include_bytes!("../assets/providers/deepseek.svg"),
+            Self::DeepSeek => include_bytes!("../assets/providers/deepseek.png"),
             Self::Perplexity => include_bytes!("../assets/providers/perplexity.svg"),
             Self::Meta => include_bytes!("../assets/providers/meta.svg"),
-            Self::Qwen => include_bytes!("../assets/providers/qwen.svg"),
-            Self::Mistral => include_bytes!("../assets/providers/mistral.svg"),
-            Self::Kimi => include_bytes!("../assets/providers/kimi.svg"),
-            Self::MiniMax => include_bytes!("../assets/providers/minimax.svg"),
-            Self::Antigravity => include_bytes!("../assets/providers/antigravity.svg"),
-            Self::Cursor => include_bytes!("../assets/providers/cursor.svg"),
+            Self::Qwen => include_bytes!("../assets/providers/qwen.png"),
+            Self::Mistral => include_bytes!("../assets/providers/mistral.png"),
+            Self::Kimi => include_bytes!("../assets/providers/kimi.png"),
+            Self::MiniMax => include_bytes!("../assets/providers/minimax.png"),
+            Self::Antigravity => include_bytes!("../assets/providers/antigravity.png"),
+            Self::Cursor => include_bytes!("../assets/providers/cursor.png"),
             Self::OpenCode => include_bytes!("../assets/providers/opencode.svg"),
-            Self::Hermes => include_bytes!("../assets/providers/hermes.svg"),
-            Self::OpenClaw => include_bytes!("../assets/providers/openclaw.svg"),
+            Self::Hermes => include_bytes!("../assets/providers/hermes.png"),
+            Self::OpenClaw => include_bytes!("../assets/providers/openclaw.png"),
             Self::Copilot => include_bytes!("../assets/providers/copilot.svg"),
             Self::Orca => include_bytes!("../assets/providers/orca.svg"),
             Self::Generic => include_bytes!("../assets/providers/generic.svg"),
@@ -150,14 +150,14 @@ impl ProviderIcon {
     }
 }
 
-/// Composite GPUI `AssetSource` serving AITM's embedded provider SVGs alongside
+/// Composite GPUI `AssetSource` serving AITM's embedded provider marks alongside
 /// `gpui-kit`'s bundled Lucide icon assets.
 pub struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         if let Some(icon) = ProviderIcon::from_asset_path(path) {
-            return Ok(Some(Cow::Borrowed(icon.svg_bytes())));
+            return Ok(Some(Cow::Borrowed(icon.asset_bytes())));
         }
         gpui::assets::AllAssets.load(path)
     }
@@ -319,11 +319,12 @@ pub fn classify_source(source: &str) -> Option<ProviderIcon> {
             return Some(ProviderIcon::Xai);
         }
         "perplexity" => return Some(ProviderIcon::Perplexity),
-        "deepseek" | "deepseek harness" | "deepseek_harness" | "deepseek-harness" | "dsh" => {
+        "deepseek" | "deepseek harness" | "deepseek_harness" | "deepseek-harness" | "dsh"
+        | "dsb" => {
             return Some(ProviderIcon::DeepSeek);
         }
         "meta" | "llama" => return Some(ProviderIcon::Meta),
-        "qwen" | "qwen cli" | "qwen_cli" | "qwen-cli" | "alibaba" => {
+        "qwen" | "qwen-code" | "qwen cli" | "qwen_cli" | "qwen-cli" | "alibaba" => {
             return Some(ProviderIcon::Qwen);
         }
         "mistral" | "mistral vibe" | "mistral_vibe" | "mistral-vibe" | "vibe" => {
@@ -343,7 +344,7 @@ pub fn classify_source(source: &str) -> Option<ProviderIcon> {
         | "agy" => return Some(ProviderIcon::Antigravity),
         "cursor" | "cursor ide" | "cursor_ide" | "cursor-ide" | "cursor agent" | "cursor-agent"
         | "cursor cli" => return Some(ProviderIcon::Cursor),
-        "opencode" | "open code" | "open-code" | "open_code" | "opencodereview" => {
+        "opencode" | "opencode2" | "open code" | "open-code" | "open_code" | "opencodereview" => {
             return Some(ProviderIcon::OpenCode);
         }
         "hermes" | "hermes agent" | "hermes_agent" | "hermes-agent" | "hermes-acp" => {
@@ -374,7 +375,7 @@ pub fn classify_source(source: &str) -> Option<ProviderIcon> {
         "minimax" => Some(ProviderIcon::MiniMax),
         "antigravity" | "agy" => Some(ProviderIcon::Antigravity),
         "cursor" => Some(ProviderIcon::Cursor),
-        "opencode" | "opencodereview" => Some(ProviderIcon::OpenCode),
+        "opencode" | "opencode2" | "opencodereview" => Some(ProviderIcon::OpenCode),
         "hermes" => Some(ProviderIcon::Hermes),
         "openclaw" => Some(ProviderIcon::OpenClaw),
         "copilot" => Some(ProviderIcon::Copilot),
@@ -442,15 +443,42 @@ pub fn meta_icon_placement(source: &str, model: Option<&str>) -> MetaIconPlaceme
     MetaIconPlacement::Leading(source_icon.unwrap_or(ProviderIcon::Generic))
 }
 
-pub fn icon_svg(icon: ProviderIcon, size: f32) -> Svg {
+thread_local! {
+    // Decode each bundled PNG once. Using the async resource loader can
+    // leave newly revealed icons blank until a second frame is requested.
+    static COLOR_ICONS: RefCell<HashMap<ProviderIcon, Arc<RenderImage>>> = RefCell::default();
+}
+
+fn decode_png(bytes: &[u8]) -> Result<Arc<RenderImage>> {
+    Image::from_bytes(ImageFormat::Png, bytes.to_vec())
+        .to_image_data(gpui::SvgRenderer::new(Arc::new(AppAssets)))
+}
+
+pub fn icon_svg(icon: ProviderIcon, size: f32) -> AnyElement {
+    // GPUI SVGs use the foreground as an alpha mask. Orca's bundled
+    // favicons instead preserve their own colors and 2px corner radius.
+    if icon.asset_path().ends_with(".png") {
+        let image = COLOR_ICONS.with_borrow_mut(|cache| {
+            cache
+                .entry(icon)
+                .or_insert_with(|| decode_png(icon.asset_bytes()).expect("validated provider PNG"))
+                .clone()
+        });
+        return img(image)
+            .size(px(size))
+            .rounded(px(2.))
+            .flex_none()
+            .into_any_element();
+    }
     svg()
         .path(SharedString::new_static(icon.asset_path()))
         .size(px(size))
         .flex_none()
         .text_color(rgb(icon.color()))
+        .into_any_element()
 }
 
-pub fn source_icon_opt(source: &str, size: f32) -> Option<Svg> {
+pub fn source_icon_opt(source: &str, size: f32) -> Option<AnyElement> {
     classify_source(source).map(|icon| icon_svg(icon, size))
 }
 
@@ -802,6 +830,14 @@ mod tests {
             ("Perplexity", None, ProviderIcon::Perplexity),
             ("DeepSeek Harness", None, ProviderIcon::DeepSeek),
             ("dsh", None, ProviderIcon::DeepSeek),
+            ("dsb", None, ProviderIcon::DeepSeek),
+            ("opencode2", None, ProviderIcon::OpenCode),
+            ("qwen-code", None, ProviderIcon::Qwen),
+            ("Orca", Some("gemini-3-pro"), ProviderIcon::Google),
+            ("Orca", Some("claude-sonnet-4"), ProviderIcon::Anthropic),
+            ("Orca", Some("gpt-5.3-codex"), ProviderIcon::OpenAi),
+            ("Orca", Some("llama-3"), ProviderIcon::Meta),
+            ("Orca", Some("sonar"), ProviderIcon::Perplexity),
             ("Qwen CLI", None, ProviderIcon::Qwen),
             ("Mistral Vibe", None, ProviderIcon::Mistral),
             ("vibe", None, ProviderIcon::Mistral),
@@ -911,7 +947,7 @@ mod tests {
     }
 
     #[test]
-    fn every_provider_icon_loads_valid_svg_and_rasterizes_nonzero_alpha_in_gpui() {
+    fn every_embedded_provider_mark_decodes_with_visible_pixels_in_gpui() {
         let assets = Arc::new(AppAssets);
         let renderer = gpui::SvgRenderer::new(assets.clone());
         let listed = assets.list("providers").expect("list providers assets");
@@ -925,17 +961,27 @@ mod tests {
             let bytes = assets
                 .load(path)
                 .expect("asset load")
-                .unwrap_or_else(|| panic!("missing embedded SVG for {:?}", icon));
-            let text = std::str::from_utf8(&bytes).expect("utf-8 SVG");
-            assert!(
-                text.contains("<svg") && text.contains("viewBox=\"0 0 16 16\""),
-                "invalid SVG wrapper for {}: {text}",
-                icon.slug()
-            );
-            // Parse and rasterize at 2x Retina (32x32 px) via GPUI's exact usvg/resvg pipeline.
-            let image = renderer
-                .render_single_frame(&bytes, 2.0)
-                .unwrap_or_else(|err| panic!("usvg/resvg failed for {}: {err}", icon.slug()));
+                .unwrap_or_else(|| panic!("missing embedded provider mark for {:?}", icon));
+            let image = if path.ends_with(".png") {
+                assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+                let image = super::decode_png(&bytes).expect("provider PNG must decode");
+                let size = if icon == ProviderIcon::Kimi { 28 } else { 64 };
+                assert_eq!(image.as_bytes(0).unwrap().len(), size * size * 4, "{path}");
+                image
+            } else {
+                let text = std::str::from_utf8(&bytes).expect("utf-8 SVG");
+                assert!(
+                    text.contains("<svg")
+                        && text.contains("viewBox=\"0 0 ")
+                        && !text.contains("<image")
+                        && !text.contains("href="),
+                    "invalid SVG wrapper for {}",
+                    icon.slug()
+                );
+                renderer
+                    .render_single_frame(&bytes, 2.)
+                    .unwrap_or_else(|err| panic!("usvg/resvg failed for {}: {err}", icon.slug()))
+            };
             let raw = image
                 .as_bytes(0)
                 .unwrap_or_else(|| panic!("no raster frame for {}", icon.slug()));

@@ -1660,11 +1660,28 @@ impl Board {
         let open_key = (s.source.clone(), s.id.clone());
         let open_label = session_label(s);
         let expanded = state.section_expanded;
-        let title = format!(
-            "{} {}",
-            tr_for(loc, Msg::NavToolCalls),
-            exact_tokens(total_calls)
-        );
+        // A phase event can arrive without any per-call details, or before
+        // the collector has indexed them. Zero is only a known empty count.
+        let known_count = summary.is_some() && state.error.is_none() && self.status.is_none();
+        let missing_details = total_calls == 0
+            && known_count
+            && s.phase() == Phase::Tool
+            && self.confidence(s) == monitor::Confidence::Known;
+        let title = if missing_details {
+            format!(
+                "{} · {}",
+                tr_for(loc, Msg::NavToolCalls),
+                tr_for(loc, Msg::ToolCallsNoDetailsRecorded)
+            )
+        } else if total_calls == 0 && !known_count {
+            format!("{} —", tr_for(loc, Msg::NavToolCalls))
+        } else {
+            format!(
+                "{} {}",
+                tr_for(loc, Msg::NavToolCalls),
+                exact_tokens(total_calls)
+            )
+        };
         let toggle = raw_control(
             "session-tool-calls-toggle",
             title.clone(),
@@ -1708,23 +1725,25 @@ impl Board {
                     RED,
                 ))
             })
-            .child(
-                mono(
-                    format!(
-                        "{} {}",
-                        tr_for(loc, Msg::ToolCallsAvg),
-                        format_duration_ms(avg_ms)
-                    ),
-                    10.5,
-                    MUTED,
+            .when(total_calls > 0, |r| {
+                r.child(
+                    mono(
+                        format!(
+                            "{} {}",
+                            tr_for(loc, Msg::ToolCallsAvg),
+                            format_duration_ms(avg_ms)
+                        ),
+                        10.5,
+                        MUTED,
+                    )
+                    .id("session-tc-avg")
+                    .tooltip(tip(timed_coverage_tooltip(
+                        timed_count,
+                        total_calls,
+                        loc,
+                    ))),
                 )
-                .id("session-tc-avg")
-                .tooltip(tip(timed_coverage_tooltip(
-                    timed_count,
-                    total_calls,
-                    loc,
-                ))),
-            )
+            })
             .child(div().flex_1())
             .child(
                 button(

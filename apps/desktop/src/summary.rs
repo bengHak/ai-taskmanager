@@ -438,6 +438,25 @@ impl Board {
             }),
         })
     }
+    // Read the same scoped, privacy-gated answer as Detail. Delivery,
+    // eligibility and quota messages stay in Detail and never add a row.
+    pub(super) fn timeline_summary(&self, s: &Session) -> Option<String> {
+        if s.observers.contains_key("live-permission") {
+            return None;
+        }
+        let view = self.summary_view(s)?;
+        let text = view.text?.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() {
+            return None;
+        }
+        Some(
+            if view.status.is_some() || matches!(s.phase(), Phase::Waiting | Phase::Blocked) {
+                format!("{} · {text}", tr(Msg::SummaryPrevious))
+            } else {
+                text
+            },
+        )
+    }
     pub(super) fn summary_line(&self, s: &Session) -> Option<SummaryLine> {
         self.summary_view(s).map(|v| v.line())
     }
@@ -445,7 +464,8 @@ impl Board {
         let v = self.summary_view(s)?;
         let key = (s.source.clone(), s.id.clone());
         let tone = v.line().color;
-        let previous = v.text.is_some() && v.status.is_some();
+        let previous = v.text.is_some()
+            && (v.status.is_some() || matches!(s.phase(), Phase::Waiting | Phase::Blocked));
         let heading = if previous {
             tr(Msg::SummaryPrevious)
         } else {
@@ -499,7 +519,18 @@ impl Board {
                     d.child(txt(t, 13., TEXT).w_full().whitespace_normal())
                 })
                 .when_some(v.status.filter(|m| *m != Msg::SummaryPrevious), |d, m| {
-                    d.child(txt(tr(m), 12., SUB).w_full().whitespace_normal())
+                    let note = if m == Msg::SummaryUnsupported
+                        && !matches!(s.source.as_str(), "Codex" | "Claude Code")
+                    {
+                        format!(
+                            "{} · {}",
+                            display_service_name(source_label(s)),
+                            tr(Msg::SummaryNoRoute)
+                        )
+                    } else {
+                        tr(m).to_owned()
+                    };
+                    d.child(txt(note, 12., SUB).w_full().whitespace_normal())
                 }),
         )
     }

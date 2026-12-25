@@ -442,9 +442,20 @@ pub(super) fn subscribe(
                         if let Some(dir) = &capture_dir
                             && std::fs::remove_file(dir.join("capture.request")).is_ok()
                         {
+                            // Draw at the requested GPUI scale before Metal rasterization.
+                            // Do not change the display mode or resize an existing frame.
+                            let native = w.scale_factor();
+                            let one_x = background_qa() && dir.join("capture-1x").is_file();
+                            if one_x {
+                                w.set_scale_factor(1.);
+                            }
                             w.refresh();
                             w.draw(c).clear(c);
-                            if let Ok(img) = w.render_to_image() {
+                            let image = w.render_to_image();
+                            if one_x {
+                                w.set_scale_factor(native);
+                            }
+                            if let Ok(img) = image {
                                 let tmp = dir.join("capture.tmp.png");
                                 if img.save(&tmp).is_ok() {
                                     let _ = std::fs::rename(tmp, dir.join("capture.png"));

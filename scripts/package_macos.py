@@ -139,6 +139,7 @@ def main():
         shutil.copytree(ROOT / "adapters/hermes/aitm-observer", folder / "adapters/hermes/aitm-observer", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copy2(ROOT / "LICENSE", folder)
         shutil.copy2(ROOT / "apps/desktop/assets/Lucide-LICENSE", folder)
+        shutil.copy2(ROOT / "apps/desktop/assets/providers/ORCA-LICENSE.txt", folder)
         demo = folder / "AITM Demo.command"
         demo.write_text(DEMO.replace("@VERSION@", version), encoding="utf-8")
         demo.chmod(0o755)

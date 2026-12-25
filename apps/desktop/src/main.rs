@@ -108,7 +108,10 @@ struct Board {
     board_scroll: ScrollHandle,
     inspector_scroll: ScrollHandle,
     group_filters: monitor::MonitorGroupFilters,
-    collapsed: BTreeSet<usize>,
+    collapsed_projects: BTreeSet<String>,
+    range_menu: bool,
+    timeline_scroll: [ScrollHandle; 8],
+    filtered_scroll: ScrollHandle,
     collapsed_parents: BTreeSet<Key>,
     source: Option<String>,
     display: bool,
@@ -235,7 +238,9 @@ impl Board {
                     if !matches!(b.page, Page::History | Page::Performance) {
                         b.page = Page::Monitor;
                     }
-                    b.board_scroll.scroll_to_top_of_item(0);
+                    if !b.timeline || !b.search.read(c).value().is_empty() {
+                        b.monitor_scroll(c).scroll_to_top_of_item(0);
+                    }
                     c.notify();
                 }
             }),
@@ -305,7 +310,10 @@ impl Board {
             board_scroll: ScrollHandle::new(),
             inspector_scroll: ScrollHandle::new(),
             group_filters: monitor::MonitorGroupFilters::default(),
-            collapsed: BTreeSet::new(),
+            collapsed_projects: BTreeSet::new(),
+            range_menu: false,
+            timeline_scroll: Default::default(),
+            filtered_scroll: ScrollHandle::new(),
             collapsed_parents: BTreeSet::new(),
             source: None,
             display: false,
@@ -875,6 +883,7 @@ impl Board {
         self.fallback = false;
     }
     fn select(&mut self, key: Key) {
+        self.range_menu = false;
         self.host_review = None;
         self.clear_return_notice();
         if self.page == Page::Usage {
@@ -918,6 +927,7 @@ impl Board {
             self.stop_usage_subscriptions();
         }
         self.page = page;
+        self.range_menu = false;
         self.detail = false;
         self.display = false;
         self.resource = None;
@@ -1137,7 +1147,9 @@ impl Board {
         {
             self.root.focus(w, c);
         } else if key == "escape" {
-            if search || source_search || session_tool_search || extension_focused {
+            if self.range_menu {
+                self.range_menu = false;
+            } else if search || source_search || session_tool_search || extension_focused {
                 self.root.focus(w, c);
             } else {
                 self.leave(w, c);
@@ -1194,7 +1206,7 @@ impl Board {
                     self.selected = Some(target.clone());
                 }
                 if let Some(index) = self.visible_row_index(target, c) {
-                    self.board_scroll.scroll_to_item(index);
+                    self.monitor_scroll(c).scroll_to_item(index);
                 }
             }
         } else if !search
@@ -1229,7 +1241,7 @@ impl Board {
         c.notify();
     }
     fn zoom(&mut self, inside: bool) {
-        self.span = if inside { self.span / 2 } else { self.span * 2 }.clamp(60_000, 3_600_000);
+        self.span = monitor::zoom_span(self.span, inside);
     }
     fn top(&self, width: f32, c: &Context<Self>) -> Div {
         let compact = width < 1260.;
@@ -1527,7 +1539,6 @@ impl Render for Board {
         {
             root = root.child(banner.mt(px(4.)));
         }
-        let show_timeline_legend = self.page == Page::Monitor && self.timeline && !full_detail;
         let session_count = {
             let n = self.data.sessions.len();
             if self.page == Page::Usage {
@@ -1549,24 +1560,9 @@ impl Render for Board {
             .bg(rgb(SURFACE_DIM))
             .border_t_1()
             .border_color(rgb(BORDER_SUBTLE));
-        if show_timeline_legend {
-            footer = footer.children(
-                [
-                    (tr(Msg::CommonRunningShort), GREEN),
-                    (tr(Msg::CommonTool), VIOLET),
-                    (tr(Msg::CommonNeedsResponse), AMBER),
-                    (tr(Msg::CommonUnreadResult), BLUE),
-                    (Phase::Failed.label(), RED),
-                ]
-                .map(|(v, col)| {
-                    row()
-                        .gap(px(5.))
-                        .child(div().flex_none().size(px(6.)).rounded_full().bg(rgb(col)))
-                        .child(txt(v, 11., PROMPT))
-                }),
-            );
-        } else {
-            footer = footer.child(dot(DIM)).child(mono(
+        footer = footer
+            .child(dot(DIM))
+            .child(mono(
                 format!(
                     "CPU {:.0}% · RAM {:.1} / {:.1} GiB",
                     self.data.cpu,
@@ -1575,23 +1571,9 @@ impl Render for Board {
                 ),
                 11.,
                 DIM,
-            ));
-        }
-        footer = footer.child(div().flex_1());
-        if show_timeline_legend && !compact {
-            footer = footer.child(mono(
-                format!(
-                    "CPU {:.0}% · RAM {:.1}/{:.1} GiB · {session_count}",
-                    self.data.cpu,
-                    self.data.memory as f64 / 1073741824.,
-                    self.data.total as f64 / 1073741824.
-                ),
-                11.,
-                DIM,
-            ));
-        } else {
-            footer = footer.child(mono(session_count, 11., SUB));
-        }
+            ))
+            .child(div().flex_1())
+            .child(mono(session_count, 11., SUB));
         root.child(center).child(footer)
     }
 }

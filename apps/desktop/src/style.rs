@@ -358,13 +358,11 @@ pub mod density {
     pub const TREE_ROW_2: f32 = 48.;
     pub const TREE_ROW_3: f32 = 58.;
 
-    pub const TIMELINE_GROUP_H: f32 = 24.;
-    pub const TIMELINE_RULER_H: f32 = 28.;
-    pub const TIMELINE_ROW_BASE: f32 = 44.;
-    pub const TIMELINE_ROW_3: f32 = 56.;
-    pub const TIMELINE_ROW_4: f32 = 66.;
-    pub const TIMELINE_BAR_H: f32 = 22.;
-    pub const TIMELINE_DOT_H: f32 = 12.;
+    pub const TIMELINE_GROUP_H: f32 = 30.;
+    pub const TIMELINE_RULER_H: f32 = 32.;
+    pub const TIMELINE_ROW_BASE: f32 = 36.;
+    pub const TIMELINE_ROW_SUMMARY: f32 = 52.;
+    pub const TIMELINE_BAR_H: f32 = 4.;
 
     pub const PERF_ROW_H: f32 = 38.;
     pub const PERF_SPARKLINE_H: f32 = 14.;
@@ -480,9 +478,6 @@ pub fn soft_color(c: u32) -> u32 {
         BLUE => BLUE,
         _ => SUB,
     }
-}
-pub fn soft_tone(p: Phase) -> u32 {
-    soft_color(tone(p))
 }
 pub fn tint(c: u32, alpha: f32) -> Rgba {
     let base = rgb(c);
@@ -983,19 +978,16 @@ mod tests {
         const { assert!(density::TREE_ROW_BASE >= 40.) };
         const { assert!(density::TREE_ROW_2 >= 48.) };
         const { assert!(density::TREE_ROW_3 >= 58.) };
-        const { assert!(density::TIMELINE_ROW_BASE >= 44.) };
-        const { assert!(density::TIMELINE_ROW_3 >= 56.) };
-        const { assert!(density::TIMELINE_ROW_4 >= 66.) };
+        const { assert!(density::TIMELINE_ROW_BASE >= 36.) };
+        const { assert!(density::TIMELINE_ROW_SUMMARY >= 52.) };
 
-        // All 9 demo sessions (4 group headers + 7 base + 2 prompt rows) fit at 1440x900
-        // and even at 1280x800 with zero bottom clipping.
         let timeline_chrome = global_chrome
             + density::TOOLBAR_H
             + density::TIMELINE_RULER_H
-            + 8. // list py(4)*2
-            + 4. * (density::TIMELINE_GROUP_H + 2.);
-        let nine_demo_rows =
-            7. * (density::TIMELINE_ROW_BASE + 2.) + 2. * (density::TIMELINE_ROW_3 + 2.);
+            + 8.
+            + 4. * density::TIMELINE_GROUP_H
+            + 3. * 16.;
+        let nine_demo_rows = 7. * density::TIMELINE_ROW_BASE + 2. * density::TIMELINE_ROW_SUMMARY;
         assert!(
             timeline_chrome + nine_demo_rows < 800.,
             "9 demo timeline rows ({}) must fit inside 800px height",
