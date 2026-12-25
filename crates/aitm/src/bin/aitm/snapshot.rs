@@ -11,8 +11,10 @@ use std::{
 };
 
 const HELP: &str =
-    "Usage: aitm snapshot [--running-models | --running-sessions | --waiting-models | --waiting-sessions] [--json]
+    "Usage: aitm snapshot [--live-sessions | --running-models | --running-sessions | --waiting-models | --waiting-sessions] [--json]
 Print the full collector snapshot as JSON by default.
+  --live-sessions     List waiting sessions first, then running sessions, with
+                      counts and wait reasons from one snapshot.
   --running-models    Count running sessions by provider and model.
   --running-sessions  List each running session with its provider, model and ID
                       (or private reference). Search Monitor by ID.
@@ -25,15 +27,21 @@ approval, input (input or user_input), other, or unreported (including blocked).
 Missing models appear as unreported (null in JSON). An empty result reports zero.
 An unavailable snapshot exits nonzero without printing counts.";
 
-#[derive(Clone, Copy, PartialEq)]
+// The combined report lists sessions needing a response first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
 enum View {
-    Running,
     Waiting,
+    Running,
+}
+
+enum Mode {
+    Models(View),
+    Sessions(Option<View>),
 }
 
 pub(super) fn run(args: impl Iterator<Item = String>) -> Result<()> {
-    let mut view = None;
-    let mut by_session = false;
+    let mut mode = None;
     let mut json = false;
     for arg in args {
         match arg.as_str() {
@@ -41,22 +49,21 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<()> {
                 println!("{HELP}");
                 return Ok(());
             }
-            "--running-models" if view.is_none() => view = Some(View::Running),
-            "--running-sessions" if view.is_none() => {
-                view = Some(View::Running);
-                by_session = true;
+            "--live-sessions" if mode.is_none() => mode = Some(Mode::Sessions(None)),
+            "--running-models" if mode.is_none() => mode = Some(Mode::Models(View::Running)),
+            "--running-sessions" if mode.is_none() => {
+                mode = Some(Mode::Sessions(Some(View::Running)));
             }
-            "--waiting-models" if view.is_none() => view = Some(View::Waiting),
-            "--waiting-sessions" if view.is_none() => {
-                view = Some(View::Waiting);
-                by_session = true;
+            "--waiting-models" if mode.is_none() => mode = Some(Mode::Models(View::Waiting)),
+            "--waiting-sessions" if mode.is_none() => {
+                mode = Some(Mode::Sessions(Some(View::Waiting)));
             }
             "--json" if !json => json = true,
             _ => anyhow::bail!("{HELP}"),
         }
     }
     let reply = send(Request::Snapshot);
-    let Some(view) = view else {
+    let Some(mode) = mode else {
         println!("{}", serde_json::to_string_pretty(&reply?.snapshot)?);
         return Ok(());
     };
@@ -65,15 +72,22 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<()> {
     let snapshot = reply
         .ok()
         .and_then(|reply| reply.snapshot)
-        .context(match view {
-            View::Running => "Running sessions unavailable. Check the collector with aitm doctor.",
-            View::Waiting => "Waiting sessions unavailable. Check the collector with aitm doctor.",
+        .context(match mode {
+            Mode::Models(View::Running) | Mode::Sessions(Some(View::Running)) => {
+                "Running sessions unavailable. Check the collector with aitm doctor."
+            }
+            Mode::Models(View::Waiting) | Mode::Sessions(Some(View::Waiting)) => {
+                "Waiting sessions unavailable. Check the collector with aitm doctor."
+            }
+            Mode::Sessions(None) => {
+                "Live sessions unavailable. Check the collector with aitm doctor."
+            }
         })?;
     let now = chrono::Utc::now().timestamp_millis();
-    if by_session {
-        return session_report(&snapshot, now, view).print(json);
-    }
-    let report = summarize(&snapshot, now, view);
+    let report = match mode {
+        Mode::Sessions(filter) => return session_report(&snapshot, now, filter).print(json),
+        Mode::Models(view) => summarize(&snapshot, now, view),
+    };
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -194,16 +208,17 @@ fn safe_label(label: &str) -> bool {
 fn live_sessions(
     snapshot: &Snapshot,
     now: i64,
-    view: View,
-) -> impl Iterator<Item = (&Session, &str, Option<&str>)> {
-    let target = match view {
-        View::Running => MonitorGroup::Running,
-        View::Waiting => MonitorGroup::NeedsResponse,
-    };
+    filter: Option<View>,
+) -> impl Iterator<Item = (&Session, &str, Option<&str>, View)> {
     let mut seen = HashSet::new();
     snapshot.sessions.iter().filter_map(move |session| {
+        let view = match session.monitor_group() {
+            MonitorGroup::Running => View::Running,
+            MonitorGroup::NeedsResponse => View::Waiting,
+            _ => return None,
+        };
         if snapshot.paused.contains(&session.source)
-            || session.monitor_group() != target
+            || filter.is_some_and(|target| view != target)
             || !session.has_live_observer_at(now)
             || !seen.insert((&session.source, &session.id))
         {
@@ -216,7 +231,7 @@ fn live_sessions(
             "Other"
         };
         let model = session.current_model().filter(|m| safe_label(m));
-        Some((session, provider, model))
+        Some((session, provider, model, view))
     })
 }
 
@@ -224,7 +239,7 @@ fn summarize(snapshot: &Snapshot, now: i64, view: View) -> Report<'_> {
     let mut counts = BTreeMap::new();
     let mut reasons = Reasons::default();
     let mut total = 0;
-    for (session, provider, model) in live_sessions(snapshot, now, view) {
+    for (session, provider, model, _) in live_sessions(snapshot, now, Some(view)) {
         total += 1;
         let group = counts.entry((provider, model)).or_insert_with(|| Group {
             provider,
@@ -267,10 +282,18 @@ struct SessionReport<'a> {
 enum SessionCount {
     RunningSessions(usize),
     WaitingSessions(usize),
+    #[serde(untagged)]
+    Live {
+        running_sessions: usize,
+        waiting_sessions: usize,
+        reasons: Reasons,
+    },
 }
 
 #[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
 struct SessionRow<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<View>,
     provider: &'a str,
     model: Option<&'a str>,
     #[serde(flatten)]
@@ -290,15 +313,16 @@ fn detail_label(label: &str) -> bool {
         })
 }
 
-fn session_report(snapshot: &Snapshot, now: i64, view: View) -> SessionReport<'_> {
-    let mut sessions: Vec<_> = live_sessions(snapshot, now, view)
-        .map(|(session, provider, model)| {
+fn session_report(snapshot: &Snapshot, now: i64, filter: Option<View>) -> SessionReport<'_> {
+    let mut sessions: Vec<_> = live_sessions(snapshot, now, filter)
+        .map(|(session, provider, model, view)| {
             let provider = if detail_label(provider) {
                 provider
             } else {
                 "Other"
             };
             SessionRow {
+                status: filter.is_none().then_some(view),
                 provider,
                 model: model.filter(|m| detail_label(m)),
                 identifier: session_identifier(
@@ -313,9 +337,22 @@ fn session_report(snapshot: &Snapshot, now: i64, view: View) -> SessionReport<'_
     sessions.sort_unstable();
     SessionReport {
         scope: "now",
-        count: match view {
-            View::Running => SessionCount::RunningSessions(sessions.len()),
-            View::Waiting => SessionCount::WaitingSessions(sessions.len()),
+        count: match filter {
+            Some(View::Running) => SessionCount::RunningSessions(sessions.len()),
+            Some(View::Waiting) => SessionCount::WaitingSessions(sessions.len()),
+            None => {
+                let mut reasons = Reasons::default();
+                let mut waiting_sessions = 0;
+                for reason in sessions.iter().filter_map(|row| row.reason) {
+                    reasons.record(reason);
+                    waiting_sessions += 1;
+                }
+                SessionCount::Live {
+                    running_sessions: sessions.len() - waiting_sessions,
+                    waiting_sessions,
+                    reasons,
+                }
+            }
         },
         sessions,
     }
@@ -326,14 +363,27 @@ impl SessionReport<'_> {
         if json {
             println!("{}", serde_json::to_string_pretty(self)?);
         } else {
-            match self.count {
+            match &self.count {
                 SessionCount::RunningSessions(n) => println!("Running sessions now: {n}"),
                 SessionCount::WaitingSessions(n) => println!("Waiting sessions now: {n}"),
+                SessionCount::Live {
+                    running_sessions,
+                    waiting_sessions,
+                    reasons,
+                } => println!(
+                    "Live sessions now: {}  running={running_sessions}  waiting={waiting_sessions}  {reasons}",
+                    self.sessions.len()
+                ),
             }
             for row in &self.sessions {
                 let id = &row.identifier;
                 let model = model_label(row.model);
-                let line = format!("  {}  model={model}  {id}", row.provider);
+                let status = match row.status {
+                    Some(View::Running) => "status=running  ",
+                    Some(View::Waiting) => "status=waiting  ",
+                    None => "",
+                };
+                let line = format!("  {status}{}  model={model}  {id}", row.provider);
                 match row.reason {
                     Some(reason) => println!("{line}  reason={reason}"),
                     None => println!("{line}"),
@@ -378,13 +428,21 @@ mod tests {
             assert_eq!(live[field], 1);
             assert_eq!(live["groups"][0]["sessions"], 1);
             assert_eq!(report(&snapshot, 45_002)[field], 0);
-            let rows = session_report(&snapshot, 45_001, view);
+            let rows = session_report(&snapshot, 45_001, Some(view));
             assert_eq!(rows.sessions.len(), 1);
             assert_eq!(
                 rows.sessions[0].reason,
                 (view == View::Waiting).then_some("unreported")
             );
-            assert!(session_report(&snapshot, 45_002, view).sessions.is_empty());
+            assert!(
+                session_report(&snapshot, 45_002, Some(view))
+                    .sessions
+                    .is_empty()
+            );
+            let combined = session_report(&snapshot, 45_001, None);
+            assert_eq!(combined.sessions.len(), 1);
+            assert!(combined.sessions[0].status == Some(view));
+            assert!(session_report(&snapshot, 45_002, None).sessions.is_empty());
             snapshot.sessions[0].observers.insert("lost".into(), true);
             assert_eq!(report(&snapshot, 45_002)[field], 1);
         }

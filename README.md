@@ -361,7 +361,22 @@ The collector re-scans roughly every 8 seconds. Local counter-based tok/s measur
 
 ### Running and waiting sessions from the CLI
 
-With the collector running, use `--running-sessions` to see which session to inspect when several use the same model.
+Use `--live-sessions` to see which session needs a response while others run the same model. The rows and counts come from one collector snapshot, so a session changing state between commands cannot appear in both lists.
+
+```sh
+aitm snapshot --live-sessions
+aitm snapshot --live-sessions --json
+```
+
+```text
+Live sessions now: 2  running=1  waiting=1  approval=1 input=0 other=0 unreported=0
+  status=waiting  Codex  model="fixture-mini"  session="sample-B"  reason=approval
+  status=running  Codex  model="fixture-mini"  session="sample-A"
+```
+
+Search Monitor for `sample-B` to review the approval. Waiting sessions appear first, followed by running sessions. Each group is sorted by provider, current model and identifier. JSON includes `scope` (`now`), `running_sessions`, `waiting_sessions`, counts by wait reason in `reasons`, and a `sessions` array. Each row has a `status`. Only waiting rows include a `reason`. Inactivity alone never establishes a wait.
+
+Use `--running-sessions` to see only running sessions.
 
 ```sh
 aitm snapshot --running-sessions
@@ -390,7 +405,7 @@ Waiting sessions now: 2
 
 Search Monitor for `sample-A` under Codex to review the approval request, or `sample-B` to answer the question. JSON includes `scope` (`now`), `waiting_sessions` and a `sessions` array ordered by provider, model and identifier. Each row includes a normalized `reason`.
 
-Both session lists show a complete `session_id` for alphanumeric IDs of up to 32 characters with optional hyphens and for UUIDs. They use `ref` (`session_ref` in JSON) for other IDs, recognized credentials and sources grouped under a common provider, such as browser profiles. A reference lets you track the same session across snapshots. Monitor search requires the original ID. To match it privately, take the first 24 hex digits of the SHA-256 hash of the compact UTF-8 JSON pair `[source,id]` from the full snapshot. Both lists hide unsafe provider and model labels as `Other` and `unreported`. Keep identifiers and model names free of sensitive text.
+All three session lists show a complete `session_id` for alphanumeric IDs of up to 32 characters with optional hyphens and for UUIDs. They use `ref` (`session_ref` in JSON) for other IDs, recognized credentials and sources grouped under a common provider, such as browser profiles. A reference lets you track the same session across snapshots. Monitor search requires the original ID. To match it privately, take the first 24 hex digits of the SHA-256 hash of the compact UTF-8 JSON pair `[source,id]` from the full snapshot. The lists hide unsafe provider and model labels as `Other` and `unreported`. Keep identifiers and model names free of sensitive text.
 
 For totals by provider and current model, use one of the grouped reports.
 
@@ -403,9 +418,9 @@ aitm snapshot --running-models --json
 
 Choose one report per command. Each counts live, unpaused sessions **now**, once per source and session ID even when runs overlap. A missing model appears as `unreported` in text and `null` in JSON.
 
-Both waiting reports follow Monitor’s Needs Response group. For example, `2  Codex  model="alpha"  approval=1 input=1 other=0 unreported=0` means one session needs approval and another needs input. Only the current run’s explicit `approval`, `input` or `user_input` reason identifies the request. Other nonempty reasons count as `other` without revealing their text. Missing or blank reasons and blocked agents count as `unreported`. Idle agents and resolved waits are excluded.
+Waiting sessions follow Monitor’s Needs Response group. For example, `2  Codex  model="alpha"  approval=1 input=1 other=0 unreported=0` means one session needs approval and another needs input. Only the current run’s explicit `approval`, `input` or `user_input` reason identifies the request. Other nonempty reasons count as `other` without revealing their text. Missing or blank reasons and blocked agents count as `unreported`. Idle agents and resolved waits are excluded.
 
-Both running reports follow Monitor’s Running group. They exclude idle, waiting, ended and stale sessions. All four reports show zero when no sessions match. If the snapshot is unavailable, they exit nonzero with a diagnostic on stderr and no counts. Plain `aitm snapshot` still returns the full JSON snapshot.
+Running sessions follow Monitor’s Running group, which excludes idle, waiting, ended and stale sessions. All five reports show zero when no sessions match. If the snapshot is unavailable, they exit nonzero with a diagnostic on stderr and no counts. Plain `aitm snapshot` still returns the full JSON snapshot.
 
 ### Connecting External Client Session State
 
