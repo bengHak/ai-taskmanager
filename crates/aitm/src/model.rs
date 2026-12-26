@@ -648,7 +648,7 @@ impl Session {
     pub fn current(&self) -> Option<&Run> {
         self.current_run().map(|(_, run)| run)
     }
-    pub(crate) fn current_run(&self) -> Option<(&String, &Run)> {
+    pub fn current_run(&self) -> Option<(&String, &Run)> {
         self.runs
             .iter()
             .max_by_key(|(_, r)| (!r.phase.ended(), r.phase == Phase::Waiting, r.at))

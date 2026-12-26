@@ -6,12 +6,13 @@ use aitm::{
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, HashSet},
     fmt,
 };
 
 const HELP: &str =
-    "Usage: aitm snapshot [--live-sessions [--provider NAME] [--model NAME] | --running-models | --running-sessions | --waiting-models | --waiting-sessions] [--json]
+    "Usage: aitm snapshot [--live-sessions [--provider NAME] [--model NAME] [--wait-age] | --running-models | --running-sessions | --waiting-models | --waiting-sessions [--wait-age]] [--json]
 Print the full collector snapshot as JSON by default.
   --live-sessions     List waiting sessions first, then running sessions, with
                       counts and wait reasons from one snapshot.
@@ -25,6 +26,9 @@ Print the full collector snapshot as JSON by default.
   --waiting-models    Count waiting sessions by provider, model and reason.
   --waiting-sessions  List each waiting session with its provider, model, ID
                       (or private reference) and reason. Search Monitor by ID.
+  --wait-age          With --live-sessions or --waiting-sessions, show approval
+                      and input waits oldest first, in seconds (wait_ms in JSON).
+                      Missing evidence is unknown, bad or future times invalid.
   --json              Print the selected report as JSON.
 Each report counts live, unpaused sessions once, as of now. Wait reasons are
 approval, input (input or user_input), other, or unreported (including blocked).
@@ -45,9 +49,10 @@ enum Mode {
 }
 
 #[derive(Default)]
-struct LiveFilter {
+struct SessionOptions {
     provider: Option<String>,
     model: Option<String>,
+    wait_age: bool,
 }
 
 fn filter_value(args: &mut impl Iterator<Item = String>) -> Result<String> {
@@ -59,7 +64,7 @@ fn filter_value(args: &mut impl Iterator<Item = String>) -> Result<String> {
 pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut mode = None;
     let mut json = false;
-    let mut scope = LiveFilter::default();
+    let mut scope = SessionOptions::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -79,6 +84,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                 scope.provider = Some(filter_value(&mut args)?)
             }
             "--model" if scope.model.is_none() => scope.model = Some(filter_value(&mut args)?),
+            "--wait-age" if !scope.wait_age => scope.wait_age = true,
             "--json" if !json => json = true,
             _ => anyhow::bail!("{HELP}"),
         }
@@ -86,6 +92,9 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     if (scope.provider.is_some() || scope.model.is_some())
         && !matches!(mode, Some(Mode::Sessions(None)))
     {
+        anyhow::bail!("{HELP}");
+    }
+    if scope.wait_age && !matches!(mode, Some(Mode::Sessions(None | Some(View::Waiting)))) {
         anyhow::bail!("{HELP}");
     }
     let reply = send(Request::Snapshot);
@@ -318,10 +327,57 @@ enum SessionCount {
     },
 }
 
+// Derived row order puts timed waits first, with the existing public labels
+// and identifiers as tie breakers. No age is attached to running rows.
+#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(tag = "wait_age_status", content = "wait_ms", rename_all = "lowercase")]
+enum WaitAge {
+    Measured(Reverse<i64>),
+    Unknown,
+    Invalid,
+}
+
+impl WaitAge {
+    fn for_session(session: &Session, reason: &str, now: i64) -> Self {
+        let Some((id, run)) = session.current_run() else {
+            return Self::Unknown;
+        };
+        if run.phase != Phase::Waiting || !matches!(reason, "approval" | "input") {
+            return Self::Unknown;
+        }
+        // Metrics advance run.at without issuing a request. Only use the
+        // latest transition of the same run that supplied the displayed reason.
+        let mut marks = session.marks.iter().rev();
+        let Some(mark) = marks.find(|m| m.run == *id && m.phase != Phase::Gap) else {
+            return Self::Unknown;
+        };
+        // The first mark after a gap can be a heartbeat restating the phase.
+        if mark.phase != Phase::Waiting || marks.next().is_some_and(|m| m.phase == Phase::Gap) {
+            return Self::Unknown;
+        }
+        if mark.at <= 0 || mark.at > now || mark.at > run.at {
+            return Self::Invalid;
+        }
+        Self::Measured(Reverse(now - mark.at))
+    }
+}
+
+impl fmt::Display for WaitAge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Measured(Reverse(ms)) => write!(f, "{}.{:03}s", ms / 1000, ms % 1000),
+            Self::Unknown => f.write_str("unknown"),
+            Self::Invalid => f.write_str("invalid"),
+        }
+    }
+}
+
 #[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
 struct SessionRow<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<View>,
+    #[serde(flatten)]
+    wait_age: Option<WaitAge>,
     provider: &'a str,
     model: Option<&'a str>,
     #[serde(flatten)]
@@ -345,7 +401,7 @@ fn session_report<'a>(
     snapshot: &'a Snapshot,
     now: i64,
     filter: Option<View>,
-    scope: &LiveFilter,
+    scope: &SessionOptions,
 ) -> SessionReport<'a> {
     let mut sessions: Vec<_> = live_sessions(snapshot, now, filter)
         .filter_map(|(session, provider, model, view)| {
@@ -361,8 +417,12 @@ fn session_report<'a>(
             {
                 return None;
             }
+            let reason = (view == View::Waiting).then(|| wait_reason(session));
             Some(SessionRow {
                 status: filter.is_none().then_some(view),
+                wait_age: reason
+                    .filter(|_| scope.wait_age)
+                    .map(|r| WaitAge::for_session(session, r, now)),
                 provider,
                 model,
                 identifier: session_identifier(
@@ -370,7 +430,7 @@ fn session_report<'a>(
                     &session.id,
                     session.source == provider,
                 ),
-                reason: (view == View::Waiting).then(|| wait_reason(session)),
+                reason,
             })
         })
         .collect();
@@ -424,9 +484,10 @@ impl SessionReport<'_> {
                     None => "",
                 };
                 let line = format!("  {status}{}  model={model}  {id}", row.provider);
-                match row.reason {
-                    Some(reason) => println!("{line}  reason={reason}"),
-                    None => println!("{line}"),
+                match (row.reason, &row.wait_age) {
+                    (Some(reason), Some(age)) => println!("{line}  reason={reason}  wait={age}"),
+                    (Some(reason), None) => println!("{line}  reason={reason}"),
+                    (None, _) => println!("{line}"),
                 }
             }
         }
@@ -437,7 +498,68 @@ impl SessionReport<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aitm::AgentState;
+    use aitm::{AgentState, Mark, Run};
+
+    #[test]
+    fn wait_age_uses_only_the_current_runs_unresolved_request() {
+        let now = 1_000_000;
+        let mark = |id: &str, at, phase| Mark {
+            run: id.into(),
+            at,
+            phase,
+            call: String::new(),
+            evidence: String::new(),
+        };
+        let waiting = |reason: &str, at| Run {
+            phase: Phase::Waiting,
+            at,
+            waiting_reason: Some(reason.into()),
+            ..Run::default()
+        };
+        let mut session = Session {
+            source: "Codex".into(),
+            id: "sample".into(),
+            observers: [("hook".into(), true)].into(),
+            observed: [("hook".into(), now)].into(),
+            runs: [
+                ("a".into(), waiting("approval", now - 1)),
+                ("b".into(), waiting("user_input", now)),
+            ]
+            .into(),
+            marks: vec![mark("a", now - 900_000, Phase::Waiting)],
+            ..Session::default()
+        };
+        let age = |s: &Session| WaitAge::for_session(s, wait_reason(s), now).to_string();
+        assert_eq!(age(&session), "unknown");
+        session.marks.push(mark("b", now - 90_000, Phase::Waiting));
+        session.marks.push(mark("a", now - 1, Phase::Waiting));
+        assert_eq!(age(&session), "90.000s");
+        session.marks.push(mark("b", now, Phase::Generating));
+        assert_eq!(age(&session), "unknown");
+        for invalid in [i64::MIN, 0, now + 1, i64::MAX] {
+            session.marks.push(mark("b", invalid, Phase::Waiting));
+            assert_eq!(age(&session), "invalid");
+        }
+        session.marks.push(mark("", now, Phase::Gap));
+        session.marks.push(mark("b", now, Phase::Waiting));
+        assert_eq!(age(&session), "unknown");
+        session.marks.push(mark("b", now, Phase::Waiting));
+        assert_eq!(age(&session), "0.000s");
+        let snapshot = Snapshot {
+            sessions: vec![session.clone(), session],
+            ..Snapshot::default()
+        };
+        let scope = SessionOptions {
+            wait_age: true,
+            ..SessionOptions::default()
+        };
+        let report = serde_json::to_value(session_report(&snapshot, now, None, &scope)).unwrap();
+        assert_eq!(report["waiting_sessions"], 1);
+        let row = &report["sessions"][0];
+        assert_eq!(row["reason"], "input");
+        assert_eq!(row["wait_age_status"], "measured");
+        assert_eq!(row["wait_ms"], 0);
+    }
 
     #[test]
     fn counts_unique_sessions_with_a_live_observer_at_the_snapshot_time() {
@@ -453,10 +575,10 @@ mod tests {
             sessions: vec![session.clone(), session],
             ..Snapshot::default()
         };
-        let all = LiveFilter::default();
-        let codex = LiveFilter {
+        let all = SessionOptions::default();
+        let codex = SessionOptions {
             provider: Some("Codex".into()),
-            model: None,
+            ..SessionOptions::default()
         };
         for (view, state, field) in [
             (View::Running, AgentState::Working, "running_sessions"),

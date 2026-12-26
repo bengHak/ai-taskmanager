@@ -60,6 +60,14 @@ Start AITM normally. In the examples, replace `aitm` with the executable for you
 
 Run `aitm snapshot --live-sessions` to list running and waiting sessions. Use `aitm tool-calls --help` for command statistics and `aitm usage dashboard --help` for report filters and comparisons.
 
+### Find the longest wait
+
+Run `aitm snapshot --waiting-sessions --wait-age` to see the oldest measured approval or input request first. For example, `reason=approval  wait=900.000s` means the request has been open for 15 minutes. To include running sessions after the waits and narrow the list, use `aitm snapshot --live-sessions --provider Codex --model MODEL_NAME --wait-age`. Provider and model names match exactly.
+
+Each report measures all waits at one instant, using the latest request for the run that supplies the displayed reason. A new request restarts the clock. Metrics and recent activity do not. AITM shows `unknown` for missing or ambiguous evidence, blocked agents and other reasons, and `invalid` for inconsistent, nonpositive or future request timestamps.
+
+Add `--json` for `wait_age_status` (`measured`, `unknown` or `invalid`). Only measured waits include `wait_ms` in milliseconds, which can be zero. Running rows have neither field. Omit `--wait-age` to keep the original order and fields.
+
 ### Connection Doctor
 
 Run `aitm doctor` for a read-only check or `aitm doctor --source Codex --session SESSION_ID --json` for one session. Use the exact source name shown in AITM. See [session states](session-status.md) to interpret gaps.

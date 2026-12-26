@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import tempfile
@@ -28,14 +29,15 @@ def exercise_running_models(cli, daemon, env):
             return result
 
         def unavailable():
-            for report in [(flag,) for flag in REPORTS] + [("--live-sessions", *SCOPE)]:
+            for report in [(flag,) for flag in REPORTS] + [("--live-sessions", *SCOPE),
+                                                            ("--waiting-sessions", "--wait-age")]:
                 for options in ((), ("--json",)):
                     result = run("snapshot", *report, *options, check=False)
                     assert result.returncode and not result.stdout and b"unavailable" in result.stderr
 
         for args in (("--help",), ("snapshot", "--help")):
             help_text = run(*args).stdout
-            assert all(flag.encode() in help_text for flag in (*REPORTS, "--provider", "--model"))
+            assert all(flag.encode() in help_text for flag in (*REPORTS, "--provider", "--model", "--wait-age"))
         for flag in ("--provider", "--model"):
             for options in ((), ("",), ("  ",), ("--json",), ("-h",), ("PRIVATE", flag, "again")):
                 invalid = run("snapshot", "--live-sessions", flag, *options, check=False)
@@ -43,6 +45,10 @@ def exercise_running_models(cli, daemon, env):
             for report in [()] + [(other,) for other in REPORTS if other != "--live-sessions"]:
                 invalid = run("snapshot", *report, flag, "PRIVATE", check=False)
                 assert invalid.returncode and not invalid.stdout and b"Usage:" in invalid.stderr
+        for report in [(), ("--running-sessions",), ("--running-models",), ("--waiting-models",),
+                       ("--live-sessions", "--wait-age"), ("--waiting-sessions", "--wait-age")]:
+            invalid = run("snapshot", *report, "--wait-age", check=False)
+            assert invalid.returncode and not invalid.stdout and b"Usage:" in invalid.stderr
         invalid_options = [(other,) for other in REPORTS] + [("--PRIVATE",), ("--json", "--json")]
         for flag in REPORTS:
             for options in invalid_options:
@@ -159,11 +165,12 @@ def expect_live(run, waiting=(), running=(), *, options=()):
     return text, data
 
 
-def replay_event(run, provider, session_id, seq, kind, **payload):
+def replay_event(run, provider, session_id, seq, kind, *, at_ms=None, **payload):
+    observed = datetime.now(timezone.utc) if at_ms is None else datetime.fromtimestamp(at_ms / 1000, timezone.utc)
     event = dict(schema_version=1, source_id=provider, session_id=session_id,
                  observer_id=f"PRIVATE_observer_{session_id}", epoch=1, seq=seq,
                  event_id=f"PRIVATE_{session_id}_{seq}", request_id="PRIVATE_request", run_id="PRIVATE_run",
-                 observed_at=datetime.now(timezone.utc).isoformat(), evidence="PRIVATE_event", kind=kind)
+                 observed_at=observed.isoformat(), evidence="PRIVATE_event", kind=kind)
     if payload:
         event["payload"] = payload
     run("replay", stdin=(json.dumps(event) + "\n").encode())
@@ -541,3 +548,101 @@ def check_snapshots(run, db):
     print("Live filters passed in text and JSON: v0.1.117 unfiltered digests matched, four rows narrowed "
           "to Codex fixture-mini sample-B waiting for approval and sample-A running. Verified exact names, "
           "state swaps, model changes, missing models, private references and exclusions.", flush=True)
+
+    with db:
+        db.execute("DELETE FROM sessions")
+    now = time.time_ns() // 1_000_000
+    save(*(session("Codex", sid, "fixture-mini", id=sid, observers={}, observed={}, last=0, progress=0, since=0)
+           for sid in ("sample-A", "sample-B")))
+    check_wait_ages(run, save, now)
+    save(session("Codex", "idle", "fixture-mini", "Inactive"),
+         waiting("Hermes", "paused", "fixture-mini", "approval"),
+         waiting("Codex", "stale", "fixture-mini", "input", observed={"local-discovery": now - 90_000}),
+         waiting("Codex", "unknown", "fixture-mini", "input", id="unknown"),
+         waiting("Codex", "future", "fixture-mini", "approval", id="future",
+                 marks=[dict(run="PRIVATE_RUN_0", phase="Waiting", at=now + 600_000, call="", evidence="PRIVATE")]))
+    report = json.loads(run("snapshot", "--live-sessions", "--wait-age", "--json").stdout)
+    assert report["running_sessions"] == 0 and report["waiting_sessions"] == 2, report
+    assert [(r["session_id"], r["wait_age_status"]) for r in report["sessions"]] == [
+        ("unknown", "unknown"), ("future", "invalid")]
+    assert all("wait_ms" not in r for r in report["sessions"])
+    filtered = json.loads(run("snapshot", "--live-sessions", "--wait-age", "--model", "other", "--json").stdout)
+    assert filtered["sessions"] == [] and filtered["waiting_sessions"] == filtered["running_sessions"] == 0
+    lines = run("snapshot", "--waiting-sessions", "--wait-age").stdout.decode().splitlines()
+    assert len(lines) == 3 and lines[1].endswith("wait=unknown") and lines[2].endswith("wait=invalid"), lines
+    print("Wait ages passed: missing and future timestamps, paused, stale, idle and ended exclusions.", flush=True)
+
+
+def check_wait_ages(run, save, now):
+    # Give both sessions identical starts, metrics and heartbeats. Only the
+    # input.required marks differ. Metrics overwrite both runs' activity clocks.
+    a, b = "sample-A", "sample-B"
+
+    def emit(sid, seq, age, kind, **payload):
+        replay_event(run, "Codex", sid, 100 + seq, kind, at_ms=now - age, **payload)
+
+    for sid, age in [(a, 90_000), (b, 900_000)]:
+        emit(sid, 1, 3_600_000, "request.submitted")
+        emit(sid, 2, age, "input.required", reason="approval")
+        emit(sid, 3, 2_000, "metrics.received", tokens=1)
+        emit(sid, 4, 1_000, "observer.heartbeat")
+    rows = json.loads(run("snapshot").stdout)["sessions"]
+    assert len(rows) == 2
+    for row in rows:
+        assert row["since"] == now - 3_600_000 and row["last"] == now - 1_000
+        assert row["runs"]["PRIVATE_run"]["at"] == now - 2_000
+        assert row["marks"][-1]["phase"] == "Waiting"
+
+    def timed(args, expected, reason):
+        for options in [("--json",), ()]:
+            before = time.time_ns() // 1_000_000
+            data = run("snapshot", "--wait-age", *args, *options).stdout
+            after = time.time_ns() // 1_000_000
+            if options:
+                report = json.loads(data)
+                assert report["waiting_sessions"] == len(expected), report
+                measured = [(r["session_id"], r["wait_ms"]) for r in report["sessions"]]
+                assert all(r["wait_age_status"] == "measured" and r["reason"] == reason
+                           for r in report["sessions"]), report
+            else:
+                lines = data.decode().splitlines()[1:]
+                matches = [re.fullmatch(r'.*session="([^"]+)"  reason=' + reason + r'  wait=(\d+)\.(\d{3})s', line)
+                           for line in lines]
+                assert all(matches), lines
+                measured = [(m[1], int(m[2]) * 1000 + int(m[3])) for m in matches]
+            assert [sid for sid, _ in measured] == list(expected), measured
+            # Every duration must reconstruct the very same report instant.
+            instant, = {now - expected[sid] + ms for sid, ms in measured}
+            assert before <= instant <= after, (before, instant, after)
+        print(f"Wait ages {args} text and JSON: {reason} {measured}, one report instant.", flush=True)
+
+    for oldest, newest in [(b, a), (a, b)]:
+        if oldest == a:
+            for row in rows:
+                row["marks"][-1]["at"] = now - (900_000 if row["id"] == oldest else 90_000)
+            save(*rows)
+        for args in [("--waiting-sessions",), ("--live-sessions", *SCOPE)]:
+            timed(args, {oldest: 900_000, newest: 90_000}, "approval")
+        # Original reports from the v0.1.128 ZIP were identical across this swap.
+        assert [hashlib.sha256(run("snapshot", flag, *opt).stdout).hexdigest()
+                for flag in ("--live-sessions", "--waiting-sessions") for opt in ((), ("--json",))] == [
+            "7dee2db11b03bf23cfd032d71c2db08ab7b9125e271a4c9a28db25c4511609f8",
+            "c2529593694382e11e4b6c3ecccd122f00b1a344c27d104edb6a5fda584db0af",
+            "465b603bf820432b924a3fbe428c8e8c02a35cacd73617e108adba25ecd7650c",
+            "2ea0bccb715f9da836d418a27e51c2822598a7bc3b338df8f906d9402cf0a601",
+        ]
+
+    emit(a, 5, 800, "generation.started")
+    mixed = json.loads(run("snapshot", "--live-sessions", "--wait-age", "--json", *SCOPE).stdout)
+    assert mixed["running_sessions"] == mixed["waiting_sessions"] == 1
+    first, second = mixed["sessions"]
+    assert first["session_id"] == b and first["wait_age_status"] == "measured"
+    assert second == dict(session_id=a, provider="Codex", model="fixture-mini", status="running")
+    emit(b, 5, 700, "run.ended", outcome="completed")
+    emit(a, 6, 500, "input.required", reason="user_input")
+    timed(("--waiting-sessions",), {a: 500}, "input")
+    emit(a, 7, 250, "input.required", reason="user_input")
+    timed(("--live-sessions", *SCOPE), {a: 250}, "input")
+    emit(a, 8, 0, "run.ended", outcome="completed")
+    assert not json.loads(run("snapshot", "--waiting-sessions", "--wait-age", "--json").stdout)["sessions"]
+    print("Wait age swap, v0.1.128 compatibility, resolution, reopening and renewed input passed.", flush=True)
