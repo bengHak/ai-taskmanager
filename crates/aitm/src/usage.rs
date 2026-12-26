@@ -361,7 +361,19 @@ fn run(command: Command) -> Result<Vec<u8>> {
     run_until(command, Instant::now() + TIMEOUT)
 }
 
-fn run_until(mut command: Command, deadline: Instant) -> Result<Vec<u8>> {
+fn run_until(command: Command, deadline: Instant) -> Result<Vec<u8>> {
+    run_projected(command, deadline, |reader| {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
+fn run_projected<T: Send + 'static>(
+    mut command: Command,
+    deadline: Instant,
+    project: impl FnOnce(&mut dyn Read) -> Result<T> + Send + 'static,
+) -> Result<T> {
     let deadline = deadline.min(Instant::now() + TIMEOUT);
     ensure!(Instant::now() < deadline, "Tokscale scan timed out");
     command
@@ -377,9 +389,9 @@ fn run_until(mut command: Command, deadline: Instant) -> Result<Vec<u8>> {
     let stdout = child.stdout.take().expect("piped Tokscale stdout");
     let (send, output) = mpsc::channel();
     thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = stdout.take(OUTPUT_LIMIT + 1).read_to_end(&mut bytes);
-        let _ = send.send(result.map(|_| bytes));
+        let mut reader = stdout.take(OUTPUT_LIMIT + 1);
+        let result = project(&mut reader);
+        let _ = send.send((result, reader.limit()));
     });
     let status = loop {
         match child.try_wait() {
@@ -399,13 +411,10 @@ fn run_until(mut command: Command, deadline: Instant) -> Result<Vec<u8>> {
             }
         }
     };
-    let bytes = output
+    let (result, remaining) = output
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .context("cannot finish reading Tokscale output")??;
-    ensure!(
-        bytes.len() as u64 <= OUTPUT_LIMIT,
-        "Tokscale report exceeds the size limit"
-    );
+        .context("cannot finish reading Tokscale output")?;
+    ensure!(remaining != 0, "Tokscale report exceeds the size limit");
     ensure!(status.success(), "Tokscale exited with {status}");
-    Ok(bytes)
+    result
 }

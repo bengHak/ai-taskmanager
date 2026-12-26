@@ -148,8 +148,13 @@ def exercise_subscription_freshness(bins, root, base, until):
             check_expiries()
             exercise_subscription_changes(cli, env)
             limits["primary"]["resetsAt"] = now - 60
-            check("ready", 720)
+            revision = check("ready", 720)
             rollout.unlink()
-            check("ready", 0, refresh=5)
+            (gate / "5.release").touch()
+            empty = subprocess.run([*cmd, "--refresh", "--wait", "15"], env=env, capture_output=True, timeout=20)
+            assert empty.returncode == 1 and not empty.stdout and b"usage refresh failed" in empty.stderr
+            assert check("failed", 720) == revision
+            subprocess.run([cli, "usage", "dashboard", "--clear-history", "--yes"], env=env, check=True)
+            check("ready", 0, refresh=6)
         finally:
             daemon.terminate()

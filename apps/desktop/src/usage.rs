@@ -252,6 +252,9 @@ pub(super) struct View {
     workspace_polled: Option<Instant>,
     workspace_task: Option<Task<()>>,
     index: Option<(i64, Arc<Index>)>,
+    // A successful check advances the displayed collection time even if
+    // the immutable index and every cached report remain valid.
+    content_revision: Option<i64>,
     results: Option<Arc<Results>>,
     calculation: Option<Task<()>>,
     pub(crate) heatmap: crate::charts::heatmap::HeatmapState,
@@ -271,6 +274,11 @@ impl View {
     }
 
     pub(super) fn on_collector_reconnected(&mut self) {
+        // Dropping the GPUI tasks prevents replies from the previous daemon
+        // from replacing this connection's snapshot or workspace lookup.
+        self.scan = None;
+        self.workspace_task = None;
+        self.tool_rollups_task = None;
         self.polled = None;
         self.workspace_polled = None;
         self.status = None;
@@ -346,7 +354,10 @@ impl Board {
         }
         v.polled = Some(Instant::now());
         let force = std::mem::take(&mut v.refresh);
-        let known = v.index.as_ref().map(|(r, i)| (*r, i.timezone));
+        let known = v
+            .index
+            .as_ref()
+            .map(|(r, i)| (v.content_revision.unwrap_or(*r), i.timezone));
         let local = v.local.clone();
         let lookup = v.workspace_lookup.clone();
         v.scan = Some(c.spawn(async move |this, c| {
@@ -357,28 +368,40 @@ impl Board {
                         .ok_or_else(|| anyhow::anyhow!(tr(Msg::UsageErrorUnavailableTimezone)))?;
                     let known = known.filter(|(_, z)| *z == zone).map(|(r, _)| r);
                     let (page, fallback) = events::read_snapshot(known, force, &local)?;
-                    let index = page
-                        .revision
+                    let content = page.content_revision.or(page.revision);
+                    let index = content
                         .filter(|revision| Some(*revision) != known)
-                        .map(|r| (r, Arc::new(Index::with_workspaces(page.rows, zone, lookup))));
-                    Ok::<_, anyhow::Error>((page.status, fallback, index))
+                        .map(|_| Arc::new(Index::with_workspaces(page.rows, zone, lookup)));
+                    Ok::<_, anyhow::Error>((page.status, fallback, page.revision, content, index))
                 })
                 .await;
             let _ = this.update(c, |b, c| {
                 b.usage.scan = None;
                 match res {
-                    Ok((status, fallback, new)) => {
+                    Ok((status, fallback, revision, content, new)) => {
                         b.usage.status = Some(status);
                         b.usage.fallback = fallback;
-                        if let Some((rev, index)) = new {
-                            // Bind to the freshest workspace lookup in case catalog arrived mid-scan.
-                            let bound = Arc::new(
-                                index.with_workspace_lookup(b.usage.workspace_lookup.clone()),
-                            );
-                            b.usage.index = Some((rev, bound));
-                            // Keep the last complete plot until the new revision is ready.
-                            // Refresh workspace catalog after a new event scan syncs the sidecar.
-                            b.usage.workspace_polled = None;
+                        if status == Status::Disabled {
+                            b.usage.index = None;
+                            b.usage.content_revision = None;
+                            b.usage.results = None;
+                        } else if let Some(rev) = revision
+                            && b.usage.index.as_ref().is_none_or(|(old, _)| rev >= *old)
+                        {
+                            if let Some(index) = new {
+                                // Catalog changes can arrive while pages are in flight.
+                                let lookup = &b.usage.workspace_lookup;
+                                let bound = if Arc::ptr_eq(index.workspaces(), lookup) {
+                                    index
+                                } else {
+                                    Arc::new(index.with_workspace_lookup(lookup.clone()))
+                                };
+                                b.usage.index = Some((rev, bound));
+                                b.usage.content_revision = content;
+                                b.usage.workspace_polled = None;
+                            } else if let Some((at, _)) = &mut b.usage.index {
+                                *at = rev;
+                            }
                         }
                     }
                     Err(_) if b.status.is_none() => b.usage.status = Some(Status::Failed),
@@ -444,7 +467,7 @@ impl Board {
         Some(QueryKey {
             query,
             detail: self.usage.detail.clone(),
-            revision: *revision,
+            revision: self.usage.content_revision.unwrap_or(*revision),
             workspace_revision: self.usage.workspace_revision.unwrap_or(0),
             today,
             screen: self.usage.location.screen,

@@ -1,4 +1,5 @@
 //! Offline, allowlisted projection of Tokscale 4.23.1's per-message parser.
+mod delta;
 mod warp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -271,18 +272,32 @@ fn add_orca_conversations(home: &str, options: &mut LocalParseOptions) {
 #[derive(Default)]
 struct UndatedFileGuard {
     by_mtime: HashMap<i64, Vec<(Option<String>, PathBuf)>>,
+    claude_files: Vec<PathBuf>,
     has_undated_cache: RefCell<HashMap<PathBuf, bool>>,
 }
 
 impl UndatedFileGuard {
     fn from_scan(home: &str, options: &LocalParseOptions) -> Self {
-        let clients = vec!["codex".into(), "claude".into()];
+        let clients: Vec<String> = ["codex", "claude"]
+            .into_iter()
+            .filter(|client| {
+                options
+                    .clients
+                    .as_ref()
+                    .is_none_or(|ids| ids.iter().any(|id| id == client))
+            })
+            .map(str::to_owned)
+            .collect();
+        if clients.is_empty() {
+            return Self::default();
+        }
         let scan = tokscale_core::scan_all_clients_with_scanner_settings(
             home,
             &clients,
             options.use_env_roots,
             &options.scanner_settings,
         );
+        let claude_files = scan.get(tokscale_core::ClientId::Claude).clone();
         let mut by_mtime: HashMap<i64, Vec<(Option<String>, PathBuf)>> = HashMap::new();
         for file in scan.files.into_iter().flatten() {
             let Ok(modified) = file.metadata().and_then(|m| m.modified()).and_then(|t| {
@@ -299,6 +314,7 @@ impl UndatedFileGuard {
         }
         Self {
             by_mtime,
+            claude_files,
             has_undated_cache: RefCell::new(HashMap::new()),
         }
     }
@@ -403,6 +419,13 @@ fn inspect_file_for_undated_usage(path: &Path) -> bool {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     tokscale_core::network::go_offline();
     let home_dir = std::env::var("AITM_TOKSCALE_HOME").ok();
+    let manifest = std::env::var_os("AITM_USAGE_MANIFEST")
+        .map(
+            |path| -> Result<delta::Manifest, Box<dyn std::error::Error>> {
+                Ok(serde_json::from_reader(File::open(path)?)?)
+            },
+        )
+        .transpose()?;
     let sidecar_path = std::env::var_os("AITM_WORKSPACE_SIDECAR");
     let settings =
         std::fs::File::open(tokscale_core::paths::get_config_dir().join("settings.json"))
@@ -421,26 +444,49 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let home = tokscale_core::get_home_dir_string(&options.home_dir)?;
     add_extra_provider_paths(&home, &mut options);
     add_orca_conversations(&home, &mut options);
+    if let Some(manifest) = &manifest
+        && !manifest.paused.is_empty()
+    {
+        options.clients = Some(
+            tokscale_core::ClientId::iter()
+                .filter(|c| c.parse_local())
+                .map(|c| c.as_str().to_owned())
+                .chain(std::iter::once("synthetic".to_owned()))
+                .filter(|id| !manifest.paused.contains(id))
+                .collect(),
+        );
+    }
     let undated_guard = UndatedFileGuard::from_scan(&home, &options);
-    let rows = tokio::runtime::Runtime::new()?
-        .block_on(tokscale_core::parse_local_unified_messages(options.clone()))?;
+    let (rows, pending) = tokio::runtime::Runtime::new()?.block_on(
+        tokscale_core::parse_local_unified_messages_deferred(options.clone()),
+    )?;
+    // The parser cache is disposable. Overlap its independent shard writes
+    // with projection, but always join it before declaring the scan complete.
+    let save = std::thread::spawn(move || pending.persist());
     if let Some(sidecar) = sidecar_path {
-        let _ = write_workspace_sidecar(Path::new(&sidecar), &home, &options, &rows);
+        write_workspace_sidecar(Path::new(&sidecar), &undated_guard.claude_files, &rows)?;
     }
     let mut output = io::BufWriter::new(io::stdout().lock());
-    writeln!(output, "AITM usage events 1 / Tokscale 4.23.1")?;
-    for row in rows
-        .iter()
-        .filter(|row| row.client.as_str() != "warp" && !tokscale_core::recovery::is_daily(row))
-    {
-        serde_json::to_writer(&mut output, &record(row, &undated_guard))?;
-        writeln!(output)?;
+    if let Some(manifest) = &manifest {
+        delta::write(manifest, &rows, &undated_guard, &mut output)?;
+    } else {
+        writeln!(output, "AITM usage events 1 / Tokscale 4.23.1")?;
+        for row in rows
+            .iter()
+            .filter(|row| row.client.as_str() != "warp" && !tokscale_core::recovery::is_daily(row))
+        {
+            serde_json::to_writer(&mut output, &record(row, &undated_guard))?;
+            writeln!(output)?;
+        }
     }
-    warp::write(
-        &tokscale_core::paths::get_config_dir().join("warp-cache/usage.json"),
-        &mut output,
-    )?;
+    if !manifest.as_ref().is_some_and(|m| m.paused.contains("warp")) {
+        warp::write(
+            &tokscale_core::paths::get_config_dir().join("warp-cache/usage.json"),
+            &mut output,
+        )?;
+    }
     output.flush()?;
+    save.join().map_err(|_| "usage cache worker stopped")?;
     Ok(())
 }
 
@@ -464,8 +510,7 @@ enum SidecarLine<'a> {
 /// sidecar path. Never touches stdout or exported reports.
 fn write_workspace_sidecar(
     path: &Path,
-    home: &str,
-    options: &LocalParseOptions,
+    claude_files: &[PathBuf],
     rows: &[UnifiedMessage],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let file = File::create(path)?;
@@ -508,16 +553,9 @@ fn write_workspace_sidecar(
     // whereas `tokscale-core` puts the lossy project directory slug in `workspace_key`.
     // Scan only the first 64 KiB of each Claude JSONL to capture exact `cwd` + `gitBranch`.
     {
-        let clients = vec!["claude".into()];
-        let scan = tokscale_core::scan_all_clients_with_scanner_settings(
-            home,
-            &clients,
-            options.use_env_roots,
-            &options.scanner_settings,
-        );
         let mut seen_claude_sessions =
             HashMap::<String, (String, Option<String>, Option<String>)>::new();
-        for file_path in scan.files.iter().flatten() {
+        for file_path in claude_files {
             if let Some((session_id, cwd, branch, slug_hash)) =
                 read_claude_jsonl_workspace(file_path)
             {
@@ -843,7 +881,7 @@ mod tests {
 
         // Verify sidecar records raw workspaces while Record projection strips absolute paths!
         let sidecar = dir.join("sidecar.jsonl");
-        write_workspace_sidecar(&sidecar, &home, &options, &all).unwrap();
+        write_workspace_sidecar(&sidecar, &[], &all).unwrap();
         let sidecar_text = std::fs::read_to_string(&sidecar).unwrap();
         assert!(sidecar_text.contains("/Users/dev/code/ai-taskmanager"));
         assert!(sidecar_text.contains("/Users/dev/orca/workspaces/ai-taskmanager/feat-agy"));

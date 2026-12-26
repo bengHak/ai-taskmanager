@@ -193,12 +193,24 @@ fn main() -> Result<()> {
                 let env: Envelope = read_json(&mut stream, 262144)?;
                 ensure!(env.key == key, "invalid client");
                 match env.request {
+                    Request::ClearUsageHistory => {
+                        usage_events.clear_history()?;
+                        return Ok(None);
+                    }
                     Request::UsageEvents {
                         offset,
                         known_revision,
                         refresh,
+                        report,
+                        content_only,
                     } => {
-                        event_page = Some(usage_events.page(offset, known_revision, refresh));
+                        event_page = Some(usage_events.request(
+                            offset,
+                            known_revision,
+                            refresh,
+                            report,
+                            content_only,
+                        ));
                         return Ok(None);
                     }
                     Request::WorkspaceCatalog => {
@@ -470,6 +482,7 @@ fn main() -> Result<()> {
                         | Request::Prompt { .. }
                         | Request::Prompts { .. }
                         | Request::UpdatePrompt { .. }
+                        | Request::ClearUsageHistory
                         | Request::UsageEvents { .. }
                         | Request::WorkspaceCatalog
                         | Request::Usage { .. }

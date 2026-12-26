@@ -14,6 +14,13 @@ from subscription_freshness import exercise_subscription_freshness
 from usage_dashboard import EXE, ROOT, THREAD, antigravity_db, logs, orca_session_root, put
 
 
+def clear_fixture_history(cli, env):
+    # These scenarios intentionally rewrite the same sessions into unrelated
+    # timelines. Log replacement alone no longer discards previous observations.
+    subprocess.run([cli, "usage", "dashboard", "--clear-history", "--yes"],
+                   env=env, timeout=10, check=True)
+
+
 def write_rollout(codex, thread, events):
     rows = [dict(type="session_meta", payload=dict(id=thread, model_provider="openai",
                                                    cwd="/private-workspace"))]
@@ -362,6 +369,7 @@ def exercise_session_averages(cli, env, codex):
         assert result.returncode and not result.stdout and b"PRIVATE_SEARCH" not in result.stderr, result
 
     # Preserve both the excluded tokens and the fifth session on another model.
+    clear_fixture_history(cli, env)
     for i, amount in enumerate([500, 500, 500, 1000]):
         write_rollout(codex, threads[i], [
             ("07T14:59:59", model, 9000),
@@ -381,6 +389,7 @@ def exercise_session_averages(cli, env, codex):
     print("Session distribution: 2500 attributed tokens, 4 sessions and mean 625 in both periods, "
           "median 625 -> 500, largest share 25% -> 40% (+15 pp), excluded 75 -> 125.", flush=True)
 
+    clear_fixture_history(cli, env)
     for i, amount in enumerate([501, 500, 750, 29]):
         write_rollout(codex, threads[i], [
             (f"08T08:00:0{i}", model, amount),
@@ -598,8 +607,11 @@ def exercise(package, bins, root):
                 assert row["key"] == {"Model": ["google", "gemini-4-neon"]}, row
                 assert (row["tokens"], row["sessions"], row["messages"]) == (112, 1, 1), row
             exercise_model_changes(cli, env, codex)
+            clear_fixture_history(cli, env)
             exercise_session_changes(cli, env, codex)
+            clear_fixture_history(cli, env)
             exercise_component_changes(cli, env, codex)
+            clear_fixture_history(cli, env)
             exercise_session_averages(cli, env, codex)
             assert settings.read_bytes() == original
             print("Bundled helper found historical Orca Neon usage twice in the selected profile only.")

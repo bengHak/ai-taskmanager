@@ -1891,8 +1891,10 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
     });
 
     let (page, fallback) = match wait {
-        Some(limit) => events::cli_wait_snapshot_with_sidecar(limit, Some(on_sidecar.clone()))?,
-        None => events::cli_snapshot_with_sidecar(refresh, Some(on_sidecar.clone()))?,
+        Some(limit) => {
+            events::cli_wait_snapshot_with_sidecar(limit, Some(on_sidecar.clone()), None)?
+        }
+        None => events::cli_snapshot_with_sidecar(refresh, Some(on_sidecar.clone()), None)?,
     };
 
     // Load durable WorkspaceCatalog from daemon IPC; fallback to local SQLite store + sidecar.

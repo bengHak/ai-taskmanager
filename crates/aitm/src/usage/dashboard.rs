@@ -373,9 +373,21 @@ impl Index {
         timezone: Tz,
         workspaces: Arc<WorkspaceLookup>,
     ) -> Self {
+        Self::shared(records.into(), timezone, workspaces)
+    }
+
+    pub(super) fn uses(&self, rows: &Arc<[Record]>) -> bool {
+        Arc::ptr_eq(&self.records, rows)
+    }
+
+    pub(super) fn shared(
+        records: Arc<[Record]>,
+        timezone: Tz,
+        workspaces: Arc<WorkspaceLookup>,
+    ) -> Self {
         let mut choices = Choices::default();
         let mut buckets = Vec::with_capacity(records.len());
-        for e in &records {
+        for e in records.iter() {
             choices.clients.insert(e.client.clone());
             choices.providers.insert(e.provider.clone());
             choices.models.insert((e.provider.clone(), e.model.clone()));
@@ -394,7 +406,7 @@ impl Index {
         Self {
             timezone,
             choices,
-            records: records.into(),
+            records,
             buckets: buckets.into(),
             workspaces,
             grouped: Mutex::default(),
@@ -582,13 +594,24 @@ impl Index {
 #[derive(Default)]
 struct Accumulator<'a> {
     values: Metrics,
+    cost_correction: f64,
     // A session row almost always has a single key. Allocate only when needed.
     first: Option<(&'a str, &'a str)>,
     more: HashSet<(&'a str, &'a str)>,
 }
 impl<'a> Accumulator<'a> {
     fn add(&mut self, v: &'a Record) {
+        // Session batches may arrive in a different order after recovery.
+        let before = self.values.cost_usd.unwrap_or_default();
         self.values.add(v);
+        if let Some(cost) = v.cost {
+            let after = self.values.cost_usd.unwrap_or_default();
+            self.cost_correction += if before.abs() >= cost.abs() {
+                (before - after) + cost
+            } else {
+                (cost - after) + before
+            };
+        }
         if let Some(s) = v.session.as_deref() {
             let key = (v.client.as_str(), s);
             if *self.first.get_or_insert(key) != key {
@@ -597,6 +620,9 @@ impl<'a> Accumulator<'a> {
         }
     }
     fn finish(mut self) -> Metrics {
+        if let Some(cost) = &mut self.values.cost_usd {
+            *cost += self.cost_correction;
+        }
         self.values.sessions = self.more.len() + usize::from(self.first.is_some());
         self.values
     }
@@ -801,6 +827,7 @@ pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()
     use anyhow::{Context, bail, ensure};
     use comparison::Mode;
     const HELP: &str = "usage: aitm usage dashboard [--query JSON] [--all] [--refresh [--wait SECONDS]] [--compare-models | --compare-sessions | --compare-session-averages | --compare-components] [--json]
+aitm usage dashboard --clear-history --yes clears this profile's retained Usage dashboard data.
 --compare-models ranks provider/model pairs by signed token change.
 --compare-sessions ranks sessions for one pair, e.g. --query '{\"models\":[[\"openai\",\"gpt-5\"]]}'.
 --compare-session-averages compares session counts, mean and median tokens, and largest session share for one pair.
@@ -808,6 +835,17 @@ pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()
 Shows the cache read share of input and its percentage-point change for complete Codex records.
 Each compares the preceding equal number of local dates. Use a finite period (default:
 Week) without a date scope. Filters apply to both periods. Add --json for comparison JSON.";
+    let mut args = args.by_ref().peekable();
+    if args.peek().is_some_and(|s| s == "--clear-history") {
+        args.next();
+        ensure!(
+            args.next().as_deref() == Some("--yes") && args.next().is_none(),
+            "usage: aitm usage dashboard --clear-history --yes"
+        );
+        crate::ipc::send(crate::ipc::Request::ClearUsageHistory)?;
+        println!("Usage history cleared. Recollect to import available local logs again.");
+        return Ok(());
+    }
     let mut compare = None;
     let mut json = false;
     let mut all = false;
@@ -872,15 +910,32 @@ Week) without a date scope. Filters apply to both periods. Add --json for compar
         comparison::validate(&query, mode)?;
     }
     let zone = system_zone().context("local time zone unavailable")?;
-    let (page, fallback) = match wait {
-        Some(wait) => super::events::cli_wait_snapshot(wait)?,
-        None => super::events::cli_snapshot(refresh)?,
-    };
     let needs_workspaces = matches!(query.group, Group::Repo | Group::Worktree | Group::Folder)
         || query
             .scope
             .iter()
             .any(|k| matches!(k, Key::Repo(_) | Key::Worktree(..) | Key::Folder(..)));
+    // Older collectors ignore the request extension and return ordinary pages.
+    let request = (compare.is_none()
+        && !needs_workspaces
+        && matches!(
+            query.group,
+            Group::Agent
+                | Group::Model
+                | Group::Day
+                | Group::Hour
+                | Group::Week
+                | Group::Month
+                | Group::Profile
+        ))
+    .then(|| super::events::ReportRequest {
+        query: query.clone(),
+        timezone: zone.name().to_owned(),
+    });
+    let (page, fallback) = match wait {
+        Some(wait) => super::events::cli_wait_snapshot(wait, request)?,
+        None => super::events::cli_snapshot(refresh, request)?,
+    };
     let workspaces = if !fallback && needs_workspaces {
         crate::ipc::send(crate::ipc::Request::WorkspaceCatalog)
             .ok()
@@ -893,6 +948,7 @@ Week) without a date scope. Filters apply to both periods. Add --json for compar
     let today = Utc::now().with_timezone(&zone).date_naive();
     let index = page
         .revision
+        .filter(|_| page.report.is_none())
         .map(|_| Index::with_workspaces(page.rows, zone, workspaces));
     if let Some(mode) = compare {
         return comparison::Snapshot {
@@ -903,7 +959,9 @@ Week) without a date scope. Filters apply to both periods. Add --json for compar
         }
         .print(&query, index.as_ref(), today, mode, json);
     }
-    let report = index.map(|index| index.report(&query, today));
+    let report = page
+        .report
+        .or_else(|| index.map(|index| serde_json::json!(index.report(&query, today))));
     println!(
         "{}",
         serde_json::to_string(

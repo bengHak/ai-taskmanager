@@ -850,6 +850,112 @@ for line in sys.stdin:
         daemon.wait(timeout=10)
 
 
+def exercise_usage_recovery(bins, root):
+    """A single profile survives restarts, interrupted writes, rotation and explicit deletion."""
+    profile = root / "recovery-profile"
+    config = logs(profile)
+    (config / "warp-cache/usage.json").unlink()
+    data = root / "recovery-data"
+    env = {k: os.environ[k] for k in ("PATH", "SystemRoot", "WINDIR") if k in os.environ}
+    env.update(HOME=str(profile), USERPROFILE=str(profile), APPDATA=str(profile / "AppData/Roaming"),
+               LOCALAPPDATA=str(profile / "AppData/Local"), AITM_HOME=str(data),
+               AITM_AUTO_DISCOVERY="0", AITM_TOKSCALE="1", AITM_TOKSCALE_HOME=str(profile),
+               TOKSCALE_CONFIG_DIR=str(config), TZ="Asia/Seoul")
+    cli = bins / ("aitm" + EXE)
+    codex, = (profile / ".codex/sessions").glob("*.jsonl")
+    claude, = (profile / ".claude/projects").rglob("*.jsonl")
+    original = codex.read_bytes()
+    rows = original.splitlines(keepends=True)
+    extra = json.loads(rows[-1])
+    extra["timestamp"] = "2026-11-02T07:30:00Z"
+    extra["payload"]["info"]["last_token_usage"]["input_tokens"] = 170
+    def turn(event):
+        context = dict(type="turn_context", timestamp=event["timestamp"], payload=dict(model="gpt-5"))
+        return (json.dumps(context) + "\n" + json.dumps(event) + "\n").encode()
+
+    appended = turn(extra)
+
+    def run(*args, ok=True):
+        result = subprocess.run([cli, *args], env=env, capture_output=True, timeout=25)
+        assert (result.returncode == 0) == ok, result.stderr
+        return safe(result.stdout)
+
+    def check(codex_tokens, refresh=True, status="ready"):
+        query = json.dumps({"period": "All", "group": "Session"})
+        args = ["--refresh", "--wait", "20"] if refresh else []
+        value = json.loads(run("usage", "dashboard", "--query", query, *args))
+        assert value["status"] == status and not value["local_fallback"], value
+        report = value["report"]
+        assert report["summary"]["tokens"] == codex_tokens + 260, report
+        assert {tuple(row["key"]["Session"]): row["tokens"] for row in report["rows"]} == {
+            ("codex", THREAD): codex_tokens, ("claude", "design-review"): 260}, report
+        return value["collected_at_ms"]
+
+    def start():
+        daemon = subprocess.Popen([bins / ("aitm-daemon" + EXE)], env=env, stderr=subprocess.DEVNULL)
+        for _ in range(200):
+            if subprocess.run([cli, "snapshot"], env=env, capture_output=True, timeout=5).returncode == 0:
+                return daemon
+            time.sleep(.025)
+        daemon.terminate()
+        daemon.wait()
+        raise AssertionError("collector did not start")
+
+    with start() as daemon:
+        try:
+            check(526)
+            codex.write_bytes(original + appended[:-30])
+            check(526)
+            with codex.open("ab") as f:
+                f.write(appended[-30:])
+            check(726)
+            codex.write_bytes(b"".join(rows[:3]))
+            check(726)
+            replacement = codex.with_suffix(".replacement")
+            replacement.write_bytes(b"".join(rows[:2]) + appended)
+            replacement.replace(codex)
+            check(726)
+            claude.rename(claude.with_suffix(".hidden"))
+            codex.write_bytes(original + appended)
+            revision = check(726)
+            codex.rename(codex.with_suffix(".hidden"))
+        finally:
+            daemon.terminate()
+
+    with start() as daemon:
+        try:
+            assert check(726, False, "scanning") == revision
+            assert not run("usage", "dashboard", "--refresh", "--wait", "20", ok=False)
+            assert check(726, False, "failed") == revision
+            codex.with_suffix(".hidden").rename(codex)
+            claude.with_suffix(".hidden").rename(claude)
+            check(726)
+            run("unobserve","Codex")
+            extra["timestamp"] = "2026-11-03T07:30:00Z"
+            codex.write_bytes(original + appended + turn(extra))
+            check(726)
+            run("observe","Codex")
+            check(926)
+            for name in ["events.sqlite3","events.sqlite3-wal"]:
+                if (data / name).exists():
+                    content = (data / name).read_bytes()
+                    assert all(secret not in content for secret in (PRIVATE.encode(), b"reply-0", b"msg-0"))
+            assert not run("usage","dashboard","--clear-history",ok=False)
+            check(926, False)
+            run("usage","dashboard","--clear-history","--yes")
+        finally:
+            daemon.terminate()
+
+    with start() as daemon:
+        try:
+            empty = json.loads(run("usage","dashboard","--all"))
+            assert empty["status"] == "ready" and empty["report"]["rows"] == [], empty
+            check(926)
+        finally:
+            daemon.terminate()
+    print("Passed Usage restart, partial append, truncation, replacement, missing logs, recovery, pause and explicit deletion.")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=ROOT/"target/debug")
@@ -857,3 +963,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="aitm-dashboard-") as directory:
         exercise(args.bin_dir.resolve(), Path(directory))
         exercise_subscriptions_quota_breakdown(args.bin_dir.resolve(), Path(directory))
+        exercise_usage_recovery(args.bin_dir.resolve(), Path(directory))

@@ -1,6 +1,8 @@
 //! Immutable, revisioned pages from a single asynchronous offline scan.
-use super::{REFRESH, Status};
+mod history;
+use super::{REFRESH, Status, dashboard};
 use anyhow::{Context, Result, bail, ensure};
+use history::{History, Scan, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::{
     process::Command,
@@ -35,13 +37,25 @@ pub struct Page {
     pub revision: Option<i64>,
     pub total: usize,
     pub rows: Vec<Record>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_revision: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReportRequest {
+    pub query: dashboard::Query,
+    pub timezone: String,
 }
 
 struct State {
     last_attempt: Option<Instant>,
     status: Status,
-    good: Option<(i64, Arc<Vec<Record>>)>,
+    good: Option<(i64, Snapshot)>,
+    content_revision: Option<i64>,
     refresh_pending: bool,
+    cleared: bool,
 }
 
 type SidecarCallback = Arc<dyn Fn(&std::path::Path) + Send + Sync>;
@@ -51,6 +65,8 @@ pub struct Collector {
     binary: Option<std::path::PathBuf>,
     state: Arc<Mutex<State>>,
     on_sidecar: Option<SidecarCallback>,
+    persistent: bool,
+    index: Arc<Mutex<Option<Arc<dashboard::Index>>>>,
 }
 
 impl Default for Collector {
@@ -71,23 +87,76 @@ impl Collector {
                 last_attempt: None,
                 good: None,
                 status: legacy.state.lock().unwrap().status,
+                content_revision: None,
                 refresh_pending: false,
+                cleared: false,
             })),
             on_sidecar,
+            persistent: false,
+            index: Default::default(),
         }
     }
 
     pub fn with_workspace_sync(
         callback: impl Fn(&std::path::Path) + Send + Sync + 'static,
     ) -> Self {
-        Self::new(Some(Arc::new(callback)))
+        let mut this = Self::new(Some(Arc::new(callback)));
+        this.persistent = true;
+        this
+    }
+
+    pub fn clear_history(&self) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        ensure!(
+            self.persistent && state.status != Status::Scanning,
+            "wait for the current usage scan to finish before clearing history"
+        );
+        let revision = History::open()?.clear()?;
+        state.good = Some((revision, Snapshot::default()));
+        state.content_revision = Some(revision);
+        state.cleared = true;
+        if state.status != Status::Disabled {
+            state.status = Status::Ready;
+        }
+        *self.index.lock().unwrap() = None;
+        Ok(())
     }
 
     pub fn page(&self, offset: usize, known_revision: Option<i64>, refresh: bool) -> Page {
+        self.request(offset, known_revision, refresh, None, false)
+    }
+
+    pub fn request(
+        &self,
+        offset: usize,
+        known_revision: Option<i64>,
+        refresh: bool,
+        report: Option<Box<ReportRequest>>,
+        content_only: bool,
+    ) -> Page {
         let on_sidecar = self.on_sidecar.clone();
-        self.page_with_scan(offset, known_revision, refresh, move |path| {
-            scan_with_sidecar(path, on_sidecar.as_deref())
-        })
+        let persistent = self.persistent;
+        let shared = self.state.clone();
+        let query = report
+            .filter(|_| offset == 0)
+            .and_then(|req| Some((req.timezone.parse::<chrono_tz::Tz>().ok()?, req.query)));
+        self.page_with_scan(
+            offset,
+            known_revision,
+            refresh,
+            content_only,
+            query,
+            move |path| {
+                if persistent {
+                    let base = shared.lock().unwrap().good.clone();
+                    return History::open()?.scan(path, on_sidecar.as_ref().unwrap(), base);
+                }
+                Ok(Scan {
+                    revision: chrono::Utc::now().timestamp_millis(),
+                    records: Some(scan_with_sidecar(path, on_sidecar.as_deref())?.into()),
+                })
+            },
+        )
     }
 
     fn page_with_scan(
@@ -95,14 +164,36 @@ impl Collector {
         offset: usize,
         known_revision: Option<i64>,
         refresh: bool,
-        collect: impl FnMut(&std::path::Path) -> Result<Vec<Record>> + Send + 'static,
+        content_only: bool,
+        query: Option<(chrono_tz::Tz, dashboard::Query)>,
+        collect: impl FnMut(&std::path::Path) -> Result<Scan> + Send + 'static,
     ) -> Page {
-        let (status, good) = {
+        let (status, good, content_revision) = {
             let mut state = self.state.lock().unwrap();
+            if self.persistent
+                && state.status != Status::Disabled
+                && state.last_attempt.is_none()
+                && state.good.is_none()
+            {
+                match History::open().and_then(|h| {
+                    state.cleared = h.cleared()?;
+                    h.revision()?.map(|rev| Ok((rev, h.records()?))).transpose()
+                }) {
+                    Ok(good) => {
+                        state.content_revision = good.as_ref().map(|(rev, _)| *rev);
+                        state.good = good;
+                        if state.cleared {
+                            state.status = Status::Ready;
+                        }
+                    }
+                    Err(_) => state.status = Status::Failed,
+                }
+            }
             if state.status == Status::Scanning {
                 state.refresh_pending |= refresh;
             } else if let Some(binary) = &self.binary
-                && (refresh || state.last_attempt.is_none_or(|t| t.elapsed() >= REFRESH))
+                && (refresh
+                    || !state.cleared && state.last_attempt.is_none_or(|t| t.elapsed() >= REFRESH))
             {
                 state.status = Status::Scanning;
                 state.last_attempt = Some(Instant::now());
@@ -111,18 +202,46 @@ impl Collector {
                 let mut collect = collect;
                 std::thread::spawn(move || run_scans(&shared, || collect(&path)));
             }
-            (state.status, state.good.clone())
+            (state.status, state.good.clone(), state.content_revision)
         };
         let mut page = Page {
             status,
             revision: None,
             total: 0,
             rows: vec![],
+            report: None,
+            content_revision,
         };
-        if let Some((revision, rows)) = good {
+        if let Some((revision, snapshot)) = good {
+            let rows = snapshot.rows;
+            if let Some((zone, query)) = query {
+                let index = {
+                    let mut slot = self.index.lock().unwrap();
+                    if slot
+                        .as_ref()
+                        .is_none_or(|i| i.timezone != zone || !i.uses(&rows))
+                    {
+                        *slot = Some(Arc::new(dashboard::Index::shared(
+                            rows,
+                            zone,
+                            Arc::default(),
+                        )));
+                    }
+                    slot.as_ref().unwrap().clone()
+                };
+                page.revision = Some(revision);
+                page.total = 0;
+                page.report = serde_json::to_value(
+                    index.report(&query, chrono::Utc::now().with_timezone(&zone).date_naive()),
+                )
+                .ok();
+                return page;
+            }
             page.revision = Some(revision);
             page.total = rows.len();
-            if known_revision != Some(revision) {
+            if content_only && known_revision.is_some() && known_revision == content_revision {
+                page.total = 0;
+            } else if known_revision != Some(revision) {
                 page.rows = rows
                     [offset.min(rows.len())..offset.saturating_add(2048).min(rows.len())]
                     .to_vec();
@@ -132,15 +251,23 @@ impl Collector {
     }
 }
 
-fn run_scans(shared: &Mutex<State>, mut collect: impl FnMut() -> Result<Vec<Record>>) {
+fn run_scans(shared: &Mutex<State>, mut collect: impl FnMut() -> Result<Scan>) {
     loop {
         let result = collect();
         let mut state = shared.lock().unwrap();
         let status = match result {
-            Ok(records) => {
-                let now = chrono::Utc::now().timestamp_millis();
-                let revision = state.good.as_ref().map_or(now, |(old, _)| now.max(old + 1));
-                state.good = Some((revision, Arc::new(records)));
+            Ok(scan) => {
+                state.cleared = false;
+                let revision = state
+                    .good
+                    .as_ref()
+                    .map_or(scan.revision, |(old, _)| scan.revision.max(old + 1));
+                if let Some(records) = scan.records {
+                    state.content_revision = Some(revision);
+                    state.good = Some((revision, records));
+                } else if let Some((at, _)) = &mut state.good {
+                    *at = revision;
+                }
                 Status::Ready
             }
             Err(_) => Status::Failed,
@@ -152,6 +279,22 @@ fn run_scans(shared: &Mutex<State>, mut collect: impl FnMut() -> Result<Vec<Reco
         // Keep Scanning across the handoff so requests cannot start a competing helper.
         state.last_attempt = Some(Instant::now());
     }
+}
+
+fn helper(path: &std::path::Path) -> Command {
+    let mut command = Command::new(path);
+    if let Some(home) = std::env::var_os("AITM_TOKSCALE_HOME") {
+        let config = if cfg!(windows) {
+            "AppData/Roaming/tokscale"
+        } else {
+            ".config/tokscale"
+        };
+        command.env(
+            "TOKSCALE_CONFIG_DIR",
+            std::path::Path::new(&home).join(config),
+        );
+    }
+    command
 }
 
 fn scan_with_sidecar(
@@ -166,18 +309,7 @@ fn scan_until_with_sidecar(
     deadline: Instant,
     on_sidecar: Option<&(dyn Fn(&std::path::Path) + Send + Sync)>,
 ) -> Result<Vec<Record>> {
-    let mut command = Command::new(path);
-    if let Some(home) = std::env::var_os("AITM_TOKSCALE_HOME") {
-        let config = if cfg!(windows) {
-            "AppData/Roaming/tokscale"
-        } else {
-            ".config/tokscale"
-        };
-        command.env(
-            "TOKSCALE_CONFIG_DIR",
-            std::path::Path::new(&home).join(config),
-        );
-    }
+    let mut command = helper(path);
     let sidecar_file = if on_sidecar.is_some() {
         tempfile::NamedTempFile::new().ok()
     } else {
@@ -205,16 +337,27 @@ fn scan_until_with_sidecar(
 /// Download one generation on a background thread. A changed generation
 /// between pages discards the unfinished download.
 pub fn read_snapshot(known: Option<i64>, refresh: bool, local: &Collector) -> Result<(Page, bool)> {
-    collect_pages(known, refresh, remote_page, |offset, known, force| {
-        local.page(offset, known, force)
-    })
+    collect_pages(
+        known,
+        refresh,
+        |offset, known, refresh| remote_page(offset, known, refresh, None, true),
+        |offset, known, force| local.page(offset, known, force),
+    )
 }
 
-fn remote_page(offset: usize, known_revision: Option<i64>, refresh: bool) -> Result<Option<Page>> {
+fn remote_page(
+    offset: usize,
+    known_revision: Option<i64>,
+    refresh: bool,
+    report: Option<ReportRequest>,
+    content_only: bool,
+) -> Result<Option<Page>> {
     crate::ipc::send(crate::ipc::Request::UsageEvents {
         offset,
         known_revision,
         refresh,
+        report: report.map(Box::new),
+        content_only,
     })
     .map(|reply| reply.usage_events)
 }
@@ -228,32 +371,42 @@ fn compatible_page(page: Result<Option<Page>>) -> Result<Option<Page>> {
 
 /// A single CLI invocation owns its fallback collector. Keep it alive until the
 /// bounded helper scan completes, then read every page from that generation.
-pub(super) fn cli_snapshot(refresh: bool) -> Result<(Page, bool)> {
-    cli_snapshot_with_sidecar(refresh, None)
+pub(super) fn cli_snapshot(refresh: bool, report: Option<ReportRequest>) -> Result<(Page, bool)> {
+    cli_snapshot_with_sidecar(refresh, None, report)
 }
 
 pub(super) fn cli_snapshot_with_sidecar(
     refresh: bool,
     on_sidecar: Option<SidecarCallback>,
+    report: Option<ReportRequest>,
 ) -> Result<(Page, bool)> {
     let local = Collector::new(on_sidecar);
-    collect_pages(None, refresh, remote_page, |offset, known, force| {
-        let mut page = local.page(offset, known, force);
-        while page.status == Status::Scanning && page.revision.is_none() {
-            std::thread::sleep(Duration::from_millis(30));
-            page = local.page(offset, known, false);
-        }
-        page
-    })
+    collect_pages(
+        None,
+        refresh,
+        |offset, known, refresh| remote_page(offset, known, refresh, report.clone(), false),
+        |offset, known, force| {
+            let mut page = local.page(offset, known, force);
+            while page.status == Status::Scanning && page.revision.is_none() {
+                std::thread::sleep(Duration::from_millis(30));
+                page = local.page(offset, known, false);
+            }
+            page
+        },
+    )
 }
 
-pub(super) fn cli_wait_snapshot(wait: Duration) -> Result<(Page, bool)> {
-    cli_wait_snapshot_with_sidecar(wait, None)
+pub(super) fn cli_wait_snapshot(
+    wait: Duration,
+    report: Option<ReportRequest>,
+) -> Result<(Page, bool)> {
+    cli_wait_snapshot_with_sidecar(wait, None, report)
 }
 
 pub(super) fn cli_wait_snapshot_with_sidecar(
     wait: Duration,
     on_sidecar: Option<SidecarCallback>,
+    report: Option<ReportRequest>,
 ) -> Result<(Page, bool)> {
     let deadline = Instant::now() + wait;
     // A blocked local socket must not extend the command's wait, including
@@ -261,7 +414,13 @@ pub(super) fn cli_wait_snapshot_with_sidecar(
     let (send, receive) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = send.send(wait_snapshot(deadline, |offset, refresh| {
-            remote_page(offset, None, refresh)
+            remote_page(
+                offset,
+                None,
+                refresh,
+                if offset == 0 { report.clone() } else { None },
+                false,
+            )
         }));
     });
     let remote = match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -292,6 +451,8 @@ fn local_wait_snapshot(
         revision: Some(chrono::Utc::now().timestamp_millis()),
         total: rows.len(),
         rows,
+        content_revision: None,
+        report: None,
     })
 }
 
@@ -391,22 +552,32 @@ mod tests {
                 state: Arc::new(Mutex::new(State {
                     last_attempt: None,
                     status: Status::Ready,
-                    good: Some((1, Arc::new(vec![record(183)]))),
+                    good: Some((1, vec![record(183)].into())),
+                    content_revision: None,
                     refresh_pending: false,
+                    cleared: false,
                 })),
                 on_sidecar: None,
+                persistent: false,
+                index: Default::default(),
             };
             let (started_tx, started) = mpsc::channel();
-            let (finish, finish_rx) = mpsc::channel();
-            let initial = collector.page_with_scan(0, None, true, move |_| {
+            let (finish, finish_rx) = mpsc::channel::<Result<Vec<Record>>>();
+            let initial = collector.page_with_scan(0, None, true, false, None, move |_| {
                 started_tx.send(()).unwrap();
-                finish_rx.recv_timeout(timeout).unwrap()
+                finish_rx
+                    .recv_timeout(timeout)
+                    .unwrap()
+                    .map(|records: Vec<Record>| Scan {
+                        revision: 2,
+                        records: Some(records.into()),
+                    })
             });
             assert_eq!(initial.status, Status::Scanning);
             started.recv_timeout(timeout).unwrap();
 
             for explicit in [false, refresh, false, refresh, refresh] {
-                let page = collector.page_with_scan(0, None, explicit, |_| {
+                let page = collector.page_with_scan(0, None, explicit, false, None, |_| {
                     panic!("a separate worker started during an active scan")
                 });
                 assert_eq!(page.status, Status::Scanning);
@@ -463,8 +634,59 @@ mod tests {
             revision: Some(rev),
             total,
             rows: vec![Record::default()],
+            report: None,
+            content_revision: None,
         }
     }
+    #[test]
+    fn unchanged_check_reuses_the_dashboard_and_skips_desktop_pages() {
+        let collector = Collector::default();
+        {
+            let mut state = collector.state.lock().unwrap();
+            state.status = Status::Ready;
+            state.last_attempt = Some(Instant::now());
+            state.good = Some((1, vec![record(123)].into()));
+            state.content_revision = Some(1);
+        }
+        let report = || {
+            collector.request(
+                0,
+                None,
+                false,
+                Some(Box::new(ReportRequest {
+                    query: dashboard::Query {
+                        period: dashboard::Period::All,
+                        ..Default::default()
+                    },
+                    timezone: "Asia/Seoul".into(),
+                })),
+                false,
+            )
+        };
+        let first = report();
+        assert_eq!(first.report.as_ref().unwrap()["summary"]["tokens"], 123);
+        let cached = collector.index.lock().unwrap().clone().unwrap();
+        run_scans(&collector.state, || {
+            Ok(Scan {
+                revision: 2,
+                records: None,
+            })
+        });
+        let checked = report();
+        assert_eq!(checked.revision, Some(2));
+        assert_eq!(checked.report, first.report);
+        assert!(Arc::ptr_eq(
+            &cached,
+            collector.index.lock().unwrap().as_ref().unwrap()
+        ));
+        let desktop = collector.request(0, Some(1), false, None, true);
+        assert_eq!(desktop.content_revision, Some(1));
+        assert_eq!(desktop.total, 0);
+        assert!(desktop.rows.is_empty());
+        // A legacy client still requests ordinary pages by collection time.
+        assert_eq!(collector.page(0, Some(1), false).rows[0].input, 123);
+    }
+
     #[test]
     fn old_daemon_and_absent_extension_use_local_collector() {
         for missing in [true, false] {

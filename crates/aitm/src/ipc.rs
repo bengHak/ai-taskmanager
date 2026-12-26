@@ -33,10 +33,15 @@ pub enum Request {
     Usage {
         query: crate::usage::Query,
     },
+    ClearUsageHistory,
     UsageEvents {
         offset: usize,
         known_revision: Option<i64>,
         refresh: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report: Option<Box<crate::usage::events::ReportRequest>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        content_only: bool,
     },
     WorkspaceCatalog,
     ToolCalls {

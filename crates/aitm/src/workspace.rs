@@ -8,7 +8,7 @@ use crate::{telemetry::read_db, usage::events::Record};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fs::File,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
@@ -965,7 +965,15 @@ pub fn resolve_sidecar_file(path: &Path) -> (Vec<WorkspaceUpsert>, Vec<SessionWo
     };
     let mut workspaces = BTreeMap::<String, WorkspaceUpsert>::new();
     let mut sessions = Vec::new();
-    let mut raw_paths_seen = HashSet::<String>::new();
+    // Sessions commonly share one checkout. Resolve its Git metadata only
+    // once per sidecar and keep branch overrides local to each session.
+    let mut paths = HashMap::<String, Option<WorkspaceUpsert>>::new();
+    let mut resolve = |raw: String| {
+        paths
+            .entry(raw)
+            .or_insert_with_key(|p| resolve_workspace_path(p))
+            .clone()
+    };
 
     for line in BufReader::new(file).lines().map_while(Result::ok) {
         let Ok(entry) = serde_json::from_str::<SidecarLine>(&line) else {
@@ -976,10 +984,10 @@ pub fn resolve_sidecar_file(path: &Path) -> (Vec<WorkspaceUpsert>, Vec<SessionWo
                 key_hash: _,
                 raw_key,
             } => {
-                if raw_paths_seen.insert(raw_key.clone())
-                    && let Some(resolved) = resolve_workspace_path(&raw_key)
-                {
-                    workspaces.insert(resolved.cwd_hash.clone(), resolved);
+                if let Some(resolved) = resolve(raw_key) {
+                    workspaces
+                        .entry(resolved.cwd_hash.clone())
+                        .or_insert(resolved);
                 }
             }
             SidecarLine::Session {
@@ -989,7 +997,7 @@ pub fn resolve_sidecar_file(path: &Path) -> (Vec<WorkspaceUpsert>, Vec<SessionWo
                 git_branch,
                 slug_hash,
             } => {
-                let Some(mut resolved) = resolve_workspace_path(&raw_cwd) else {
+                let Some(mut resolved) = resolve(raw_cwd) else {
                     continue;
                 };
                 if resolved.last_branch.is_none() {
