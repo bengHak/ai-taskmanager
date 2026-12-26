@@ -3,7 +3,7 @@
   Silent motion-broll fragment. All the pixels inside the moving frame come
   from the native v0.1.126 GPUI app, including the charts. The camera, pointer
   and English captions are editorial. Rebuild from the repository root with
-  Node 22+, Python 3 and FFmpeg with libx264. The source PNGs are checked in.
+  Node 22+, Python 3 and FFmpeg with libx264. The PNGs and lossless sequences are checked in.
 
   set -eu
   work=$(mktemp -d)
@@ -17,9 +17,11 @@
   cp docs/screens/gpui/{monitor,inspector}.png docs/screens/usage/{overview,skyline,subscriptions}.png "$work/"
   cp docs/media/{consent,limits}.png apps/desktop/assets/icon/aitm.svg "$work/"
   ffmpeg -v error -i docs/media/skyline-transition.mkv -start_number 0 "$work/morph-%02d.png"
+  ffmpeg -v error -i docs/media/skyline-orbit.mkv -start_number 0 "$work/orbit-%02d.png"
   python3 "$engine/build.py" "$work" docs/media/aitm-intro-clip.html
+  python3 -c 'from pathlib import Path; import sys; p=Path(sys.argv[1]); p.write_text(p.read_text().replace("__ORBIT_SAMPLES__",Path("docs/media/skyline-orbit.json").read_text()))' "$work/aitm-intro-clip.html"
   page="$work/aitm-intro-clip.html"
-  node "$engine/beats.js" "$page" "$work/beats.png" 0 2.9 4.9 7.3 10.2 11.9 14.2 15.9 16.45 16.8 18.5 21.6 22.9 24.9 27.8 29.9 32.967
+  node "$engine/beats.js" "$page" "$work/beats.png" 0 2.9 4.9 7.3 10.2 11.9 14.2 15.9 16.45 16.8 18.5 21.6 22.8 23.7 24.5 25.4 26.15 27.9 29.92 31.8 34.8 36.9 39.967
   node "$engine/render.js" "$page" "$work/aitm-intro.mp4" 30
   vf='fps=10,scale=832:-1:flags=lanczos'
   ffmpeg -v error -i "$work/aitm-intro.mp4" -vf "$vf,palettegen=stats_mode=diff:max_colors=160" -frames:v 1 "$work/palette.png"
@@ -36,7 +38,13 @@
   cp "$work/shots"/{monitor,inspector,consent,overview,skyline,limits,subscriptions}.png "$work/"
   ffmpeg -v error -framerate 25 -i "$work/frames/morph-%02d.png" -frames:v 18 -c:v libx264rgb -qp 0 -preset medium "$work/skyline-transition.mkv"
   ffmpeg -v error -i "$work/shots/skyline.png" -vf crop=1580:894:0:508 -frames:v 1 "$work/skyline-detail.png"
-  The MKV stores whole native frames losslessly. Check all 18 decoded frames
+  python3 docs/media/orbit.py "$work/drag"
+  The drag recorder archives the exact v0.1.126 revision into a temporary
+  directory and adds a window-local GPUI input driver to its visual-tests
+  capture hook. The checkout and installed app are never patched. Use a
+  matching local hour and fixture for stills and motion. Check that frame
+  zero matches the chart crop before replacing the MKV and JSON together.
+  The transition MKV stores whole native frames losslessly. Check all 18 decoded frames
   and the settled 2x capture, then use them in the build above. The README
   detail is a pixel crop of the full 3D screenshot with no redrawn content.
 -->
@@ -47,6 +55,8 @@ html,body,html:not(.alpha) body.preview { background:#090d12 }
 #world { width:1920px; height:1080px }
 #shape { box-shadow:0 0 0 2px #33414e,0 27px 60px -20px #000a }
 #shape img { position:absolute; display:block; max-width:none; transform-origin:0 0 }
+#press { position:absolute; width:68px; height:68px; border-radius:50%; pointer-events:none;
+         background:#62efdf38; border:4px solid #80f7e8; box-shadow:0 0 0 3px #071317c9,0 0 24px #47ded881 }
 #cursor { filter:drop-shadow(0 3px 4px #000a) }
 .head { position:absolute; top:44px; left:88px; right:88px; display:flex; align-items:center;
         height:76px; font-size:39px; font-weight:735; letter-spacing:-1.4px; gap:13px }
@@ -78,6 +88,7 @@ em { color:#74e2d4; font-style:normal }
   <div id="usageCopy" class="copy usage"><h1>Spot the<br><em>spike.</em></h1>
     <p>Compare daily token counts<br>and estimated costs.</p></div>
   <h1 id="sky" class="caption">Find the peak <em>hour in 3D.</em></h1>
+  <h1 id="rotate" class="caption">Drag to <em>rotate.</em></h1>
   <h1 id="check" class="caption">Check <em>subscription limits.</em></h1>
   <h1 id="window" class="caption">When does it <em>reset?</em></h1>
   <h1 id="pace" class="caption">Will the quota <em>last?</em></h1>
@@ -91,10 +102,14 @@ em { color:#74e2d4; font-style:normal }
   <img id="limits" src="limits.png" alt="Subscription providers">
   <img id="subscriptions" src="subscriptions.png" alt="Codex quota windows and trajectory">
 </div><!--/shape-->
+<div data-slot="over"><div id="press"></div></div><!--/over-->
 <script>
 const $ = id => document.getElementById(id);
-const T = 33;
-const openAt=3.45, allowAt=6.25, usageAt=12.05, skyAt=16.1, tabsAt=23.1, checkAt=25.25, backAt=31.24;
+const T = 40;
+const openAt=3.45, allowAt=6.25, usageAt=12.05, skyAt=16.1, tabsAt=30.1, checkAt=32.25, backAt=38.24;
+const downAt=22.7, sweepAt=23.1, samples=__ORBIT_SAMPLES__;
+const upAt=sweepAt+(samples.length-1)/30;
+const orbitIndex=t=>Math.max(0,Math.min(samples.length-1,Math.round((t-sweepAt)*30)));
 // The frame is one continuous motion-broll surface. Camera rectangles use
 // logical GPUI points on the 1440 x 900 canvas, before Retina rasterization.
 // Each key gives time, stage centre, frame width, source left/top and width/height.
@@ -107,12 +122,12 @@ const camera=[
   [usageAt,1284,580,982,0,0,791,731],
   [14.75,960,590,1660,0,0,1440,732],
   [skyAt,960,590,1540,0,254,790,447],
-  [21.85,960,590,1660,0,0,1440,732],
+  [28.85,960,590,1700,0,80,1440,650],
   [tabsAt,960,586,1664,791,149,649,305],
   [checkAt,960,584,1656,0,0,1440,684],
-  [26.35,960,581,1680,791,202,649,184],
-  [28.7,960,581,1680,0,202,791,301],
-  [30.26,960,583,1680,0,0,1440,503],
+  [33.35,960,581,1680,791,202,649,184],
+  [35.7,960,581,1680,0,202,791,301],
+  [37.26,960,583,1680,0,0,1440,503],
   [backAt,960,590,1640,0,0,1440,732]
 ];
 const spring=[12.8,1], frames=camera.map(([t,x,y,w,l,u,cw,ch])=>({
@@ -124,8 +139,13 @@ const shots=[
   [0,'monitor'],[openAt,'consent'],[allowAt,'inspector'],
   [usageAt,'overview'],[skyAt,'skyline'],[tabsAt,'limits'],[checkAt,'subscriptions'],[backAt,'monitor']
 ];
-// Mount the cursor at the same screen control that AXPress selected. These
-// paths are stage pixels. Only the rendered clip contains a pointer.
+// Convert GPUI points to stage pixels with the exact camera used for the frame.
+// The trace rows store window x, y, yaw and pitch. Angles are for QA only.
+function pointer(t,i){
+  const [x,y]=samples[i], z=Z(t);
+  return [t,X(t)-trackWidth(t)/2+(x-L(t))*z,Y(t)-trackHeight(t)/2+(y-U(t))*z];
+}
+const trackWidth=track('w'),trackHeight=track('h');
 const keys=[
   [0,1454,656],[.55,1454,656],[1.67,822,318],[2.15,822,318],
   [3.2,444,520],[3.54,444,520],[4.48,1690,584],[5.25,1690,584],
@@ -133,36 +153,50 @@ const keys=[
   [10.92,1332,557],[11.88,935,218],[12.15,935,218],
   [13.35,1495,600],[14.68,1495,600],[15.91,1750,280],[16.16,1750,280],
   [16.97,1460,736],[17.42,1460,736],[18.45,933,519],[20.45,933,519],
-  [21.48,1307,771],[22.96,829,280],[23.18,829,280],
-  [24.04,1422,510],[25.09,1570,245],[25.35,1570,245],
-  [26.13,1301,632],[27.18,829,710],[28.28,829,710],[29.34,1191,714],
-  [29.97,1191,714],[30.55,806,584],[31.14,312,316],[31.32,312,316],
-  [32.35,1454,656],[33,1454,656]
+  [21.48,1307,771],pointer(22.55,0),pointer(upAt+.16,samples.length-1),
+  [27.04,1470,813],[28.65,1470,813],[29.96,827,226],[30.18,827,226],
+  [31.04,1422,510],[32.09,1570,245],[32.35,1570,245],
+  [33.13,1301,632],[34.18,829,710],[35.28,829,710],[36.34,1191,714],
+  [36.97,1191,714],[37.55,806,584],[38.14,312,316],[38.32,312,316],
+  [39.35,1454,656],[40,1454,656]
 ];
 const captions=[
   ['running',null,openAt],['consentCopy',openAt,allowAt],['historyCopy',allowAt,10.52],
-  ['usageNav',10.52,usageAt],['usageCopy',usageAt,14.75],['sky',14.75,tabsAt],['check',tabsAt,checkAt],
-  ['window',checkAt,28.7],['pace',28.7,backAt],['running',backAt,null]
+  ['usageNav',10.52,usageAt],['usageCopy',usageAt,14.75],['sky',14.75,21.75],['rotate',21.75,tabsAt],['check',tabsAt,checkAt],
+  ['window',checkAt,35.7],['pace',35.7,backAt],['running',backAt,null]
 ];
 const clicks=[openAt,allowAt,usageAt,skyAt,tabsAt,checkAt,backAt];
 // Hold the camera on the app's real projected geometry after the 720 ms
 // transition. Select a complete native frame on each seek, never a chart overlay.
-const morph=Array.from({length:18},(_,i)=>{
+const sequence=(name,length)=>Array.from({length},(_,i)=>{
   const img=new Image();
-  img.src='morph-'+String(i).padStart(2,'0')+'.png';
+  img.src=name+'-'+String(i).padStart(2,'0')+'.png';
   img.style.visibility='hidden';
   $('shape').append(img);
   return img;
 });
+const morph=sequence('morph',18), orbit=sequence('orbit',samples.length);
 const marks=document.querySelectorAll('.index i');
 const reveal=(t,a,b)=>M.vis(t,a,b,{din:.12,lin:.33,lout:.15,blur:6});
 const fade=t=>M.eio(t/.21);
 M.scene({
   W:1920,H:1080,T,center:[0,0],bg:'#090d12',intro:null,
   SH:frames,start:0,SEQ:frames.slice(1).map((f,i)=>[f.t,i+1]),spring,
-  cursor:{keys,clicks,size:49},
-  geom(t,g){g.cx=X(t);g.cy=Y(t);return g},
+  cursor:{keys,clicks,size:49,drags:[[downAt,upAt]]},
+  geom(t,g){
+    g.cx=X(t); g.cy=Y(t);
+    if(t>=downAt && t<=upAt){
+      const [,x,y]=pointer(t,orbitIndex(t));
+      g.cursor={x,y};
+    }
+    return g;
+  },
   extra(t,g){
+    const ring=$('press').style;
+    const held=M.eo((t-downAt)/.1), released=M.eo((t-upAt)/.24);
+    ring.opacity=held*(1-released);
+    ring.transform='translate('+(g.cursor.x-34)+'px,'+(g.cursor.y-34)+'px) scale('+
+      (.62+.38*held+.48*released)+')';
     marks.forEach((mark,i)=>mark.classList.toggle('on',i===(t<openAt||t>=backAt?0:t<usageAt?1:t<tabsAt?2:3)));
     for(const [id,a,b] of captions) {
       if(id==='running' && (a===null)!==(t<13)) continue;
@@ -175,7 +209,8 @@ M.scene({
         const index=Math.floor((t-skyAt)*25+1e-7);
         img.style.visibility='hidden';
         for(const f of morph) f.style.visibility='hidden';
-        img=morph[index]||img;
+        for(const f of orbit) f.style.visibility='hidden';
+        img=t>=downAt ? orbit[orbitIndex(t)] : morph[index]||img;
       }
       let opacity=0;
       shots.forEach(([a,key],i)=>{
