@@ -1622,8 +1622,29 @@ struct CliProviderSection {
     failure: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     request_failed_at: Option<i64>,
-    reported: Option<ReportedSampleSummary>,
+    reported: Option<CliReported>,
     local_window_activity: Option<Vec<CliWindowActivity>>,
+}
+
+#[derive(Serialize)]
+struct CliReported {
+    #[serde(flatten)]
+    sample: ReportedSampleSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_banked_expiry: Option<NextBankedExpiry>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum NextBankedExpiry {
+    Upcoming {
+        expires_at: i64,
+        count: usize,
+        credit_numbers: Vec<usize>,
+    },
+    None,
+    Unavailable,
+    Stale,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -1793,6 +1814,7 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
             "-h" | "--help" => {
                 println!(
                     "Usage: aitm usage subscriptions [--provider codex|claude|antigravity|agy|grok|copilot|all] [--window 5h|weekly|all] [--by repo|worktree|folder] [--basis cost|tokens] [--refresh [--wait SECONDS]] [--json]\n\n\
+                     Codex shows the next banked reset expiry for the account across all window filters.\n\
                      Codex saves the latest verified reading for each selected window locally.\n\
                      The first check sets a baseline. Check again before reset to see the change\n\
                      in percentage points (pp) since the previous matching check.\n\
@@ -1916,7 +1938,11 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
                 .into_iter()
                 .map(|act| CliWindowActivity::new(collection, act))
                 .collect();
-            (Some(report.reported), Some(activity))
+            let reported = CliReported {
+                sample: report.reported,
+                next_banked_expiry: None,
+            };
+            (Some(reported), Some(activity))
         } else {
             (None, None)
         };
@@ -1930,6 +1956,16 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
         });
     }
 
+    // Other providers may have taken time to respond. Compare all expiry
+    // dates at the same instant, just before rendering either output format.
+    let now = chrono::Utc::now().timestamp();
+    for section in &mut sections {
+        if section.provider == "codex"
+            && let Some(reported) = &mut section.reported
+        {
+            reported.next_banked_expiry = Some(next_banked_expiry(&reported.sample, now));
+        }
+    }
     let doc = CliSubscriptionsDocument {
         version: 1,
         collected_at_ms: page.revision,
@@ -1944,7 +1980,7 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
     if json_output {
         println!("{}", serde_json::to_string_pretty(&doc)?);
     } else {
-        print_human_report(&doc);
+        print_human_report(&doc, now);
     }
     Ok(())
 }
@@ -2044,24 +2080,11 @@ fn credit_expiry(credit: &ReportedCreditSummary, zone: chrono_tz::Tz) -> String 
     }
 }
 
-// Row numbers belong to this account's inventory. Each window compares that
-// same inventory independently, so a row can appear in more than one window.
-fn expiring_before_reset(
-    reported: &ReportedSampleSummary,
-    window: &ReportedWindowSummary,
-    now: i64,
-) -> Option<Vec<usize>> {
-    let reset = window.resets_at?;
+// One-based row numbers refer to the original credit list, including expired
+// rows. Only a complete inventory can establish an exact count, even zero.
+fn upcoming_credits(reported: &ReportedSampleSummary, now: i64) -> Option<Vec<(usize, i64)>> {
     let expected = reported.banked_resets?;
-    if reported.stale
-        || now.saturating_sub(reported.checked_at) > 300
-        || window.status != ReportedWindowStatus::Measured
-        || reset <= now
-    {
-        return None;
-    }
-    let mut upcoming = 0;
-    let mut rows = Vec::new();
+    let mut upcoming = Vec::new();
     for (index, credit) in reported
         .credits
         .as_deref()
@@ -2069,24 +2092,68 @@ fn expiring_before_reset(
         .iter()
         .enumerate()
     {
-        if credit.expired {
-            continue;
-        }
-        let expiry = credit.expires_at?;
-        if expiry > now {
-            upcoming += 1;
-            if expiry < reset {
-                rows.push(index + 1);
+        if !credit.expired {
+            let expiry = credit.expires_at?;
+            if expiry > now {
+                upcoming.push((index + 1, expiry));
             }
         }
     }
-    // Missing or excess rows cannot establish an exact count, even zero.
-    (upcoming == expected).then_some(rows)
+    (upcoming.len() as u64 == expected).then_some(upcoming)
 }
 
-fn print_human_report(doc: &CliSubscriptionsDocument) {
+fn next_banked_expiry(reported: &ReportedSampleSummary, now: i64) -> NextBankedExpiry {
+    if reported.stale || now.saturating_sub(reported.checked_at) > 300 {
+        return NextBankedExpiry::Stale;
+    }
+    let Some(upcoming) = upcoming_credits(reported, now) else {
+        return NextBankedExpiry::Unavailable;
+    };
+    let Some(expires_at) = upcoming.iter().map(|&(_, expiry)| expiry).min() else {
+        return NextBankedExpiry::None;
+    };
+    let credit_numbers: Vec<_> = upcoming
+        .into_iter()
+        .filter_map(|(row, expiry)| (expiry == expires_at).then_some(row))
+        .collect();
+    NextBankedExpiry::Upcoming {
+        expires_at,
+        count: credit_numbers.len(),
+        credit_numbers,
+    }
+}
+
+fn expiring_before_reset(
+    reported: &ReportedSampleSummary,
+    window: &ReportedWindowSummary,
+    now: i64,
+) -> Option<Vec<usize>> {
+    let reset = window.resets_at?;
+    if reported.stale
+        || now.saturating_sub(reported.checked_at) > 300
+        || window.status != ReportedWindowStatus::Measured
+        || reset <= now
+    {
+        return None;
+    }
+    Some(
+        upcoming_credits(reported, now)?
+            .into_iter()
+            .filter_map(|(row, expiry)| (expiry < reset).then_some(row))
+            .collect(),
+    )
+}
+
+fn describe_credit_rows(rows: &[usize]) -> String {
+    if rows.is_empty() {
+        return "0".into();
+    }
+    let refs = rows.iter().map(|n| format!("#{n}")).collect::<Vec<_>>();
+    format!("{} ({})", rows.len(), refs.join(", "))
+}
+
+fn print_human_report(doc: &CliSubscriptionsDocument, now: i64) {
     let zone = super::dashboard::system_zone().unwrap_or(chrono_tz::UTC);
-    let now = chrono::Utc::now().timestamp();
     for section in &doc.providers {
         println!("== {} ==", section.label);
         if let Some(fail) = &section.failure {
@@ -2095,9 +2162,10 @@ fn print_human_report(doc: &CliSubscriptionsDocument) {
                 println!("  provider request failed at {time}. Check again.");
             }
         }
-        let Some(reported) = &section.reported else {
+        let Some(summary) = &section.reported else {
             continue;
         };
+        let reported = &summary.sample;
         if let Some(account) = &reported.account_short {
             println!("  account: {account} (this report only)");
         }
@@ -2126,6 +2194,26 @@ fn print_human_report(doc: &CliSubscriptionsDocument) {
         } else {
             println!("  banked resets: unavailable");
         }
+        if let Some(next) = &summary.next_banked_expiry {
+            let description = match next {
+                NextBankedExpiry::Upcoming {
+                    expires_at,
+                    credit_numbers,
+                    ..
+                } => {
+                    let time = local_time(Some(*expires_at), zone);
+                    format!(
+                        "{} · {}",
+                        time.as_deref().unwrap_or("unknown"),
+                        describe_credit_rows(credit_numbers)
+                    )
+                }
+                NextBankedExpiry::None => "none".into(),
+                NextBankedExpiry::Unavailable => "unavailable".into(),
+                NextBankedExpiry::Stale => "unavailable (stale)".into(),
+            };
+            println!("    next banked reset expiry: {description}");
+        }
         let credits = reported.credits.as_deref().unwrap_or_default();
         let missing_details = credits.is_empty() && reported.banked_resets.is_some_and(|n| n > 0);
         if missing_details {
@@ -2141,6 +2229,10 @@ fn print_human_report(doc: &CliSubscriptionsDocument) {
         }
         if reported.banked_resets.is_none()
             || missing_details
+            || matches!(
+                summary.next_banked_expiry,
+                Some(NextBankedExpiry::Unavailable)
+            )
             || credits
                 .iter()
                 .any(|c| c.expires_at.is_none() || c.kind.is_none())
@@ -2191,11 +2283,7 @@ fn print_human_report(doc: &CliSubscriptionsDocument) {
             );
             if reported.banked_resets.is_some() || !credits.is_empty() {
                 let comparison = match expiring_before_reset(reported, rwin, now) {
-                    Some(rows) if rows.is_empty() => "0".into(),
-                    Some(rows) => {
-                        let refs = rows.iter().map(|n| format!("#{n}")).collect::<Vec<_>>();
-                        format!("{} ({})", rows.len(), refs.join(", "))
-                    }
+                    Some(rows) => describe_credit_rows(&rows),
                     None => "unavailable".into(),
                 };
                 println!("    banked resets expiring before reset: {comparison}");
@@ -2665,6 +2753,10 @@ mod tests {
         assert_eq!(compare(&before, sample.checked_at), Some(vec![1]));
         assert_eq!(compare(&before, expiry), None);
         assert_eq!(
+            next_banked_expiry(&before, expiry),
+            NextBankedExpiry::Unavailable
+        );
+        assert_eq!(
             expiry_text(&before),
             "2026-12-16 23:55:00 +09:00 (upcoming)"
         );
@@ -2753,11 +2845,35 @@ mod tests {
         };
         assert_eq!(rows(&second), Some(vec![]));
         assert_eq!(rows(&first), Some(vec![2]));
+        assert_eq!(
+            next_banked_expiry(&first, now),
+            NextBankedExpiry::Upcoming {
+                expires_at: reset - 1,
+                count: 1,
+                credit_numbers: vec![2],
+            }
+        );
+        assert_eq!(
+            next_banked_expiry(&first, now + 301),
+            NextBankedExpiry::Stale
+        );
+        assert_eq!(
+            next_banked_expiry(&second, now),
+            NextBankedExpiry::Upcoming {
+                expires_at: reset,
+                count: 1,
+                credit_numbers: vec![1],
+            }
+        );
         first.windows[0].resets_at = Some(reset + 2);
         assert_eq!(rows(&first), Some(vec![2, 3, 4]));
         for count in [None, Some(2), Some(4)] {
             first.banked_resets = count;
             assert_eq!(rows(&first), None);
+            assert_eq!(
+                next_banked_expiry(&first, now),
+                NextBankedExpiry::Unavailable
+            );
         }
         second.credits = Some(vec![credit(None)]);
         assert_eq!(rows(&second), None);
@@ -2765,8 +2881,10 @@ mod tests {
         assert_eq!(rows(&second), None);
         second.banked_resets = Some(0);
         assert_eq!(rows(&second), Some(vec![]));
+        assert_eq!(next_banked_expiry(&second, now), NextBankedExpiry::None);
         second.stale = true;
         assert_eq!(rows(&second), None);
+        assert_eq!(next_banked_expiry(&second, now), NextBankedExpiry::Stale);
         second.stale = false;
         for reset in [None, Some(now), Some(now - 1)] {
             second.windows[0].resets_at = reset;

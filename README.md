@@ -234,7 +234,11 @@ Select the [priority shortcut](docs/live-permissions-and-limits.md#find-a-limit-
 
 Subscription charts and provider details scroll separately. Select the provider name to find its matching section in the other pane, or select a limit to change that provider’s chart. The same divider controls resize the panes. Narrow windows keep each chart with its limits and local breakdown. The chart shows verified quota observations. A dashed estimate and the optional local activity overlay are separate from those observations.
 
-Run `aitm usage subscriptions --provider codex` with the collector running. Under each scheduled reset, `banked resets expiring before reset: 1 (#2)` means the second listed credit is the only one due to expire between now and that reset. A credit expiring at 23:55 counts toward a 00:05 reset the next day. A credit expiring exactly at 00:05 does not. The same credit can appear under both 5h and weekly, so don't add those counts together.
+Run `aitm usage subscriptions --provider codex` with the collector running. Look for `next banked reset expiry: 2026-12-27 09:00:00 +09:00 · 2 (#2, #4)`. In this example, credits #2 and #4 expire first, together at 09:00 local time. Check their types in the numbered list. This summary covers the whole account even with `--window 5h` or `--window weekly`.
+
+In JSON, `reported.next_banked_expiry` gives `status: "upcoming"`, `expires_at` in Unix seconds, `count` and one-based `credit_numbers` pointing into `reported.credits`. A confirmed zero gives `none`. Stale readings give `stale`. Missing counts, unknown upcoming dates or a count that disagrees with the details give `unavailable`.
+
+Under each scheduled reset, `banked resets expiring before reset: 1 (#2)` means the second listed credit is the only one due to expire between now and that reset. A credit expiring at 23:55 counts toward a 00:05 reset the next day. A credit expiring exactly at 00:05 does not. The same credit can appear under both 5h and weekly, so don't add those counts together.
 
 The report keeps the provider’s banked count and shows the last check and individual expiry dates in local time with UTC offsets. The comparison shows `unavailable` for stale readings, missing or elapsed resets, unknown upcoming expiry dates or a mismatch between the upcoming credits and the provider count. This date comparison neither checks eligibility nor spends credits. Check [Codex usage](https://chatgpt.com/codex/settings/usage) before relying on a credit. Extra balances and local activity do not affect the comparison.
 

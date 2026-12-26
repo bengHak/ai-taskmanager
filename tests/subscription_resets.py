@@ -71,6 +71,57 @@ def codex_installations(directory, env):
     return stub
 
 
+def exercise_next_banked_expiry(run):
+    now = int(time.time())
+    tomorrow = now + 86400
+    local = datetime.fromtimestamp(tomorrow, timezone(timedelta(hours=9)))
+    stamp = f"{local:%Y-%m-%d %H:%M:%S} +09:00"
+    bank = dict(availableCount=3, credits=[
+        dict(status="available", resetType="normal", expiresAt=now + 7 * 86400),
+        dict(status="available", resetType="special", expiresAt=tomorrow, id="fixture-private"),
+        dict(status="available", resetType="normal", expiresAt=now - 1),
+        dict(status="available", resetType="normal", expiresAt=tomorrow),
+    ])
+    limits = dict(primary=dict(windowDurationMins=300, usedPercent=30, resetsAt=tomorrow + 100),
+                  secondary=dict(windowDurationMins=10080, usedPercent=70, resetsAt=tomorrow + 5000),
+                  credits=dict(balance="12.34"))
+    response = dict(rateLimits=limits, rateLimitResetCredits=bank)
+    label = "next banked reset expiry: "
+
+    def check(numbers, *args):
+        text = run(response, *args)
+        count = len(numbers)
+        refs = ", ".join(f"#{n}" for n in numbers)
+        expected = f"{label}{stamp} · {count} ({refs})"
+        assert [line.strip() for line in text.splitlines() if label in line] == [expected], text
+        assert "banked resets: 3 (provider count)" in text and "extra credits: 12.34" in text
+        assert text.count("scheduled reset:") == (1 if args else 2)
+        assert text.count("banked resets expiring before reset: 2 (") == (1 if args else 2)
+        doc = json.loads(run(response, *args, "--json"))
+        report = doc["providers"][0]["reported"]
+        assert doc["version"] == 1 and report["banked_resets"] == 3
+        assert report["next_banked_expiry"] == dict(status="upcoming", expires_at=tomorrow,
+                                                     count=count, credit_numbers=numbers), report
+        for n in numbers:
+            kind = bank["credits"][n - 1]["resetType"]
+            assert f"#{n} · type: {kind} · expiry: {stamp} (upcoming)" in text
+            assert report["credits"][n - 1] == dict(kind=kind, expires_at=tomorrow, expired=False)
+        print(f"Codex {args[-1] if args else 'all'} text and JSON, provider count 3, {expected}.", flush=True)
+
+    check([2, 4])
+    bank["credits"].reverse()
+    check([1, 3], "--window", "5h")
+    check([1, 3], "--window", "weekly")
+    bank["credits"][0]["expiresAt"] += 1
+    check([3])
+    for incomplete in [None, dict(availableCount=1), dict(availableCount=2, credits=bank["credits"]),
+                       dict(availableCount=3, credits=bank["credits"][:3] + [dict(status="available")])]:
+        response["rateLimitResetCredits"] = incomplete
+        assert label + "unavailable" in run(response)
+        report = json.loads(run(response, "--json"))["providers"][0]["reported"]
+        assert report["next_banked_expiry"] == dict(status="unavailable")
+
+
 def exercise_subscription_resets(cli, env):
     assert env["AITM_AUTO_DISCOVERY"] == "0"
     with tempfile.TemporaryDirectory(prefix="aitm-resets-") as temp:
@@ -88,6 +139,7 @@ def exercise_subscription_resets(cli, env):
 
         from subscription_changes import exercise_subscription_changes
         exercise_subscription_changes(cli, env)
+        exercise_next_banked_expiry(run)
 
         primary = dict(windowDurationMins=300, usedPercent=40, resetsAt=1797433500)
         weekly = dict(windowDurationMins=10080, usedPercent=65, resetsAt=1797811200)
@@ -156,6 +208,7 @@ def exercise_subscription_resets(cli, env):
         assert not fresh["stale"] and fresh["checked_at"] >= failed["request_failed_at"]
         assert fresh["windows"] == [dict(first, used_percent=0, remaining_percent=100, resets_at=now + 18004), control]
         assert fresh["banked_resets"] == 0 and fresh["credits"][0]["expired"]
+        assert fresh["next_banked_expiry"] == dict(status="none")
         print("Codex pro with signed-out fallback: 5h 63/37, request failed after reset (no quota), "
               "then measured 0/100. Weekly 41/59 unchanged. One normal credit expired before reset, "
               "then provider count zero. Retry time +09:00.", flush=True)
@@ -181,6 +234,7 @@ def exercise_subscription_resets(cli, env):
         assert "0.0% used (100.0% remaining) (measured)" in rolled and "weekly" not in rolled
         assert "banked resets: 0 (provider count)" in rolled and "(expired)" in rolled
         assert comparison + "0" in rolled
+        assert "next banked reset expiry: none" in rolled
         next_reset = datetime.fromtimestamp(now + 7200, timezone(timedelta(hours=9)))
         assert f"scheduled reset: {next_reset:%Y-%m-%d %H:%M:%S} +09:00" in rolled
         bank.update(availableCount=1, credits=[])
@@ -196,6 +250,7 @@ def exercise_subscription_resets(cli, env):
         assert "type: unknown · expiry: unknown" in partial
         assert "reported: unavailable" in partial and "scheduled reset: unavailable" in partial
         assert comparison + "unavailable" in partial
+        assert "next banked reset expiry: unavailable" in partial
         assert "chatgpt.com/codex/settings/usage" in partial
         assert json.loads(run(response, "--json"))["providers"][0]["reported"]["banked_resets"] is None
 
@@ -207,6 +262,7 @@ def exercise_subscription_resets(cli, env):
         assert "banked resets: 1 (provider count) (stale)" in stale and "(expired)" in stale
         assert comparison + "unavailable" in stale
         assert "7.0% used (93.0% remaining) (stale)" in stale and ": available" not in stale
+        assert "next banked reset expiry:" not in stale
         assert "Codex" not in stale and "account:" not in stale and "12.34" not in stale
         print("Subscription checks passed for offsets, rollover, expired and unknown dates, zero and "
               "missing counts, stale results, account change, window filters and JSON.", flush=True)
