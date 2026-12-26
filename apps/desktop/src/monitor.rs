@@ -1,4 +1,6 @@
 use super::*;
+mod returning;
+pub(super) use returning::Visit;
 pub(super) mod timeline;
 use timeline::TimelineLayout;
 pub(super) use timeline::project_key;
@@ -267,8 +269,8 @@ pub(super) fn sort_sessions(sessions: &mut [&Session]) {
 pub(super) fn group_meta(index: usize, loc: Locale) -> (&'static str, &'static str, u32) {
     match index {
         0 => (tr_for(loc, Msg::CommonNeedsResponse), "circle-alert", AMBER),
-        1 => (tr_for(loc, Msg::CommonRunning), "activity", GREEN),
-        2 => (tr_for(loc, Msg::CommonUnreadResults), "inbox", BLUE),
+        1 => (tr_for(loc, Msg::CommonRunning), "activity", ACCENT),
+        2 => (tr_for(loc, Msg::CommonUnreadResults), "inbox", GREEN),
         3 => (Phase::Failed.label_for(loc), "circle-alert", RED),
         _ => (tr_for(loc, Msg::MonitorIdleOther), "moon", SUB),
     }
@@ -293,9 +295,13 @@ pub(super) const DEFAULT_TIMELINE_GROUPS: [bool; 5] = [false, true, false, false
 pub(super) const GROUP_HEADER_HEIGHT: f32 = density::TIMELINE_GROUP_H;
 
 #[derive(Clone, Debug, PartialEq)]
-struct TimelineReturn {
+pub(super) struct TimelineReturn {
     filters: [bool; 5],
-    folded: Option<String>,
+    projects: BTreeSet<String>,
+    parents: BTreeSet<Key>,
+    span: i64,
+    end: Option<i64>,
+    detail: bool,
     offset: Point<Pixels>,
     selection: Option<Key>,
     target: Key,
@@ -303,7 +309,7 @@ struct TimelineReturn {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct MonitorGroupFilters {
-    return_to: Option<TimelineReturn>,
+    pub(super) return_to: Option<TimelineReturn>,
     pub timeline: [bool; 5],
 }
 
@@ -592,6 +598,10 @@ impl Board {
                 .source
                 .as_ref()
                 .is_none_or(|source| *source == s.source)
+                && self
+                    .model
+                    .as_deref()
+                    .is_none_or(|m| s.current_model() == Some(m))
                 && s.matches_search(query)
             {
                 groups[self.session_group(s)].push(s.as_ref());
@@ -645,13 +655,20 @@ impl Board {
         let group = self.session_group(session);
         let query = self.query(c);
         let matches_query = session.matches_search(&query);
+        if self
+            .model
+            .as_deref()
+            .is_some_and(|m| session.current_model() != Some(m))
+        {
+            self.model = None;
+        }
         self.group_filters.ensure_group_visible(group);
         self.unfold_session(key);
         if self.source.as_ref().is_some_and(|src| src != &key.0) {
             self.source = None;
         }
         if !query.is_empty() && !matches_query {
-            self.search.update(c, |s, c| s.set_value("", w, c));
+            self.restore_search(String::new(), w, c);
         }
     }
 
@@ -670,7 +687,8 @@ impl Board {
         if self.bots.active {
             return self.bots.scroll();
         }
-        if self.source.is_some() || !self.search.read(c).value().is_empty() {
+        if self.source.is_some() || self.model.is_some() || !self.search.read(c).value().is_empty()
+        {
             return &self.filtered_scroll;
         }
         let index = FILTERS.iter().fold(0, |mask, &i| {
@@ -735,7 +753,7 @@ impl Board {
             self.groups_for(&data, &query)
         };
         let viewport_width = f32::from(w.viewport_size().width);
-        let width = board_available_width(viewport_width, self.monitor_detail_open());
+        let width = self.available_width(viewport_width, self.monitor_detail_open());
         let narrow_board = width < 900.;
         #[cfg(target_os = "macos")]
         let compact_toolbar = width < 1260.;
@@ -814,9 +832,9 @@ impl Board {
             );
         }
         let filtered = if bots {
-            self.bots.filtered()
+            self.bots.filtered() || self.source.is_some() || self.model.is_some()
         } else {
-            self.source.is_some()
+            self.source.is_some() || self.model.is_some()
         };
         let display_label = tr(if bots {
             Msg::BotsActivity
@@ -866,7 +884,9 @@ impl Board {
             Some(self.range_options(c))
         } else if self.display {
             Some(if bots {
-                self.bot_options(width, c)
+                self.bot_options(width, c).child(
+                    self.session_filters(row().px(px(12.)).py(px(5.)).gap(px(6.)).flex_wrap(), c),
+                )
             } else {
                 self.project_options(narrow_board, c)
             })
@@ -1013,35 +1033,18 @@ impl Board {
                         .child(icon_badge("radio-tower", MUTED, 48., 24.))
                         .child(title(tr(Msg::MonitorNoObservedSessions)))
                         .child(txt(tr(Msg::MonitorOpenTerminalOrChrome), 13., PROMPT))
-                        .child(
-                            row()
-                                .flex_wrap()
-                                .justify_center()
-                                .gap(px(8.))
-                                .child(button(
-                                    "connect-first",
-                                    tr(Msg::MonitorViewConnections),
-                                    true,
-                                    c,
-                                    |b, _, _| b.open_settings(SettingsSection::Connections),
-                                ))
-                                .child(button(
-                                    "empty-usage",
-                                    tr(Msg::MonitorViewTokenUsage),
-                                    false,
-                                    c,
-                                    |b, _, _| b.go(Page::Usage),
-                                ))
-                                .child(button(
-                                    "empty-onboarding",
-                                    tr(Msg::MonitorReopenGuide),
-                                    false,
-                                    c,
-                                    |b, _, _| b.open_onboarding(true),
-                                )),
-                        ),
+                        .child(row().flex_wrap().justify_center().gap(px(8.)).child(button(
+                            "connect-first",
+                            tr(Msg::MonitorViewConnections),
+                            true,
+                            c,
+                            |b, _, _| b.open_settings(SettingsSection::Connections),
+                        ))),
                 );
-            } else if self.group_filters.is_running_only() && self.source.is_none() {
+            } else if self.group_filters.is_running_only()
+                && self.source.is_none()
+                && self.model.is_none()
+            {
                 let total_sessions = self.data.sessions.len();
                 let running_sessions = self
                     .data
@@ -1152,8 +1155,21 @@ impl Board {
             .children(notices),
         )
     }
+    pub(super) fn focused_filter(&self, w: &Window) -> Option<&'static str> {
+        if self.page != Page::Monitor || !w.last_input_was_keyboard() {
+            return None;
+        }
+        let index = self.filter_focus.iter().position(|h| h.is_focused(w))?;
+        let id = [None, Some(RUNNING_GROUP), Some(0), Some(2)][index];
+        if self.bots.active {
+            self.bots.filter(id).map(|f| f.0)
+        } else {
+            Some(id.map_or(tr(Msg::CommonAll), |i| group_meta(i, locale()).0))
+        }
+    }
+
     fn project_options(&self, narrow_board: bool, c: &Context<Self>) -> Div {
-        let mut display = row()
+        let display = row()
             .flex_wrap()
             .gap(px(6.))
             .px(px(if narrow_board {
@@ -1182,14 +1198,22 @@ impl Board {
                     b.open_settings(SettingsSection::General);
                 },
             ))
-            .child(div().h(px(16.)).w(px(1.)).bg(rgb(LINE)))
-            .child(button(
-                "all-sources",
-                tr(Msg::CommonAllSources),
-                self.source.is_none(),
-                c,
-                |b, _, _| b.source = None,
-            ));
+            .child(div().h(px(16.)).w(px(1.)).bg(rgb(LINE)));
+        self.session_filters(display, c)
+    }
+    fn session_filters(&self, display: Div, c: &Context<Self>) -> Div {
+        let mut display = display.child(button(
+            "all-sources",
+            tr(Msg::CommonAllSources),
+            self.source.is_none(),
+            c,
+            |b, _, c| {
+                b.source = None;
+                if b.bots.active {
+                    b.refresh_bot_filter(c);
+                }
+            },
+        ));
         for src in self
             .data
             .sessions
@@ -1204,7 +1228,12 @@ impl Board {
                     src.clone(),
                     self.source.as_ref() == Some(&src),
                     c,
-                    move |b, _, _| b.source = Some(v.clone()),
+                    move |b, _, c| {
+                        b.source = Some(v.clone());
+                        if b.bots.active {
+                            b.refresh_bot_filter(c);
+                        }
+                    },
                 )
                 .px(px(8.))
                 .gap(px(5.))
@@ -1214,7 +1243,51 @@ impl Board {
                 .child(txt(src, 12., SUB).min_w_0().truncate()),
             );
         }
-        display
+        let mut models = row()
+            .flex_wrap()
+            .gap(px(6.))
+            .px(px(12.))
+            .py(px(6.))
+            .child(button(
+                "all-models",
+                tr(Msg::MonitorAllModels),
+                self.model.is_none(),
+                c,
+                |b, _, c| {
+                    b.model = None;
+                    if b.bots.active {
+                        b.refresh_bot_filter(c);
+                    }
+                },
+            ));
+        for model in self
+            .data
+            .sessions
+            .iter()
+            .filter_map(|s| s.current_model())
+            .collect::<BTreeSet<_>>()
+        {
+            let value = model.to_owned();
+            models = models.child(
+                control(
+                    format!("model-{model}"),
+                    value.clone(),
+                    self.model.as_deref() == Some(model),
+                    c,
+                    move |b, _, c| {
+                        b.model = Some(value.clone());
+                        if b.bots.active {
+                            b.refresh_bot_filter(c);
+                        }
+                    },
+                )
+                .px(px(8.))
+                .max_w(px(235.))
+                .tooltip(tip(model.to_owned()))
+                .child(txt(model.to_owned(), 12., SUB).min_w_0().truncate()),
+            );
+        }
+        col().child(display).child(models)
     }
 }
 

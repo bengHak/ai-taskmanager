@@ -1,4 +1,4 @@
-//! The preferred width belongs to the Usage workspace, not a particular report.
+//! Shared divider for the explorer and usage panes. Each keeps its own preference.
 //! Only commit explicit changes. Reflow and cancelled drags never write a preference.
 use super::*;
 use std::path::PathBuf;
@@ -8,7 +8,7 @@ const MIN_CHART: f32 = 484.;
 const MIN_TABLE: f32 = 520.;
 const STEP: f32 = 24.;
 const HIT_WIDTH: f32 = 15.;
-pub(super) const MIN_WIDTH: f32 = 1080.;
+pub(crate) const MIN_WIDTH: f32 = 1020.;
 
 struct Drag {
     origin: Pixels,
@@ -16,7 +16,21 @@ struct Drag {
     preview: f32,
 }
 
-pub(super) struct Split {
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Usage,
+    Inspector,
+}
+impl Kind {
+    fn get(self, b: &mut Board) -> &mut Split {
+        match self {
+            Self::Usage => &mut b.usage.split,
+            Self::Inspector => &mut b.inspector_split,
+        }
+    }
+}
+pub(crate) struct Split {
+    kind: Kind,
     path: Option<PathBuf>,
     preferred: f32,
     drag: Option<Drag>,
@@ -37,15 +51,35 @@ impl Default for Split {
 }
 
 impl Split {
-    pub(super) fn load(dir: Option<PathBuf>) -> Self {
-        let path = dir.map(|d| d.join("usage-chart-width"));
+    pub(crate) fn load(dir: Option<PathBuf>) -> Self {
+        Self::new(dir, Kind::Usage)
+    }
+    pub(crate) fn inspector() -> Self {
+        Self::new(
+            if cfg!(test) {
+                None
+            } else {
+                aitm::ipc::dir().ok()
+            },
+            Kind::Inspector,
+        )
+    }
+    fn new(dir: Option<PathBuf>, kind: Kind) -> Self {
+        let path = dir.map(|d| {
+            d.join(if kind == Kind::Inspector {
+                "inspector-divider"
+            } else {
+                "usage-chart-width"
+            })
+        });
         let preferred = path
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| *v > 0. && *v < 1.)
-            .unwrap_or(DEFAULT);
+            .unwrap_or(if kind == Kind::Inspector { 0. } else { DEFAULT });
         Self {
+            kind,
             path,
             preferred,
             drag: None,
@@ -54,17 +88,46 @@ impl Split {
         }
     }
 
+    fn limits(&self) -> (f32, f32) {
+        if self.kind == Kind::Inspector {
+            (
+                (self.width * 0.48).max(COMPACT_BREAKPOINT - SIDEBAR_MIN_WIDTH),
+                self.width - SIDEBAR_MIN_WIDTH,
+            )
+        } else if self.width < MIN_CHART + MIN_TABLE {
+            (self.width.min(358.), (self.width - 420.).max(358.))
+        } else {
+            (MIN_CHART, self.width - MIN_TABLE)
+        }
+    }
+    fn desired(&self) -> f32 {
+        if self.kind == Kind::Inspector && self.preferred == 0. {
+            self.width - detail_sidebar_width(self.width)
+        } else {
+            self.preferred * self.width
+        }
+    }
+    pub(crate) fn current(&self) -> Option<f32> {
+        (self.width > 0.).then(|| {
+            self.clamp(
+                self.drag
+                    .as_ref()
+                    .map_or_else(|| self.desired(), |d| d.preview),
+            )
+        })
+    }
     fn clamp(&self, chart: f32) -> f32 {
-        chart.round().clamp(MIN_CHART, self.width - MIN_TABLE)
+        let (min, max) = self.limits();
+        chart.round().clamp(min.min(max), max)
     }
 
-    pub(super) fn chart_width(&mut self, width: f32) -> f32 {
-        self.width = width - 1.;
-        self.clamp(
-            self.drag
-                .as_ref()
-                .map_or(self.preferred * self.width, |d| d.preview),
-        )
+    pub(crate) fn chart_width(&mut self, width: f32) -> f32 {
+        self.left_width(width - 1.)
+    }
+
+    pub(crate) fn left_width(&mut self, width: f32) -> f32 {
+        self.width = width;
+        self.current().unwrap_or_default()
     }
 
     fn save(&mut self, preferred: f32) {
@@ -76,23 +139,30 @@ impl Split {
         }
     }
 
+    fn reset(&mut self) {
+        self.save(if self.kind == Kind::Inspector {
+            0.
+        } else {
+            DEFAULT
+        });
+    }
     fn nudge(&mut self, delta: f32) {
-        let current = self.clamp(self.preferred * self.width);
+        let current = self.clamp(self.desired());
         let next = self.clamp(current + delta);
         if next != current {
             self.save(next / self.width);
         }
     }
 
-    pub(super) fn dragging(&self) -> bool {
+    pub(crate) fn dragging(&self) -> bool {
         self.drag.is_some()
     }
 
-    pub(super) fn cancel(&mut self) -> bool {
+    pub(crate) fn cancel(&mut self) -> bool {
         self.drag.take().is_some()
     }
 
-    pub(super) fn hide(&mut self) {
+    pub(crate) fn hide(&mut self) {
         self.cancel();
         self.width = 0.;
     }
@@ -106,7 +176,7 @@ impl Split {
         }
     }
 
-    pub(super) fn key(&mut self, key: &str, w: &Window) -> bool {
+    pub(crate) fn key(&mut self, key: &str, w: &Window) -> bool {
         if key == "escape" && self.cancel() {
             return true;
         }
@@ -118,13 +188,13 @@ impl Split {
             "right" => self.nudge(STEP),
             "home" => self.nudge(-self.width),
             "end" => self.nudge(self.width),
-            "enter" | "space" => self.save(DEFAULT),
+            "enter" | "space" => self.reset(),
             _ => return false,
         }
         true
     }
 
-    pub(super) fn finish_panes(
+    pub(crate) fn finish_panes(
         &mut self,
         panes: Div,
         chart: f32,
@@ -138,7 +208,14 @@ impl Split {
             })
     }
 
-    pub(super) fn handle(&mut self, chart: f32, w: &Window, c: &Context<Board>) -> Control {
+    pub(crate) fn handle(&mut self, chart: f32, w: &Window, c: &Context<Board>) -> Control {
+        let kind = self.kind;
+        let (id, label) = if kind == Kind::Inspector {
+            ("inspector-divider", Msg::DetailSplitWidth)
+        } else {
+            ("usage-divider", Msg::UsageSplitWidth)
+        };
+        let (min, max) = self.limits();
         let focus = self
             .focus
             .get_or_insert_with(|| c.focus_handle().tab_stop(true))
@@ -156,7 +233,7 @@ impl Split {
                         return;
                     }
                     let _ = board.update(c, |b, c| {
-                        let split = &mut b.usage.split;
+                        let split = kind.get(b);
                         let Some(drag) = &mut split.drag else { return };
                         if e.dragging() {
                             drag.preview = drag.initial + f32::from(e.position.x - drag.origin);
@@ -171,28 +248,29 @@ impl Split {
         )
         .absolute()
         .size_full();
-        let finish = |b: &mut Board, e: &MouseUpEvent, _: &mut Window, c: &mut Context<Board>| {
-            if b.usage.split.drag.is_some() {
-                b.usage.split.release(e.position.x);
-                c.stop_propagation();
-                c.notify();
-            }
-        };
+        let finish =
+            move |b: &mut Board, e: &MouseUpEvent, _: &mut Window, c: &mut Context<Board>| {
+                if kind.get(b).drag.is_some() {
+                    kind.get(b).release(e.position.x);
+                    c.stop_propagation();
+                    c.notify();
+                }
+            };
         let mut divider = div()
-            .id("usage-divider")
-            .accessibility_id("usage-divider")
-            .debug_selector(|| "usage-divider".into())
+            .id(id)
+            .accessibility_id(id)
+            .debug_selector(move || id.into())
             .track_focus(&focus)
             .tab_stop(true)
             .role(Role::Splitter)
             .aria_orientation(Orientation::Vertical)
-            .aria_label(tr(Msg::UsageSplitWidth))
+            .aria_label(tr(label))
             .aria_description(hint)
             .aria_keyshortcuts("ArrowLeft ArrowRight Home End Enter")
             .aria_numeric_value(chart.into())
             .aria_numeric_value_step(STEP.into())
-            .aria_min_numeric_value(MIN_CHART.into())
-            .aria_max_numeric_value((self.width - MIN_TABLE).into())
+            .aria_min_numeric_value(min.into())
+            .aria_max_numeric_value(max.into())
             .absolute()
             .top_0()
             .bottom_0()
@@ -208,11 +286,11 @@ impl Split {
             .on_mouse_down(
                 MouseButton::Left,
                 c.listener(move |b, e: &MouseDownEvent, w, c| {
-                    let split = &mut b.usage.split;
+                    let split = kind.get(b);
                     focus.focus(w, c);
                     if e.click_count == 2 {
                         split.cancel();
-                        split.save(DEFAULT);
+                        split.reset();
                     } else {
                         split.drag = Some(Drag {
                             origin: e.position.x,
@@ -250,7 +328,7 @@ impl Split {
             let board = c.weak_entity();
             divider = divider.on_a11y_action(action, move |_, _, c| {
                 let _ = board.update(c, |b, c| {
-                    b.usage.split.nudge(delta);
+                    kind.get(b).nudge(delta);
                     c.notify();
                 });
             });

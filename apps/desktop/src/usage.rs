@@ -17,7 +17,7 @@ mod charts;
 mod comparison;
 mod legacy;
 mod quota_breakdown;
-mod split;
+pub(crate) mod split;
 mod subscriptions;
 mod table;
 #[cfg(all(test, debug_assertions))]
@@ -71,7 +71,10 @@ pub(super) enum TimeView {
 struct Location {
     screen: Screen,
     query: Query,
+    // The offset is a navigation cache. Only the bucket and period identify a row.
     selected: Option<usize>,
+    target: Option<(Bucket, Option<Period>)>,
+    focus: std::cell::RefCell<BTreeMap<(bool, Bucket), FocusHandle>>,
     page: usize,
     chart_zoom: Option<usize>,
     cost_chart: bool,
@@ -82,8 +85,54 @@ struct Location {
     activity_3d: bool,
     projects_3d: bool,
     compact_table: bool,
+    table_only: bool,
     series_page: usize,
     quota_provider: Option<aitm::usage::subscriptions::Provider>,
+}
+
+impl Location {
+    fn clear_target(&mut self) {
+        self.selected = None;
+        self.target = None;
+    }
+    fn pin(&mut self, key: Bucket, prior: Option<Period>, index: Option<usize>) {
+        self.target = Some((key, prior));
+        self.selected = index;
+    }
+    fn resolve(&mut self, results: &Results) {
+        if let Some((key, prior)) = &self.target {
+            self.selected = results
+                .table_rows()
+                .position(|(row, p)| row.key == *key && p == *prior);
+            if let Some(i) = self.selected {
+                self.page = i / table::PAGE;
+            }
+        }
+    }
+    fn focus_for(&self, chart: bool, key: &Bucket, c: &Context<Board>) -> FocusHandle {
+        self.focus
+            .borrow_mut()
+            .entry((chart, key.clone()))
+            .or_insert_with(|| c.focus_handle().tab_stop(true))
+            .clone()
+    }
+    fn linked(&self, hover: Option<&Bucket>, w: &Window) -> Option<(Bucket, Option<Period>)> {
+        let focused = self
+            .focus
+            .borrow()
+            .iter()
+            .find_map(|((_, key), f)| f.is_focused(w).then(|| key.clone()));
+        if w.last_input_was_keyboard()
+            && let Some(key) = focused.as_ref()
+        {
+            return Some((key.clone(), None));
+        }
+        hover
+            .cloned()
+            .or(focused)
+            .map(|k| (k, None))
+            .or_else(|| self.target.clone())
+    }
 }
 
 struct HistoryEntry {
@@ -235,9 +284,12 @@ pub(super) struct View {
     return_focus: Option<FocusHandle>,
     scroll: ScrollHandle,
     chart_scroll: ScrollHandle,
-    split: split::Split,
+    pub(crate) split: split::Split,
     sub_scroll: ScrollHandle,
     table_focus: Option<FocusHandle>,
+    pending_focus: Option<FocusHandle>,
+    pub(super) session_origin: Option<FocusHandle>,
+    session_present: std::cell::Cell<bool>,
     chart_focus: std::cell::RefCell<Vec<FocusHandle>>,
     chart_count: std::cell::Cell<usize>,
     chart_hover: Option<Bucket>,
@@ -326,7 +378,7 @@ impl Board {
         self.usage.scroll.set_offset(Point::default());
         self.usage.location.page = 0;
         self.usage.location.series_page = 0;
-        self.usage.location.selected = None;
+        self.usage.location.clear_target();
     }
     fn can_recollect(&self) -> bool {
         self.status.is_none()
@@ -454,9 +506,7 @@ impl Board {
 
     fn usage_query_key(&self, c: &Context<Self>) -> Option<QueryKey> {
         let (revision, index) = self.usage.index.as_ref()?;
-        let today = chrono::Utc::now()
-            .with_timezone(&index.timezone)
-            .date_naive();
+        let today = usage_now().with_timezone(&index.timezone).date_naive();
         let mut query = self.usage.location.query.clone();
         if self.usage.location.screen == Screen::Activity {
             let (year_start, end) = Period::Year.dates(today)?;
@@ -662,6 +712,7 @@ impl Board {
                 let _ = this.update(c, |b, c| {
                     b.usage.calculation = None;
                     if b.usage_query_key(c).as_ref() == Some(&results.key) {
+                        b.usage.location.resolve(&results);
                         b.usage.results = Some(results);
                     }
                     c.notify();
@@ -721,11 +772,31 @@ impl Board {
         v.chart_hover = None;
         self.usage_search
             .update(c, |s, c| s.set_value(v.location.query.search.clone(), w, c));
-        entry.focus.unwrap_or_else(|| self.root.clone()).focus(w, c);
+        // A report change temporarily unmounts its rows while the query runs.
+        // Keep Esc routed to the board, then return to the same data point.
+        v.pending_focus = None;
+        self.root.focus(w, c);
+        if let Some(handle) = entry.focus {
+            if v.location.focus.borrow().values().any(|h| h == &handle) {
+                v.pending_focus = Some(handle);
+            } else {
+                self.restore_usage_control(handle, w);
+            }
+        }
+    }
+
+    pub(super) fn restore_usage_control(&self, handle: FocusHandle, w: &mut Window) {
+        let root = self.root.clone();
+        w.on_next_frame(move |w, c| {
+            if root.is_focused(w) && handle.is_rendered(w) {
+                handle.focus(w, c);
+            }
+        });
     }
 
     fn set_usage_group(&mut self, group: Group) {
         let v = &mut self.usage.location;
+        v.table_only = false;
         v.query.group = group;
         v.query.sort = if group.time() {
             Sort::Name
@@ -735,7 +806,8 @@ impl Board {
         v.query.ascending = group == Group::Profile;
         v.page = 0;
         v.series_page = 0;
-        v.selected = None;
+        v.clear_target();
+        v.focus.get_mut().clear();
         v.chart_zoom = None;
         self.usage.chart_hover = None;
         self.usage.chart_scroll.set_offset(Point::default());
@@ -809,7 +881,7 @@ impl Board {
                 .location
                 .query
                 .period
-                .dates(chrono::Local::now().date_naive())
+                .dates(usage_now().with_timezone(&chrono::Local).date_naive())
                 .unwrap_or((d, last));
             self.usage.location.query.period = Period::Custom(d.max(start), last.min(end));
         }
@@ -848,7 +920,14 @@ impl Board {
 
     pub(crate) fn reveal_category(&mut self, index: usize, w: &mut Window, c: &mut Context<Self>) {
         self.usage.location.page = index / table::PAGE;
-        self.usage.location.selected = Some(index);
+        if let Some(row) = self
+            .usage
+            .results
+            .as_ref()
+            .and_then(|r| r.main.rows.get(index))
+        {
+            self.usage.location.pin(row.key.clone(), None, Some(index));
+        }
         self.usage.location.compact_table = true;
         self.usage.scroll.scroll_to_item(index % table::PAGE);
         self.usage
@@ -874,7 +953,7 @@ impl Board {
         else {
             return;
         };
-        self.usage.location.selected = Some(row);
+        self.usage.location.pin(key.clone(), None, Some(row));
         self.usage.location.page = row / table::PAGE;
         self.open_usage_bucket(key, w, c);
         if let Some(entry) = self.usage.history.last_mut() {
@@ -913,6 +992,11 @@ impl Board {
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
+        let index = self.usage.results.as_ref().and_then(|r| {
+            r.table_rows()
+                .position(|(item, p)| item.key == key && p == period)
+        });
+        self.usage.location.pin(key.clone(), period, index);
         if trend {
             self.save_usage_location(false, w, c);
             self.usage.location.query.scope.push(key);
@@ -954,7 +1038,7 @@ impl Board {
         self.usage.chart_hover = None;
         self.usage.chart_scroll.set_offset(Point::default());
         self.usage.scroll.set_offset(Point::default());
-        self.usage.location.selected = None;
+        self.usage.location.clear_target();
         self.usage.menu = None;
         self.usage.detail = None;
         self.usage.hint.clear();
@@ -965,7 +1049,7 @@ impl Board {
         self.usage.location.compact_table = self.usage.location.compare;
         self.usage.location.page = 0;
         self.usage.location.series_page = 0;
-        self.usage.location.selected = None;
+        self.usage.location.clear_target();
         self.usage.scroll.set_offset(Point::default());
     }
 
@@ -1093,11 +1177,23 @@ impl Board {
             {
                 return false;
             }
-            // Let focused chart/header controls receive their own Enter activation.
-            if !self.root.is_focused(w) {
+            // A row can have focus without being selected (e.g. after Tab).
+            // Resolve its key instead of drilling into a stale visual index.
+            let focused_row = loc
+                .focus
+                .borrow()
+                .iter()
+                .find_map(|((chart, key), handle)| {
+                    (!chart && handle.is_focused(w)).then(|| key.clone())
+                });
+            let target = if let Some(key) = focused_row {
+                results.table_rows().position(|(row, _)| row.key == key)
+            } else if self.root.is_focused(w) {
+                loc.selected
+            } else {
                 return false;
-            }
-            let Some(i) = loc.selected else {
+            };
+            let Some(i) = target else {
                 return false;
             };
             if let Some((row, period)) = results.table_rows().nth(i) {
@@ -1106,7 +1202,16 @@ impl Board {
         } else {
             let max = count - 1;
             let page_start = loc.page.min(max / table::PAGE) * table::PAGE;
-            let idx = loc.selected.map_or(page_start, |i| {
+            let focused = loc
+                .focus
+                .borrow()
+                .iter()
+                .find_map(|((chart, key), handle)| {
+                    (!chart && handle.is_focused(w))
+                        .then(|| results.table_rows().position(|(row, _)| row.key == *key))
+                        .flatten()
+                });
+            let idx = focused.or(loc.selected).map_or(page_start, |i| {
                 if k == "down" {
                     i.saturating_add(1).min(max)
                 } else {
@@ -1114,9 +1219,13 @@ impl Board {
                 }
             });
             loc.compact_table = true;
-            loc.selected = Some(idx);
+            if let Some((row, prior)) = results.table_rows().nth(idx) {
+                loc.pin(row.key.clone(), prior, Some(idx));
+            }
             loc.page = idx / table::PAGE;
-            self.root.focus(w, c);
+            if let Some((key, _)) = loc.target.as_ref() {
+                loc.focus_for(false, key, c).focus(w, c);
+            }
             self.usage.scroll.scroll_to_item(idx % table::PAGE);
         }
         true
@@ -1126,7 +1235,7 @@ impl Board {
         &mut self,
         width: f32,
         compact: bool,
-        w: &Window,
+        w: &mut Window,
         c: &mut Context<Self>,
     ) -> Div {
         self.usage.chart_count.set(0);
@@ -1149,7 +1258,18 @@ impl Board {
         self.poll_dashboard(c);
         self.poll_workspace_catalog(c);
         if self.usage.location.screen == Screen::Subscriptions {
-            return self.subscriptions(width, w, c);
+            self.usage.session_present.set(false);
+            let pane = self.subscriptions(width, w, c);
+            // Compact mode unmounts the list until this frame. Only focus a
+            // session still linked to this provider, account and window.
+            if !self.detail
+                && let Some(origin) = self.usage.session_origin.take()
+                && self.usage.session_present.get()
+                && self.root.is_focused(w)
+            {
+                origin.focus(w, c);
+            }
+            return pane;
         }
         if self.usage.location.screen == Screen::Projects && self.usage.location.projects_3d {
             self.poll_session_tool_rollups(c);
@@ -1164,7 +1284,8 @@ impl Board {
                 } else {
                     0.
                 };
-            let split = results.as_ref().is_some_and(|r| r.split(remaining));
+            let split = results.as_ref().is_some_and(|r| r.split(remaining))
+                && !(remaining < split::MIN_WIDTH && self.usage.location.table_only);
             if !split {
                 self.usage.split.hide();
             }
@@ -1226,6 +1347,16 @@ impl Board {
                     .table_focus
                     .get_or_insert_with(|| c.focus_handle().tab_stop(true));
                 panel = panel.child(self.usage_body(results, remaining, w, c));
+                if self.usage.calculation.is_none()
+                    && let Some(handle) = self.usage.pending_focus.take()
+                    && self.root.is_focused(w)
+                    && let Some(index) = self.usage.location.selected
+                {
+                    // Resolve the stable bucket against the fresh sort before scrolling.
+                    // GPUI's nearest strategy leaves already visible rows in place.
+                    self.usage.scroll.scroll_to_item(index % table::PAGE);
+                    handle.focus(w, c);
+                }
             } else if self.usage.location.screen == Screen::Projects
                 && self.usage.location.projects_3d
             {

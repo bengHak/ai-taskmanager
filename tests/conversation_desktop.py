@@ -164,7 +164,7 @@ def test(binary, output, size, baseline):
             return [k for k, _ in fg.accessibility.elements(desktop.pid)]
 
         def press(prefix):
-            if prefix.startswith("session-"):
+            if prefix.startswith(("session-Codex-", "session-Claude Code-", "session-OpenCode-")):
                 source = prefix.split("-")[1]
                 title = next((r["label"] for r in rows if prefix.endswith(r["id"])), "결제 검토")
                 wait(
@@ -325,8 +325,31 @@ def test(binary, output, size, baseline):
             capture("tools")
             press("chat-activity")
             capture("activity")
+            if size != "compact":
+                # Both disclosures belong to the active session, even while
+                # an unrelated input request temporarily replaces its inspector.
+                press("session-tool-calls-toggle")
+                wait(lambda: "session-tc-row-0" in identifiers())
+                capture("activity-open")
+                send(op="ingest", event=dict(
+                    schema_version=1, source_id="Claude Code", session_id="attention-wait",
+                    observer_id="fixture", event_id="waiting", epoch=1, seq=1,
+                    request_id="question", run_id="fixture", evidence="fixture",
+                    observed_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    kind="input.required", payload=dict(reason="user_input"),
+                ))
+                press("attention-open")
+                press("attention:Claude Code:attention-wait")
+                wait(lambda: "chat-find-original" in identifiers())
+                capture("temporary-input")
+                assert "session-tc-row-0" not in identifiers()
+                press("dismiss")
+                wait(lambda: "session-tc-row-0" in identifiers())
+                capture("activity-return")
             press("chat-tab")
             capture("restored")
+            if size != "compact":
+                wait(lambda: "chat-tools-expanded" in identifiers())
             scroll("up")
             capture("up")
             scroll("top")

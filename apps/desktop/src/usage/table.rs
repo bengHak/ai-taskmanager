@@ -86,7 +86,7 @@ fn agent_trend(grid: &dashboard::CategoryGrid, key: &Bucket, width: f32) -> Div 
 impl Board {
     fn usage_page_to(&mut self, page: usize) {
         self.usage.location.page = page;
-        self.usage.location.selected = None;
+        self.usage.location.clear_target();
         self.usage.scroll.set_offset(Point::default());
     }
 
@@ -132,6 +132,18 @@ impl Board {
                 )
                 .track_focus(self.usage.table_focus.as_ref().unwrap()),
             );
+        if f32::from(w.viewport_size().width) < split::MIN_WIDTH && r.paired() && !loc.table_only {
+            head = head.child(compact_button(
+                "usage-show-table",
+                crate::charts::copy::view_table(),
+                false,
+                c,
+                |b, _, _| {
+                    b.usage.location.table_only = true;
+                    b.usage.location.compact_table = true;
+                },
+            ));
+        }
         if count > PAGE {
             head = head
                 .child(compact_button(
@@ -233,6 +245,7 @@ impl Board {
         const GAP: f32 = 6.;
         let numeric_width = columns.iter().map(|(_, _, w)| w + GAP).sum::<f32>();
         let available = width - 26. - actions - GAP;
+        let wrap_numbers = numeric_width > available;
         let stacked = available
             - numeric_width
             - if comparison.is_some() {
@@ -254,7 +267,9 @@ impl Board {
                 let v = &mut b.usage.location;
                 v.query.ascending = v.query.sort == sort && !v.query.ascending;
                 v.query.sort = sort;
-                b.usage_page_to(0);
+                if v.target.is_none() {
+                    b.usage_page_to(0);
+                }
             })
             .bg(rgb(BG))
             .border_color(rgb(BG))
@@ -282,7 +297,11 @@ impl Board {
                 .truncate(),
             );
         }
-        let mut numbers = row().flex_none().gap(px(GAP)).justify_end();
+        let mut numbers = row()
+            .flex_none()
+            .gap(px(GAP))
+            .justify_end()
+            .when(wrap_numbers, |row| row.w_full().flex_wrap());
         for &(sort, name, width) in &columns {
             numbers = numbers.child(heading(sort, name).w(px(width)).justify_end());
         }
@@ -371,6 +390,7 @@ impl Board {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.usage.scroll);
+        let linked_key = loc.linked(self.usage.chart_hover.as_ref(), w);
         for (idx, item, prior, v, vals, change) in visible {
             let key = item.key.clone();
             let name = label(&key);
@@ -463,7 +483,11 @@ impl Board {
                     .truncate(),
                 );
             }
-            let selected = loc.selected == Some(idx);
+            let selected = linked_key
+                .as_ref()
+                .is_some_and(|(k, period)| k == &key && *period == prior);
+            let focus = loc.focus_for(false, &key, c);
+            let hover_key = key.clone();
             let mut label_line = row()
                 .gap(px(GAP))
                 .min_w_0()
@@ -485,7 +509,11 @@ impl Board {
             if sparkline && let Some(grid) = &r.categories {
                 label_line = label_line.child(agent_trend(grid, &item.key, spark_width));
             }
-            let mut numbers = row().flex_none().gap(px(GAP)).justify_end();
+            let mut numbers = row()
+                .flex_none()
+                .gap(px(GAP))
+                .justify_end()
+                .when(wrap_numbers, |row| row.w_full().flex_wrap());
             for ((sort, _, width), val) in columns.iter().zip(vals) {
                 numbers = numbers.child(
                     mono(
@@ -515,10 +543,21 @@ impl Board {
                 selected,
                 c,
                 move |b, w, c| {
-                    b.usage.location.selected = Some(idx);
+                    b.usage.location.focus_for(false, &key, c).focus(w, c);
                     b.open_usage_table_row(key.clone(), prior, false, w, c);
                 },
             )
+            .track_focus(&focus)
+            .when(q.group.time() && prior.is_none(), |d| {
+                d.on_hover(c.listener(move |b, on: &bool, _, c| {
+                    if *on {
+                        b.usage.chart_hover = Some(hover_key.clone());
+                    } else if b.usage.chart_hover.as_ref() == Some(&hover_key) {
+                        b.usage.chart_hover = None;
+                    }
+                    c.notify();
+                }))
+            })
             .flex_1()
             .min_w_0()
             .bg(rgb(if selected { SELECTED } else { SURFACE }))
@@ -532,8 +571,15 @@ impl Board {
                 40.
             } else {
                 32.
-            } + if stacked { 18. } else { 0. }))
-            .hover(|s| s.bg(rgb(HOVER)))
+            } + if wrap_numbers {
+                44.
+            } else if stacked {
+                18.
+            } else {
+                0.
+            }))
+            .when(!selected, |d| d.hover(|s| s.bg(rgb(HOVER))))
+            .focus_visible(|s| s.border_color(rgb(TEXT)).bg(rgb(FOCUS)))
             .child(
                 col()
                     .flex_1()
@@ -560,7 +606,6 @@ impl Board {
                                 false,
                                 c,
                                 move |b, w, c| {
-                                    b.usage.location.selected = Some(idx);
                                     b.open_usage_table_row(trend_key.clone(), prior, true, w, c);
                                 },
                             )

@@ -55,6 +55,15 @@ pub(super) fn refresh_passive(c: &mut App) {
         let _ = window.update(c, |_, w, c| {
             w.refresh();
             w.draw(c).clear(c);
+            #[cfg(feature = "visual-tests")]
+            if std::env::var_os("AITM_QA_CAPTURE").is_some()
+                && let Ok(dir) = aitm::ipc::dir()
+                && std::fs::remove_file(dir.join("attention.request")).is_ok()
+                && let Ok(image) = w.render_to_image()
+                && image.save(dir.join("attention.tmp.png")).is_ok()
+            {
+                let _ = std::fs::rename(dir.join("attention.tmp.png"), dir.join("attention.png"));
+            }
         });
     }
 }
@@ -146,7 +155,7 @@ pub(super) fn show(c: &mut App) {
         None,
         size(
             px(density::ATTENTION_W),
-            px((96. + 66. * rows).clamp(230., 512.)),
+            px((138. + 66. * rows).clamp(240., 552.)),
         ),
         c,
     );
@@ -198,12 +207,10 @@ enum Group {
 }
 
 impl Group {
-    #[cfg(test)]
     fn label(self) -> &'static str {
         self.label_for(locale())
     }
 
-    #[cfg(test)]
     fn label_for(self, loc: Locale) -> &'static str {
         match self {
             Self::Response => tr_for(loc, Msg::CommonNeedsResponse),
@@ -239,12 +246,25 @@ fn wait_key(s: &Session) -> (Phase, i64, String) {
     )
 }
 
-fn clear_rows(rows: &[Rc<Session>]) {
+fn clear_rows(rows: &[(Group, Rc<Session>)]) {
     CLEARED.with_borrow_mut(|cleared| {
-        for s in rows {
+        for (group, s) in rows {
             let entry = cleared.entry(key(s)).or_default();
-            entry.wait = Some(wait_key(s));
-            entry.results.extend(s.results.keys().cloned());
+            if *group == Group::Response {
+                // This row did not represent any older result on the same session.
+                entry.wait = Some(wait_key(s));
+            } else {
+                entry
+                    .results
+                    .extend(s.results.iter().filter_map(|(id, read)| {
+                        let listed = match s.result_observations.get(id).and_then(|r| r.web_visited)
+                        {
+                            Some(visited) => *group == Group::Web && !visited,
+                            None => *group == Group::Result && !read,
+                        };
+                        listed.then(|| id.clone())
+                    }));
+            }
         }
     });
 }
@@ -493,7 +513,7 @@ impl Attention {
 
     fn open_details(key: Key, w: &mut Window, c: &mut Context<Self>) {
         w.remove_window();
-        c.defer(move |c| open_board(c, Some(Route::Session(key))));
+        c.defer(move |c| open_board(c, Some(Route::Attention(key))));
     }
 
     fn open_session(&mut self, id: Key, w: &mut Window, c: &mut Context<Self>) {
@@ -544,7 +564,7 @@ impl Attention {
         .detach();
     }
 
-    fn clear_all(&mut self, rows: &[Rc<Session>], c: &mut Context<Self>) {
+    fn clear_all(&mut self, rows: &[(Group, Rc<Session>)], c: &mut Context<Self>) {
         if self.pending {
             return;
         }
@@ -684,23 +704,19 @@ impl Render for Attention {
             .overflow_y_scroll()
             .track_scroll(&self.scroll);
         let at = now();
-        let web_count = entry_keys
-            .iter()
-            .filter(|(group, _)| *group == Group::Web)
-            .count();
         let mut previous_group = None;
         let mut displayed = Vec::with_capacity(entry_keys.len());
         for (group, id) in &entry_keys {
             let Some(session) = feed_data.get_session_rc(&id.0, &id.1) else {
                 continue;
             };
-            displayed.push(session.clone());
+            displayed.push((*group, session.clone()));
             let s = session.as_ref();
             let group = *group;
             let color = match group {
                 Group::Response => AMBER,
                 Group::Web => ACCENT,
-                Group::Result => BLUE,
+                Group::Result => GREEN,
             };
             let active = self.selected.as_ref() == Some(id);
             let name = s.name().to_owned();
@@ -957,26 +973,39 @@ impl Render for Attention {
                         }),
                 )
                 .child(right_actions);
-            if group == Group::Web && previous_group != Some(group) {
-                // Keep the heading in the row so keyboard and scroll indices match.
+            if previous_group != Some(group) {
+                // The header and its first row share one keyboard scroll index.
+                let count = entry_keys.iter().filter(|(g, _)| *g == group).count();
+                let label = format!("{} · {count}", group.label());
+                let id = match group {
+                    Group::Web => "attention-web-count",
+                    Group::Response => "attention-response-count",
+                    Group::Result => "attention-result-count",
+                };
                 list = list.child(
                     col()
                         .flex_none()
                         .gap(px(5.))
                         .child(
-                            txt(
-                                format!("{} · {web_count}", tr(Msg::AttentionUnvisitedWeb)),
-                                12.,
-                                ACCENT,
-                            )
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .id("attention-web-count")
-                            .role(Role::Heading)
-                            .accessibility_id("attention-web-count")
-                            .aria_label(format!(
-                                "{} · {web_count}",
-                                tr(Msg::AttentionUnvisitedWeb)
-                            )),
+                            row()
+                                .w_full()
+                                .gap(px(8.))
+                                .child(
+                                    txt(label.clone(), 12., color)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .id(id)
+                                        .role(Role::Heading)
+                                        .accessibility_id(id)
+                                        .aria_label(label),
+                                )
+                                .when(group == Group::Result, |r| {
+                                    r.child(
+                                        txt(tr(Msg::AttentionExplicitRead), 11.5, SUB)
+                                            .flex_1()
+                                            .min_w_0()
+                                            .whitespace_normal(),
+                                    )
+                                }),
                         )
                         .child(item),
                 );
@@ -988,7 +1017,7 @@ impl Render for Attention {
 
         let clear_view = c.weak_entity();
         let clear_rows_ax = displayed.clone();
-        let footer_msg = self.error.as_deref().or(self.feedback.as_deref());
+        let footer_msg = self.feedback.as_deref();
         let item_count_label = plural(
             Msg::AttentionItemCountOne,
             Msg::AttentionItemCountOther,
@@ -1061,6 +1090,8 @@ impl Render for Attention {
                             .accessibility_id("attention-clear-all")
                             .role(Role::Button)
                             .aria_label(tr(Msg::AttentionClearAll))
+                            .aria_description(tr(Msg::AttentionHideHint))
+                            .tooltip(tip(tr(Msg::AttentionHideHint)))
                             .h(px(density::CONTROL_H))
                             .px(px(9.))
                             .rounded(px(6.))
@@ -1102,10 +1133,10 @@ impl Render for Attention {
                 .items_center()
                 .gap(px(6.))
                 .child(txt(
-                    if feed_status.is_some() {
-                        tr(Msg::AttentionConnecting)
+                    if let Some(status) = feed_status.as_deref() {
+                        status.to_owned()
                     } else {
-                        tr(Msg::AttentionNothingNeedsAttention)
+                        tr(Msg::AttentionNothingNeedsAttention).to_owned()
                     },
                     15.,
                     TEXT,
@@ -1168,6 +1199,48 @@ impl Render for Attention {
                 )
                 .into_any_element()
         })
+        .when_some(self.error.clone(), |panel, error| {
+            let view = c.weak_entity();
+            panel.child(
+                row()
+                    .flex_none()
+                    .gap(px(8.))
+                    .px(px(14.))
+                    .py(px(6.))
+                    .bg(rgb(SURFACE_DIM))
+                    .child(
+                        txt(error, 12., AMBER)
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal(),
+                    )
+                    .when_some(self.selected.clone(), |r, key| {
+                        let ax_key = key.clone();
+                        r.child(
+                            row()
+                                .id("attention-fallback")
+                                .accessibility_id("attention-fallback")
+                                .role(Role::Button)
+                                .aria_label(tr(Msg::CommonDetail))
+                                .rounded(px(6.))
+                                .bg(rgb(SELECTED))
+                                .cursor_pointer()
+                                .px(px(8.))
+                                .py(px(5.))
+                                .gap(px(4.))
+                                .on_click(c.listener(move |_, _, w, c| {
+                                    Self::open_details(key.clone(), w, c)
+                                }))
+                                .on_a11y_action(AccessibleAction::Click, move |_, w, c| {
+                                    let _ = view
+                                        .update(c, |_, c| Self::open_details(ax_key.clone(), w, c));
+                                })
+                                .child(txt(tr(Msg::CommonDetail), 12., ACCENT))
+                                .child(kbd("⇧↵")),
+                        )
+                    }),
+            )
+        })
         .child(
             row()
                 .h(px(density::ATTENTION_FOOTER_H))
@@ -1187,13 +1260,7 @@ impl Render for Attention {
                 .child(if self.pending {
                     txt(tr(Msg::CommonWorking), 11., ACCENT)
                 } else if let Some(msg) = footer_msg {
-                    txt(
-                        msg.to_owned(),
-                        11.,
-                        if self.error.is_some() { AMBER } else { ACCENT },
-                    )
-                    .max_w(px(220.))
-                    .truncate()
+                    txt(msg.to_owned(), 11., ACCENT).max_w(px(220.)).truncate()
                 } else {
                     txt(tr(Msg::AttentionWorksWhenClosed), 11., ACCENT)
                 }),
@@ -1261,8 +1328,13 @@ mod tests {
         assert_eq!(rows.iter().filter(|(g, _)| *g == Group::Web).count(), 2);
         let visible = rows
             .iter()
-            .map(|(_, s)| feed.data.get_session_rc(&s.source, &s.id).unwrap())
+            .map(|(g, s)| (*g, feed.data.get_session_rc(&s.source, &s.id).unwrap()))
             .collect::<Vec<_>>();
+        let mut mixed = sessions[4].clone();
+        mixed.results.insert("not-shown".into(), false);
+        clear_rows(&[(Group::Response, Rc::new(mixed.clone()))]);
+        assert!(latest_unread(&mixed).is_some());
+        super::CLEARED.with_borrow_mut(|hidden| hidden.clear());
         clear_rows(&visible);
         assert!(entries(&feed).is_empty());
         assert!(feed.data.sessions[0].unread());

@@ -419,6 +419,24 @@ pub(super) fn subscribe(
                 Err(mpsc::TryRecvError::Empty) => continue,
                 Err(mpsc::TryRecvError::Disconnected) => None,
             };
+            #[cfg(all(target_os = "macos", feature = "visual-tests"))]
+            let update = update.map(|mut result| {
+                if background_qa()
+                    && let Some(dir) = &capture_dir
+                    && std::env::var_os("AITM_QA_CLOCK_MS").is_some()
+                    && let Ok(data) = std::fs::read(dir.join("qa-snapshot.json"))
+                    && let Ok((snapshot, prompts)) =
+                        serde_json::from_slice::<(Snapshot, PromptMap)>(&data)
+                    && let Ok(value) = &mut result
+                {
+                    if dir.join("qa-offline").is_file() {
+                        return Err(tr(Msg::CollectorOffline).into());
+                    }
+                    value.snapshot = snapshot;
+                    value.prompts = Some(prompts);
+                }
+                result
+            });
             let stopped = update.is_none();
             let outcome = feed.update(c, |feed, c| {
                 let outcome = match update {

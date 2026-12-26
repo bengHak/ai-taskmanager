@@ -17,6 +17,7 @@ use super::{
 };
 use crate::{Board, style::*};
 use aitm::usage::{
+    quota_attribution::{ReportedWindowStatus, ReportedWindowSummary},
     quota_history::{ProjectionKind, QuotaProvenance, QuotaTrajectory, QuotaTrajectoryPoint},
     subscriptions::Provider,
 };
@@ -33,6 +34,56 @@ pub struct QuotaChartState {
     pub hovered_point: Option<usize>,
     pub morph: ParticleMorphEngine<()>,
     pub plot_bounds: Rc<Cell<Bounds<Pixels>>>,
+}
+
+/// The active provider sample is the only source of a current percentage.
+/// Historical points may come from a different observation channel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Reading {
+    Current(f64),
+    Previous(f64, i64),
+    Unknown,
+}
+impl Reading {
+    pub(crate) fn new(summary: &ReportedWindowSummary, checked: i64, now: i64) -> Self {
+        let Some(value) = summary
+            .used_percent
+            .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
+        else {
+            return Self::Unknown;
+        };
+        if checked > now || checked <= 0 {
+            return Self::Unknown;
+        }
+        match summary.status {
+            ReportedWindowStatus::Measured => Self::Current(value),
+            ReportedWindowStatus::Stale | ReportedWindowStatus::Elapsed => {
+                Self::Previous(value, checked)
+            }
+            ReportedWindowStatus::Unavailable => Self::Unknown,
+        }
+    }
+
+    fn notice(self) -> Option<String> {
+        match self {
+            Self::Current(_) => None,
+            Self::Unknown => Some(tr(Msg::UsageCurrentUnknown).into()),
+            Self::Previous(pct, ts) => {
+                let at = chrono::DateTime::from_timestamp(ts, 0)
+                    .map(|v| {
+                        v.with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M:%S %:z")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| "—".into());
+                Some(format!(
+                    "{}  ·  ○ {} {pct:.1}%  ·  {at}",
+                    tr(Msg::UsageCurrentUnknown),
+                    tr(Msg::QuotaLastVerified)
+                ))
+            }
+        }
+    }
 }
 
 pub struct WindowTab {
@@ -195,13 +246,13 @@ fn traj_hash(provider: Provider, window_key: &str, traj: &QuotaTrajectory) -> u6
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn render_quota_trajectory(
+pub(crate) fn render_quota_trajectory(
     provider: Provider,
     state: &mut QuotaChartState,
     tabs: &[WindowTab],
     active_window_badge: Option<&str>,
     active_key: &str,
-    reported_used: Option<f64>,
+    reading: Reading,
     trajectory: Option<&QuotaTrajectory>,
     local_bins: &[(f32, f32)], // optional normalized (x_frac, height_frac) timing bars
     width: f32,
@@ -285,6 +336,18 @@ pub fn render_quota_trajectory(
     } else if state.bg_auto_track {
         header = header.child(tag(copy::trajectory_bg_refresh_on(), ACCENT));
     }
+    let verified = matches!(reading, Reading::Current(_));
+    let notice = reading.notice().map(|label| {
+        txt(label.clone(), 12., AMBER)
+            .font_weight(FontWeight::SEMIBOLD)
+            .whitespace_normal()
+            .w_full()
+            .flex_none()
+            .id(format!("quota-history-{provider:?}"))
+            .role(Role::Label)
+            .accessibility_id(format!("quota-history-{provider:?}"))
+            .aria_label(label)
+    });
     let Some(traj) = trajectory else {
         state.morph = ParticleMorphEngine::default();
         return col()
@@ -297,10 +360,11 @@ pub fn render_quota_trajectory(
             .border_1()
             .border_color(rgb(BORDER_SUBTLE))
             .child(header)
+            .children(notice)
             .child(txt(copy::trajectory_bounds_unavailable(), 11.5, SUB));
     };
 
-    let line_color = curve_tone(traj);
+    let line_color = if verified { curve_tone(traj) } else { MUTED };
     let budget = crate::charts::morph::budget_for_width(width);
     let key = traj_hash(provider, active_key, traj);
     state.morph.sync(
@@ -346,9 +410,10 @@ pub fn render_quota_trajectory(
     // The curve can morph between windows. Its labels must agree with the
     // selected card, reset and forecast even on the first frame of a switch.
     // An older history point cannot substitute for a missing current reading.
-    let used = reported_used
-        .filter(|v| v.is_finite())
-        .map_or_else(|| "—".into(), |v| format!("{v:.1}%"));
+    let used = match reading {
+        Reading::Current(v) => format!("{v:.1}%"),
+        _ => "—".to_owned(),
+    };
     let elapsed = format!("{:.1}%", traj.elapsed_fraction * 100.);
     let kpi_strip = row()
         .debug_selector(|| format!("quota-kpis-{provider:?}-{active_key}-{used}-{elapsed}"))
@@ -389,7 +454,12 @@ pub fn render_quota_trajectory(
     let elapsed_frac = traj.elapsed_fraction as f32;
     let proj_ex = traj.projection.projected_exhaustion_sec;
     let proj_end = traj.projection.projected_end_percent;
-    let proj_kind = traj.projection.kind;
+    let proj_kind = if verified {
+        traj.projection.kind
+    } else {
+        ProjectionKind::Unavailable
+    };
+    let clock_sec = traj.now_sec;
     let w_start = traj.window_start_sec;
     let w_end = traj.window_end_sec;
     let target_opacity = mframe.target_opacity;
@@ -444,13 +514,14 @@ pub fn render_quota_trajectory(
 
             // 3. Vertical "Now" indicator hairline
             let now_x = elapsed_frac.clamp(0.0, 1.0) * bw;
-            w.paint_quad(fill(
-                Bounds::new(
-                    origin + point(px(now_x), px(PLOT_TOP)),
-                    size(px(1.0), px(ph)),
-                ),
-                rgba_with_alpha(ACCENT, 0.38),
-            ));
+            if (w_start..w_end).contains(&clock_sec) {
+                let mut guide = PathBuilder::stroke(px(1.)).dash_array(&[px(4.), px(3.)]);
+                guide.move_to(origin + point(px(now_x), px(PLOT_TOP)));
+                guide.line_to(origin + point(px(now_x), px(PLOT_TOP + ph)));
+                if let Ok(path) = guide.build() {
+                    w.paint_path(path, rgba_with_alpha(TEXT_SOFT, 0.72));
+                }
+            }
 
             // 4. Optional Local-Activity Timing Overlay (strictly bottom 18% independent band)
             if !local_bars.is_empty() && target_opacity > 0.02 {
@@ -477,7 +548,7 @@ pub fn render_quota_trajectory(
                     .filter(|(_, p)| !p.stale)
                     .collect();
 
-                if fresh.len() == 1 {
+                if fresh.len() == 1 && verified {
                     let (_, pt) = fresh[0];
                     // Faint dotted anchor from window start to 1st observation (prior path unobserved).
                     let mut anchor = PathBuilder::stroke(px(1.1)).dash_array(&[px(2.0), px(3.0)]);
@@ -559,7 +630,7 @@ pub fn render_quota_trajectory(
                     let cx = pt.elapsed_fraction as f32 * bw;
                     let cy = quota_y(bh, pt.used_percent as f32);
                     let is_hov = hovered_pt == Some(i);
-                    if pt.stale {
+                    if pt.stale || (!verified && last_fresh_idx == Some(i)) {
                         w.paint_quad(quad(
                             Bounds::new(
                                 origin + point(px(cx - 3.5), px(cy - 3.5)),
@@ -677,12 +748,12 @@ pub fn render_quota_trajectory(
         .child(div().flex_1())
         .child(mono(
             format!(
-                "{} · {}",
+                "┆ {} · {}",
                 copy::trajectory_now(),
                 format_clock_short(traj.now_sec, traj.duration_minutes)
             ),
             10.,
-            ACCENT,
+            TEXT_SOFT,
         ))
         .child(div().flex_1())
         .child(mono(
@@ -720,7 +791,7 @@ pub fn render_quota_trajectory(
                 TEXT,
             ))
             .into_any_element()
-    } else if traj.points.len() == 1 {
+    } else if verified && traj.points.len() == 1 {
         row()
             .gap(px(8.))
             .flex_wrap()
@@ -768,7 +839,8 @@ pub fn render_quota_trajectory(
         .border_1()
         .border_color(rgb(BORDER_SUBTLE))
         .child(header)
-        .child(kpi_strip)
+        .children(notice)
+        .when(verified, |card| card.child(kpi_strip))
         .child(
             row()
                 .gap_0()
@@ -789,7 +861,66 @@ pub fn render_quota_trajectory(
 
 #[cfg(test)]
 mod tests {
-    use super::quota_y;
+    use super::{Msg, Reading, quota_y, tr};
+    use aitm::usage::{quota_attribution::summarize_reported_window, subscriptions::Window};
+
+    #[test]
+    fn current_previous_missing_and_reset_are_distinct_in_every_locale() {
+        let checked = 1_798_261_200;
+        for locale in aitm::locale::Locale::ALL {
+            aitm::locale::with_thread_locale(locale, || {
+                let reading = |used, stale, at| {
+                    let win = Window {
+                        scope: None,
+                        used_percent: used,
+                        duration_minutes: Some(300),
+                        resets_at: Some(checked + 600),
+                    };
+                    Reading::new(
+                        &summarize_reported_window(&win, checked, stale, at),
+                        checked,
+                        at,
+                    )
+                };
+                assert_eq!(reading(Some(0.), false, checked), Reading::Current(0.));
+                assert_eq!(
+                    reading(Some(61.), false, checked + 300),
+                    Reading::Current(61.)
+                );
+                for (failed, at) in [
+                    (true, checked + 1),
+                    (false, checked + 301),
+                    (false, checked + 600),
+                ] {
+                    let r = reading(Some(61.), failed, at);
+                    assert_eq!(r, Reading::Previous(61., checked));
+                    let text = r.notice().unwrap();
+                    let clock = chrono::DateTime::from_timestamp(checked, 0)
+                        .unwrap()
+                        .with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M:%S %:z")
+                        .to_string();
+                    for part in [
+                        tr(Msg::UsageCurrentUnknown),
+                        tr(Msg::QuotaLastVerified),
+                        "61.0%",
+                        &clock,
+                    ] {
+                        assert!(text.contains(part));
+                    }
+                    assert!(!text.contains(tr(Msg::QuotaInsufficient)));
+                }
+                for missing in [
+                    reading(None, false, checked),
+                    reading(Some(61.), false, checked - 1),
+                    reading(Some(f64::NAN), false, checked),
+                ] {
+                    assert_eq!(missing, Reading::Unknown);
+                    assert!(!missing.notice().unwrap().contains('%'));
+                }
+            });
+        }
+    }
 
     #[test]
     fn quota_grid_and_observed_values_share_the_padded_scale() {

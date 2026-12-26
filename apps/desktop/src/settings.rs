@@ -169,6 +169,7 @@ impl Board {
                 if !on {
                     self.chrome_prompt = None;
                     self.summaries.clear();
+                    self.chat.clear();
                 }
                 self.notice.clear();
             }
@@ -223,7 +224,7 @@ impl Board {
                 section == SettingsSection::General && self.update_status.has_available_update();
             let nav_dot = show_update_dot.then_some(ACCENT);
             nav = nav.child(
-                control(
+                raw_control(
                     format!("settings-{}", section.name()),
                     section.name(),
                     selected,
@@ -248,11 +249,11 @@ impl Board {
                 .px(px(10.))
                 .gap(px(5.))
                 .text_size(px(12.5))
-                .bg(rgb(if selected { RAISED } else { BG }))
-                .border_color(rgb(if selected { LINE } else { BG }))
+                .map(|row| data_row(row, 0, selected))
+                .tooltip(tip(section.name()))
                 .child(glyph(
                     section.icon(),
-                    if selected { VIOLET } else { SUB },
+                    if selected { ACCENT } else { SUB },
                     14.5,
                 ))
                 .child(
@@ -371,12 +372,16 @@ impl Board {
             SettingsSection::Connections => self.connection_settings(body, c),
             SettingsSection::Observation => self.observation_settings(body, c),
         };
-        let content = col().flex_1().child(header).child(
-            scroll(section.scroll_id(), body)
-                .when(section == SettingsSection::Observation, |view| {
-                    view.track_scroll(&self.doctor.scroll)
-                }),
-        );
+        let content = col()
+            .flex_1()
+            .bg(rgb(SURFACE_DIM))
+            .child(header.bg(rgb(SURFACE)))
+            .child(
+                scroll(section.scroll_id(), body)
+                    .when(section == SettingsSection::Observation, |view| {
+                        view.track_scroll(&self.doctor.scroll)
+                    }),
+            );
         let layout = if compact {
             col()
         } else {
@@ -1495,5 +1500,36 @@ impl Board {
                     },
                 )),
         )
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+#[core::prelude::v1::test]
+fn opening_settings_draws_selected_and_hoverable_sections_at_all_widths() {
+    let mut app = TestAppContext::single();
+    app.update(gpui::init);
+    let window = app.open_window(size(px(1440.), px(900.)), |w, c| {
+        let feed = c.new(|_| Feed::new());
+        let updater = c.new(|_| update::Updater::new());
+        let mut board = Board::new(w, c, &feed, &updater);
+        board.page = Page::Monitor;
+        board
+    });
+    let board = window.root(&mut app).unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), &app);
+    for width in [1440., 1060., 820.] {
+        cx.simulate_resize(size(px(width), px(720.)));
+        cx.update(|w, c| w.draw(c).clear(c));
+        let nav = cx.debug_bounds("nav-tab-settings").unwrap();
+        cx.simulate_click(nav.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|w, c| {
+            w.draw(c).clear(c);
+            assert!(board.read(c).page == Page::Settings);
+            board.update(c, |b, c| {
+                b.go(Page::Monitor);
+                c.notify();
+            });
+        });
     }
 }

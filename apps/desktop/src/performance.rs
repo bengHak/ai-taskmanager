@@ -584,7 +584,7 @@ impl Board {
             .filter(|id| should_keep_resource(Some(id), &filtered.sources))
             .and_then(|id| resource_map.get(id).copied());
 
-        let board_w = board_available_width(viewport_width, self.detail)
+        let board_w = self.available_width(viewport_width, self.detail)
             - if res.is_some() && !compact { 320. } else { 0. };
         let show_status_col = !compact && res.is_none() && board_w >= 1120.;
         let status_col_w = px(216.);
@@ -1136,11 +1136,11 @@ impl Board {
                     peak.map_or("—".into(), |rate| {
                         format!("{} {}", tr(Msg::CommonPeak), monitor::format_speed(rate))
                     }),
-                    if peak.is_some() { GREEN } else { MUTED },
+                    if peak.is_some() { ACCENT } else { MUTED },
                     trend(
                         ss.iter().flat_map(|s| s.speeds.iter().copied()),
                         at,
-                        if peak.is_some() { GREEN } else { MUTED },
+                        if peak.is_some() { ACCENT } else { MUTED },
                     ),
                 ))
                 .child(context_cell(
@@ -1150,7 +1150,7 @@ impl Board {
                 )),
             );
             if expanded {
-                for s in ss {
+                for (index, s) in ss.into_iter().enumerate() {
                     let k = (s.source.clone(), s.id.clone());
                     let is_selected = self.detail && self.selected.as_ref() == Some(&k);
                     let u = self.data.dedicated(s);
@@ -1166,7 +1166,7 @@ impl Board {
                         },
                         monitor::format_speed,
                     );
-                    let rate_color = if live.is_some() { GREEN } else { MUTED };
+                    let rate_color = if live.is_some() { ACCENT } else { MUTED };
                     let context = monitor::context(s);
                     let [cpu, ram] = resource_labels(u);
                     let name = session_label(s);
@@ -1184,13 +1184,7 @@ impl Board {
                             b.select(k.clone());
                         },
                     )
-                    .aria_selected(is_selected)
-                    .rounded_none()
-                    .border_0()
-                    .border_b_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .bg(rgb(if is_selected { SELECTED } else { BG }))
-                    .hover(move |r| r.bg(rgb(if is_selected { SELECTED } else { HOVER })))
+                    .map(|row|data_row(row,index,is_selected))
                     .h(px(density::PERF_ROW_H))
                     .px(px(pad_x))
                     .gap(px(8.))

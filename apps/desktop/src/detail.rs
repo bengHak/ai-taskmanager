@@ -10,11 +10,56 @@ mod timeline;
 pub(super) use timeline::StepId;
 use timeline::{Chart, Step};
 
+// Only UI state is kept here. Transcript data is separately permission-gated.
+pub(super) struct Reading {
+    activity: bool,
+    scroll: ScrollHandle,
+    step: Option<StepId>,
+    messages: bool,
+    events: bool,
+    limit: usize,
+    tools: bool,
+}
+impl Board {
+    pub(super) fn remember_detail(&mut self) {
+        let Some(key) = self.tool_calls.session.key.clone() else {
+            return;
+        };
+        if self.data.get_session(&key.0, &key.1).is_none() {
+            return;
+        }
+        self.chat.park(key.clone());
+        self.reading.insert(
+            key,
+            Reading {
+                activity: self.chat.activity,
+                scroll: std::mem::take(&mut self.inspector_scroll),
+                step: self.inspected_step.take(),
+                messages: self.detail_messages,
+                events: self.show_all_events,
+                limit: self.event_limit,
+                tools: self.tool_calls.session.section_expanded,
+            },
+        );
+    }
+    pub(super) fn resume_detail(&mut self, key: &Key) {
+        self.tool_calls.on_session_selected(Some(key.clone()));
+        let saved = self.reading.remove(key);
+        self.chat.activity = saved.as_ref().is_some_and(|v| v.activity);
+        self.detail_messages = saved.as_ref().is_some_and(|v| v.messages);
+        self.show_all_events = saved.as_ref().is_some_and(|v| v.events);
+        self.event_limit = saved.as_ref().map_or(EVENT_PAGE_SIZE, |v| v.limit);
+        self.tool_calls.session.section_expanded = saved.as_ref().is_some_and(|v| v.tools);
+        self.inspected_step = saved.as_ref().and_then(|v| v.step.clone());
+        self.inspector_scroll = saved.map(|v| v.scroll).unwrap_or_default();
+    }
+}
+
 const EVENT_PREVIEW_SIZE: usize = 6;
-const CANVAS: u32 = 0x151617;
-const CARD: u32 = 0x1d1e20;
-const OUTLINE: u32 = 0x353638;
-const GRID: u32 = 0x2b2c2e;
+const CANVAS: u32 = ELEVATED;
+const CARD: u32 = SURFACE;
+const OUTLINE: u32 = BORDER_CARD;
+const GRID: u32 = LINE;
 const CARD_PAD: f32 = 14.;
 const CARD_CONTENT_INSET: f32 = (CARD_PAD + 1.) * 2.;
 
@@ -25,7 +70,7 @@ fn card() -> Div {
         .flex_none()
         .p(px(CARD_PAD))
         .gap(px(9.))
-        .rounded(px(12.))
+        .rounded(px(density::CARD_RADIUS))
         .bg(rgb(CARD))
         .border_1()
         .border_color(rgb(OUTLINE))
@@ -718,7 +763,8 @@ impl Board {
                 .px(px(8.))
                 .gap(px(5.))
                 .child(glyph(icon, SUB, 13.))
-                .child(label),
+                .tooltip(tip(label))
+                .when(wide, |d| d.child(label)),
             );
         }
         chrome = chrome.child(
@@ -738,16 +784,11 @@ impl Board {
             .py(px(if wide { 20. } else { 10. }))
             .gap(px(if wide { 14. } else { 9. }));
         let mut chrome = Some(chrome);
-        let mut header = col().gap(px(7.)).when(!wide, |header| {
+        let mut header = col().gap(px(4.)).when(!wide, |header| {
             header.child(
                 row()
                     .justify_between()
-                    .child(
-                        row()
-                            .gap(px(5.))
-                            .child(glyph("panel-right", MUTED, 12.))
-                            .child(txt(tr(Msg::DetailSessionDetail), 11., MUTED)),
-                    )
+                    .child(status_pill(status_label, status_color, true))
                     .children(chrome.take()),
             )
         });
@@ -873,7 +914,9 @@ impl Board {
                                             .id("detail-title")
                                             .tooltip(tip(session_label(s))),
                                     )
-                                    .child(status_pill(status_label, status_color, true)),
+                                    .when(wide, |d| {
+                                        d.child(status_pill(status_label, status_color, true))
+                                    }),
                             )
                             .when(wide, |r| r.children(actions.take())),
                     )
@@ -965,7 +1008,18 @@ impl Board {
             body = body.child(row().flex_wrap().flex_none().child(fb));
         }
 
-        let header = header.child(self.chat_tabs(c));
+        let header = header
+            .when(
+                self.visit.is_some() || self.group_filters.return_to.is_some(),
+                |h| {
+                    h.child(
+                        txt(tr(Msg::MonitorTemporary), 11.5, ACCENT)
+                            .whitespace_normal()
+                            .max_w_full(),
+                    )
+                },
+            )
+            .child(self.chat_tabs(c));
         if !self.chat.activity {
             return col()
                 .flex_1()

@@ -219,7 +219,7 @@ impl Board {
         heading
     }
 
-    pub(super) fn usage_groups(&self, mut heading: Div, split: bool, c: &Context<Self>) -> Div {
+    pub(super) fn usage_groups(&self, mut heading: Div, c: &Context<Self>) -> Div {
         let screen = self.usage.location.screen;
         let scoped_repo = self
             .usage
@@ -256,26 +256,29 @@ impl Board {
                 )),
             );
         }
-        if split {
-            heading = heading.child(
-                control(
-                    "usage-jump-table",
-                    tr(Msg::UsageChartsJumpToTable),
-                    false,
-                    c,
-                    |b, w, c| {
-                        b.usage.table_focus.as_ref().unwrap_or(&b.root).focus(w, c);
-                    },
+        if screen == Screen::Models
+            && self.usage.location.query.scope.iter().any(|k| {
+                matches!(
+                    k,
+                    Bucket::Hour(..) | Bucket::Profile(_) | Bucket::WeekdayHour(..)
                 )
-                .debug_selector(|| "usage-jump-table".into())
-                .h(px(24.))
-                .px(px(7.))
-                .gap(px(5.))
-                .justify_center()
-                .tooltip(tip(tr(Msg::UsageChartsJumpToTable)))
-                .child(glyph("table", SUB, 14.))
-                .child(tr(Msg::UsageChartsJumpToTable)),
-            );
+            })
+        {
+            heading = heading.child(compact_button(
+                "usage-hour-sessions",
+                tr(Msg::CommonSessions),
+                false,
+                c,
+                |b, w, c| {
+                    b.save_usage_location(false, w, c);
+                    b.usage.location.screen = Screen::Projects;
+                    b.usage.location.report_3d = false;
+                    b.usage.location.projects_3d = false;
+                    b.set_usage_group(Group::Session);
+                    b.usage_search.update(c, |s, c| s.set_value("", w, c));
+                    b.root.focus(w, c);
+                },
+            ));
         }
         heading
     }
@@ -328,12 +331,38 @@ impl Board {
         } else {
             if let Some((revision, index)) = &v.index {
                 header = header.child(mono(
-                    format!("{}  ·  {}", clock(*revision), index.timezone),
+                    format!(
+                        "{}  ·  {}",
+                        clock(qa_clock().unwrap_or(*revision)),
+                        index.timezone
+                    ),
                     11.,
                     SUB,
                 ));
             }
             header = header.child(div().flex_1());
+            if split {
+                header = header.child(
+                    control(
+                        "usage-jump-table",
+                        tr(Msg::UsageChartsJumpToTable),
+                        false,
+                        c,
+                        |b, w, c| {
+                            b.usage.table_focus.as_ref().unwrap_or(&b.root).focus(w, c);
+                        },
+                    )
+                    .debug_selector(|| "usage-jump-table".into())
+                    .h(px(24.))
+                    .px(px(7.))
+                    .gap(px(5.))
+                    .justify_center()
+                    .tooltip(tip(tr(Msg::UsageChartsJumpToTable)))
+                    .child(glyph("table", SUB, 14.))
+                    .child(tr(Msg::UsageChartsJumpToTable)),
+                );
+            }
+
             if self
                 .usage_query_key(c)
                 .is_some_and(|key| v.results.as_ref().is_some_and(|r| r.key == key))
@@ -502,7 +531,7 @@ impl Board {
             );
         }
         if split {
-            bar = self.usage_groups(bar, true, c);
+            bar = self.usage_groups(bar, c);
         }
         let mut result = col().flex_none().child(bar);
         if let Some(menu) = &self.usage.menu {
@@ -522,7 +551,7 @@ impl Board {
                     b.usage.location.page = 0;
                     b.usage.location.series_page = 0;
                     b.usage.location.chart_zoom = None;
-                    b.usage.location.selected = None;
+                    b.usage.location.clear_target();
                 },
             ));
         }
@@ -579,7 +608,7 @@ impl Board {
         self.usage.location.page = 0;
         self.usage.location.series_page = 0;
         self.usage.location.chart_zoom = None;
-        self.usage.location.selected = None;
+        self.usage.location.clear_target();
     }
     fn usage_menu(&self, menu: &Menu, c: &Context<Self>) -> Div {
         let mut bar = strip();
@@ -706,7 +735,7 @@ impl Board {
         if matches!(self.usage.menu, Some(Menu::Dates(_))) {
             return;
         }
-        let today = chrono::Local::now().date_naive();
+        let today = usage_now().with_timezone(&chrono::Local).date_naive();
         let (a, b) = self
             .usage
             .location

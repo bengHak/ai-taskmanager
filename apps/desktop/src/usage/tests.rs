@@ -114,7 +114,10 @@ fn usage_plot_and_rows_resize_independently_and_keep_headers_fixed() {
     cx.simulate_resize(size(px(820.), px(540.)));
     draw(&mut cx);
     assert!(cx.debug_bounds("usage-skyline-3d").is_some());
-    assert!(cx.debug_bounds("usage-rows").is_none());
+    assert!(
+        cx.debug_bounds("usage-rows").unwrap().left()
+            > cx.debug_bounds("usage-skyline-3d").unwrap().right()
+    );
     click(&mut cx, "usage-show-table");
     assert!(cx.debug_bounds("usage-skyline-3d").is_none());
     assert!(cx.debug_bounds("usage-rows").unwrap().size.width >= px(810.));
@@ -285,7 +288,8 @@ fn divider_routes_drags_outside_the_grip_and_preserves_preference() {
     assert_eq!(cx.debug_bounds("usage-rows").unwrap().size.width, px(520.));
     cx.simulate_resize(size(px(820.), px(540.)));
     draw(&mut cx);
-    assert!(cx.debug_bounds("usage-divider").is_none());
+    assert!(cx.debug_bounds("usage-divider").is_some());
+    assert!(cx.debug_bounds("usage-rows").unwrap().size.width >= px(420.));
     cx.simulate_resize(size(px(1280.), px(800.)));
     draw(&mut cx);
     assert_eq!(handle(&mut cx).x, preferred);
@@ -914,4 +918,167 @@ fn compact_usage_reaches_end_above_footer_with_export_and_recovery_open() {
     cx.simulate_keystrokes("cmd-k");
     draw(&mut cx);
     cx.update(|w, c| assert!(board.read(c).usage_search.focus_handle(c).is_focused(w)));
+}
+
+#[core::prelude::v1::test]
+fn reversed_daily_rows_and_chart_return_to_the_originating_bucket() {
+    let (app, mut cx, board) = fixture();
+    // The fixture grows monotonically. Force descending order explicitly.
+    click(&mut cx, "sort-Tokens");
+    click(&mut cx, "sort-Tokens");
+    let day = NaiveDate::from_ymd_opt(2026, 11, 6).unwrap();
+    let key = Bucket::Day(day);
+    let initial = app.read(|c| {
+        let v = &board.read(c).usage;
+        let i = v
+            .results
+            .as_ref()
+            .unwrap()
+            .table_rows()
+            .position(|(r, _)| r.key == key)
+            .unwrap();
+        assert_ne!(i, 1, "fixture must differ from chronological order");
+        (i, v.location.query.clone())
+    });
+    let bar = cx.debug_bounds("usage-chart-bar-1").unwrap();
+    cx.simulate_mouse_move(bar.center(), None, Modifiers::default());
+    draw(&mut cx);
+    cx.update(|w, c| {
+        let v = &board.read(c).usage;
+        assert_eq!(
+            v.location.linked(v.chart_hover.as_ref(), w),
+            Some((key.clone(), None))
+        );
+    });
+    click(&mut cx, "usage-chart-bar-1");
+    app.read(|c| {
+        assert_eq!(
+            board.read(c).usage.location.query.period,
+            Period::Custom(day, day)
+        )
+    });
+    click(&mut cx, "usage-row-0");
+    click(&mut cx, "usage-hour-sessions");
+    assert_eq!(
+        app.read(|c| board.read(c).usage.location.query.group),
+        Group::Session
+    );
+    for _ in 0..3 {
+        cx.simulate_keystrokes("escape");
+        draw(&mut cx);
+    }
+    cx.update(|w, c| {
+        let loc = &board.read(c).usage.location;
+        assert_eq!(loc.query, initial.1);
+        assert_eq!(loc.selected, Some(initial.0));
+        assert!(loc.focus.borrow()[&(true, key.clone())].is_focused(w));
+    });
+    click(&mut cx, "sort-Tokens");
+    let i = app.read(|c| {
+        let v = &board.read(c).usage;
+        let i = v.location.selected.unwrap();
+        assert_ne!(i, initial.0);
+        assert_eq!(v.results.as_ref().unwrap().main.rows[i].key, key);
+        i
+    });
+    let row = cx
+        .debug_bounds(
+            [
+                "usage-row-0",
+                "usage-row-1",
+                "usage-row-2",
+                "usage-row-3",
+                "usage-row-4",
+                "usage-row-5",
+                "usage-row-6",
+            ][i],
+        )
+        .unwrap();
+    cx.simulate_click(row.center(), Modifiers::default());
+    draw(&mut cx);
+    cx.simulate_keystrokes("escape");
+    draw(&mut cx);
+    cx.update(|w, c| {
+        let loc = &board.read(c).usage.location;
+        assert_eq!(loc.target, Some((key.clone(), None)));
+        assert!(loc.focus.borrow()[&(false, key)].is_focused(w));
+    });
+}
+
+#[core::prelude::v1::test]
+fn compact_return_reveals_the_seventh_row_and_preserves_keyboard_order() {
+    for chart in [false, true] {
+        let (app, mut cx, board) = fixture();
+        cx.simulate_resize(size(px(820.), px(540.)));
+        draw(&mut cx);
+        click(&mut cx, "sort-Tokens");
+        click(&mut cx, "sort-Tokens");
+        let first = Bucket::Day(NaiveDate::from_ymd_opt(2026, 11, 5).unwrap());
+        let original = app.read(|c| {
+            let v = &board.read(c).usage;
+            assert_eq!(v.results.as_ref().unwrap().main.rows[6].key, first);
+            assert_eq!(v.scroll.offset().y, px(0.));
+            (v.location.query.clone(), v.chart_scroll.offset())
+        });
+        let rows = cx.debug_bounds("usage-rows").unwrap();
+        assert!(cx.debug_bounds("usage-row-6").unwrap().bottom() > rows.bottom());
+        if chart {
+            click(&mut cx, "usage-chart-bar-0");
+        } else {
+            cx.update(|w, c| board.read(c).root.clone().focus(w, c));
+            for _ in 0..7 {
+                cx.simulate_keystrokes("down");
+                draw(&mut cx);
+            }
+            cx.update(|w, c| {
+                assert!(
+                    board.read(c).usage.location.focus.borrow()[&(false, first.clone())]
+                        .is_focused(w)
+                )
+            });
+            cx.simulate_keystrokes("enter");
+            draw(&mut cx);
+        }
+        assert_eq!(
+            app.read(|c| board.read(c).usage.location.query.group),
+            Group::Hour
+        );
+        click(&mut cx, "usage-row-0");
+        click(&mut cx, "usage-hour-sessions");
+        assert_eq!(
+            app.read(|c| board.read(c).usage.location.query.group),
+            Group::Session
+        );
+        for _ in 0..3 {
+            cx.simulate_keystrokes("escape");
+            draw(&mut cx);
+        }
+        let restored = cx.debug_bounds("usage-row-6").unwrap();
+        assert!(
+            restored.top() >= rows.top() && restored.bottom() <= rows.bottom() + px(1.),
+            "{chart:?}: {restored:?}, {rows:?}"
+        );
+        let focus = cx.update(|w, c| {
+            let v = &board.read(c).usage;
+            assert_eq!(v.location.query, original.0);
+            assert_eq!(v.chart_scroll.offset(), original.1);
+            assert_eq!(v.location.selected, Some(6));
+            let h = v.location.focus.borrow()[&(chart, first.clone())].clone();
+            assert!(h.is_focused(w));
+            h
+        });
+        cx.simulate_keystrokes("tab");
+        draw(&mut cx);
+        cx.update(|w, c| {
+            let next = w.focused(c).unwrap();
+            assert!(next.is_rendered(w) && next != focus && next != board.read(c).root);
+            if chart {
+                let key = Bucket::Day(NaiveDate::from_ymd_opt(2026, 11, 6).unwrap());
+                assert!(board.read(c).usage.location.focus.borrow()[&(true, key)].is_focused(w));
+            }
+        });
+        cx.simulate_keystrokes("shift-tab");
+        draw(&mut cx);
+        cx.update(|w, _| assert!(focus.is_focused(w)));
+    }
 }

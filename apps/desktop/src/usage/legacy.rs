@@ -110,7 +110,7 @@ impl Board {
         let can_refresh = !fetching
             && !scanning
             && report.is_none_or(|r| !matches!(r.status, Status::Disabled | Status::Unavailable));
-        let board_w = board_available_width(viewport_width, self.detail);
+        let board_w = viewport_width;
         let show_wide = !compact && board_w >= 1120.;
         let pad_x = if compact {
             density::PAGE_PAD_X_COMPACT

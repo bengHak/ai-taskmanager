@@ -425,10 +425,26 @@ impl Board {
                     .text_right(),
             );
         }
+        let linked_key = self
+            .usage
+            .location
+            .linked(self.usage.chart_hover.as_ref(), w);
         let mut focused = None;
         let mut hovered = None;
         for (i, (sample, p)) in samples.iter().zip(&positions).enumerate() {
-            let focus = self.usage_bucket_focus(c);
+            let focus = self.usage.location.focus_for(true, &sample.key, c);
+            let slot = self.usage.chart_count.get();
+            self.usage.chart_count.set(slot + 1);
+            let mut handles = self.usage.chart_focus.borrow_mut();
+            if slot == handles.len() {
+                handles.push(focus.clone());
+            } else {
+                handles[slot] = focus.clone();
+            }
+            drop(handles);
+            let linked = linked_key
+                .as_ref()
+                .is_some_and(|(k, p)| k == &sample.key && p.is_none());
             let exact = reading(chart, sample);
             if focus.is_focused(w) {
                 focused = Some(exact.clone());
@@ -461,10 +477,17 @@ impl Board {
                     false,
                     c,
                     move |b, w, c| {
+                        let index = b.usage.results.as_ref().and_then(|r| {
+                            r.table_rows()
+                                .position(|(row, p)| row.key == key && p.is_none())
+                        });
+                        b.usage.location.pin(key.clone(), None, index);
+                        b.usage.location.focus_for(true, &key, c).focus(w, c);
                         b.open_usage_bucket(key.clone(), w, c);
                     },
                 )
                 .track_focus(&focus)
+                .aria_selected(linked)
                 .debug_selector(move || format!("usage-chart-bar-{i}"))
                 .absolute()
                 .left(relative(left))
@@ -475,6 +498,9 @@ impl Board {
                 .rounded(px(0.))
                 .bg(transparent_black())
                 .border_color(transparent_black())
+                .when(linked, |r| {
+                    r.bg(tint(color, 0.15)).border_color(tint(color, 0.8))
+                })
                 .hover(|s| s.bg(tint(color, 0.14)))
                 .on_hover(c.listener(move |b, hovered: &bool, _, c| {
                     if *hovered {

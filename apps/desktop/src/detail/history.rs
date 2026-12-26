@@ -260,7 +260,8 @@ impl Board {
                         c.notify();
                     }
                     let mut body = col().w_full();
-                    for e in &history.events[range] {
+                    for position in range {
+                        let e = &history.events[position];
                         let s = &history.sessions[e.session];
                         let index = e.index;
                         let m = &s.marks[index];
@@ -284,6 +285,9 @@ impl Board {
                         }
                         let k = (s.source.clone(), s.id.clone());
                         let observed_at = m.at;
+                        let selected = b.detail
+                            && b.selected.as_ref() == Some(&k)
+                            && b.inspected_step == Some(StepId::Mark(index, observed_at));
                         let ev_text = display_evidence(&m.evidence);
                         let call_suffix = m.call.trim();
                         let ev_display = if call_suffix.is_empty() {
@@ -307,18 +311,14 @@ impl Board {
                                 move |b, w, c| {
                                     b.select(k.clone());
                                     b.inspected_step = Some(StepId::Mark(index, observed_at));
+                                    b.chat.activity = true;
                                     if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
                                         b.root.focus(w, c);
                                     }
                                 },
                             )
                             .h(px(density::HISTORY_ROW_H))
-                            .rounded_none()
-                            .border_0()
-                            .border_b_1()
-                            .border_color(rgb(BORDER_SUBTLE))
-                            .bg(rgb(BG))
-                            .hover(|r| r.bg(rgb(HOVER)))
+                            .map(|row| data_row(row, position, selected))
                             .px(px(pad_x))
                             .gap(px(8.))
                             .child(mono(time, 11.5, MUTED).w(px(64.)))

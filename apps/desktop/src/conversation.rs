@@ -12,6 +12,17 @@ const SETTING: &str = "show-local-conversations";
 const CACHE: usize = 480;
 const HEADER: f32 = 36.;
 const DATE: f32 = 27.;
+
+fn original_session_hint(s: &Session) -> Msg {
+    // The title may already contain the project, so a missing prefix alone
+    // does not mean the inspector omits the project.
+    if session_folder(s).is_some_and(|folder| folder != s.name()) {
+        Msg::ChatFindOriginal
+    } else {
+        Msg::ChatFindOriginalByTitle
+    }
+}
+
 type Id = (u64, usize);
 fn key(item: &Entry) -> Id {
     (item.start, item.part)
@@ -61,6 +72,7 @@ pub(super) struct State {
     #[cfg(test)]
     reads: usize,
     log: Option<Log>,
+    parked: std::collections::VecDeque<(Key, Log)>,
 }
 impl State {
     pub fn load() -> Self {
@@ -70,11 +82,23 @@ impl State {
             #[cfg(test)]
             reads: 0,
             log: None,
+            parked: Default::default(),
         }
     }
     pub fn clear(&mut self) {
         self.log = None;
-        self.activity = false;
+        self.parked.clear();
+    }
+    pub(super) fn park(&mut self, key: Key) {
+        if let Some(mut log) = self.log.take() {
+            // Cancels the read and invalidates the completion ticket.
+            log.job = None;
+            log.queued = false;
+            log.copied = None;
+            self.parked.retain(|(k, _)| k != &key);
+            self.parked.push_front((key, log));
+            self.parked.truncate(8);
+        }
     }
 }
 impl Log {
@@ -272,11 +296,23 @@ impl Board {
             && !self.data.is_paused(&s.source)
     }
     pub(super) fn sync_chat(&mut self, c: &mut Context<Self>) {
-        if !self.detail {
-            if self.bots.active && self.bots.project_detail.is_some() {
-                return;
-            }
+        if !self.chat.enabled || !self.show_prompts || self.status.is_some() {
             self.chat.clear();
+            return;
+        }
+        let data = &self.data;
+        self.chat.parked.retain(|((src, id), log)| {
+            data.get_session(src, id).is_some_and(|s| {
+                s.connected()
+                    && monitor::Confidence::at(s, false, data.is_paused(src), now())
+                        == monitor::Confidence::Known
+                    && Source::new(s).as_ref() == Some(&log.source)
+            })
+        });
+        if !self.detail {
+            if let Some(key) = self.tool_calls.session.key.clone() {
+                self.chat.park(key);
+            }
             return;
         }
         let source = self
@@ -288,7 +324,14 @@ impl Board {
             return;
         };
         if self.chat.log.as_ref().is_none_or(|l| l.source != source) {
-            self.chat.log = Some(Log::new(source, c));
+            self.chat.log = self
+                .chat
+                .parked
+                .iter()
+                .position(|(k, l)| Some(k) == self.selected.as_ref() && l.source == source)
+                .and_then(|i| self.chat.parked.remove(i))
+                .map(|(_, l)| l)
+                .or_else(|| Some(Log::new(source, c)));
         }
         if self.chat.activity {
             return;
@@ -526,6 +569,29 @@ impl Board {
                     .child(activity.accessibility_id("chat-hidden")),
             );
         }
+        // The source and title are already visible in the inspector. No transcript,
+        // preview, command arguments or private identifiers are needed to find it.
+        let info = info.when(
+            s.phase() == Phase::Waiting
+                && s.current().is_some_and(|run| {
+                    matches!(
+                        run.waiting_reason.as_deref(),
+                        Some("approval" | "user_input")
+                    )
+                }),
+            |info| {
+                let hint = fmt(original_session_hint(s), &[("source", source_label(s))]);
+                info.child(
+                    txt(hint.clone(), 12.5, TEXT_SOFT)
+                        .w_full()
+                        .whitespace_normal()
+                        .id("chat-find-original")
+                        .accessibility_id("chat-find-original")
+                        .role(Role::Label)
+                        .aria_label(hint),
+                )
+            },
+        );
         if Source::new(s).is_none() {
             return panel.child(
                 info.child(message(Msg::ChatUnsupported))
@@ -884,6 +950,7 @@ impl Board {
                         c,
                         move |b, _, _| b.toggle_row(id),
                     )
+                    .aria_expanded(expanded)
                     .self_start()
                     .max_w_full()
                     .min_w_0()
@@ -905,7 +972,20 @@ impl Board {
                         11.5,
                         if failed > 0 { AMBER_SOFT } else { TEXT_SOFT },
                     ))
-                    .child(txt(details, 11.5, SUB).flex_shrink(1.).min_w_0().truncate()),
+                    .child(
+                        txt(details.clone(), 11.5, SUB)
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .truncate()
+                            .id(("tools-details", i))
+                            .role(Role::Label)
+                            .aria_label(details)
+                            .accessibility_id(if expanded {
+                                "chat-tools-expanded"
+                            } else {
+                                "chat-tools-collapsed"
+                            }),
+                    ),
                 );
                 if expanded {
                     for (op, status) in calls {
@@ -1041,6 +1121,39 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::{fs, io::Write};
+
+    #[core::prelude::v1::test]
+    fn original_session_hint_matches_the_visible_heading() {
+        let mut s = Session {
+            id: "attention-wait".into(),
+            ..Default::default()
+        };
+        assert_eq!(original_session_hint(&s), Msg::ChatFindOriginalByTitle);
+        for (folder, title, heading, expected) in [
+            ("/", "Review", "Review", Msg::ChatFindOriginalByTitle),
+            ("/demo", "demo", "demo", Msg::ChatFindOriginalByTitle),
+            ("/demo", "Review", "demo / Review", Msg::ChatFindOriginal),
+            (
+                "/demo",
+                "demo · Review",
+                "demo · Review",
+                Msg::ChatFindOriginal,
+            ),
+        ] {
+            s.title = Some(title.into());
+            s.local = Some(aitm::telemetry::LocalDetails {
+                project: Some(folder.into()),
+                ..Default::default()
+            });
+            assert_eq!(session_label(&s), heading);
+            assert_eq!(original_session_hint(&s), expected);
+        }
+        for loc in Locale::ALL {
+            let title = tr_for(loc, Msg::ChatFindOriginalByTitle);
+            assert_eq!(title.matches("{source}").count(), 1);
+            assert_ne!(title, tr_for(loc, Msg::ChatFindOriginal));
+        }
+    }
 
     struct Fixture(std::path::PathBuf);
     impl Drop for Fixture {
@@ -1222,9 +1335,19 @@ mod tests {
             assert!(Arc::ptr_eq(&ticket, &current.cancel));
             b.select(("Codex".into(), "different".into()));
             assert!(ticket.load(Ordering::Relaxed) && b.chat.log.is_none());
+            assert_eq!(b.chat.parked.len(), 1);
             b.select((session.source.clone(), id.clone()));
+            b.sync_chat(c);
+            assert_eq!(
+                b.chat.log.as_ref().unwrap().list.logical_scroll_top(),
+                list.logical_scroll_top()
+            );
+            // Reopening may poll once if the refresh deadline passed while parked.
+            let reads = b.chat.reads;
             b.show_prompts = false;
             b.sync_chat(c);
+            assert_eq!(reads, b.chat.reads);
+            assert!(b.chat.parked.is_empty());
             assert!(b.chat.log.is_none());
             b.show_prompts = true;
             b.chat.enabled = false;

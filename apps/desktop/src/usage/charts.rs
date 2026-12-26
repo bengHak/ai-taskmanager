@@ -82,7 +82,9 @@ impl Results {
     }
 
     pub(super) fn split(&self, width: f32) -> bool {
-        self.paired() && width >= split::MIN_WIDTH
+        self.paired()
+            && (width >= split::MIN_WIDTH
+                || (width >= 820. && (self.chart.is_some() || self.skyline.is_some())))
     }
 }
 
@@ -149,8 +151,9 @@ impl Board {
             .is_some_and(|k| k != r.key && r.key.shares_trend(&k, &r.main));
         let scatter = screen == Screen::Projects && r.key.projects_3d;
         let paired = r.paired();
-        let split = r.split(width);
-        let table_only = !split && self.usage.location.compact_table;
+        let split = r.split(width) && !(width < split::MIN_WIDTH && self.usage.location.table_only);
+        let table_only =
+            !split && (self.usage.location.compact_table || self.usage.location.table_only);
         let (chart_width, table_width) = if split {
             let chart = self.usage.split.chart_width(width);
             (chart, width - 1. - chart)
@@ -191,9 +194,7 @@ impl Board {
                     |b, _, _| b.usage.location.compact_table = true,
                 ));
             }
-            body = body
-                .child(self.usage_groups(heading, false, c))
-                .child(line());
+            body = body.child(self.usage_groups(heading, c)).child(line());
         }
         if !pending && let Some(comparison) = &r.comparison {
             body = body.child(comparison.banner(&r.key).flex_none());
@@ -251,7 +252,11 @@ impl Board {
             panes = panes.child(div().flex_none().w(px(1.)).bg(rgb(LINE)));
         }
         if !scatter && (!paired || split || table_only) {
-            let table = if pending {
+            // Keep the current grid mounted during an in-place sort or refresh.
+            let table = if pending
+                && self.usage_query_key(c).is_some_and(|k| {
+                    k.query.search != r.key.query.search || k.query.group != r.key.query.group
+                }) {
                 col()
                     .p(px(12.))
                     .child(txt(tr(Msg::UsageCalculating), 12., SUB))
@@ -364,6 +369,7 @@ impl Board {
     pub(super) fn switch_report_3d(&mut self, three: bool) {
         use crate::charts::skyline3d::SkylineMetric;
         let v = &mut self.usage;
+        v.location.table_only = false;
         v.location.compact_table = false;
         v.chart_scroll.set_offset(Point::default());
         if v.location.report_3d == three {
@@ -391,6 +397,7 @@ impl Board {
     }
 
     pub(super) fn switch_time_view(&mut self, next: TimeView) {
+        self.usage.location.table_only = false;
         self.usage.location.compact_table = false;
         self.usage.chart_scroll.set_offset(Point::default());
         let prev = self.usage.location.time_view;
@@ -439,6 +446,7 @@ impl Board {
     }
 
     pub(super) fn switch_activity_3d(&mut self, to_3d: bool) {
+        self.usage.location.table_only = false;
         self.usage.location.compact_table = false;
         self.usage.chart_scroll.set_offset(Point::default());
         if self.usage.location.activity_3d == to_3d {

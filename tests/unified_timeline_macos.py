@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import tempfile
+import threading
 import time
 
 from bot_activity_macos import seed
@@ -11,7 +12,7 @@ from macos_background import ForegroundCheck
 from permission_macos import Journey, ROOT
 
 
-def exercise(ui, root, compact):
+def exercise(ui, root, compact, stopped):
     stamp = int(time.time() * 1000)
     ui.env.update(ORCA_CLI_COMMAND=str(seed(root, stamp)), HERMES_HOME=str(root / ".hermes"))
     legacy = ui.home / "show-timeline"
@@ -32,9 +33,18 @@ def exercise(ui, root, compact):
             details.update(parent_session_id="qa-000")
         rows.append(dict(id=f"qa-{i:03}", label=f"Session {i:03} — " + "long label " * 12,
                          state="working", details=details))
-    reply = ui.ipc(op="inventory", report=dict(source="Codex", observer="local-discovery",
-                    service="Codex", evidence="fixture", epoch=stamp, complete=True, rows=rows))
+    # Keep the synthetic discovery lease live across the native app restart.
+    report = dict(source="Codex", observer="local-discovery", service="Codex",
+                  evidence="fixture", epoch=stamp, complete=True, rows=rows)
+    reply = ui.ipc(op="inventory", report=report)
     assert not reply.get("error"), reply
+
+    def heartbeat():
+        while not stopped.wait(6):
+            reply = ui.ipc(op="inventory", report=report)
+            assert not reply.get("error"), reply
+
+    threading.Thread(target=heartbeat, daemon=True).start()
     ui.find("session-Codex-qa-119")
     ui.shot("many")
     ui.click("subsessions-Codex-qa-000")
@@ -51,7 +61,8 @@ def exercise(ui, root, compact):
     ui.find("bots-row-")
     ui.click("display")
     ui.click("bots-platform-1")
-    ui.find("bots-card-0", timeout=20)
+    # The first card can still belong to the previous platform during a refresh.
+    ui.find("Orca / Atlas", timeout=60, label=True)
     ui.click("bots-card-0")
     ui.click("display")
     ui.shot("profile")
@@ -90,6 +101,8 @@ def exercise(ui, root, compact):
     ui.click("filter-1")
     ui.click("project-0")
     ui.click("view-bots")
+    ui.click("pan-left")
+    ui.find("present")
     event = dict(schema_version=1, source_id="Claude Code", session_id="qa-001",
                  observer_id="fixture", event_id="focus", epoch=1, seq=1, request_id="id",
                  run_id="test", evidence="fixture", observed_at=datetime.now(timezone.utc).isoformat(),
@@ -101,8 +114,11 @@ def exercise(ui, root, compact):
     ui.absent("bots-close")
     ui.shot("attention")
     ui.click("dismiss")
-    ui.find("session-Claude Code-qa-001")
-    ui.click("view-bots")
+    # A queue visit is temporary. Return to the same bot view and past range.
+    ui.find("bots-row-")
+    ui.find("present")
+    ui.absent("session-Claude Code-qa-001")
+    ui.shot("attention-return")
     (ui.home / "qa-open-session.json").write_text(json.dumps(["Codex", "qa-001"]))
     ui.find("dismiss")
     ui.absent("bots-close")
@@ -121,7 +137,9 @@ if __name__ == "__main__":
     for size, lang in [("compact", "ko"), ("wide", "en")]:
         with tempfile.TemporaryDirectory(prefix="aitm-timeline-", dir="/tmp") as tmp, ForegroundCheck() as fg:
             ui = Journey(Path(tmp), args.bin_dir.resolve(), fg, lang, size, args.captures / size)
+            stopped = threading.Event()
             try:
-                exercise(ui, Path(tmp), size == "compact")
+                exercise(ui, Path(tmp), size == "compact", stopped)
             finally:
+                stopped.set()
                 ui.stop()

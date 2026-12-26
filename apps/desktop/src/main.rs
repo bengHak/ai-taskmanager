@@ -109,7 +109,11 @@ struct Board {
     editing: bool,
     root: FocusHandle,
     row_focus: BTreeMap<Key, FocusHandle>,
+    filter_focus: [FocusHandle; 4],
     inspector_scroll: ScrollHandle,
+    reading: BTreeMap<Key, detail::Reading>,
+    visit: Option<monitor::Visit>,
+    restored_query: Option<String>,
     group_filters: monitor::MonitorGroupFilters,
     collapsed_projects: BTreeSet<String>,
     range_menu: bool,
@@ -117,6 +121,8 @@ struct Board {
     filtered_scroll: ScrollHandle,
     collapsed_parents: BTreeSet<Key>,
     source: Option<String>,
+    model: Option<String>,
+    inspector_split: usage::split::Split,
     display: bool,
     show_prompts: bool,
     #[cfg(target_os = "macos")]
@@ -193,27 +199,53 @@ impl Board {
                 }
             }),
             c.observe_window_activation(w, |b, w, c| {
-                if !w.is_window_active() && b.usage.cancel_resize() {
+                if !w.is_window_active() && (b.usage.cancel_resize() | b.inspector_split.cancel()) {
                     c.notify();
                 }
             }),
-            c.observe_in(feed, w, |b, feed, _, c| {
+            c.observe_in(feed, w, |b, feed, w, c| {
                 let feed = feed.read(c);
                 let reconnected = b.status.is_some() && feed.status.is_none();
+                let changed = b.data.sessions_rev != feed.data.sessions_rev;
+                let anchor = changed.then(|| b.explorer_anchor(c)).flatten();
+                let prior = if changed && b.page == Page::Monitor && !b.bots.active {
+                    b.selected
+                        .as_ref()
+                        .filter(|k| feed.data.get_session(&k.0, &k.1).is_none())
+                        .and_then(|k| b.visible_keys(c).iter().position(|id| id == k))
+                } else {
+                    None
+                };
                 b.data = feed.data.clone();
-                if b.page == Page::Monitor && b.selected.is_some() && b.chosen().is_none() {
-                    b.selected = None;
-                    b.detail = false;
-                    b.bots.project_detail = None;
-                    b.chat.clear();
-                }
-                #[cfg(target_os = "macos")]
-                b.project_permissions();
                 b.prompts = feed.prompts.clone();
                 b.tool_calls_revision = feed.tool_calls_revision;
                 b.status = feed.status.clone();
                 b.received = feed.received;
                 b.link = feed.link;
+                if changed {
+                    b.sync_bot_models(c);
+                    b.reading
+                        .retain(|(src, id), _| b.data.get_session(src, id).is_some());
+                    if let Some(anchor) = anchor {
+                        b.restore_anchor(anchor, w, c);
+                    }
+                }
+                if b.page == Page::Monitor && b.selected.is_some() && b.chosen().is_none() {
+                    b.selected = None;
+                    b.detail = false;
+                    b.bots.project_detail = None;
+                    b.chat.clear();
+                    if !b.restore_visit(w, c)
+                        && let Some(i) = prior
+                    {
+                        let keys = b.visible_keys(c);
+                        b.selected = keys.get(i.min(keys.len().saturating_sub(1))).cloned();
+                        b.sync_selected_row(w, c);
+                    }
+                    b.notice = tr(Msg::MainNoticeSessionNoLongerObserved).into();
+                }
+                #[cfg(target_os = "macos")]
+                b.project_permissions();
                 if b.status.is_some() {
                     b.summaries.disconnect();
                 } else {
@@ -241,6 +273,13 @@ impl Board {
             }),
             c.subscribe(&search, |b, _, e: &InputEvent, c| {
                 if matches!(e, InputEvent::Change) {
+                    if b.restored_query
+                        .take()
+                        .is_some_and(|query| query == b.search.read(c).value().as_str())
+                    {
+                        return;
+                    }
+                    b.visit = None;
                     b.clear_return_notice();
                     b.detail = false;
                     if !matches!(b.page, Page::History | Page::Performance) {
@@ -321,7 +360,11 @@ impl Board {
             editing: false,
             root,
             row_focus: BTreeMap::new(),
+            filter_focus: std::array::from_fn(|_| c.focus_handle().tab_stop(true)),
             inspector_scroll: ScrollHandle::new(),
+            reading: Default::default(),
+            visit: None,
+            restored_query: None,
             group_filters: monitor::MonitorGroupFilters::default(),
             collapsed_projects: BTreeSet::new(),
             range_menu: false,
@@ -329,6 +372,8 @@ impl Board {
             filtered_scroll: ScrollHandle::new(),
             collapsed_parents: BTreeSet::new(),
             source: None,
+            model: None,
+            inspector_split: usage::split::Split::inspector(),
             display: false,
             show_prompts: settings::prompts_enabled(),
             #[cfg(target_os = "macos")]
@@ -912,27 +957,21 @@ impl Board {
         if self.page == Page::Usage {
             self.usage.detail = None;
         }
-        let session_changed = self.selected.as_ref() != Some(&key);
-        if session_changed {
+        // Moving the list cursor changes selected before Enter opens the inspector.
+        // Use the bound detail key when parking per-session reading state.
+        if self.tool_calls.session.key.as_ref() != Some(&key) {
             self.chrome_prompt = None;
-        }
-        if session_changed || !self.detail {
-            self.chat.clear();
-            self.tool_calls.on_session_selected(Some(key.clone()));
+            self.remember_detail();
+            self.resume_detail(&key);
         }
         if !self.detail {
             self.detail_expanded = false;
         }
-        self.detail_messages = false;
-        self.inspected_step = None;
         self.selected = Some(key);
         if self.chosen().is_some_and(|s| s.browser_site().is_some()) {
             self.refresh_chrome_host();
         }
         self.detail = true;
-        self.show_all_events = false;
-        self.event_limit = detail::EVENT_PAGE_SIZE;
-        self.inspector_scroll.set_offset(Point::default());
         self.editing = false;
         self.notice.clear();
     }
@@ -943,11 +982,13 @@ impl Board {
         }
     }
     fn go(&mut self, page: Page) {
+        self.visit = None;
         self.bots.active = false;
         self.bots.overview = false;
         self.host_review = None;
         self.clear_return_notice();
         if self.page == Page::Usage && page != Page::Usage {
+            self.usage.session_origin = None;
             self.usage.cancel_resize();
             self.dismiss_usage_dates();
             self.stop_usage_subscriptions();
@@ -965,8 +1006,13 @@ impl Board {
     fn close_detail(&mut self, w: &mut Window, c: &mut Context<Self>) {
         self.clear_return_notice();
         self.detail = false;
-        self.show_all_events = false;
         self.editing = false;
+        if self.restore_visit(w, c) {
+            return;
+        }
+        if self.restore_jump(w, c) {
+            return;
+        }
         if matches!(self.page, Page::History | Page::ToolCalls | Page::Usage) {
             // The focused row may have been virtualized out of the tree.
             self.root.focus(w, c);
@@ -1105,10 +1151,20 @@ impl Board {
             c.notify();
         }
     }
+    fn available_width(&self, viewport: f32, open: bool) -> f32 {
+        if open && viewport >= COMPACT_BREAKPOINT {
+            self.inspector_split
+                .current()
+                .unwrap_or_else(|| board_available_width(viewport, true))
+        } else {
+            viewport.max(0.)
+        }
+    }
     fn clear(&mut self, w: &mut Window, c: &mut Context<Self>) {
         self.group_filters.clear();
         self.share_project_status(c);
         self.source = None;
+        self.model = None;
         self.search.update(c, |s, c| s.set_value("", w, c));
     }
     fn focus_search(&mut self, w: &mut Window, c: &mut Context<Self>) {
@@ -1137,6 +1193,43 @@ impl Board {
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, c: &mut Context<Self>) {
         let k = &e.keystroke;
         let key = k.key.as_str();
+        if !k.modifiers.modified() && self.inspector_split.key(key, w) {
+            c.stop_propagation();
+            c.notify();
+            return;
+        }
+        if self.page == Page::Monitor
+            && !k.modifiers.platform
+            && !k.modifiers.control
+            && !k.modifiers.alt
+            && !self.editing
+            && self.host_review.is_none()
+        {
+            if key == "tab" && !self.search.focus_handle(c).is_focused(w) {
+                if k.modifiers.shift {
+                    w.focus_prev(c);
+                } else {
+                    w.focus_next(c);
+                }
+                c.stop_propagation();
+                c.notify();
+                return;
+            }
+            if matches!(key, "enter" | "space")
+                && !k.modifiers.shift
+                && let Some(index) = self.filter_focus.iter().position(|h| h.is_focused(w))
+            {
+                if !e.is_held {
+                    self.toggle_timeline_filter(
+                        [None, Some(monitor::RUNNING_GROUP), Some(0), Some(2)][index],
+                        c,
+                    );
+                }
+                c.stop_propagation();
+                c.notify();
+                return;
+            }
+        }
         if self.bots.active
             && self.page == Page::Monitor
             && !k.modifiers.platform
@@ -1210,7 +1303,7 @@ impl Board {
                         Page::History => self.history.key(key),
                         Page::ToolCalls => self.tool_calls.global.scroll_key(
                             key,
-                            board_available_width(f32::from(w.viewport_size().width), self.detail)
+                            self.available_width(f32::from(w.viewport_size().width), self.detail)
                                 < COMPACT_BREAKPOINT,
                             w,
                         ),
@@ -1512,14 +1605,31 @@ impl Render for Board {
         if full_detail && self.row_focus.values().any(|f| f.is_focused(w)) {
             self.root.focus(w, c);
         }
-        let mut center = row().items_stretch().gap_0().flex_1().min_h_0().min_w_0();
+        let split = !full_detail
+            && self.page != Page::Onboarding
+            && (self.detail
+                || (self.page == Page::Monitor
+                    && (self.bot_detail_open() || self.bots.overview && !compact)));
+        let left = if split {
+            self.inspector_split.left_width(viewport_width)
+        } else {
+            self.inspector_split.hide();
+            viewport_width
+        };
+        let mut center = row()
+            .relative()
+            .items_stretch()
+            .gap_0()
+            .flex_1()
+            .min_h_0()
+            .min_w_0();
         if !full_detail {
             let content = match self.page {
                 Page::Onboarding => self.onboarding_page(compact, c),
                 Page::Monitor => self.monitor(compact, w, c),
                 Page::History => self.history(compact, c),
                 Page::Performance => self.performance(viewport_width, compact, c),
-                Page::Usage => self.usage_page(viewport_width, compact, w, c),
+                Page::Usage => self.usage_page(left, compact, w, c),
                 Page::ToolCalls => {
                     self.tool_calls_page(viewport_width, viewport_height, compact, c)
                 }
@@ -1532,7 +1642,11 @@ impl Render for Board {
         {
             center = center.child(
                 self.monitor_side_panel(c)
-                    .w(px(detail_sidebar_width(viewport_width)))
+                    .w(px(if compact {
+                        viewport_width
+                    } else {
+                        viewport_width - left
+                    }))
                     .flex_none(),
             );
         }
@@ -1544,13 +1658,16 @@ impl Render for Board {
             center = center.child(if full_detail {
                 self.inspector(&s, viewport_width, compact, w, c).flex_1()
             } else {
-                let width = detail_sidebar_width(viewport_width);
+                let width = viewport_width - left;
                 self.inspector(&s, width - 1., compact, w, c)
                     .w(px(width))
                     .flex_none()
                     .border_l_1()
                     .border_color(rgb(LINE))
             });
+        }
+        if split {
+            center = self.inspector_split.finish_panes(center, left, w, c);
         }
         let mut root = with_font_fallbacks(
             col()
@@ -1605,6 +1722,24 @@ impl Render for Board {
                 plural(Msg::CommonSessionCountOne, Msg::CommonSessionCountOther, n)
             }
         };
+        let focused = (self.page == Page::Monitor
+            && !self.bots.active
+            && !full_detail
+            && w.last_input_was_keyboard())
+        .then(|| {
+            let ((source, id), _) = self
+                .row_focus
+                .iter()
+                .find(|(_, handle)| handle.is_focused(w))?;
+            let s = self.data.get_session(source, id)?;
+            let mut info = format!("{} · {}", s.name(), monitor::project_key(s));
+            if let Some(branch) = branch_label(s) {
+                info.push_str(&format!(" · {branch}"));
+            }
+            Some(info)
+        })
+        .flatten();
+        let focused = self.focused_filter(w).map(str::to_owned).or(focused);
         let mut footer = row()
             .h(px(density::FOOTER_H))
             .flex_none()
@@ -1629,7 +1764,14 @@ impl Render for Board {
                 11.,
                 DIM,
             ))
-            .child(div().flex_1())
+            .child(div().flex_1().min_w_0().when_some(focused, |d, info| {
+                d.child(
+                    txt(info.clone(), 11.5, SUB)
+                        .truncate()
+                        .id("focused-session")
+                        .tooltip(tip(info)),
+                )
+            }))
             .child(mono(session_count, 11., SUB));
         root.child(center).child(footer)
     }
@@ -1674,6 +1816,8 @@ enum Route {
     Doctor,
     #[cfg(target_os = "macos")]
     Session(Key),
+    #[cfg(target_os = "macos")]
+    Attention(Key),
 }
 
 impl Route {
@@ -1683,8 +1827,15 @@ impl Route {
         #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] w: &mut Window,
         #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] c: &mut Context<Board>,
     ) {
+        #[cfg(target_os = "macos")]
+        if let Self::Attention(key) = self {
+            board.visit_attention(key, w, c);
+            return;
+        }
         board.go(Page::Monitor);
         match self {
+            #[cfg(target_os = "macos")]
+            Self::Attention(_) => unreachable!(),
             Self::Monitor => {
                 if board.bots.preferred {
                     board.show_bots(c);

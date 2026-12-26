@@ -263,6 +263,8 @@ class Journey:
             self.shot("02-connected")
         a = self.driver(SESSION)
         self.click(self.loc["nav.monitor"])
+        # The default running filter excludes this explicit permission wait.
+        self.click("filter-all")
         self.find(SESSION, True, label=True)
         self.shot("03-observation")
         assert not self.find("permission-allow-", timeout=0)

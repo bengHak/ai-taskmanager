@@ -14,6 +14,19 @@ use aitm::usage::{
 const AUTO_TRACK_INTERVAL_SEC: i64 = 900; // 15 minutes
 const CYCLE_MATCH_TOLERANCE_SEC: i64 = 120;
 
+fn quota_now() -> i64 {
+    #[cfg(all(target_os = "macos", feature = "visual-tests"))]
+    if let Some(at) = qa_clock() {
+        // A separate clock lets a passive fixture advance a subscription cycle.
+        return aitm::ipc::dir()
+            .ok()
+            .and_then(|dir| std::fs::read_to_string(dir.join("qa-quota-sec")).ok())
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(at / 1000);
+    }
+    chrono::Utc::now().timestamp()
+}
+
 fn provider_key(p: Provider) -> &'static str {
     match p {
         Provider::Codex => "codex",
@@ -200,7 +213,7 @@ impl Priority {
             Risk::Insufficient => (Msg::QuotaInsufficient, SUB),
             Risk::Measured => (Msg::QuotaMeasured, SUB),
         };
-        let now = chrono::Utc::now().timestamp();
+        let now = quota_now();
         let when = |ts| {
             format!(
                 "{} ({})",
@@ -211,10 +224,16 @@ impl Priority {
         let label = format!("{name} · {display} · {scope} {window_name} · {pct:.1}%");
         let mut details = fmt(Msg::UsageQuotaResetAtLine, &[("ts", &when(reset))]);
         if let Risk::BeforeReset(ts) = risk {
-            details = format!("{}   ·   {details}", when(ts));
+            let gap = super::quota_breakdown::countdown(reset, ts);
+            let early = fmt(Msg::UsageEarly, &[("gap", &gap)]);
+            details = format!("{} · {early} · {details}", local_time(ts));
         }
         let checked_label = format!("{} {}", tr(Msg::UsageSubLastChecked), local_time(checked));
-        let ax = format!("{} · {label} · {details} · {checked_label}", tr(title));
+        let ax = format!(
+            "{} · {label} · {details} · {checked_label} · {}",
+            tr(title),
+            tr(Msg::QuotaAllProviders)
+        );
         let tip_text = ax.clone();
         let btn = raw_control("quota-priority", ax, false, c, move |b, _, _| {
             let card = b.usage.quota.card(provider);
@@ -224,8 +243,7 @@ impl Priority {
                         account(s) == identity
                             && s.checked_at == checked
                             && s.windows.contains(&window)
-                            && assessment(provider, s, &window, &[], chrono::Utc::now().timestamp())
-                                .is_some()
+                            && assessment(provider, s, &window, &[], quota_now()).is_some()
                     })
             }) {
                 return;
@@ -255,6 +273,7 @@ impl Priority {
                         .gap(px(6.))
                         .w_full()
                         .flex_wrap()
+                        .child(txt(tr(Msg::QuotaAllProviders), 11., SUB))
                         .child(tag(tr(title), color))
                         .child(txt(label, 11.5, TEXT).whitespace_normal().max_w_full())
                         .child(
@@ -274,6 +293,7 @@ type Overlay = (i64, i64, i64, Vec<(f32, f32)>);
 
 #[derive(Default)]
 struct Card {
+    session_focus: std::cell::RefCell<BTreeMap<Key, FocusHandle>>,
     last: Option<Outcome>,
     task: Option<Task<()>>,
     cancel: Cancel,
@@ -380,6 +400,19 @@ impl State {
         }
     }
 
+    pub(super) fn session_focus(
+        &self,
+        p: Provider,
+        session: &Key,
+        c: &Context<Board>,
+    ) -> FocusHandle {
+        self.card(p)
+            .session_focus
+            .borrow_mut()
+            .entry(session.clone())
+            .or_insert_with(|| c.focus_handle().tab_stop(true))
+            .clone()
+    }
     pub(super) fn is_checking(&self, p: Provider) -> bool {
         self.card(p).task.is_some()
     }
@@ -560,11 +593,23 @@ impl Board {
                 .background_executor()
                 .spawn(async move {
                     let out = api::read(p, prior, cancel);
-                    let checked_at = chrono::Utc::now().timestamp();
+                    let checked_at = quota_now();
+                    #[cfg(all(target_os = "macos", feature = "visual-tests"))]
+                    let out = {
+                        let mut out = out;
+                        if qa_clock().is_some()
+                            && out.failure.is_none()
+                            && let Some(s) = &mut out.sample
+                            && !s.stale
+                        {
+                            s.checked_at = checked_at;
+                        }
+                        out
+                    };
                     if identity.is_some() && identity != out.sample.as_ref().map(account)
                         || out.failure == Some(Failure::AccountChanged)
                     {
-                        rollout_since = Some(chrono::Utc::now().timestamp());
+                        rollout_since = Some(quota_now());
                     }
                     let mut history_map: BTreeMap<String, Vec<QuotaSnapshot>> = BTreeMap::new();
                     if let Some(sample) = &out.sample {
@@ -665,6 +710,7 @@ impl Board {
                     .map(account)
                     != out.sample.as_ref().map(account);
                 if changed {
+                    card.session_focus.get_mut().clear();
                     card.expanded = false;
                     card.selected_window = None;
                 }
@@ -820,6 +866,7 @@ impl Board {
         provider: Provider,
         active_win: &api::Window,
         active_window_label: &str,
+        reading: crate::charts::quota_trajectory::Reading,
         now: i64,
         width: f32,
         w: &Window,
@@ -898,7 +945,7 @@ impl Board {
             &[],
             Some(active_window_label),
             &active_key,
-            active_win.used_percent,
+            reading,
             traj.as_ref(),
             &local_bins,
             width,
@@ -909,7 +956,7 @@ impl Board {
     }
 
     pub(super) fn subscriptions(&mut self, width: f32, w: &Window, c: &mut Context<Self>) -> Div {
-        let now = chrono::Utc::now().timestamp();
+        let now = quota_now();
         self.maybe_auto_refresh_subscriptions(now, c);
 
         let chart_width = if width >= split::MIN_WIDTH {
@@ -1044,6 +1091,52 @@ impl Board {
                     .or(visible.first())
                     .map(|v| v.0)
             });
+        // Anchored above both scroll views so expanding a provider cannot move the switcher.
+        let switcher = (width < 1120. && visible.len() > 1).then(|| {
+            let mut tabs = row()
+                .w_full()
+                .flex_none()
+                .px(px(12.))
+                .py(px(4.))
+                .gap(px(4.))
+                .bg(rgb(SURFACE_DIM))
+                .child(txt(tr(Msg::QuotaJump), 11.5, SUB).flex_none());
+            for (i, (provider, name, ..)) in visible.iter().enumerate() {
+                let provider = *provider;
+                let active = selected == Some(provider);
+                tabs = tabs.child(
+                    control(
+                        format!("quota-switch-{provider:?}"),
+                        *name,
+                        active,
+                        c,
+                        move |b, _, _| {
+                            b.usage.location.quota_provider = Some(provider);
+                            b.usage.sub_scroll.scroll_to_top_of_item(i);
+                            b.usage.chart_scroll.scroll_to_top_of_item(i);
+                        },
+                    )
+                    .debug_selector(move || format!("quota-switch-{provider:?}"))
+                    .aria_selected(active)
+                    .flex_1()
+                    .min_w_0()
+                    .justify_center()
+                    .gap(px(5.))
+                    .tooltip(tip(*name))
+                    .child(provider_icon::icon_svg(
+                        provider_icon::resolve(name, None),
+                        14.,
+                    ))
+                    .child(
+                        txt(*name, 11.5, if active { ACCENT } else { SUB })
+                            .min_w_0()
+                            .flex_shrink_1()
+                            .truncate(),
+                    ),
+                );
+            }
+            tabs
+        });
         for (index, (provider, name, checked_at, has_no_sample, checking, failure, sample)) in
             visible.into_iter().enumerate()
         {
@@ -1064,7 +1157,7 @@ impl Board {
                 });
                 let label = format!("{name} · {target}");
                 let mut heading = strip()
-                    .bg(rgb(if active && chart_width.is_some() && !untouched {
+                    .bg(rgb(if active && !untouched {
                         SELECTED
                     } else {
                         SURFACE_DIM
@@ -1120,23 +1213,6 @@ impl Board {
             };
             let mut head = provider_header(false);
             let plot_head = chart_width.map(|_| provider_header(true));
-            if let Some(s) = &sample
-                && (s.stale || s.checked_at > now || now.saturating_sub(s.checked_at) > 300)
-            {
-                head = head.child(
-                    txt(
-                        format!(
-                            "{} · {}",
-                            tr(Msg::UsageSubStaleResult),
-                            local_time(s.checked_at)
-                        ),
-                        11.,
-                        AMBER,
-                    )
-                    .whitespace_normal()
-                    .max_w_full(),
-                );
-            }
             if let Some(ts) = checked_at
                 && has_no_sample
             {
@@ -1168,8 +1244,29 @@ impl Board {
                     content = content.child(warning.child(txt(reason(f), 12., AMBER)));
                 }
                 if let Some(s) = &sample {
-                    content =
-                        content.child(self.subscription_data(provider, s, now, &mut pair, w, c));
+                    let mut display = s.clone();
+                    display.stale |= failure.is_some()
+                        || s.checked_at > now
+                        || now.saturating_sub(s.checked_at) > 300;
+                    if display.stale {
+                        let text = format!(
+                            "{} · {} {}",
+                            tr(Msg::UsageCurrentUnknown),
+                            tr(Msg::UsageLastSample),
+                            local_time(s.checked_at)
+                        );
+                        content = content.child(
+                            txt(text.clone(), 12., AMBER)
+                                .id(format!("quota-unverified-{provider:?}"))
+                                .role(Role::Label)
+                                .aria_label(text)
+                                .px(px(14.))
+                                .py(px(4.))
+                                .whitespace_normal(),
+                        );
+                    }
+                    content = content
+                        .child(self.subscription_data(provider, &display, now, &mut pair, w, c));
                 }
             } else if !checking {
                 content = content.child(
@@ -1278,6 +1375,7 @@ impl Board {
             .bg(rgb(BG))
             .child(self.usage_header(false, c))
             .child(self.quota_controls(c))
+            .children(switcher)
             .children(best.map(|v| v.render(c)))
             .child(line())
             .child(panes)

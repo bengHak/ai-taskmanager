@@ -292,39 +292,39 @@ pub fn clock(t: i64) -> String {
         .unwrap_or_default()
 }
 use super::*;
-pub const BG: u32 = 0x10141a;
-pub const SURFACE_DIM: u32 = 0x12171e;
-pub const SURFACE: u32 = 0x141920;
-#[cfg(target_os = "macos")]
-pub const ELEVATED: u32 = 0x181f28;
-pub const HEADER_ELEVATED: u32 = 0x182029;
-pub const RAISED: u32 = 0x1b222b;
-pub const KBD_BG: u32 = 0x1c242e;
-pub const TRACK: u32 = 0x202934;
-pub const HOVER: u32 = 0x202a33;
-pub const SELECTED: u32 = 0x1c3439;
-pub const BORDER_SUBTLE: u32 = 0x242e39;
-pub const LINE: u32 = 0x26303c;
-pub const BORDER_CARD: u32 = 0x28323f;
-pub const BORDER_NODE: u32 = 0x2d3845;
-pub const CONTROL_BORDER: u32 = 0x354352;
+pub const BG: u32 = 0x101722;
+pub const SURFACE_DIM: u32 = 0x141f2f;
+pub const SURFACE: u32 = 0x172436;
+pub const ELEVATED: u32 = 0x1b2a3e;
+pub const HEADER_ELEVATED: u32 = 0x1e3046;
+pub const RAISED: u32 = 0x203047;
+pub const KBD_BG: u32 = 0x19283d;
+pub const TRACK: u32 = 0x26364b;
+pub const FOCUS: u32 = 0x275366;
+pub const HOVER: u32 = 0x253951;
+pub const SELECTED: u32 = 0x1c414a;
+pub const BORDER_SUBTLE: u32 = 0x233247;
+pub const LINE: u32 = 0x2b3c53;
+pub const BORDER_CARD: u32 = 0x30415a;
+pub const BORDER_NODE: u32 = 0x334860;
+pub const CONTROL_BORDER: u32 = 0x3c5068;
 #[cfg(target_os = "macos")]
 pub const EDGE_IDLE: u32 = 0x4c5c6e;
-pub const ACCENT: u32 = 0x78ddd1;
+pub const ACCENT: u32 = 0x71ded0;
 #[cfg(target_os = "macos")]
 pub const ACCENT_INK: u32 = 0x0d1419;
-pub const TEXT: u32 = 0xeaf0f4;
+pub const TEXT: u32 = 0xeef4fc;
 pub const TEXT_SOFT: u32 = 0xdce6ee;
-pub const SUB: u32 = 0xc2cfd9;
-pub const PROMPT: u32 = 0x97a8b6;
-pub const MUTED: u32 = 0x9aabba;
-pub const DIM: u32 = 0x92a4b4;
-pub const GREEN: u32 = 0x57d49a;
+pub const SUB: u32 = 0xc7d5e5;
+pub const PROMPT: u32 = 0xb0c1d4;
+pub const MUTED: u32 = 0xa3b6cc;
+pub const DIM: u32 = 0x99aec6;
+pub const GREEN: u32 = 0x79ddac;
 pub const GREEN_SOFT: u32 = 0x85e8ba;
 pub const BLUE: u32 = 0x57d3f5;
 pub const VIOLET: u32 = 0xb3b8f9;
 pub const VIOLET_SOFT: u32 = 0xced2fc;
-pub const AMBER: u32 = 0xf0b24a;
+pub const AMBER: u32 = 0xffc57e;
 pub const AMBER_SOFT: u32 = 0xf7cc7d;
 pub const RED: u32 = 0xef7379;
 pub const RED_SOFT: u32 = 0xf9a8ac;
@@ -346,7 +346,7 @@ pub mod density {
     pub const STATUS_PILL_PY: f32 = 2.;
     pub const STATUS_PILL_TEXT: f32 = 11.5;
     pub const CARD_PAD: f32 = 10.;
-    pub const CARD_RADIUS: f32 = 10.;
+    pub const CARD_RADIUS: f32 = 7.;
     pub const CARD_GAP: f32 = 8.;
     pub const PAGE_PAD_X: f32 = 14.;
     pub const PAGE_PAD_X_COMPACT: f32 = 10.;
@@ -354,11 +354,12 @@ pub mod density {
     pub const SECTION_MT: f32 = 8.;
     pub const SECTION_MB: f32 = 2.;
 
-    pub const TIMELINE_GROUP_H: f32 = 30.;
+    pub const TIMELINE_GROUP_H: f32 = 28.;
     pub const TIMELINE_RULER_H: f32 = 32.;
     pub const TIMELINE_ROW_BASE: f32 = 36.;
-    pub const TIMELINE_ROW_SUMMARY: f32 = 52.;
-    pub const TIMELINE_BAR_H: f32 = 4.;
+    pub const TIMELINE_ROW_SUMMARY: f32 = 46.;
+    pub const TIMELINE_GROUP_GAP: f32 = 4.;
+    pub const TIMELINE_BAR_H: f32 = 5.;
 
     pub const PERF_ROW_H: f32 = 38.;
     pub const PERF_SPARKLINE_H: f32 = 14.;
@@ -386,7 +387,7 @@ pub mod density {
     pub const ATTENTION_FOOTER_H: f32 = 32.;
 }
 
-pub fn session_folder_prefix(s: &Session) -> Option<&str> {
+pub fn session_folder(s: &Session) -> Option<&str> {
     let project = s.local.as_ref()?.project.as_deref()?;
     let folder = std::path::Path::new(project.trim())
         .file_name()?
@@ -395,6 +396,11 @@ pub fn session_folder_prefix(s: &Session) -> Option<&str> {
     if folder.is_empty() || folder.chars().any(char::is_control) {
         return None;
     }
+    Some(folder)
+}
+
+pub fn session_folder_prefix(s: &Session) -> Option<&str> {
+    let folder = session_folder(s)?;
     let already_prefixed = s
         .name()
         .strip_prefix(folder)
@@ -457,10 +463,11 @@ pub fn branch_label(s: &Session) -> Option<&str> {
 
 pub fn tone(p: Phase) -> u32 {
     match p {
-        Phase::Active | Phase::Generating | Phase::Submitted => GREEN,
+        Phase::Active | Phase::Generating | Phase::Submitted => ACCENT,
         Phase::Waiting | Phase::Blocked | Phase::AgentWaiting => AMBER,
         Phase::Tool => VIOLET,
-        Phase::Completed | Phase::Ready => BLUE,
+        Phase::Completed => GREEN,
+        Phase::Ready => BLUE,
         Phase::Gap | Phase::Failed | Phase::Interrupted => RED,
         _ => MUTED,
     }
@@ -531,6 +538,7 @@ pub fn txt(t: impl Into<SharedString>, sz: f32, c: u32) -> Div {
     div()
         .flex_none()
         .text_size(px(sz))
+        .font_features(tabular())
         .text_color(rgb(c))
         .child(Text::new(id, t.into()))
 }
@@ -545,6 +553,17 @@ pub fn mono(t: impl Into<SharedString>, sz: f32, c: u32) -> Div {
 }
 pub fn title(t: impl Into<SharedString>) -> Div {
     txt(t, 15.5, TEXT).font_weight(FontWeight::SEMIBOLD)
+}
+pub fn waiting_count(n: usize) -> Div {
+    row()
+        .flex_none()
+        .gap(px(4.))
+        .child(glyph("circle-alert", AMBER, 12.))
+        .child(txt(
+            format!("{} {n}", tr(Msg::CommonNeedsResponse)),
+            11.5,
+            AMBER,
+        ))
 }
 pub fn dot(c: u32) -> Div {
     div().flex_none().size(px(6.)).rounded_full().bg(rgb(c))
@@ -639,11 +658,29 @@ pub fn verified_browser_origin(s: &Session) -> Option<String> {
         .next()?;
     Some(format!("Chrome · {host}"))
 }
+/// One interaction vocabulary for keyboard, pointer and retained selection.
+/// Keep strokes inside the existing cell to avoid moving virtual rows.
+pub fn data_row(row: Control, index: usize, selected: bool) -> Control {
+    row.aria_selected(selected)
+        .rounded_none()
+        .border_0()
+        .border_b_1()
+        .border_color(rgb(if selected { ACCENT } else { BORDER_SUBTLE }))
+        .bg(rgb(if selected {
+            SELECTED
+        } else if index % 2 == 1 {
+            SURFACE_DIM
+        } else {
+            BG
+        }))
+        .when(!selected, |row| row.hover(|s| s.bg(rgb(HOVER))))
+        .focus_visible(|s| s.border_color(rgb(TEXT)).bg(rgb(FOCUS)))
+}
 pub fn table_heading() -> Div {
     row()
         .flex_none()
         .h(px(density::TABLE_HEADER_H))
-        .bg(rgb(SURFACE_DIM))
+        .bg(rgb(HEADER_ELEVATED))
         .border_b_1()
         .border_color(rgb(BORDER_SUBTLE))
 }
@@ -737,7 +774,7 @@ pub fn raw_control(
         .aria_label(label)
         .focusable()
         .tab_stop(true)
-        .focus_visible(|s| s.border_color(rgb(ACCENT)))
+        .focus_visible(|s| s.border_color(rgb(TEXT)).bg(rgb(SELECTED)))
         .h(px(density::CONTROL_H))
         .flex_none()
         .rounded(px(6.))
@@ -799,8 +836,30 @@ pub fn scroll(id: &'static str, content: Div) -> Stateful<Div> {
         .overflow_y_scroll()
         .child(content)
 }
+pub fn qa_clock() -> Option<i64> {
+    #[cfg(all(target_os = "macos", feature = "visual-tests"))]
+    {
+        static CLOCK: std::sync::LazyLock<Option<i64>> = std::sync::LazyLock::new(|| {
+            if background_qa() && std::env::var_os("AITM_QA_CAPTURE").is_some() {
+                std::env::var("AITM_QA_CLOCK_MS").ok()?.parse().ok()
+            } else {
+                None
+            }
+        });
+        *CLOCK
+    }
+    #[cfg(not(all(target_os = "macos", feature = "visual-tests")))]
+    None
+}
+
 pub fn now() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    qa_clock().unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
+}
+
+pub fn usage_now() -> chrono::DateTime<chrono::Utc> {
+    qa_clock()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .unwrap_or_else(chrono::Utc::now)
 }
 
 #[cfg(test)]
@@ -942,14 +1001,15 @@ mod tests {
         const { assert!(density::USAGE_CLIENT_H >= 32.) };
         const { assert!(density::PERF_ROW_H >= 38.) };
         const { assert!(density::TIMELINE_ROW_BASE >= 36.) };
-        const { assert!(density::TIMELINE_ROW_SUMMARY >= 52.) };
+        const { assert!(density::TIMELINE_ROW_SUMMARY >= 44.) };
 
         let timeline_chrome = global_chrome
             + density::TOOLBAR_H
             + density::TIMELINE_RULER_H
             + 8.
             + 4. * density::TIMELINE_GROUP_H
-            + 3. * 16.;
+            + 3. * density::TIMELINE_GROUP_GAP;
+        assert!(timeline_chrome + 5. + 12. * density::TIMELINE_ROW_SUMMARY <= 900.);
         let nine_demo_rows = 7. * density::TIMELINE_ROW_BASE + 2. * density::TIMELINE_ROW_SUMMARY;
         assert!(
             timeline_chrome + nine_demo_rows < 800.,

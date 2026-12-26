@@ -18,10 +18,10 @@ fn color(b: &Bot) -> u32 {
 }
 fn state(s: State) -> (&'static str, u32) {
     let (m, col) = match s {
-        State::Running => (Msg::CommonRunning, GREEN),
+        State::Running => (Msg::CommonRunning, ACCENT),
         State::NeedsYou => (Msg::BotsReview, AMBER),
         State::Waiting => (Msg::BotsExternal, VIOLET),
-        State::Done => (Msg::CommonCompleted, ACCENT),
+        State::Done => (Msg::CommonCompleted, GREEN),
         State::Failed => (Msg::CommonFailed, RED),
         State::Stopped => (Msg::BotsStopped, SUB),
         State::Unknown => (Msg::BotsUnverified, MUTED),
@@ -231,6 +231,9 @@ pub(super) struct View {
     collapsed: BTreeSet<String>,
     cursor: Option<(String, String, Option<String>)>,
     last_query: String,
+    provider: Option<String>,
+    model: Option<String>,
+    matching_sessions: BTreeSet<Key>,
     started: bool,
     action_revision: u64,
 
@@ -364,6 +367,15 @@ impl View {
             tr(label)
         ))
     }
+    fn matches_session(&self, provider: Option<&String>, id: Option<&String>) -> bool {
+        self.provider.as_ref().is_none_or(|p| Some(p) == provider)
+            && (self.model.is_none()
+                || provider.zip(id).is_some_and(|(source, id)| {
+                    self.matching_sessions
+                        .contains(&(source.clone(), id.clone()))
+                }))
+    }
+
     fn rebuild(&mut self, query: &str, selected: Option<(String, String)>) {
         self.last_query = query.into();
         self.total = 0;
@@ -385,6 +397,13 @@ impl View {
                 let own = self.bot.as_ref().is_none_or(|s| s == &bot.key);
                 let bot_match = query.is_empty() || bot.name.to_lowercase().contains(query);
                 for (t, task) in bot.tasks.iter().enumerate() {
+                    if !self.matches_session(task.provider.as_ref(), task.session.as_ref())
+                        && !task.runs.iter().any(|run| {
+                            self.matches_session(run.provider.as_ref(), run.session.as_ref())
+                        })
+                    {
+                        continue;
+                    }
                     let key = Ref { p, b, t };
                     let sender = self.sender(key);
                     if !own && !sender.is_some_and(|s| self.bot.as_ref() == Some(&s.key)) {
@@ -470,6 +489,9 @@ impl View {
                         if !self.history && !matches!(r.state, State::Running | State::NeedsYou) {
                             continue;
                         }
+                        if !self.matches_session(r.provider.as_ref(), r.session.as_ref()) {
+                            continue;
+                        }
                         if !worker_ids.insert((key.p, key.b, &r.id)) {
                             continue;
                         }
@@ -508,7 +530,12 @@ impl View {
                 .iter()
                 .take_while(|e| (e.key.p, e.key.b) == (key.p, key.b))
                 .count();
-            let height = density::TIMELINE_GROUP_H + if first == 0 { 0. } else { 16. };
+            let height = density::TIMELINE_GROUP_H
+                + if first == 0 {
+                    0.
+                } else {
+                    density::TIMELINE_GROUP_GAP
+                };
             lines.push(Line::Header(key, count));
             tops.push(tops.last().unwrap() + height);
             if !self.collapsed.contains(&self.get(key).0.key) {
@@ -572,7 +599,10 @@ impl Board {
     pub(super) fn show_bots(&mut self, c: &mut Context<Self>) {
         self.bots.active = true;
         self.bots.generation += 1;
-        if self.query(c) != self.bots.last_query {
+        if self.query(c) != self.bots.last_query
+            || self.source != self.bots.provider
+            || self.model != self.bots.model
+        {
             self.refresh_bot_filter(c);
         }
         if self.bots.started {
@@ -705,7 +735,35 @@ impl Board {
         }
         c.notify();
     }
+    // A provider is required to join a bot execution to a monitored model.
+    // IDs alone can be reused by other clients.
+    pub(super) fn sync_bot_models(&mut self, c: &Context<Self>) {
+        if !self.bots.active || self.model.is_none() {
+            return;
+        }
+        let matches = self.matching_bot_sessions();
+        if self.bots.matching_sessions != matches {
+            self.bots.matching_sessions = matches;
+            self.bots.rebuild(&self.query(c), self.bots.identity());
+        }
+    }
+
+    fn matching_bot_sessions(&self) -> BTreeSet<Key> {
+        let Some(model) = self.model.as_deref() else {
+            return BTreeSet::new();
+        };
+        self.data
+            .sessions
+            .iter()
+            .filter(|s| s.current_model() == Some(model))
+            .map(|s| (s.source.clone(), s.id.clone()))
+            .collect()
+    }
+
     pub(super) fn refresh_bot_filter(&mut self, c: &Context<Self>) {
+        self.bots.provider.clone_from(&self.source);
+        self.bots.model.clone_from(&self.model);
+        self.bots.matching_sessions = self.matching_bot_sessions();
         let q = self.query(c);
         self.bots.reset();
         self.bots.rebuild(&q, None);
@@ -791,6 +849,18 @@ impl Board {
             .child(bar)
             .when(!v.cards.is_empty(), |p| p.child(self.bot_cards(width, c)))
     }
+    fn activate_bot_card(&mut self, index: usize, expected: &str, c: &Context<Self>) {
+        // A delayed activation must never select the replacement at that slot.
+        let Some(&(p, b)) = self.bots.cards.get(index) else {
+            return;
+        };
+        if self.bots.bot_at(p, b).key != expected {
+            return;
+        }
+        self.bots.bot = (self.bots.bot.as_deref() != Some(expected)).then(|| expected.to_owned());
+        self.refresh_bot_filter(c);
+    }
+
     fn bot_cards(&self, width: f32, c: &Context<Self>) -> Div {
         let v = &self.bots;
         let page = (((width - 96.) / 218.) as usize).clamp(2, 7);
@@ -867,10 +937,7 @@ impl Board {
                     ),
                     on,
                     c,
-                    move |b, _, c| {
-                        b.bots.bot = if on { None } else { Some(key.clone()) };
-                        b.refresh_bot_filter(c);
-                    },
+                    move |b, _, c| b.activate_bot_card(i, &key, c),
                 )
                 .debug_selector(|| format!("bot-card-{i}"))
                 .aria_selected(on)
@@ -971,6 +1038,19 @@ impl Board {
             && v.bot.as_ref().is_none_or(|k| k == &b.key)
         {
             subtitle.push_str(&format!("  ·  {}", tr(Msg::BotsReview)));
+        }
+        let (provider, session) = r.map_or((t.provider.as_deref(), t.session.as_deref()), |run| {
+            (run.provider.as_deref(), run.session.as_deref())
+        });
+        if let Some(source) = provider {
+            let mut context = source.to_string();
+            if let Some(model) = session
+                .and_then(|id| self.data.get_session(source, id))
+                .and_then(|s| s.current_model())
+            {
+                context.push_str(&format!(" · {model}"));
+            }
+            subtitle = format!("{context}  ·  {subtitle}");
         }
         let n = v.index(e.key.p).stats[e.key.b].tasks[e.key.t].2;
         let label = if let Some(i) = e.worker {
@@ -1088,16 +1168,16 @@ impl Board {
         .rounded(px(5.))
         .border_0()
         .bg(if active {
-            tint(ACCENT, 0.105)
-        } else if focused {
             rgb(SELECTED)
+        } else if focused {
+            rgb(FOCUS)
         } else if group {
             tint(ink, 0.045)
         } else {
             gpui::transparent_black().into()
         })
-        .hover(|s| s.bg(tint(ACCENT, 0.07)))
-        .focus_visible(|s| s.bg(rgb(SELECTED)))
+        .when(!active, |r| r.hover(|s| s.bg(tint(ACCENT, 0.07))))
+        .focus_visible(|s| s.bg(rgb(FOCUS)))
         .child(monitor::timeline::connector(
             indent,
             ROW / 2.,
@@ -1263,11 +1343,21 @@ impl Board {
                             let bot = v.get(key).0;
                             let id = bot.key.clone();
                             let closed = v.collapsed.contains(&id);
+                            let waiting = v
+                                .asks
+                                .iter()
+                                .filter(|e| e.key.p == key.p && e.key.b == key.b && e.pinned)
+                                .count();
                             let name = bot.name.clone();
                             let label = fmt(
                                 Msg::MonitorGroupHeading,
                                 &[("name", &name), ("count", &n.to_string())],
                             );
+                            let label = if closed && waiting > 0 {
+                                format!("{label} · {} {waiting}", tr(Msg::CommonNeedsResponse))
+                            } else {
+                                label
+                            };
                             let header = raw_control(
                                 format!("bot-group-{}-{}", key.p, key.b),
                                 label,
@@ -1307,9 +1397,10 @@ impl Board {
                                     .min_w_0()
                                     .truncate(),
                             )
-                            .child(mono(n.to_string(), 11., MUTED));
+                            .child(mono(n.to_string(), 11., MUTED))
+                            .when(closed && waiting > 0, |h| h.child(waiting_count(waiting)));
                             monitor::timeline_group_header_shell()
-                                .when(line != 0, |d| d.mt(px(16.)))
+                                .when(line != 0, |d| d.mt(px(density::TIMELINE_GROUP_GAP)))
                                 .child(header)
                                 .into_any_element()
                         }
@@ -2151,6 +2242,57 @@ mod tests {
         v.rebuild("missing", None);
         assert!(v.rows.is_empty() && v.asks.is_empty());
     }
+    #[core::prelude::v1::test]
+    fn delayed_card_action_does_not_target_a_reordered_or_replaced_bot() {
+        let mut app = TestAppContext::single();
+        app.update(gpui::init);
+        app.open_window(size(px(1060.), px(760.)), |w, c| {
+            let feed = c.new(|_| Feed::new());
+            let updater = c.new(|_| update::Updater::new());
+            let mut b = Board::new(w, c, &feed, &updater);
+            b.bots.sources[0] = Some(projection());
+            b.refresh_bot_filter(c);
+            let old = b.bots.bot_at(0, 0).key.clone();
+            let mut refreshed = (*b.bots.index(0).snapshot).clone();
+            refreshed.bots.swap(0, 1);
+            b.bots.sources[0] = Some(Index::new(Arc::new(refreshed.clone())));
+            b.refresh_bot_filter(c);
+            b.activate_bot_card(0, &old, c);
+            assert!(b.bots.bot.is_none());
+            refreshed.bots.truncate(1);
+            b.bots.sources[0] = Some(Index::new(Arc::new(refreshed)));
+            b.refresh_bot_filter(c);
+            b.activate_bot_card(0, &old, c);
+            assert!(b.bots.bot.is_none());
+            b.activate_bot_card(0, "scope:1", c);
+            assert_eq!(b.bots.bot.as_deref(), Some("scope:1"));
+            b
+        });
+    }
+
+    #[core::prelude::v1::test]
+    fn model_filters_only_match_the_qualified_session() {
+        let mut snap = (*projection().snapshot).clone();
+        snap.bots.truncate(1);
+        let tasks = &mut snap.bots[0].tasks;
+        for (i, source) in ["Codex", "Claude Code"].into_iter().enumerate() {
+            tasks[i].provider = Some(source.into());
+            tasks[i].session = Some("shared".into());
+        }
+        let mut v = View {
+            history: true,
+            model: Some("model".into()),
+            matching_sessions: [("Codex".into(), "shared".into())].into(),
+            sources: [Some(Index::new(Arc::new(snap))), None],
+            ..Default::default()
+        };
+        v.rebuild("", None);
+        assert_eq!((v.rows.len(), v.asks.len()), (1, 1));
+        v.provider = Some("Claude Code".into());
+        v.rebuild("", None);
+        assert!(v.rows.is_empty() && v.asks.is_empty());
+    }
+
     #[core::prelude::v1::test]
     fn delegation_has_one_receiver_and_two_filtered_perspectives() {
         let mut snap = (*projection().snapshot).clone();

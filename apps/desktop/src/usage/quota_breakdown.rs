@@ -597,7 +597,10 @@ impl Board {
                 .used_percent
                 .map(|v| (v / 100.0).clamp(0.0, 1.0) as f32)
                 .unwrap_or(0.0);
-            let rem_text = summary.remaining_percent.map(copy::pct_left);
+            let rem_text = match summary.status {
+                ReportedWindowStatus::Stale | ReportedWindowStatus::Elapsed => None,
+                _ => summary.remaining_percent.map(copy::pct_left),
+            };
             let (sub_line, reset_time_line) =
                 format_pill_reset_lines(rem_text.as_deref(), win.resets_at, now);
             let status_badge = match summary.status {
@@ -675,7 +678,8 @@ impl Board {
                 })
                 .aria_selected(selected)
                 .debug_selector(move || win_dbg.clone())
-                .h(px(72.))
+                .min_h(px(76.))
+                .h_auto()
                 .w(px(pill_w))
                 .px(px(10.))
                 .py(px(6.))
@@ -730,12 +734,14 @@ impl Board {
                                 .min_w_0()
                                 .gap(px(2.))
                                 .child(
-                                    mono(sub_line, 10.5, if is_warn { AMBER } else { SUB })
-                                        .truncate(),
+                                    mono(sub_line, 11.5, if is_warn { AMBER } else { SUB })
+                                        .whitespace_normal()
+                                        .max_w_full(),
                                 )
                                 .child(
-                                    mono(reset_time_line, 10., reset_color)
-                                        .truncate()
+                                    mono(reset_time_line, 11., reset_color)
+                                        .whitespace_normal()
+                                        .max_w_full()
                                         .debug_selector(move || reset_dbg.clone()),
                                 ),
                         ),
@@ -748,6 +754,7 @@ impl Board {
             provider,
             &active_win,
             &active_window_label,
+            crate::charts::quota_trajectory::Reading::new(&active_reported, sample.checked_at, now),
             now,
             pair.chart_width.unwrap_or(width),
             w,
@@ -976,6 +983,11 @@ impl Board {
             if let Some(session) = linked {
                 let key = (session.source.clone(), session.id.clone());
                 let expected = item.clone();
+                let focus = self.usage.quota.session_focus(provider, &key, c);
+                if self.usage.session_origin.as_ref() == Some(&focus) {
+                    self.usage.session_present.set(true);
+                }
+                let origin = focus.clone();
                 let ax = format!(
                     "{} · {source} · {label} · {numbers}",
                     tr(Msg::DetailSessionDetail)
@@ -987,10 +999,12 @@ impl Board {
                                 .get_session(&key.0, &key.1)
                                 .is_some_and(|s| expected.matches(s))
                         {
+                            b.usage.session_origin = Some(origin.clone());
                             b.open_session_detail_from_usage(key.clone());
                             b.root.focus(w, c);
                         }
                     })
+                    .track_focus(&focus)
                     .debug_selector(move || id.clone())
                     .tooltip(tip(ax))
                     .w_full()
@@ -1750,7 +1764,8 @@ impl Board {
         self.usage.location.projects_3d = false;
         self.usage.location.query = query;
         self.usage.location.page = 0;
-        self.usage.location.selected = None;
+        self.usage.location.clear_target();
+        self.usage.location.focus.get_mut().clear();
         self.usage.location.chart_zoom = None;
         self.usage.menu = None;
         self.usage.detail = None;
@@ -1789,9 +1804,10 @@ mod tests {
         cx.update(|w, c| w.draw(c).clear(c));
     }
 
+    const MAIN_CWD: &str = "/Users/dev/code/repo-a";
     fn seed_board(b: &mut Board) {
         let now = chrono::Utc::now().timestamp();
-        let main_cwd = "/Users/dev/code/repo-a";
+        let main_cwd = MAIN_CWD;
         let wt_cwd = "/Users/dev/orca/workspaces/repo-a/deleted-wt";
         let nongit_cwd = "/Users/dev/scratch/notes";
         let main_hash = aitm::workspace::cwd_hash(main_cwd);
@@ -2678,6 +2694,10 @@ mod tests {
                 sessions: vec![Session {
                     source: "Codex".into(),
                     id: "s-main".into(),
+                    local: Some(aitm::telemetry::LocalDetails {
+                        project: Some(MAIN_CWD.into()),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 }],
                 ..Default::default()
@@ -2685,15 +2705,20 @@ mod tests {
             b.usage
                 .quota
                 .set_selected_window(Provider::Codex, "Codex:10080".into());
-            b.open_session_detail_from_usage(("Codex".into(), "s-main".into()));
+            let key = ("Codex".into(), "s-main".into());
+            b.usage.session_origin = Some(b.usage.quota.session_focus(Provider::Codex, &key, c));
+            b.open_session_detail_from_usage(key);
             b
         });
         let board = window.root(&mut app).unwrap();
         let mut cx = VisualTestContext::from_window(window.into(), &app);
         draw(&mut cx);
+        let origin = app.read(|c| board.read(c).usage.session_origin.clone().unwrap());
         assert!(app.read(|c| board.read(c).detail));
         cx.simulate_keystrokes("escape");
         draw(&mut cx);
+        draw(&mut cx);
+        cx.update(|w, _| assert!(origin.is_focused(w)));
         app.read(|c| {
             let b = board.read(c);
             assert!(

@@ -402,7 +402,7 @@ pub fn render_skyline3d(
     c: &Context<Board>,
 ) -> Div {
     let now = Instant::now();
-    let instant = Utc::now();
+    let instant = crate::style::usage_now();
     state.tick(
         instant,
         grid.timezone_name.parse().unwrap_or(chrono_tz::UTC),
@@ -489,7 +489,12 @@ pub fn render_skyline3d(
         ));
     }
     top_bar = top_bar.child(div().flex_1());
-    top_bar = metric_controls(top_bar, state, c);
+    let compact = width < 610.;
+    let metrics = metric_controls(row().gap(px(4.)).flex_wrap().flex_none(), state, c);
+    let mut metrics = Some(metrics);
+    if !compact {
+        top_bar = top_bar.children(metrics.take());
+    }
     let mut providers_sorted: Vec<(String, i64)> = provider_totals.into_iter().collect();
     providers_sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
 
@@ -565,6 +570,17 @@ pub fn render_skyline3d(
         stats = stats.child(txt(tr(Msg::UsageChartsPartial), 10.5, AMBER));
     }
     let cam_bar = camera_controls(state, layout, copy::cam_side(), c);
+    let cam_bar = if let Some(group) = metrics {
+        row()
+            .flex_wrap()
+            .flex_none()
+            .gap(px(6.))
+            .child(group)
+            .child(div().flex_1())
+            .child(cam_bar)
+    } else {
+        cam_bar
+    };
     let peak_pos = peak_cell.map(|c| (c.day_index, c.hour));
     let mut bar_lookup: BTreeMap<(u16, u8), DrawBar> = BTreeMap::new();
     for (idx, cell) in grid.cells.iter().enumerate() {
@@ -649,9 +665,17 @@ pub fn render_skyline3d(
         row()
             .gap(px(10.))
             .flex_wrap()
-            .child(txt(copy::skyline_hint(), 10.5, SUB))
+            .child(
+                txt(copy::skyline_hint(), 10.5, SUB)
+                    .whitespace_normal()
+                    .max_w_full(),
+            )
             .child(div().flex_1())
-            .child(txt(copy::skyline_color_note(), 10.5, MUTED))
+            .child(
+                txt(copy::skyline_color_note(), 10.5, MUTED)
+                    .whitespace_normal()
+                    .max_w_full(),
+            )
             .into_any_element()
     };
 

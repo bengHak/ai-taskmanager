@@ -872,7 +872,7 @@ impl GlobalState {
 #[derive(Default)]
 pub(super) struct SessionState {
     pub key: Option<Key>,
-    section_expanded: bool,
+    pub(super) section_expanded: bool,
     clear_search: bool,
     pub tool_filter: Option<String>,
     pub status_filter: StatusFilter,
@@ -1032,7 +1032,7 @@ pub(super) fn category_label_for(category: ToolCategory, loc: Locale) -> &'stati
 
 pub(super) fn status_color(status: ToolCallStatus) -> u32 {
     match status {
-        ToolCallStatus::Running => VIOLET,
+        ToolCallStatus::Running => ACCENT,
         ToolCallStatus::WaitingApproval => AMBER,
         ToolCallStatus::Completed => GREEN,
         ToolCallStatus::Failed | ToolCallStatus::Interrupted => RED,
@@ -2243,7 +2243,7 @@ impl Board {
         } else {
             density::PAGE_PAD_X
         };
-        let board_w = board_available_width(viewport_width, self.detail);
+        let board_w = self.available_width(viewport_width, self.detail);
         let narrow_pane = compact || board_w < COMPACT_BREAKPOINT;
         let effective_layout = self.tool_calls.global.layout.effective(narrow_pane);
         self.sync_global_tool_calls(effective_layout != LayoutMode::Stats, c);
@@ -3128,24 +3128,7 @@ impl Board {
                     .h(px(30.))
                     .px(px(pad_x))
                     .gap(px(8.))
-                    .rounded_none()
-                    .border_0()
-                    .border_b_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .bg(rgb(if selected {
-                        SELECTED
-                    } else if idx % 2 == 1 {
-                        SURFACE_DIM
-                    } else {
-                        BG
-                    }))
-                    .hover(move |s| {
-                        s.bg(if selected {
-                            tint(ACCENT, 0.22)
-                        } else {
-                            rgb(HOVER)
-                        })
-                    })
+                    .map(|row| data_row(row, idx, selected))
                     .child(name_cell)
                     .child(
                         mono(exact_tokens(item.call_count), 11.5, TEXT)
@@ -3315,24 +3298,7 @@ impl Board {
                     .h(px(30.))
                     .px(px(pad_x))
                     .gap(px(8.))
-                    .rounded_none()
-                    .border_0()
-                    .border_b_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .bg(rgb(if selected {
-                        SELECTED
-                    } else if idx % 2 == 1 {
-                        SURFACE_DIM
-                    } else {
-                        BG
-                    }))
-                    .hover(move |s| {
-                        s.bg(if selected {
-                            tint(ACCENT, 0.22)
-                        } else {
-                            rgb(HOVER)
-                        })
-                    })
+                    .map(|row| data_row(row, idx, selected))
                     .child(
                         row()
                             .w(px(if compact { 145. } else { 190. }))
@@ -3496,24 +3462,7 @@ impl Board {
                     .h(px(30.))
                     .px(px(pad_x))
                     .gap(px(8.))
-                    .rounded_none()
-                    .border_0()
-                    .border_b_1()
-                    .border_color(rgb(BORDER_SUBTLE))
-                    .bg(rgb(if selected {
-                        SELECTED
-                    } else if idx % 2 == 1 {
-                        SURFACE_DIM
-                    } else {
-                        BG
-                    }))
-                    .hover(move |s| {
-                        s.bg(if selected {
-                            tint(ACCENT, 0.22)
-                        } else {
-                            rgb(HOVER)
-                        })
-                    })
+                    .map(|row| data_row(row, idx, selected))
                     .child(
                         row()
                             .w(px(if compact { 145. } else { 200. }))
@@ -3925,24 +3874,7 @@ impl Board {
         .h(px(32.))
         .px(px(pad_x))
         .gap(px(column_gap))
-        .rounded_none()
-        .border_0()
-        .border_b_1()
-        .border_color(rgb(BORDER_SUBTLE))
-        .bg(rgb(if expanded {
-            SELECTED
-        } else if idx % 2 == 1 {
-            SURFACE_DIM
-        } else {
-            BG
-        }))
-        .hover(move |s| {
-            s.bg(if expanded {
-                tint(ACCENT, 0.22)
-            } else {
-                rgb(HOVER)
-            })
-        })
+        .map(|row| data_row(row, idx, expanded))
         .child(mono(record_clock(rec), 11., MUTED).w(px(64.)).flex_none())
         .child(
             row()
@@ -4168,7 +4100,17 @@ mod tests {
             });
         });
         draw(&mut cx);
-        assert!(cx.debug_bounds(list).is_none());
+        assert!(
+            cx.debug_bounds(list).is_some(),
+            "reopening restores the session disclosure"
+        );
+        cx.update(|_, c| {
+            board.update(c, |b, c| {
+                b.select(("Codex".into(), "sess-1".into()));
+                assert!(b.chat.activity && b.tool_calls.session.section_expanded);
+                c.notify();
+            })
+        });
     }
 
     #[cfg(debug_assertions)]

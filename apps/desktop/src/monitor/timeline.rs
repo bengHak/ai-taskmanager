@@ -4,7 +4,7 @@ use super::*;
 
 const RANGES: [i64; 5] = [1, 5, 15, 30, 60];
 const MINUTE: i64 = 60_000;
-const RESULT: u32 = 0x83b6fa;
+const RESULT: u32 = GREEN;
 const PRIOR: u32 = 0x719794;
 
 pub(crate) fn zoom_span(span: i64, inside: bool) -> i64 {
@@ -160,7 +160,7 @@ impl Board {
             projects.iter().flat_map(|p| p.rows.iter().copied()),
             &self.collapsed_parents,
             !self.query(c).is_empty(),
-            |s| matches!(self.session_group(s), 0 | 2),
+            |s| self.session_group(s) == 0,
         );
         let mut by_path = BTreeMap::<_, Vec<_>>::new();
         for node in nodes {
@@ -221,28 +221,7 @@ impl Board {
                         false,
                         c,
                         |b, w, c| {
-                            let Some(saved) = b.group_filters.return_to.take() else {
-                                return;
-                            };
-                            b.group_filters.timeline = saved.filters;
-                            if let Some(path) = saved.folded {
-                                b.collapsed_projects.insert(path);
-                            }
-                            if b.detail {
-                                if let Some(key) = saved
-                                    .selection
-                                    .filter(|key| b.data.get_session(&key.0, &key.1).is_some())
-                                {
-                                    b.select(key);
-                                } else {
-                                    b.detail = false;
-                                    b.selected = None;
-                                }
-                            } else {
-                                b.selected = saved.selection;
-                            }
-                            b.monitor_scroll(c).set_offset(saved.offset);
-                            b.sync_selected_row(w, c);
+                            b.restore_jump(w, c);
                         },
                     )
                     .debug_selector(|| "return-filter".into())
@@ -281,17 +260,21 @@ impl Board {
             any = true;
             actions = actions.child(
                 control(id, description.clone(), false, c, move |b, w, c| {
-                    let Some(session) = b.data.get_session(&key.0, &key.1) else {
+                    let Some(_) = b.data.get_session(&key.0, &key.1) else {
                         return;
                     };
-                    let path = project_key(session).to_owned();
                     let saved = TimelineReturn {
                         filters: b.group_filters.timeline,
                         offset: b.monitor_scroll(c).offset(),
                         selection: b.selected.clone(),
-                        folded: b.collapsed_projects.remove(&path).then_some(path),
+                        projects: b.collapsed_projects.clone(),
+                        parents: b.collapsed_parents.clone(),
+                        span: b.span,
+                        end: b.end,
+                        detail: b.detail,
                         target: key.clone(),
                     };
+                    b.unfold_session(&key);
                     b.group_filters.timeline = [false; 5];
                     b.group_filters.return_to = Some(saved);
                     if b.detail {
@@ -319,6 +302,19 @@ impl Board {
         any.then_some(actions)
     }
 
+    pub(crate) fn toggle_timeline_filter(&mut self, id: Option<usize>, c: &Context<Self>) {
+        if self.bots.active {
+            self.set_bot_status(id, c);
+        } else {
+            if let Some(i) = id {
+                self.group_filters.toggle(i);
+            } else {
+                self.group_filters.clear();
+            }
+            self.share_project_status(c);
+        }
+    }
+
     pub(super) fn timeline_filters(
         &self,
         mut top: Div,
@@ -326,7 +322,10 @@ impl Board {
         width: f32,
         c: &Context<Self>,
     ) -> Div {
-        for id in [None, Some(RUNNING_GROUP), Some(0), Some(2)] {
+        for (slot_index, id) in [None, Some(RUNNING_GROUP), Some(0), Some(2)]
+            .into_iter()
+            .enumerate()
+        {
             let (name, color, count, active, key) = if self.bots.active {
                 let Some(filter) = self.bots.filter(id) else {
                     continue;
@@ -383,19 +382,10 @@ impl Board {
                     format!("{name}   {count}"),
                     active,
                     c,
-                    move |b, _, c| {
-                        if b.bots.active {
-                            b.set_bot_status(id, c);
-                        } else if let Some(i) = id {
-                            b.group_filters.toggle(i);
-                            b.share_project_status(c);
-                        } else {
-                            b.group_filters.clear();
-                            b.share_project_status(c);
-                        }
-                    },
+                    move |b, _, c| b.toggle_timeline_filter(id, c),
                 )
                 .debug_selector(|| key)
+                .track_focus(&self.filter_focus[slot_index])
                 .w(px(slot))
                 .justify_center()
                 .aria_selected(active)
@@ -407,7 +397,7 @@ impl Board {
                 .relative()
                 .text_color(rgb(if active { TEXT } else { MUTED }))
                 .hover(|s| s.bg(rgb(HOVER)))
-                .focus_visible(|s| s.bg(rgb(SELECTED)))
+                .focus_visible(|s| s.bg(rgb(FOCUS)).border_1().border_color(rgb(TEXT)))
                 .tooltip(tip(format!("{name} · {count}")))
                 .when(compact, |el| {
                     el.child(glyph(icon, if active { color } else { MUTED }, 14.))
@@ -714,10 +704,13 @@ impl Board {
                     }),
             );
         }
-        let mut focused = None;
         if self.bots.active {
             list = self.bot_rows(list, tl, time, c);
         } else {
+            let mut pending = BTreeMap::new();
+            for session in &groups[0] {
+                *pending.entry(project_key(session)).or_insert(0usize) += 1;
+            }
             for (i, project) in self.project_rows(groups, c).into_iter().enumerate() {
                 let closed = self.collapsed_projects.contains(project.path);
                 let path = project.path.to_owned();
@@ -727,10 +720,16 @@ impl Board {
                     path.clone()
                 };
                 let count = project.count;
+                let waiting = pending.get(project.path).copied().unwrap_or(0);
                 let label = fmt(
                     Msg::MonitorGroupHeading,
                     &[("name", project.label), ("count", &count.to_string())],
                 );
+                let label = if closed && waiting > 0 {
+                    format!("{label} · {} {waiting}", tr(Msg::CommonNeedsResponse))
+                } else {
+                    label
+                };
                 let header =
                     raw_control(format!("project-{i}"), label, false, c, move |b, _, _| {
                         if !b.collapsed_projects.remove(&path) {
@@ -764,25 +763,16 @@ impl Board {
                             .min_w_0()
                             .truncate(),
                     )
-                    .child(mono(count.to_string(), 11., MUTED));
+                    .child(mono(count.to_string(), 11., MUTED))
+                    .when(closed && waiting > 0, |h| h.child(waiting_count(waiting)));
                 list = list.child(
                     timeline_group_header_shell()
-                        .when(i != 0, |r| r.mt(px(16.)))
+                        .when(i != 0, |r| r.mt(px(density::TIMELINE_GROUP_GAP)))
                         .child(header),
                 );
                 if !closed {
                     let n = project.rows.len();
                     for (j, node) in project.rows.into_iter().enumerate() {
-                        let s = node.session;
-                        if w.last_input_was_keyboard()
-                            && self.row_focus[&(s.source.clone(), s.id.clone())].is_focused(w)
-                        {
-                            let mut info = format!("{} · {}", s.name(), project.path);
-                            if let Some(branch) = branch_label(s) {
-                                info.push_str(&format!(" · {branch}"));
-                            }
-                            focused = Some(info);
-                        }
                         list = list.child(self.timeline_row(node, tl, time, j + 1 == n, c));
                     }
                 }
@@ -818,20 +808,18 @@ impl Board {
                     .relative()
                     .flex_1()
                     .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(tl.left + tl.pad))
+                            .bg(rgb(SURFACE_DIM)),
+                    )
                     .child(guides)
                     .child(list),
             )
-            .when_some(focused, |d, info| {
-                d.child(
-                    txt(info, 11.5, SUB)
-                        .w_full()
-                        .flex_none()
-                        .whitespace_normal()
-                        .px(px(tl.pad))
-                        .py(px(4.))
-                        .bg(rgb(SURFACE_DIM)),
-                )
-            })
     }
 
     fn timeline_row(
@@ -894,7 +882,11 @@ impl Board {
         }
         let project = project_key(s);
         let parent = parent_caption(&self.data, s);
-        let status = status_hint(s, confidence, self.live_permission_label(s), time.at);
+        let status =
+            status_hint(s, confidence, self.live_permission_label(s), time.at).or_else(|| {
+                (confidence == Confidence::Known && working(s.phase()) && !node.context_only)
+                    .then(|| ("activity", tr(Msg::CommonRunning).to_owned(), ACCENT))
+            });
         let phase = confidence.label(s);
         let action = status.as_ref().map(|(_, text, _)| text.as_str());
         let observation = if confidence == Confidence::Known && s.phase() == Phase::Tool {
@@ -1007,14 +999,14 @@ impl Board {
             })
             .child(provider_icon::icon_svg(provider_icon::for_session(s), 16.))
             .child(
-                txt(title, 13., TEXT)
+                txt(title, 13.5, TEXT)
                     .font_weight(FontWeight::SEMIBOLD)
                     .max_w(relative(0.52))
                     .min_w_0()
                     .flex_shrink_1()
                     .truncate(),
             )
-            .child(txt(metadata, 11., MUTED).min_w_0().flex_1().truncate())
+            .child(txt(metadata, 12., MUTED).min_w_0().flex_1().truncate())
             .when_some(speed.filter(|_| tl.left >= 390.), |r, tps| {
                 let (rate, live) = tps.compact_text();
                 r.child(mono(rate, 10., if live { ACCENT } else { MUTED }))
@@ -1059,8 +1051,8 @@ impl Board {
         let identity = col()
             .w(px(tl.left))
             .flex_none()
-            .pl(px(27. + indent))
-            .pr(px(18.))
+            .pl(px(21. + indent))
+            .pr(px(10.))
             .gap(px(2.))
             .child(name)
             .when_some(summary, |d, text| {
@@ -1114,7 +1106,7 @@ impl Board {
             .gap_0()
             .rounded(px(5.))
             .when(picked, |r| {
-                r.bg(tint(ACCENT, 0.105)).child(
+                r.bg(rgb(SELECTED)).child(
                     div()
                         .id("selection")
                         .debug_selector(|| "selection".into())
@@ -1127,8 +1119,8 @@ impl Board {
                         .bg(rgb(ACCENT)),
                 )
             })
-            .hover(|r| r.bg(tint(ACCENT, 0.07)))
-            .focus_visible(|r| r.bg(rgb(SELECTED)))
+            .when(!picked, |r| r.hover(|r| r.bg(tint(ACCENT, 0.08))))
+            .focus_visible(|r| r.bg(rgb(FOCUS)))
             .tooltip(tip(tooltip))
             .child(connector(
                 indent,
@@ -1243,7 +1235,15 @@ fn status_hint(
         Phase::AgentWaiting => "clock",
         _ => return None,
     };
-    Some((icon, phase_label(phase, locale()).to_owned(), MUTED))
+    Some((
+        icon,
+        phase_label(phase, locale()).to_owned(),
+        if phase == Phase::Completed {
+            GREEN
+        } else {
+            MUTED
+        },
+    ))
 }
 
 fn working(phase: Phase) -> bool {
@@ -1378,7 +1378,7 @@ fn track(
         let color = match phase {
             Phase::Waiting | Phase::Blocked => AMBER,
             Phase::Failed => RED,
-            Phase::Ready => RESULT,
+            Phase::Ready | Phase::Completed => RESULT,
             _ if current => ACCENT,
             Phase::Tool => VIOLET,
             _ => PRIOR,
@@ -1484,7 +1484,11 @@ fn track(
                 .right(px(if live && time.following { 13. } else { 7. }))
                 .max_w(relative(0.97))
                 .min_w_0()
-                .top(px(if crowded { middle - 21. } else { middle - 9. }))
+                .top(px(if crowded {
+                    (middle - 21.).max(0.)
+                } else {
+                    middle - 9.
+                }))
                 .gap(px(4.))
                 .child(glyph(icon, color, 13.))
                 .child(
@@ -1828,6 +1832,16 @@ mod tests {
                                 && rect.size.width > px(0.),
                             "{loc:?} {id} {rect:?}"
                         );
+                    }
+                    if n == 5 {
+                        cx.update(|w, c| board.read(c).filter_focus[1].clone().focus(w, c));
+                        cx.simulate_keystrokes("tab");
+                        draw(&mut cx);
+                        cx.update(|w, c| {
+                            let b = board.read(c);
+                            assert!(b.filter_focus[2].is_focused(w), "{loc:?}");
+                            assert_eq!(b.focused_filter(w), Some(group_meta(0, loc).0));
+                        });
                     }
                     let row = cx.debug_bounds("session-Codex-000").unwrap();
                     assert_eq!(row.size.height, px(density::TIMELINE_ROW_BASE));
