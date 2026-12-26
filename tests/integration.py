@@ -726,6 +726,15 @@ def exercise_legacy_v017_migration(home):
 
 
 if __name__ == "__main__":
+    if sys.platform == "darwin":
+        with tempfile.TemporaryDirectory(prefix="aitm-capsule-") as build:
+            test = Path(build) / "capsule-placement"
+            subprocess.run([
+                "xcrun", "clang", "-fobjc-arc", ROOT / "tests/capsule_placement.m",
+                "-framework", "AppKit", "-framework", "ApplicationServices",
+                "-framework", "CoreGraphics", "-framework", "QuartzCore", "-o", test,
+            ], check=True)
+            subprocess.run([test], check=True)
     with tempfile.TemporaryDirectory(prefix="aitm-test-") as home:
         data_dir=Path(home)
         if os.name!="nt":

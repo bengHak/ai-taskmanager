@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <QuartzCore/QuartzCore.h>
 #include <stdint.h>
 #include <sys/sysctl.h>
@@ -252,6 +253,7 @@ static AITMButton *PanelAction(NSView *parent, NSRect frame, NSString *label, NS
 @property(nonatomic) NSUInteger hoverGeneration;
 @property(nonatomic) NSRect anchor;
 @property(nonatomic) CGFloat anchorX;
+@property(nonatomic) NSNumber *capsuleDisplay;
 @property(nonatomic) NSRect notch;
 @property(nonatomic) NSSize notchAuxiliaryWidths;
 - (void)collapse;
@@ -335,6 +337,98 @@ static NSRect NotchGuide(NSScreen *screen) {
     return NSZeroRect;
 }
 
+// Read only window geometry. Never ask for Accessibility or screen recording
+// access, and keep an unresponsive foreground app from blocking the main thread.
+static CGRect FocusedWindowBounds(pid_t pid) {
+    if (!AXIsProcessTrusted()) return CGRectZero;
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    if (!app) return CGRectZero;
+    AXUIElementSetMessagingTimeout(app, .05);
+    CFTypeRef window = NULL;
+    AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, &window);
+    CFRelease(app);
+    if (!window) return CGRectZero;
+    CGRect bounds = CGRectZero;
+    if (CFGetTypeID(window) == AXUIElementGetTypeID()) {
+        AXUIElementSetMessagingTimeout(window, .05);
+        CFTypeRef position = NULL, size = NULL;
+        if (AXUIElementCopyAttributeValue(window, kAXPositionAttribute, &position) == kAXErrorSuccess &&
+            AXUIElementCopyAttributeValue(window, kAXSizeAttribute, &size) == kAXErrorSuccess &&
+            position && size && CFGetTypeID(position) == AXValueGetTypeID() &&
+            CFGetTypeID(size) == AXValueGetTypeID() &&
+            AXValueGetValue(position, kAXValueCGPointType, &bounds.origin)) {
+            AXValueGetValue(size, kAXValueCGSizeType, &bounds.size);
+        }
+        if (position) CFRelease(position);
+        if (size) CFRelease(size);
+    }
+    CFRelease(window);
+    return bounds;
+}
+
+static CGRect FrontWindowBounds(NSArray<NSDictionary *> *windows, pid_t pid) {
+    // WindowServer returns front-to-back order. Ignore overlays, including
+    // our floating panels, and never borrow a window from a background app.
+    for (NSDictionary *window in windows) {
+        if ([window[(__bridge NSString *)kCGWindowOwnerPID] intValue] != pid ||
+            [window[(__bridge NSString *)kCGWindowLayer] integerValue] != kCGNormalWindowLevel ||
+            [window[(__bridge NSString *)kCGWindowAlpha] doubleValue] <= 0) continue;
+        NSDictionary *bounds = window[(__bridge NSString *)kCGWindowBounds];
+        CGRect rect;
+        if (bounds && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds, &rect)
+            && !CGRectIsEmpty(rect)) return rect;
+    }
+    return CGRectZero;
+}
+
+// Quartz and AX use global points from the top left of the primary display.
+// AppKit uses bottom left. Do not apply a backing scale factor.
+static NSRect AppKitFrame(CGRect rect, CGFloat primaryTop) {
+    rect.origin.y = primaryTop - CGRectGetMaxY(rect);
+    return rect;
+}
+
+static NSRect ForegroundFrame(CGFloat primaryTop) {
+    pid_t pid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    if (pid <= 0) return NSZeroRect;
+    BOOL ownApp = pid == NSProcessInfo.processInfo.processIdentifier;
+    if (ownApp) {
+        NSWindow *window = NSApp.keyWindow;
+        if (!window.isVisible || [window isKindOfClass:AITMPanel.class]) window = NSApp.mainWindow;
+        if (window.isVisible && ![window isKindOfClass:AITMPanel.class]) return window.frame;
+    }
+    CGRect rect = ownApp ? CGRectZero : FocusedWindowBounds(pid);
+    if (CGRectIsEmpty(rect)) {
+        NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        rect = FrontWindowBounds(windows, pid);
+    }
+    return AppKitFrame(rect, primaryTop);
+}
+
+static NSScreen *CapsuleScreen(NSArray<NSScreen *> *screens, NSNumber *pinnedDisplay,
+                               NSPoint pointer, NSRect (*foregroundFrame)(CGFloat)) {
+    if (screens.count < 2) return screens.firstObject;
+    if (pinnedDisplay) {
+        for (NSScreen *screen in screens) {
+            if ([pinnedDisplay isEqual:screen.deviceDescription[@"NSScreenNumber"]]) return screen;
+        }
+    }
+    NSRect window = foregroundFrame(NSMaxY(screens.firstObject.frame));
+    NSScreen *best = nil, *underPointer = nil;
+    CGFloat largest = 0;
+    for (NSScreen *screen in screens) {
+        NSRect overlap = NSIntersectionRect(screen.frame, window);
+        CGFloat area = NSWidth(overlap) * NSHeight(overlap);
+        if (area > largest) {
+            best = screen;
+            largest = area;
+        }
+        if (NSPointInRect(pointer, screen.frame)) underPointer = screen;
+    }
+    return best ?: underPointer ?: screens.firstObject;
+}
+
 static CGFloat FloatingTop(NSScreen *screen) {
     CGFloat top = NSMaxY(screen.visibleFrame);
     if (@available(macOS 12.0, *)) top = MIN(top, NSMaxY(screen.frame) - screen.safeAreaInsets.top);
@@ -352,6 +446,7 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     if (!self) return nil;
     NSNotificationCenter *app = [NSNotificationCenter defaultCenter];
     [app addObserver:self selector:@selector(refreshPlacement:) name:NSApplicationDidChangeScreenParametersNotification object:nil];
+    [app addObserver:self selector:@selector(refreshPlacement:) name:NSApplicationWillUnhideNotification object:nil];
     NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
     [workspace addObserver:self selector:@selector(refreshPlacement:) name:NSWorkspaceActiveSpaceDidChangeNotification object:nil];
     [workspace addObserver:self selector:@selector(refreshPlacement:) name:NSWorkspaceDidWakeNotification object:nil];
@@ -743,7 +838,18 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     for (NSView *child in view.subviews) [self restoreFocus:identifier inView:child];
 }
 
-- (void)renderPanel:(BOOL)animate {
+- (void)renderPanel:(BOOL)animate retainingDisplay:(NSNumber *)display {
+    if (self.mode == 2 && !self.panel.isVisible) {
+        NSScreen *screen = CapsuleScreen(NSScreen.screens, display, NSEvent.mouseLocation, ForegroundFrame);
+        self.capsuleDisplay = screen.deviceDescription[@"NSScreenNumber"];
+        self.anchor = NSZeroRect;
+        if (screen) {
+            NSRect visible = screen.visibleFrame;
+            visible.size.height = FloatingTop(screen) - NSMinY(visible);
+            self.anchor = visible;
+            self.anchorX = NSMidX(screen.frame);
+        }
+    }
     BOOL attached = !NSIsEmptyRect(self.notch);
     BOOL hidden = NSIsEmptyRect(self.anchor) ||
         (self.mode == 1 && !self.expanded && [self.data[@"lead"][@"empty"] boolValue]);
@@ -794,11 +900,17 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
 }
 
 - (void)refreshPlacement:(NSNotification *)notification {
+    BOOL unhiding = [notification.name isEqual:NSApplicationWillUnhideNotification];
+    if (unhiding && self.mode != 2) return;
     self.expanded = NO;
     self.hoverExpanded = NO;
     self.hoverGeneration++;
     [self removeMonitors];
     [self.popover close];
+    // A geometry refresh is not a new show. Retain the visible capsule's
+    // display when screens are rearranged, unless it was disconnected.
+    NSNumber *display = self.mode == 2 && !unhiding && self.panel.isVisible && !self.panel.attachedToNotch
+        ? self.capsuleDisplay : nil;
     [self.panel orderOut:nil];
     [self renderNotchPanel:NO];
     self.anchor = NSZeroRect;
@@ -819,16 +931,8 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
             }
             break;
         }
-    } else if (self.mode == 2) {
-        NSScreen *screen = NSScreen.screens.firstObject;
-        if (screen) {
-            NSRect visible = screen.visibleFrame;
-            visible.size.height = FloatingTop(screen) - NSMinY(visible);
-            self.anchor = visible;
-            self.anchorX = NSMidX(screen.frame);
-        }
     }
-    [self renderPanel:NO];
+    [self renderPanel:NO retainingDisplay:display];
     [self updateMenuBadge];
 }
 
@@ -858,7 +962,7 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     if (placementChanged) {
         [self refreshPlacement:nil];
     } else {
-        [self renderPanel:NO];
+        [self renderPanel:NO retainingDisplay:nil];
         [self updateMenuBadge];
     }
     if (self.popover.isShown) [self replacePopoverContent];
@@ -897,7 +1001,7 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     self.hoverGeneration++;
     self.expanded = YES;
     self.hoverExpanded = sender == nil;
-    [self renderPanel:YES];
+    [self renderPanel:YES retainingDisplay:nil];
     [self installMonitors];
     if (sender) {
         [self.panel makeKeyWindow];
@@ -924,7 +1028,7 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     self.hoverGeneration++;
     [self removeMonitors];
     [self.panel resignKeyWindow];
-    [self renderPanel:YES];
+    [self renderPanel:YES retainingDisplay:nil];
 }
 
 - (void)collapseButton:(id)sender { [self collapse]; }

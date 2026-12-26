@@ -386,7 +386,13 @@ fn main() {
             .file("src/macos/background_qa.m")
             .flag("-fobjc-arc")
             .compile("aitm_top_bar");
-        for framework in ["AppKit", "Carbon", "CoreGraphics", "QuartzCore"] {
+        for framework in [
+            "AppKit",
+            "ApplicationServices",
+            "Carbon",
+            "CoreGraphics",
+            "QuartzCore",
+        ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
     }

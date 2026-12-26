@@ -7,7 +7,7 @@ The notch, floating capsule, menu bar and expanded panel show the current **Runn
 | Mode | Placement & Behavior |
 | --- | --- |
 | **Auto** | Shows the running status and count on either side of the built-in camera housing. Click either side to expand. The menu icon stays available when there are no running sessions or the notch geometry is unavailable. |
-| **Floating Capsule** | Shows the running status and count below the main display’s safe area. This mode also works on external displays. |
+| **Floating Capsule** | Opens below the safe area of the display containing most of the active window. If no window can be identified, it uses the pointer’s display or the primary display. The capsule stays on that display until hidden or disconnected and chooses again when shown. |
 | **Menu Bar** | Shows the running count beside the AITM icon. Click to expand the panel. |
 | **Off** | Default. Hides the Top Bar UI. |
 
