@@ -1,10 +1,9 @@
-<title>AITM · AI TaskManager</title>
+<title>AITM · From running sessions to subscription limits</title>
 <!--
-  Rebuild from the repository root with Node 22, Python 3 and FFmpeg with
-  libx264 (original render used 8.1.2 on macOS). This is a motion-broll
-  fragment, not a standalone page. The build bundles the engine and Geist
-  fonts into a local preview. Only the two finished encodes go in docs/media.
-  The render uses headless Chromium, a synthetic cursor and no app or accounts.
+  Silent motion-broll fragment. All the pixels inside the moving frame come
+  from the native v0.1.125 GPUI app, including the charts. The camera, pointer
+  and English captions are editorial. Rebuild from the repository root with
+  Node 22+, Python 3 and FFmpeg with libx264. The source PNGs are checked in.
 
   set -eu
   work=$(mktemp -d)
@@ -15,601 +14,155 @@
   export NODE_PATH="$work/node_modules" PLAYWRIGHT_BROWSERS_PATH="$work/browsers"
   npm install --prefix "$work" --ignore-scripts --no-audit --no-fund playwright@1.60.0
   node "$NODE_PATH/playwright/cli.js" install chromium --only-shell
+  cp docs/screens/gpui/{monitor,inspector}.png docs/screens/usage/{overview,subscriptions}.png "$work/"
+  cp docs/media/{consent,limits}.png apps/desktop/assets/icon/aitm.svg "$work/"
   python3 "$engine/build.py" "$work" docs/media/aitm-intro-clip.html
   page="$work/aitm-intro-clip.html"
-  node "$engine/beats.js" "$page" "$work/beats.png" 0 2.5 4.8 6.1 8.2 10.9 12.9 15.9 17.4 20.3 22.8 23.9667
+  node "$engine/beats.js" "$page" "$work/beats.png" 0 2.9 4.9 7.3 10.2 11.9 14.2 16.5 18.7 20.5 22.6 25.967
   node "$engine/render.js" "$page" "$work/aitm-intro.mp4" 30
-  vf='fps=15,scale=960:-1:flags=lanczos'
-  ffmpeg -v error -i "$work/aitm-intro.mp4" -vf "$vf,palettegen=stats_mode=diff:max_colors=144" -frames:v 1 "$work/palette.png"
-  ffmpeg -v error -i "$work/aitm-intro.mp4" -i "$work/palette.png" -filter_complex "[0:v]$vf[v];[v][1:v]paletteuse=dither=none:diff_mode=rectangle" -loop 0 "$work/aitm-intro.gif"
-  echo "Review the preview and both encodes in $work before copying them to docs/media."
+  vf='fps=10,scale=832:-1:flags=lanczos'
+  ffmpeg -v error -i "$work/aitm-intro.mp4" -vf "$vf,palettegen=stats_mode=diff:max_colors=160" -frames:v 1 "$work/palette.png"
+  ffmpeg -v error -i "$work/aitm-intro.mp4" -i "$work/palette.png" -filter_complex "[0:v]${vf}[v];[v][1:v]paletteuse=dither=none:diff_mode=rectangle" -loop 0 "$work/aitm-intro.gif"
+
+  Optional macOS recapture from the matching checkout with Accessibility
+  already available to the test runner. This uses the repository's passive
+  window and isolated fixtures. No system input is sent. Use a 2x display.
+  The times in the UI follow the local clock. Recheck framing after recapture.
+
+  cargo build --locked -p aitm-desktop --features visual-tests -p aitm --bins
+  python3 docs/media/capture.py target/debug "$work/shots"
+  cp "$work/shots"/{monitor,inspector,consent,overview,limits,subscriptions}.png "$work/"
+  Review the seven PNGs, key frames and both encodes before publishing.
 -->
 <style>
 * { box-sizing:border-box }
-html, body, html:not(.alpha) body.preview { background:#090d12 }
-#stage { color:#eaf0f4; font-weight:500; letter-spacing:-.45px; font-size:28px }
-#shape { box-shadow:0 0 0 2px #34434e,0 24px 50px -14px #0008 }
+html,body,html:not(.alpha) body.preview { background:#090d12 }
+#stage { color:#f0f5fb; letter-spacing:-.45px }
+#world { width:1920px; height:1080px }
+#shape { box-shadow:0 0 0 2px #33414e,0 27px 60px -20px #000a }
+#shape img { position:absolute; display:block; max-width:none; transform-origin:0 0 }
 #cursor { filter:drop-shadow(0 3px 4px #000a) }
-h1,h2,h3,p { margin:0 }
-b { font-weight:640 }
-em { color:#78ddd1; font-style:normal }
-.mono { font-weight:500; letter-spacing:-.75px }
-.muted { color:#a4b4c5 }
-.sub { color:#c2cfd9 }
-.green { color:#57d49a }
-.violet { color:#ced2fc }
-.hbox, .btn, .badge, .line, nav { display:flex; align-items:center; white-space:nowrap }
-.hbox { gap:13px }
-.grow { flex:1 }
-.line { gap:14px; padding:0 32px; border-bottom:2px solid #28323f }
-.dot { width:13px; height:13px; border-radius:50%; display:inline-block; background:currentColor; flex:none }
-.btn { height:50px; padding:0 17px; gap:11px; border-radius:11px; color:#dce6ee;
-       border:2px solid #334250; background:#1b222b; font-size:25px; font-weight:540 }
-.btn.active, .navitem.active { color:#78ddd1; background:#1c3439; border-color:#457d79; font-weight:630 }
-.badge { width:max-content; padding:6px 13px; border-radius:10px; gap:11px; font-size:27px;
-         border:2px solid #295042; color:#85e8ba; background:#1a3029; font-weight:570 }
-.badge.violet { border-color:#41455f; color:#ced2fc; background:#26293a }
-.badge .dot { width:12px; height:12px }
-.page { position:absolute; left:-872px; top:-412px; width:1744px; height:824px }
-/* The editorial questions live outside the moving application surface. */
-.caption { position:absolute; width:1920px; left:0; text-align:center; font-size:78px;
-           letter-spacing:-3.4px; font-weight:615; line-height:1.1; white-space:nowrap }
-#running { position:absolute; width:408px; height:118px; top:-59px; left:-204px;
-           justify-content:center; color:#74e3b0; font-size:59px; font-weight:630; gap:22px; letter-spacing:-2px }
-#running svg { color:#57d49a }
-#brand { position:absolute; top:-130px; left:-130px; width:260px; height:260px }
-#brand svg { width:100%; height:100% }
-nav { position:absolute; top:-412px; left:-872px; width:1744px; height:96px;
-      border-bottom:2px solid #2a3440; background:#141920; padding:0 32px; gap:8px }
-.wordmark { width:178px; font-size:36px; font-weight:745; letter-spacing:-1.25px; gap:10px }
-.wordmark svg { width:51px; height:51px }
-.navitem { display:flex; align-items:center; justify-content:center; height:60px; gap:12px;
-           border:2px solid transparent; color:#a4b4c5; border-radius:13px; font-size:27px }
-.connected { font-size:24px; color:#c2cfd9; margin-left:auto }
-#groups { height:93px; background:#12171e }
-#groups .btn { height:51px; font-size:24px; gap:10px; font-weight:600; padding:0 14px }
-#groups .active { color:#57d49a; border-color:#38745a; background:#1a3029 }
-#groups .attention { color:#f0b24a; background:#2b251c; border-color:#624c2a }
-#groups .unread { color:#57d3f5; background:#172d36; border-color:#2b5665 }
-#groups .issues { color:#f4797e; background:#302127; border-color:#65333c }
-#explorer { padding-top:96px }
-.exgrid { display:grid; grid-template-columns:465px 477px 315px 1fr; align-items:center; padding:0 40px }
-.columns { font-size:25px; color:#a0b2c2; background:#141920; height:62px; border-bottom:2px solid #242e39 }
-.group { height:66px; padding:0 40px; color:#dce6ee; gap:15px; font-size:27px }
-.session { height:120px; border-top:2px solid #242e39; font-size:31px }
-.session .hbox { gap:10px }
-.session .name { padding-left:41px; font-weight:620; letter-spacing:-.6px }
-.session small { display:block; font-size:24px; color:#a4b4c5; font-weight:450; margin-top:6px }
-.session .meter { text-align:right; font-size:28px }
-.session .meter span { color:#a4b4c5 }
-#model1, .answer { position:relative }
-.mark { position:absolute; bottom:-9px; left:0; width:100%; height:4px; border-radius:3px; background:#78ddd1; transform-origin:left }
-#usage { position:absolute; top:-316px; left:-872px; width:1744px; height:82px; background:#12171e; gap:13px }
-#usage .btn { padding:0 16px; font-size:25px }
-#sky, #limits { padding-top:178px }
-.sky-title { height:86px; border:0; font-size:32px }
-.sky-title .muted { font-size:24px; margin-left:9px }
-#plot { display:block; width:1680px; height:460px; margin:0 32px; background:#10141a;
-        border:2px solid #2b3744; border-radius:15px; overflow:hidden }
-.legend { font-size:24px; gap:10px; color:#c2cfd9 }
-.readout { position:absolute; top:724px; height:98px; left:32px; right:32px; font-size:28px; gap:13px }
-#reading { gap:11px; font-size:27px }
-.readout strong { color:#8ceadd; font-size:33px; font-weight:640 }
-#limits .title { font-size:36px; height:98px }
-#limits .provider { height:87px; background:#141920; border:0; font-size:32px }
-#limits .meta { height:85px; border:0; color:#c2cfd9; font-size:26px }
-#limits .cards { position:absolute; inset:448px 0 0; background:#141920; border-top:2px solid #242e39 }
-.quota { position:absolute; width:826px; height:272px; border:3px solid #35414f; border-radius:19px;
-         padding:28px 30px; background:#12171e; font-size:34px; transform-origin:0 0 }
-#five { background:#1c3439; border-color:#78ddd1 }
-#week { top:486px; left:888px }
-.quota .btn { height:43px; font-size:24px; padding:0 13px }
-.quota .mono { font-size:34px; color:#78ddd1; letter-spacing:-1.2px }
-.track { width:100%; height:15px; border-radius:5px; background:#2e424b; margin:25px 0 22px }
-.track div { height:100%; border-radius:5px; background:#78ddd1; transform-origin:left }
-.reset { font-size:31px; margin-top:12px; color:#c2cfd9 }
-#tools { padding-top:96px }
-#log { width:100%; overflow:hidden }
-#tool-title { height:91px; background:#12171e; gap:10px; font-size:30px }
-#tool-title .btn { font-size:24px; height:49px; padding:0 13px }
-#tool-title .spacer { width:12px }
-#tool-title .trim { overflow:hidden; flex:none }
-#sort { width:177px; justify-content:center }
-.logline { display:grid; align-items:center; width:100%; padding:0 32px; white-space:nowrap;
-           grid-template-columns:144px 191px 216px 1fr 245px 153px 127px }
-.logline > * { min-width:0; overflow:hidden; text-overflow:ellipsis }
-.logline > :last-child { text-align:right }
-#table { position:relative; overflow:hidden; height:559px }
-.record { position:absolute; height:93px; font-size:26px; border-bottom:2px solid #28323f }
-.record .mono { font-size:25px }
-.record .tool { color:#f0b24a }
-.record .command { padding-right:17px; color:#dce6ee; font-size:25px }
-.record .session-link { justify-self:start; padding:10px; margin-left:-10px; border-radius:8px; color:#dce6ee }
-.record .duration { font-size:30px }
-#pane { position:absolute; right:0; top:96px; height:728px; width:704px; background:#12171e;
-        border-left:2px solid #40505d; padding:0 31px; font-size:27px }
-#pane .bar { height:85px; color:#a4b4c5; font-size:25px }
-#pane .name { font-size:40px; gap:18px; margin:12px 0 21px; letter-spacing:-1.3px }
-#pane .btn { font-size:23px; height:45px; padding:0 13px }
-#pane .hbox { gap:12px }
-#pane .actions { margin:20px 0 24px }
-#pane .surface { background:#141920; padding:21px; border:2px solid #2d3845; border-radius:15px; margin-top:14px }
-#pane .surface p { line-height:1.25; margin-top:10px; font-size:26px }
-#timeline { display:block; margin-top:13px }
+.head { position:absolute; top:44px; left:88px; right:88px; display:flex; align-items:center;
+        height:76px; font-size:39px; font-weight:735; letter-spacing:-1.4px; gap:13px }
+.head img { width:58px; height:58px }
+.head small { margin-left:auto; font:500 21px 'Geist Mono'; letter-spacing:2.5px; color:#94a8b9 }
+h1,p { margin:0 }
+em { color:#74e2d4; font-style:normal }
+.caption { position:absolute; left:0; width:1920px; text-align:center; top:39px; font-size:72px;
+           letter-spacing:-3px; font-weight:610; line-height:1.1; white-space:nowrap }
+.copy { position:absolute; left:128px; width:795px; top:336px; transform-origin:left center }
+.copy h1 { font-weight:615; font-size:102px; line-height:1.04; letter-spacing:-5px }
+.copy p { margin-top:42px; color:#b4c5d2; font-size:39px; line-height:1.32; letter-spacing:-1.1px; font-weight:460 }
+.copy.usage { top:320px; width:675px }
+.copy.usage h1 { font-size:92px }
+.copy.usage p { font-size:37px }
+.index { position:absolute; right:92px; top:108px; display:flex; gap:9px }
+.index i { width:57px; height:4px; background:#2b3845; border-radius:4px }
+.index i.on { background:#74e2d4 }
 </style>
-
+<div data-slot="world">
+  <div class="head"><img src="aitm.svg" alt="">AITM<small>SAMPLE DATA</small></div>
+  <div class="index"><i></i><i></i><i></i><i></i></div>
+  <h1 id="running" class="caption">What’s <em>running?</em></h1>
+  <div id="consentCopy" class="copy"><h1>Open a<br><em>local chat.</em></h1>
+    <p>Choose whether to show messages<br>from this device.</p></div>
+  <div id="historyCopy" class="copy"><h1>Pick up<br><em>the thread.</em></h1>
+    <p>Read the last exchange<br>without uploading the chat.</p></div>
+  <h1 id="usageNav" class="caption">Where did the <em>tokens</em> go?</h1>
+  <div id="usageCopy" class="copy usage"><h1>Spot the<br><em>spike.</em></h1>
+    <p>Compare daily token counts<br>and estimated costs.</p></div>
+  <h1 id="check" class="caption">Check <em>subscription limits.</em></h1>
+  <h1 id="window" class="caption">When does it <em>reset?</em></h1>
+  <h1 id="pace" class="caption">Will the quota <em>last?</em></h1>
+</div><!--/world-->
 <div data-slot="shape">
-  <div class="L" id="pill">
-    <div class="hbox" id="running"><span id="pulse"></span>Running <b>4</b></div>
-  </div>
-  <div class="L" id="header"><nav id="nav"></nav></div>
-  <div class="L" id="list">
-    <div class="page" id="explorer">
-      <div id="groups" class="line"></div>
-      <div class="exgrid columns"><b>Session</b><b>Tool / Branch</b><b>Status</b><b style="text-align:right">TPS / Context</b></div>
-      <div class="hbox group"><span id="group-icon"></span><b>Running</b><span class="muted">4</span><span id="down"></span></div>
-      <div id="sessions"></div>
-    </div>
-  </div>
-  <div class="L" id="tabs"><div class="line" id="usage"></div></div>
-  <div class="L" id="chart">
-    <div class="page" id="sky">
-      <div class="line sky-title">
-        <b>3D Usage Skyline</b>
-        <div class="mono muted">2026-12-09 – 2026-12-15</div><div class="grow"></div>
-        <div class="btn active">Tokens</div><div class="btn">Cost (USD)</div><div class="btn">Messages</div>
-        <div style="width:14px"></div><div class="btn active">Iso</div><div class="btn">Persp</div>
-      </div>
-      <svg id="plot" viewBox="0 0 1680 460"></svg>
-      <div id="hint" class="hbox readout sub">
-        Drag to orbit · Scroll to zoom · Click bar to drill down <div class="grow"></div>
-        <div id="legend" class="hbox legend"></div>
-      </div>
-      <div id="reading" class="hbox readout">
-        <strong id="date"></strong><span class="sub">(Asia/Seoul) · Tokens 171,804 · Cost (USD)</span>
-        <strong id="cost"></strong><span class="sub">· Messages 2 · [openai 68% · anthropic 32%]</span>
-      </div>
-    </div>
-  </div>
-  <div class="L" id="subscription">
-    <div id="limits" class="page">
-      <div class="line title"><b>Subscription limits</b></div>
-      <div class="line provider"><span id="provider"></span><b>OpenAI · Codex</b><div class="grow"></div>
-        <span class="btn">Check OpenAI · Codex</span>
-      </div>
-      <div class="line meta">Account qa-test <span class="btn">pro</span> Last checked · 2026-12-15 18:30 +09:00
-        <div class="grow"></div>Banked resets <b>1</b></div>
-      <div class="cards"></div>
-      <div class="quota" id="week"></div>
-    </div>
-  </div>
-  <div class="L" id="focus"><div class="quota" id="five"></div></div>
-  <div class="L" id="calls">
-    <div class="page" id="tools">
-      <div id="log">
-        <div class="line" id="tool-title">
-          <b>Tool Call Log (9)</b><div class="btn active">Tool: exec_command ×</div><div class="grow"></div>
-          <div class="hbox trim" id="filters">
-            <div class="btn active">All</div><div class="btn">Running</div><div class="btn">Waiting</div><div class="btn">Failed</div>
-            <div class="spacer"></div><div class="btn" id="newest">Newest</div><div class="btn">Oldest</div>
-          </div>
-          <div class="btn" id="sort">Slowest first</div><div class="btn">Reset</div>
-        </div>
-        <div class="logline columns">
-          <b>Time</b><b>Status</b><b>Tool</b><b>Target</b><b>Session</b><b>Source</b><b>Duration</b>
-        </div>
-        <div id="table"></div>
-      </div>
-      <div id="pane">
-        <div class="hbox bar"><span id="sidebar"></span>Session Detail<div class="grow"></div>
-          <div class="btn">Expand detail</div><span id="close"></span>
-        </div>
-        <div class="hbox name"><b>Test hardening</b><span class="badge"><i class="dot"></i>Generating</span></div>
-        <div class="hbox"><span class="btn" id="codex"></span><span class="btn">gpt-5.3-codex</span></div>
-        <div class="hbox actions"><div class="btn">Edit name</div><div class="btn">Doctor</div></div>
-        <div class="surface">
-          <div class="hbox"><b>Execution timeline</b><div class="grow"></div><span class="muted" style="font-size:23px">Span · Event</span></div>
-          <svg id="timeline" width="588" height="139" viewBox="0 0 588 139"></svg>
-        </div>
-        <div class="surface"><b class="muted" style="font-size:22px">CURRENT PROMPT · MEMORY-ONLY</b><p class="sub">Add regression tests for concurrent session updates and reconnect gaps</p></div>
-      </div>
-    </div>
-  </div>
-  <div class="L" id="logo"><div id="brand"></div></div>
+  <img id="monitor" src="monitor.png" alt="Session Explorer">
+  <img id="consent" src="consent.png" alt="Local conversation opt-in">
+  <img id="inspector" src="inspector.png" alt="Conversation">
+  <img id="overview" src="overview.png" alt="Weekly usage">
+  <img id="limits" src="limits.png" alt="Subscription providers">
+  <img id="subscriptions" src="subscriptions.png" alt="Codex quota windows and trajectory">
 </div><!--/shape-->
-
 <script>
 const $ = id => document.getElementById(id);
-const mint = '#78ddd1', green = '#57d49a';
-const pulse = 'M2 12h5l3-9 4 18 3-9h5';
-Object.assign(M.IC, {
-  pulse:[pulse], down:['M6 9l6 6 6-6'], alert:['M12 8v5m0 3h.01','M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0'],
-  inbox:['M3 13l4-9h10l4 9v6H3z','M3 13h5l2 3h4l2-3h5'],
-  issue:['M9 8l-2 2a5 5 0 0 0 7 7l2-2M15 16l2-2a5 5 0 0 0-7-7l-2 2M3 3l18 18'],
-  gauge:['M3 18a10 10 0 1 1 18 0','M12 14l6-6'],
-  database:['M4 6a8 3 0 1 0 16 0 8 3 0 1 0-16 0','M4 6v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0'],
-  wrench:['M14 6l4 4 4-4a6 6 0 0 1-8 8l-7 7a3 3 0 0 1-4-4l7-7a6 6 0 0 1 8-8z'],
-  settings:['M5 3v5m0 4v9M12 3v10m0 4v4M19 3v3m0 4v11M2 8h6v4H2zM9 13h6v4H9zM16 6h6v4h-6z'],
-  panel:['M3 4h18v16H3zM15 4v16']
-});
-const icon = (name, size=29, color='currentColor') => M.icon(name,size,color,2.6);
-const dot = color => `<i class="dot" style="color:${color}"></i>`;
-// Embedded, unchanged vector paths from apps/desktop/assets. Use one SVG
-// source for the app mark, including the original fills.
-const appMark = `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 64 64">
-  <title>AITM</title>
-  <defs>
-    <linearGradient id="slate" x2=".45" y2="1">
-      <stop stop-color="#283c45"/>
-      <stop offset=".58" stop-color="#141920"/>
-      <stop offset="1" stop-color="#10141a"/>
-    </linearGradient>
-    <linearGradient id="trace" x1="0" y1="1" x2=".86" y2=".2">
-      <stop stop-color="#20c9b8"/>
-      <stop offset=".65" stop-color="#68f2de"/>
-      <stop offset="1" stop-color="#adfff0"/>
-    </linearGradient>
-  </defs>
-  <!-- Continuous corners give the dark tile a soft shoulder at Dock scale. -->
-  <path fill="url(#slate)" stroke="#43505a" stroke-width=".35"
-        d="M18 .3H46C59.1 .3 63.7 4.9 63.7 18V46C63.7 59.1 59.1 63.7 46 63.7H18C4.9 63.7 .3 59.1 .3 46V18C.3 4.9 4.9 .3 18 .3Z"/>
-  <!-- The rising edge of the A settles into a horizontal activity interval. -->
-  <path fill="url(#trace)"
-        d="M7 47 23.8 16.3Q24.9 14.2 27.4 14.2H30Q31.8 14.2 32.7 16L40.2 30H55.5L52.2 36.4H37.8Q36.2 36.4 35.4 34.8L28.4 21.8 14.9 47Z"/>
-  <path fill="#3bcebb" d="M25.7 40.6H48.8L45.5 47H22.3Z"/>
-</svg>`;
-const providers = {
-  openai: `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M7.10 6.44L10.12 6.44A2.12 2.12 0 1 0 8.00 4.32"/>
-  <path d="M8.90 6.44L10.41 9.06A2.12 2.12 0 1 0 11.19 6.16"/>
-  <path d="M9.80 8.00L8.28 10.62A2.12 2.12 0 1 0 11.19 9.84"/>
-  <path d="M8.90 9.56L5.88 9.56A2.12 2.12 0 1 0 8.00 11.68"/>
-  <path d="M7.10 9.56L5.59 6.94A2.12 2.12 0 1 0 4.81 9.84"/>
-  <path d="M6.20 8.00L7.72 5.38A2.12 2.12 0 1 0 4.81 6.16"/>
-</svg>`,
-  hermes: `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
-  <path d="M2.0 5.3C4.8 3.2 9.4 2.5 14.2 3.1C11.9 5.0 9.1 5.8 5.2 6.0L2.0 5.3Z"/>
-  <path d="M2.6 8.5C5.2 6.9 8.9 6.6 12.8 7.0C10.9 8.7 8.4 9.3 5.2 9.4L2.6 8.5Z"/>
-  <path d="M3.8 11.7C5.8 10.6 8.3 10.4 11.0 10.7C9.4 12.2 7.5 12.8 5.2 12.7L3.8 11.7Z"/>
-</svg>`,
-};
-const provider = (name,size=33) => `<span style="color:${name === 'openai' ? '#67d4ad' : '#d9b36c'}">${providers[name].replaceAll('="16"', '="'+size+'"')}</span>`;
-$('brand').innerHTML = appMark;
-$('pulse').innerHTML = icon('pulse',64,green);
-$('group-icon').innerHTML = icon('pulse',31,green);
-$('down').innerHTML = icon('down',23,'#a4b4c5');
-$('sidebar').innerHTML = icon('panel');
-$('close').innerHTML = icon('x');
-$('provider').innerHTML = provider('openai',42);
-$('codex').innerHTML = provider('openai',28)+'Codex · Demo';
-const tabs = [['Explorer','pulse',198],['Performance','gauge',255],['Usage','database',161],
-              ['Tool Calls','wrench',210],['History','clock',170],['Settings','settings',177]];
-$('nav').innerHTML = `<div class="wordmark hbox">${appMark.replaceAll('slate','slateNav').replaceAll('trace','traceNav')}AITM</div>` +
-  tabs.map(([name,ic,width],i)=>`<div class="navitem" id="nav${i}" style="width:${width}px">${icon(ic)}${name}</div>`).join('') +
-  `<div class="hbox connected">${dot(green)}Connected</div>`;
-$('groups').innerHTML = [['attention','alert','Needs Response 2'],['unread','inbox','Unread Results 2'],
-  ['issues','issue','Observation Issues 1'],['active','pulse','Running 4']].map(([cls,ic,s]) =>
-  `<div class="btn ${cls}">${icon(ic,26)}${s}</div>`).join('') +
-  '<div class="grow"></div><div class="btn active" style="color:#78ddd1">Tree List</div><div class="btn">Timeline</div>';
-$('usage').innerHTML = ['Overview','Hourly / Daily / Monthly','Models','Agents','Projects & Sessions','Activity','Subscriptions']
-  .map((s,i)=>`<div class="btn" id="tab${i}">${s}</div>`).join('');
-
-// English demo_fixture + build_demo_tool_calls, crates/aitm/src/bin/aitm.rs.
-// The local-model variant uses the two Codex sessions’ own recorded model.
-const sessions = [
-  ['Migration review','Codex','18.3','50%'],
-  ['Test hardening','Codex','42.6','75%'],
-  ['Research gathering','Hermes','—','84%'],
-  ['Market research','ChatGPT','—','—']
+const T = 26;
+const openAt=3.45, allowAt=6.25, usageAt=12.05, tabsAt=16.1, checkAt=18.25, backAt=24.24;
+// The frame is one continuous motion-broll surface. Camera rectangles use
+// logical GPUI points on the 1440 x 900 canvas, before Retina rasterization.
+// Each key gives time, stage centre, frame width, source left/top and width/height.
+const camera=[
+  [0,960,590,1640,0,0,1440,732],
+  [1.08,960,590,1712,0,0,874,416],
+  [openAt,1372,586,808,1060,44,380,389],
+  [allowAt,1372,586,808,1060,475,380,400],
+  [10.52,960,583,1660,0,0,828,415],
+  [usageAt,1284,580,982,0,0,791,731],
+  [tabsAt,960,586,1664,791,149,649,305],
+  [checkAt,960,584,1656,0,0,1440,684],
+  [19.35,960,581,1680,791,202,649,184],
+  [21.7,960,581,1680,0,202,791,301],
+  [23.26,960,583,1680,0,0,1440,503],
+  [backAt,960,590,1640,0,0,1440,732]
 ];
-$('sessions').innerHTML = sessions.map(([name,src,tps,ctx],i) => `
-  <div class="session exgrid" id="session${i}">
-    <div class="name">${name}${i===1?'<small>Add regression tests for concurrent…</small>':''}</div>
-    <div class="hbox sub">${provider(i===2?'hermes':'openai')}${src}${i<2?` · <span id="model${i}">gpt-5.3-codex${i===1?'<i class="mark" id="modelMark"></i>':''}</span>`:''}</div>
-    <div class="badge ${i===2?'violet':''}"><i class="dot"></i>${i===2?'Running tool':'Generating'}</div>
-    <div class="mono meter">${tps} <span>/</span> ${ctx}</div>
-  </div>`).join('');
-// Combine two public synthetic sources in the same seven-day window.
-// usage/charts.rs::sample_events starts 2026-12-09 UTC. The 21:15 records
-// land at 06:15 the next day in Seoul, the last outside the selected week.
-const colors = {anthropic:'#e89268', openai:'#67d4ad', google:'#7daeff'};
-const bars = [];
-for (let day=0; day<7; ++day) {
-  if (day>0) bars.push({day,hour:6,tokens:22500,provider:'google'});
-  bars.push({day,hour:18,tokens:52500,provider:'openai',cost:.18});
-  bars.push({day,hour:23,tokens:81250,provider:'anthropic',cost:.42});
-}
-// Synthetic spikes from tests/usage_desktop_e2e.py with "today" fixed
-// to Dec 15. These are the day, local hour, Codex and Claude token totals
-// returned by the pinned offline usage helper for tests/usage_dashboard.py::logs.
-// Each event is one message. OpenAI has the larger token share in each pair.
-const activity = [
-  [0,12,1360,650], [1,12,3151,1495], [2,12,2484,1170], [3,12,5004,2340],
-  [4,12,69860,32435], [4,16,117594,54210], [5,12,6248,2860], [6,12,3146,1430]
+const spring=[12.8,1], frames=camera.map(([t,x,y,w,l,u,cw,ch])=>({
+  t,x,y,l,u,z:w/cw,w,h:w*ch/cw,r:24,bg:'#10141a',cam:1
+}));
+const track=k=>M.track(frames[0][k],frames.slice(1).map(f=>[f.t,f[k]]),spring);
+const X=track('x'),Y=track('y'), Z=track('z'), L=track('l'), U=track('u');
+const shots=[
+  [0,'monitor'],[openAt,'consent'],[allowAt,'inspector'],
+  [usageAt,'overview'],[tabsAt,'limits'],[checkAt,'subscriptions'],[backAt,'monitor']
 ];
-for(const [day,hour,codex,claude] of activity) {
-  bars.push({day,hour,tokens:codex+claude,provider:'openai',mixed:true});
-}
-const peak = bars.reduce((a,b) => a.tokens>b.tokens ? a : b);
-$('date').textContent = `2026-12-${9+peak.day} ${peak.hour}:00`;
-// The two priced 16:00 events are $0.418668 and $0.226848.
-$('cost').textContent = '$'+(.418668+.226848).toFixed(2);
-$('legend').innerHTML = Object.entries(colors).map(([name,color])=>`${dot(color)}${name}　`).join('');
-// Same orthographic basis, world bounds, height curve, face signs, shading
-// and painter's order as charts/{projection3d,skyline3d}. Fit to the crop so
-// the whole floor and all three axis labels stay visible through the orbit.
-const hx = 2.15/7*.38, hz = 1.68/24*.36;
-const xyz = b => [((b.day+.5)/7-.5)*2.15, .94*Math.pow(b.tokens/peak.tokens,.76), ((b.hour+.5)/24-.5)*1.68];
-const rgb = (base,k) => 'rgb('+M.hex(base).map(c=>Math.round(Math.min(255,c*k))).join(',')+')';
-const seg = (a,b,color,width=2,dash='') =>
-  `<line x1="${a[0]}" y1="${a[1]}" x2="${b[0]}" y2="${b[1]}" stroke="${color}" stroke-width="${width}" stroke-dasharray="${dash}"/>`;
-const face = (pts,col) => `<polygon points="${pts.join(' ')}" fill="${col}" stroke="${col}" stroke-width=".6"/>`;
-const orbStart=5.06, orbEnd=6.80;
-const swipe = [[orbStart,682,713],[orbEnd,1178,719]];
-const travel = M.path(swipe);
-// Sample the cursor's displacement with Camera3D's exponential damping. A
-// finite, normalized history keeps seek(t) independent of earlier frames.
-function camera(t) {
-  let dx=0,dy=0,sum=0;
-  for(let j=0;j<=90;j++) {
-    const p=travel(t-j/120), k=Math.exp(-j/(120*.075));
-    dx+=(p.x-682)*k; dy+=(p.y-713)*k; sum+=k;
-  }
-  const yaw=.52-dx/sum/3*.0085, pitch=.355+dy/sum/3*.0075;
-  const c=Math.cos(yaw), s=Math.sin(yaw), cp=Math.cos(pitch), sp=Math.sin(pitch);
-  const view=(x,y,z)=>[x*c-z*s,(x*s+z*c)*sp-y*cp];
-  const points = [];
-  for(const x of [-1.075,1.075]) for(const z of [-.84,.84])
-    points.push(view(x,0,z));
-  points.push(view(-1.075,.94,-.84),...bars.map(b=>view(...xyz(b))));
-  const hi=Math.min(...points.map(p=>p[1])), lo=Math.max(...points.map(p=>p[1]));
-  const zoom=Math.min(277,405/(lo-hi));
-  const project=(...pt)=>{
-    const [x,y]=view(...pt);
-    return [840+x*zoom,230+(y-(lo+hi)/2)*zoom];
-  };
-  return {project,sx:Math.sign(s),sz:Math.sign(c)};
-}
-function skyline(t) {
-  const {project:p,sx,sz}=camera(t);
-  let svg='';
-  for(let i=0;i<=7;i++) {
-    const x=(i/7-.5)*2.15;
-    svg+=seg(p(x,0,-.84),p(x,0,.84),'#30404d');
-  }
-  for(let i=0;i<=4;i++) {
-    const z=(i/4-.5)*1.68;
-    svg+=seg(p(-1.075,0,z),p(1.075,0,z),'#30404d');
-  }
-  const origin=p(-1.075,0,-.84);
-  const axes=[
-    [p(-1.075,.94,-.84), 'Y','Tokens','0 – 171.8k','#c3c8fb',-1,86],
-    [p(-1.075,0,.84), 'Z','Hour (00–23)','Asia/Seoul','#f7cc7d',-1,346],
-    [p(1.075,0,-.84), 'X','Date','12-09 → 12-15',mint,1,184]
-  ];
-  for(const [pt,axis,label,value,color,side,y] of axes) {
-    const x=840+side*413, end=x-side*24;
-    svg+=seg(origin,pt,color,2.6);
-    svg+=seg(pt,[end,y],color+'a8',2.1,'7 7');
-    svg+=`<circle cx="${pt[0]}" cy="${pt[1]}" r="5.5" fill="${color}"/>
-      <text x="${x}" y="${y+10}" fill="${color}" text-anchor="${side<0?'end':'start'}" font-size="34" font-weight="660">${axis}  ${label}</text>
-      <text x="${x}" y="${y+52}" fill="#c2cfd9" text-anchor="${side<0?'end':'start'}" font-size="28">${value}</text>`;
-  }
-  const hover=M.eio((t-7.49)/.17)*(1-M.eio((t-9.42)/.14));
-  const order=bars.slice().sort((a,b)=>sx*(a.day-b.day)||sz*(a.hour-b.hour));
-  for(const b of order) {
-    const [x,y,z]=xyz(b), X=x+sx*hx, Z=z+sz*hz;
-    const col=colors[b.provider], boost=b===peak?1+.24*hover:1;
-    svg+=face([p(X,0,z-hz),p(X,0,z+hz),p(X,y,z+hz),p(X,y,z-hz)],rgb(col,.78*boost));
-    svg+=face([p(x-hx,0,Z),p(x+hx,0,Z),p(x+hx,y,Z),p(x-hx,y,Z)],rgb(col,.56*boost));
-    const cap=[p(x-hx,y,z-hz),p(x+hx,y,z-hz),p(x+hx,y,z+hz),p(x-hx,y,z+hz)];
-    svg+=face(cap,rgb(col,1.12*boost));
-    if (b.mixed) svg+=`<polygon points="${cap.join(' ')}" fill="none" stroke="#eaf0f4" stroke-width="2.5" opacity="${b===peak?.32+.63*hover:.32}"/>`;
-  }
-  const [x,y]=p(...xyz(peak));
-  $('plot').innerHTML=svg+`<circle cx="${x}" cy="${y}" r="${16+6*hover}" fill="#67d4ad40"/>
-    <circle cx="${x}" cy="${y}" r="7" fill="#67d4ad" stroke="#dbfff4" stroke-width="3"/>`;
-  $('hint').style.opacity=1-M.clamp(hover*2);
-  $('reading').style.opacity=M.clamp(hover*2-1);
-  $('reading').style.transform=`translateY(${10*(1-hover)}px)`;
-}
-const [peakX,peakY]=camera(8).project(...xyz(peak));
-// usage/subscriptions.rs::seed_codex_for_test at a fixed synthetic 18:30 KST.
-function quota(used,period,left,time,selected) {
-  return `<div class="hbox"><b>codex</b><span class="btn ${selected?'active':''}">${period}</span>
-      <div class="grow"></div><b class="mono">${used}.0% used</b></div>
-    <div class="track"><div style="width:${used}%" id="fill${used}"></div></div>
-    <div>${100-used}.0% left · <span class="answer">Resets in ${left}${selected?'<i class="mark" id="resetMark"></i>':''}</span></div>
-    <div class="reset">Resets · 2026-12-${time} +09:00</div>`;
-}
-$('five').innerHTML=quota(74,'5h','1h 30m','15 20:00',true);
-$('week').innerHTML=quota(58,'Weekly','2d 0h','17 18:30',false);
-const focusAmount=t=>M.eio((t-11.24)/.79)*(1-M.eio((t-13.66)/.71));
-function zoom(t) {
-  const z=focusAmount(t), node=$('five');
-  node.style.left=M.lerp(-834,-413*1.78,z)+'px';
-  node.style.top=M.lerp(74,-136*1.78,z)+'px';
-  node.style.transform=`scale(${1+.78*z})`;
-  for(const n of [74,58]) $('fill'+n).style.transform=`scaleX(${M.eo((t-10.14)/.63)})`;
-  $('resetMark').style.transform=`scaleX(${M.eio((t-12.21)/.38)*(1-M.eio((t-13.50)/.2))})`;
-}
-
-// Raw exec_command filter on build_demo_tool_calls. (seconds ago, ms,
-// command, migration session, failed). Both orders are computed from the
-// same records. A session cell, not the log's disclosure, opens the inspector.
-const calls = [
-  [635,120,'git status --short'], [395,4120,'cargo test -p aitm --test lifecycle',false,true],
-  [280,3890,'cargo test -p aitm --test lifecycle'], [255,5210,'cargo clippy --workspace --all-targets'],
-  [245,410,'cargo fmt --all -- --check'], [236,95,'git diff --stat'],
-  [610,110,'git log -n 5 --oneline',true], [360,1850,'cargo test hot_queries_use_partial_expression_indexes',true],
-  [265,4730,'python3 tests/integration.py',true],
-].sort((a,b)=>a[0]-b[0]);
-const slow=calls.slice().sort((a,b)=>b[1]-a[1]);
-const clock=ago=>new Date((18*3600+30*60-ago)*1000).toISOString().slice(11,19);
-const duration=ms=>ms<1000?ms+'ms':(ms/1000).toFixed(1)+'s';
-$('table').innerHTML=calls.map(([age,ms,target,migration,failed],i)=>`
-  <div class="record logline" id="rec${i}">
-    <span class="mono muted">${clock(age)}</span>
-    <span class="hbox" style="color:${failed?'#ef7379':green}"><i class="dot"></i>${failed?'Failed':'Completed'}</span>
-    <span class="mono tool">exec_command</span>
-    <span class="mono command">${target}</span>
-    <span class="session-link">${migration?'Migration review':'Test hardening'}</span>
-    <span class="hbox sub">${provider('openai',28)}Codex</span>
-    <span class="mono duration">${duration(ms)}</span>
-  </div>`).join('');
-// Test hardening spans from DemoFixture, mapped to Execution timeline lanes.
-const lanes=['Run','Calls','Tools','Tools','Model'];
-const spans=[[0,650,480],[0,480,235],[1,650,636],[2,636,510],[2,510,470],[3,510,482],[2,469,335],[2,335,235]];
-const axis=age=>106+(650-age)/415*468;
-$('timeline').innerHTML=lanes.map((name,lane)=>`
-  <text x="0" y="${21+lane*28}" font-size="22" fill="#c2cfd9">${name}</text>
-  ${seg([106,lane*28+26],[588,lane*28+26],'#2e3b49')}`).join('') +
-  spans.map(([lane,start,end])=>`<rect x="${axis(start)}" y="${4+lane*28}" rx="4"
-    width="${axis(end)-axis(start)-2}" height="16" fill="${['#b0b8c5','#b0b8c5','#b39ae9','#b39ae9'][lane]}"/>`).join('') +
-  '<circle cx="574" cy="12" r="7" fill="#82adf5"/><circle cx="574" cy="124" r="7" fill="#82adf5"/>';
-const sortAt=16.33, openAt=18.85;
-const sortPress=M.presses([sortAt]);
-function logMotion(t) {
-  const sort=M.eio((t-sortAt-.07)/.45), show=M.eio((t-openAt)/.57);
-  const over=M.eio((t-18.28)/.17)*(1-show);
-  $('newest').classList.toggle('active', t<sortAt);
-  $('sort').classList.toggle('active', t>=sortAt);
-  $('sort').style.transform=`scale(${1-.06*sortPress(t)})`;
-  $('log').style.width=(1744-704*show)+'px';
-  $('filters').style.opacity=1-M.clamp(show*4);
-  $('filters').style.width=(710*(1-show))+'px';
-  $('pane').style.transform=`translateX(${705*(1-show)}px)`;
-  const hidden=[144,191,216,153].map(w=>w*(1-show)+'px');
-  const cols=`${hidden[0]} ${hidden[1]} ${hidden[2]} 1fr 245px ${hidden[3]} 127px`;
-  document.querySelectorAll('.logline').forEach(line=>{
-    line.style.gridTemplateColumns=cols;
-    for(const i of [0,1,2,5]) line.children[i].style.opacity=1-M.clamp(show*6);
-  });
-  calls.forEach((call,i)=>{
-    const rank=slow.indexOf(call), lead=rank===0, node=$('rec'+i);
-    // The two newest rows leave as the next four slide into order.
-    // Bring in the previously offscreen rows only once their slots open.
-    const swap=i<2||i>=6, entering=t>sortAt+.27;
-    const row=swap?(entering?rank:i):M.lerp(i,rank,sort);
-    node.style.opacity=!swap?1:entering?M.eio((t-sortAt-.39)/.22):1-M.eio((t-sortAt)/.17);
-    node.style.transform=`translateY(${93*row}px)`;
-    node.style.zIndex=lead?1:0;
-    node.style.background=lead&&sort>.05?'#1c3439':(Math.round(row)%2?'#141920':'#10141a');
-    if (lead) {
-      node.children[4].style.background=`rgba(92,162,155,${.27*over})`;
-      node.children[4].style.color=over>.25?'#91f2e4':'#eaf0f4';
-      node.children[6].style.color=t>sortAt?mint:'#eaf0f4';
-    }
-  });
-}
-
-// Coordinates are in the 1920 × 1080 stage. Only motion.js draws a pointer.
-const pointer = [
-  [0,1412,806],[.16,1412,806],[.81,1145,655],[1.04,1145,655],
-  [1.99,913,707],[2.88,913,707],[3.85,877,251],[4.1,877,251],
-  ...swipe,[6.98,1178,719],[7.54,120+peakX,452+peakY+6],[9.39,120+peakX,452+peakY+6],
-  [9.98,1434,339],[10.18,1434,339],[11.13,832,778],[11.3,832,778],
-  [12.05,1405,509],[12.64,1164,662],[13.53,1164,662],[14.12,914,717],
-  [14.97,1089,254],[15.22,1089,254],[16.22,1614,346],[16.50,1614,346],
-  [17.17,1731,505],[17.78,1731,505],[18.41,1422,503],[18.99,1422,503],
-  [19.77,1584,535],[20.77,1584,535],[21.58,1788,329],[21.93,1788,329],
-  [22.75,1412,806],[24,1412,806]
+// Mount the cursor at the same screen control that AXPress selected. These
+// paths are stage pixels. Only the rendered clip contains a pointer.
+const keys=[
+  [0,1454,656],[.55,1454,656],[1.67,822,318],[2.15,822,318],
+  [3.2,444,520],[3.54,444,520],[4.48,1690,584],[5.25,1690,584],
+  [6.05,1218,899],[6.33,1218,899],[7.18,1710,494],[9.88,1710,494],
+  [10.92,1332,557],[11.88,935,218],[12.15,935,218],
+  [13.35,1495,600],[14.68,1495,600],[15.97,1541,248],[16.2,1541,248],
+  [17.04,1422,510],[18.09,1570,245],[18.35,1570,245],
+  [19.13,1301,632],[20.18,829,710],[21.28,829,710],[22.34,1191,714],
+  [22.97,1191,714],[23.55,806,584],[24.14,312,316],[24.32,312,316],
+  [25.35,1454,656],[26,1454,656]
 ];
-const downAt=.87;
 const captions=[
-  ['What’s <em>running?</em>',null,3.95],
-  ['Where did usage <em>spike?</em>',3.95,9.93],
-  ['When does my limit <em>reset?</em>',9.93,14.91],
-  ['Which command took the <em>longest?</em>',14.91,21.98],
-  ['AI TaskManager',22.25,23.36],
-  ['What’s <em>running?</em>',23.58,null],
-].map(([text,start,end])=>{
-  const el=document.createElement('h1');
-  el.innerHTML=text; el.className='caption'; $('stage').append(el);
-  return {el,start,end};
-});
-const surface=(w,h,r,bg='#10141a',cam=1)=>({w,h,r,bg,cam});
-const quiet=t=>1-M.eio((t-11.26)/.40)*(1-M.eio((t-13.97)/.38));
-const shade=(id,t)=>{ $(id).style.opacity*=quiet(t); };
-const intro=t=>M.eio((t-.64)/.49);
-const panel={din:.065,lin:.30,lout:.16,blur:7};
-const layer=(el,tin,tout,update,o=panel)=>({el,tin,tout,update,o});
-const keys=pointer.map(([t,x,y])=>[t,x-960,y-600]);
+  ['running',null,openAt],['consentCopy',openAt,allowAt],['historyCopy',allowAt,10.52],
+  ['usageNav',10.52,usageAt],['usageCopy',usageAt,tabsAt],['check',tabsAt,checkAt],
+  ['window',checkAt,21.7],['pace',21.7,backAt],['running',backAt,null]
+];
+const clicks=[openAt,allowAt,usageAt,tabsAt,checkAt,backAt];
+const marks=document.querySelectorAll('.index i');
+const reveal=(t,a,b)=>M.vis(t,a,b,{din:.12,lin:.33,lout:.15,blur:6});
+const fade=t=>M.eio(t/.21);
 M.scene({
-  W:1920,H:1080,T:24,center:[960,600],bg:'#090d12',intro:null,
-  SH:{
-    pill:surface(424,126,34,'#162e27',1.52),
-    explorer:surface(1744,824,28),sky:surface(1744,824,28,'#141920'),
-    limits:surface(1744,824,28),zoom:surface(1482,496,36,'#1c3439'),
-    tools:surface(1744,824,28),logo:surface(260,260,62,'#10141a')
-  },
-  start:'pill', SEQ:[[downAt,'explorer'],[4,'sky'],[10,'limits'],[11.24,'zoom'],
-                     [13.66,'limits'],[15,'tools'],[22,'logo'],[23.39,'pill']],
-  shapePress:[downAt], spring:[16,1], camSpring:[15,1],
-  cursor:{keys, size:54, clicks:[downAt,4,10,15,sortAt,openAt,21.91],drags:[[orbStart,orbEnd]]},
-  layers:[
-    layer('pill',null,null,t=>M.apply($('pill'),t<12
-      ? M.vis(t,null,downAt,panel) : M.vis(t,23.615,null,{din:.065,lin:.225,blur:7}))),
-    layer('header',downAt+.09,22,t=>{
-      shade('header',t);
-      const active=t<4?0:t<15?2:3;
-      tabs.forEach((_,i)=>$('nav'+i).classList.toggle('active',i===active));
-    }),
-    layer('list',downAt+.07,4,t=>{
-      sessions.forEach((_,i)=>{
-        const v=M.eo((t-1.04-i*.076)/.35), node=$('session'+i);
-        node.style.opacity=v; node.style.transform=`translateY(${(1-v)*26}px)`;
+  W:1920,H:1080,T,center:[0,0],bg:'#090d12',intro:null,
+  SH:frames,start:0,SEQ:frames.slice(1).map((f,i)=>[f.t,i+1]),spring,
+  cursor:{keys,clicks,size:49},
+  geom(t,g){g.cx=X(t);g.cy=Y(t);return g},
+  extra(t,g){
+    marks.forEach((mark,i)=>mark.classList.toggle('on',i===(t<openAt||t>=backAt?0:t<usageAt?1:t<tabsAt?2:3)));
+    for(const [id,a,b] of captions) {
+      if(id==='running' && (a===null)!==(t<13)) continue;
+      M.apply($(id),reveal(t,a,b));
+    }
+    // Smoothly crop the same rendered pixels without stretching either axis.
+    for(const id of ['monitor','consent','inspector','overview','limits','subscriptions']){
+      const img=$(id);
+      let opacity=0;
+      shots.forEach(([a,key],i)=>{
+        if(id===key) opacity+=(i?fade(t-a):1)*(i+1<shots.length?1-fade(t-shots[i+1][0]):1);
       });
-      const focus=M.eio((t-1.79)/.24)*(1-M.eio((t-3.05)/.22));
-      $('session1').style.background=`rgba(32,42,51,${focus})`;
-      $('model1').style.color=focus>.25?mint:'#dce6ee';
-      $('modelMark').style.transform=`scaleX(${focus})`;
-    }),
-    layer('tabs',4,15,t=>{
-      shade('tabs',t);
-      $('tab5').classList.toggle('active',t<10);
-      $('tab6').classList.toggle('active',t>=10);
-    }),
-    layer('chart',4,10,skyline),
-    layer('subscription',10,15,t=>shade('subscription',t)),
-    layer('focus',10,15,zoom),
-    layer('calls',15,22,logMotion),
-    layer('logo',22,23.39,null,{din:.13,lin:.25,lout:.13}),
-  ],
-  geom(t,g) {
-    // Slow, matched crop around the selected quota window. The real card
-    // remains one DOM element all the way into the close-up and back.
-    if(t>=11.24 && t<=14.85) {
-      const z=focusAmount(t);
-      g.w=M.lerp(1744,1470.28,z); g.h=M.lerp(824,484.16,z); g.r=M.lerp(28,34,z);
+      img.style.visibility=opacity>.0001?'visible':'hidden';
+      if(opacity<=.0001)continue;
+      img.style.opacity=opacity;
+      // Leave the navigation and text sharp on holds, soften only the swap.
+      const blur=opacity*(1-opacity)*15;
+      img.style.filter=blur>.05?'blur('+blur.toFixed(2)+'px)':'none';
+      img.style.width='1440px';
+      img.style.height='900px';
+      img.style.transform='translate('+(-L(t)*Z(t))+'px,'+(-U(t)*Z(t))+'px) scale('+Z(t)+')';
     }
-    const end=M.eio((t-22)/.47)*(1-M.eio((t-23.39)/.36));
-    g.cy=-168*end;
-    // Hold identical geometry over the loop seam, including the cursor.
-    if(t>23.39) {
-      const k=M.eio((t-23.39)/.38);
-      g.w=M.lerp(260,424,k); g.h=M.lerp(260,126,k);
-      g.s=M.lerp(1,1.52,k); g.r=M.lerp(62,34,k);
-    }
-    // Pointer travel is specified in stage pixels, independent of the crop.
-    g.cursor.x/=g.s; g.cursor.y/=g.s;
-    return g;
-  },
-  extra(t,g) {
-    captions.forEach(({el,start,end},i)=>{
-      const v=M.vis(t,start,end,{din:.065,lin:.265,lout:.135,blur:7});
-      const pos=i===0?1-intro(t):i===5?1:0;
-      const y=i===4?693:M.lerp(98,365,pos);
-      el.style.top=y+'px';
-      el.style.display=v.o<.001?'none':'block';
-      el.style.opacity=v.o;
-      el.style.transform=`translateY(calc(-50% + ${(1-v.a-v.b)*19}px)) scale(${i===4?1.25:1+.28*pos})`;
-      el.style.filter=v.blur>.1?`blur(${v.blur}px)`:'none';
-    });
-    const logo=M.eio((t-22)/.22)*(1-M.eio((t-23.39)/.26));
-    const opening=1-intro(t)+M.eio((t-23.39)/.35);
-    $('shape').style.boxShadow=`0 0 0 2px rgba(${opening>.5?'69,137,107':'52,67,78'},${1-logo}),0 24px 50px -14px #0008`;
-    $('cursor').style.opacity=1-M.eio((t-22)/.28)*(1-M.eio((t-23.50)/.32));
   }
 });
 </script>
