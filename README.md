@@ -1,6 +1,8 @@
 # AITM · AI Task Manager
 
-AITM brings Chrome chats, terminal agents, local models, and bots into one desktop window. See which models are running, find a spike in token usage, check when a subscription limit resets, or trace a slow command back to its session.
+AITM brings terminal agents, Chrome chats, local models and bots into one desktop window. See which sessions need an answer, jump back to the original tab or terminal, and trace a spike in token usage to the sessions behind it.
+
+[Install on macOS](#macos-release) · [Install on Windows](#windows-release) · [Find your first session](#first-launch) · [Connect Chrome](#chrome) · [Usage history](#local-usage-history) · [Subscription limits](#subscription-limits)
 
 [![AITM demo showing running models in Explorer, a 3D usage spike, a subscription reset, and the slowest command’s session details](docs/media/aitm-intro.gif)](https://raw.githubusercontent.com/bengHak/ai-taskmanager/main/docs/media/aitm-intro.mp4)
 
@@ -8,23 +10,13 @@ AITM brings Chrome chats, terminal agents, local models, and bots into one deskt
 
 ![AITM desktop displaying 9 sample sessions in timeline view](docs/screens/gpui/monitor.png)
 
-**Session Explorer** has three filters, **Needs Response**, **Unread Results** and **Running**. Select a session to inspect tool calls, approval waits and results in **Session Detail**. Handle approvals and input in the original session using the shortcut when available. On macOS you can also [connect a live Claude Code permission hook](docs/live-permissions-and-limits.md) to review a supported request once in Session Detail. This opt-in requires signed native Claude Code in manual (`default`) mode. Claude must already require a decision. **Mark matching results as read** applies to the unread group after search and source filters. **Undo** restores just that batch. Clear the status filters to find idle, paused, failed or unavailable sessions. The collector continues working after you close the window.
-
-**Status unavailable** means AITM cannot verify the current task. Look for its last confirmed state and time. Select **Diagnose** on the row to check that session without starting a repair. **Tracking paused** means AITM has stopped collecting from that source. The task may continue in the original app. When the collector is unreachable, dashes replace live counts and confirmed results and failures stay available. See [session status and connections](docs/session-status.md).
-
-**Conversation** in Session Detail reads messages from a verified local Codex or Claude Code session. Choose **Show local conversations** to opt in, then scroll up or choose **Load earlier messages**. Reading history works independently of AI work summaries. Keep **Show Last Prompt** on and the source connected. You can turn off local conversations in **Settings → General**. The viewer keeps messages in memory and never uploads them.
-
-**[AI work summaries](docs/work-summaries.md)** are off by default. In **Settings → General**, enable **AI work summary**, then choose **Generate summary** in Session Detail or enable automatic updates. **Sources & display → AI summary settings** opens the preferences without changing them. For eligible live Codex and Claude Code sessions, the same model summarizes short request and public reply excerpts and the kind of action. Generation uses your signed-in plan and may cost extra.
-
-On first use, Explorer opens **By project** with **Running** selected. AITM remembers your grouping and status filters across restarts. Switch to **By bot** to follow Orca and Hermes work on the same time axis. Search, time range and the position of the clock stay in place. Open **Bot activity** to filter by provider or profile, **Needs you** for pending requests, or **History** for older work. Select a task or worker to inspect its source, delegation or runs. Each grouping keeps its own folded groups and selection. Use **N** to return to Now and **+** or **−** to zoom. [Session Detail](docs/screens/gpui/inspector.png) · [Performance](docs/screens/gpui/performance.png)
-
-> **Language:** AITM supports 8 languages (`English`, `Korean`, `Japanese`, `Simplified Chinese`, `Traditional Chinese`, `Spanish`, `German`, and `French`) and automatically detects your OS language on startup (falling back to English). Switch anytime in **Settings → General → Language**, or launch with `AITM_LOCALE=<code|auto>` (e.g., `AITM_LOCALE=en`, `ja`, `de`, `fr`, `zh-TW`), which also localizes the built-in `aitm demo` fixture.
-
 ## Running
+
+The [latest release](https://github.com/bengHak/ai-taskmanager/releases/latest) includes the desktop app, the local collector and the tools for reading usage. Both packages start the collector automatically and run without Rust or Python. You can try nine sample sessions without connecting an account.
 
 ### macOS release
 
-On Apple Silicon Macs, download `AITM-macos-arm64.zip` and find its published **SHA-256** value on the release page for the same version. [Official AITM releases](https://github.com/bengHak/ai-taskmanager/releases)
+On an Apple silicon Mac, download [AITM-macos-arm64.zip](https://github.com/bengHak/ai-taskmanager/releases/latest/download/AITM-macos-arm64.zip). Find its **SHA-256** on the [release page for the same version](https://github.com/bengHak/ai-taskmanager/releases).
 
 In Terminal, from the folder containing the ZIP, run this command before unzipping it.
 
@@ -36,21 +28,13 @@ Compare the first value printed with the published SHA-256. If they differ, stop
 
 Once the checksum matches, unzip the archive, drag **AITM.app** into **Applications** (or `~/Applications`), and open it from there to avoid App Translocation.
 
-The current GitHub build uses an ad hoc signature and ships without Apple notarization. If macOS blocks the first launch because it cannot verify the developer or cannot check AITM for malicious software, dismiss the alert. In **System Settings → Privacy & Security**, scroll down to **Security**, click **Open Anyway** for AITM, then confirm **Open**. This adds an exception for AITM only. If macOS says AITM is damaged, contains malware, or will damage your computer, stop. [Apple Support: Safely open apps on your Mac](https://support.apple.com/en-us/102445)
+The macOS app has an ad hoc signature. Apple has not notarized it. If macOS blocks the first launch because it cannot verify the developer or cannot check AITM for malicious software, dismiss the alert. In **System Settings → Privacy & Security**, scroll down to **Security**, click **Open Anyway** for AITM, then confirm **Open**. This adds an exception for AITM only. If macOS says AITM is damaged, contains malware, or will damage your computer, stop. [Apple Support: Safely open apps on your Mac](https://support.apple.com/en-us/102445)
 
-The app starts the user collector automatically, and in-app updates can also install directly into **Applications** if launched from another folder. Open **AITM Demo.command** to explore the session list and right-side session detail sidebar with 9 sample sessions. Standard runs and demos from a release bundle do not require Rust or Python.
-
-On macOS, choose a display mode under **Settings → Top Bar** to see running sessions by the notch or in the menu bar. The panel stays available after you close the Monitor window. Demo mode starts with `Auto` enabled. To end a demo session, right-click the AITM icon in the menu bar and choose **Quit AITM**. [Top-bar Task Status Design](docs/macos-top-bar.md)
-
-On macOS, press **Control+Option+Command+A** to open **Needs Attention**. It groups sessions needing a response, unvisited web sessions, and other unread results. Navigate with `↑`/`↓` or `j`/`k` and press `Enter` to open the original session. In Unread Results, press `R` to acknowledge the selected session's latest listed result, or `Shift+Enter` to inspect and acknowledge or unacknowledge individual results in Session Detail. Press `Esc` or click **×** to close the list. **Clear all** hides the currently listed events across refreshes and panel reopenings until you quit AITM. New answers and requests still appear. Clearing the list leaves your tabs, sessions, history, acknowledgements, and approval requests unchanged. For Chrome, AITM opens the exact tab matching both the observed profile's tab ID and conversation URL. For terminals, it opens the Terminal.app tab or tmux pane matched by the running process; the first jump to Terminal may prompt for macOS Automation permission. If returning to the origin fails, the list shows the reason and an option to open Session Detail. The shortcut works even when the Monitor window is closed and can be disabled under **Settings → General → Global Attention Shortcut**.
-
-When you launch a newer macOS app build, it checks for an older collector using the same data directory and replaces it with the collector bundled in the app. Existing sessions and acknowledged results remain in the local DB. If you already have the Chrome extension installed, replace the files in your existing extension folder with the new version and reload the extension at `chrome://extensions`.
-
-**Unvisited web sessions** counts each ChatGPT, Gemini or Grok conversation once when a new answer completes in the background. Viewing the completed conversation in the active tab of a focused Chrome window removes it from this group. A later answer can bring it back. Visiting the tab and acknowledging results in Session Detail are independent. Historical answers found on first attachment do not create alerts.
+Keep the extracted `AITM/extension/` folder if you plan to [connect Chrome](#chrome). For a preview, open `AITM Demo.command`. To end the demo, right-click the AITM menu bar icon and choose **Quit AITM**. You can set up the [Top Bar and floating capsule](#macos-top-bar-and-needs-attention) after launch.
 
 ### Windows release
 
-Download `AITM-windows-x64.zip` from the official release page for the version you want to install. [Official AITM releases](https://github.com/bengHak/ai-taskmanager/releases)
+Download [AITM-windows-x64.zip](https://github.com/bengHak/ai-taskmanager/releases/latest/download/AITM-windows-x64.zip). The Windows executables are unsigned. Find the ZIP’s **SHA-256** on the [release page for the same version](https://github.com/bengHak/ai-taskmanager/releases).
 
 Open PowerShell in the folder where your browser saved the ZIP and run the following command before extracting it.
 
@@ -62,13 +46,24 @@ Compare the result with the **SHA-256** in the `AITM-windows-x64.zip` row on tha
 
 Once the values match, extract the entire ZIP into one folder and run `Start AITM.cmd` from that folder. The package includes AITM, local observation and usage collection tools, the Chrome extension, the Hermes plugin, and the connection configuration helper.
 
-To try Monitor with sample data, run `Preview AITM Monitor.cmd` from the extracted folder, then select **Session Explorer** to see nine sample sessions. The preview runs directly from the ZIP bundle without a source checkout, Rust, or Python. Close the AITM window to stop the preview and remove its temporary profile.
+To try the sample sessions, run `Preview AITM Monitor.cmd` from the extracted folder and select **Session Explorer**. Close the preview window to remove its temporary profile.
+
+### First launch
+
+1. Follow **Getting Started** and choose **Open Session Explorer** on the last step. The initial view groups sessions **By project** and shows **Running** sessions. Clear the status filters to see idle or waiting sessions too.
+2. Start a [supported client](#connecting-live-sources) on the same computer. For example, [send a message in Claude Code](#find-your-first-session-from-a-release-zip) and keep the terminal open for the next discovery scan, about eight seconds. Web chats need a [one-time Chrome setup](#chrome).
+3. Select a row to inspect its model, recent actions and results in **Session Detail**. For Codex and Claude Code, you can also opt into [local conversation history](#local-conversations-and-ai-work-summaries). If a session is missing, open [Doctor](#connection-doctor) to check the connection.
+4. Open [Usage](#token-usage) to explore local token counts and costs. To check an account limit, choose [Subscriptions](#subscription-limits).
+
+Reopen the guide under **Settings → General → Getting Started → Open guide**.
+
+AITM follows your system language and falls back to English. Choose English, Korean, Japanese, Simplified Chinese, Traditional Chinese, Spanish, German or French under **Settings → General → Language**. You can also set `AITM_LOCALE` to a language code such as `ja` or `zh-TW`, or to `auto`. This also applies to `aitm demo`.
 
 ### Update AITM
 
-When a new GitHub release is available, you can review release notes and update from the banner at the top of Monitor or from **Settings → General → Updates**.
+When a new GitHub release is available, review the notes and update from the banner in the main window or **Settings → General → Updates**. On macOS, the newer app replaces an older collector using the same data directory. Existing sessions and acknowledged results stay in the local database. If you use [Chrome](#chrome), update the unpacked extension and reload it too.
 
-To check from a terminal without downloading or installing an update, use the CLI that came with your release. On Windows, open PowerShell in the extracted ZIP folder containing `aitm.exe` and `Start AITM.cmd`.
+For a check without installing anything, use the CLI bundled with your release. In later examples, replace `aitm` with the executable path below. On Windows, open PowerShell in the extracted folder containing `aitm.exe` and `Start AITM.cmd`.
 
 | Installation | Check for updates |
 | --- | --- |
@@ -210,9 +205,25 @@ A run is a maximal sequence of at least two known failures of the same recognize
 
 ### Token Usage
 
-**Usage** opens on the last seven local calendar days. Select a day in Overview to inspect its hours, then choose a model or agent to find the contributing sessions. The 24-hour profile combines the same wall-clock hour across dates. The timeline distinguishes repeated hours by UTC offset. The Activity calendar covers the latest twelve months.
+**Usage → Overview** opens on the last seven local calendar days, including today. Select a day to inspect its hours, then choose a model or agent to find the contributing sessions. You can browse and export local usage without signing in to a provider.
 
-Hover over a bar or use **Tab** and the arrow keys to read the exact time, tokens, cost and session count. A hollow circle marks an observed zero, a triangle marks a positive bar shorter than one pixel, and a dash or gap means no records. The summary counts sessions observed in the selected period. The footer counts sessions in Monitor.
+#### Local usage history
+
+On first collection, AITM reads supported logs and caches available on this computer. After a restart, Usage shows the saved report while the collector checks for changes in the background. The collector imports changes, reuses unchanged session data and saves updates together with its scan progress. Choose **Recollect** in Overview to request a scan, for example after restoring logs or adding Antigravity CLI conversations in Orca’s per-session folders.
+
+Collected usage survives log truncation, rotation or replacement, temporary loss of access and worktree deletion. An empty source leaves earlier observations intact. If a refresh fails, the last successful report and its collection time stay visible. AITM cannot recover activity that disappeared before collection, or rebuild missing history if both the local database and the source records are gone. Warp balances are snapshots.
+
+The collector saves token counts, costs, timestamps, filtered identifiers, project labels and fingerprints in `events.sqlite3` in AITM’s local data directory (`AITM_HOME` if set). Usage history excludes prompts, replies and credentials.
+
+Pausing a source stops new observations and keeps earlier usage. To disable dashboard collection and hide saved usage without erasing it, set `AITM_TOKSCALE=0` and restart the collector.
+
+**Delete saved dashboard history.** To clear only the current profile, run `aitm usage dashboard --clear-history --yes` while the collector is running and no scan is in progress. This leaves source logs, Session Explorer sessions and subscription quota history intact. Automatic dashboard collection stays off across restarts until you choose **Recollect** or run `aitm usage dashboard --refresh`. Either action can import records still present in the source logs.
+
+#### Explore the report
+
+The 24-hour profile combines the same wall-clock hour across dates. The timeline distinguishes repeated hours by UTC offset. The Activity calendar covers the latest twelve months. **Models** groups responses by provider and model ID, so Gemini 4 Neon High and XHigh appear together as `gemini-4-neon` when both report that ID.
+
+Hover over a bar or use **Tab** and the arrow keys to read the exact time, tokens, cost and session count. A hollow circle marks an observed zero, a triangle marks a positive bar shorter than one pixel, and a dash or gap means no records. The summary counts sessions observed in the selected period. The footer counts sessions in Session Explorer.
 
 The chart sits beside a sortable table that scrolls independently. Drag the divider or focus it and press **← / →** to resize the panes. Double-click the divider or press **Enter** while it has focus to reset the split. **Jump to table** moves keyboard focus to the table controls. In a narrow window, select **Table** or a chart view to switch between them. The back arrow above the tabs names the view you will return to.
 
@@ -226,19 +237,19 @@ The heatmap marks a positive peak with a filled diamond, an observed zero with a
 
 Client, model and provider filters apply across views. Search narrows the current table and the corresponding 3D view. Choose **Export report** for CSV or JSON. Both formats include every matching row and preserve the reporting zone and cost coverage. Session detail shows the selected period's model breakdown and opens Session Explorer when the source and native ID match. Press **T** for today, **⌘K / Ctrl+K** to search, **↑ / ↓** to select a row, **Enter** to open it and **Esc** to return.
 
-The dashboard keeps previously observed usage in the collector’s local `events.sqlite3`. On restart it shows the saved report while checking the source logs. Removing a worktree, rotating logs or losing access to a provider does not remove earlier observations. A failed refresh keeps the last successful report and its collection time. Warp balances remain snapshots. AITM stores numeric usage, timestamps, filtered identifiers and fingerprints for this history. It does not copy prompts or responses into it.
-
-To clear this profile’s dashboard history, run `aitm usage dashboard --clear-history --yes` with the collector running and no scan in progress. This leaves provider logs, Monitor sessions and subscription quota history intact. Automatic dashboard collection stays off until **Recollect** or an explicit dashboard refresh imports available logs again. `AITM_TOKSCALE=0` disables local usage collection and hides saved dashboard data.
-
-Choose **Recollect** to include existing Antigravity CLI conversations stored in Orca’s per-session folders. **Models** groups responses by provider and model ID, so Gemini 4 Neon High and XHigh appear together as `gemini-4-neon` when both report that ID.
-
 Both release bundles include Tokscale 4.23.1 and an offline companion built from the same parser revision. Sources that synchronize separately appear after their local cache is populated. Missing prices and token counters display as **—**. Warp reports account or workspace requests and spend in All time because its cache omits the start of the billing period. Reconstructed daily estimates are excluded. Codex and Claude transcript times that coincide with a possible file-modification fallback remain undated.
 
-**Subscriptions** checks the selected provider on demand. Codex uses the installed app-server and a managed ChatGPT login. It displays reported quota windows and available banked resets, including expiries when supplied. Claude uses the pinned helper's Claude-only quota read. Claude's reset-credit inventory is available in its account settings. No provider login is needed to browse or export local usage. [Codex rate limits](https://learn.chatgpt.com/docs/app-server) · [Claude Settings](https://claude.ai/settings/usage)
+#### Subscription limits
+
+In **Usage → Subscriptions**, select Codex, Claude, Antigravity, Grok or GitHub Copilot and choose the provider’s check button, such as **Check Codex**. Each check requires the corresponding provider login or local service. After a check, **15m auto-track** can repeat checks while Subscriptions is open. The provider reports account limits and reset times. Local token shares can help explain activity on this computer, but cannot tell you how much of the account quota a project used.
+
+Codex uses the installed app-server and a managed ChatGPT login. It shows [reported quota windows](https://learn.chatgpt.com/docs/app-server) and available banked resets, including expiries when supplied. Claude uses the bundled helper for quota checks. The helper cannot report Claude reset credits or their expiry dates. Check **Settings → Usage** in Claude. See [Claude usage limits](https://support.claude.com/en/articles/11647753-how-do-usage-and-length-limits-work).
 
 Select the [priority shortcut](docs/live-permissions-and-limits.md#find-a-limit-and-inspect-local-activity) to inspect the reached limit or earliest supported forecast. **Top local sessions** ranks observed tokens across accounts within that window. A linked session opens in place. Close its detail to return to the selected limit.
 
 Subscription charts and provider details scroll separately. Select the provider name to find its matching section in the other pane, or select a limit to change that provider’s chart. The same divider controls resize the panes. Narrow windows keep each chart with its limits and local breakdown. The chart shows verified quota observations. A dashed estimate and the optional local activity overlay are separate from those observations.
+
+#### Check Codex limits from the CLI
 
 Run `aitm usage subscriptions --provider codex` with the collector running. Look for `next banked reset expiry: 2026-12-27 09:00:00 +09:00 · 2 (#2, #4)`. In this example, credits #2 and #4 expire first, together at 09:00 local time. Check their types in the numbered list. This summary covers the whole account even with `--window 5h` or `--window weekly`.
 
@@ -264,7 +275,9 @@ Check **local collection** separately from the provider check. A ready snapshot 
 
 In JSON version 1, each `local_window_activity[]` entry adds `collection`. Its `status` and `collected_at_ms` repeat the top-level collector state and last success in Unix milliseconds. Its `snapshot` is `ready`, `previous` or `unavailable`. Read `bounds.used_rolling_fallback` and `bounds.elapsed` for the window timing. Existing measured totals and shares keep their shape, including zero tokens for `no_local_activity` in a collected window. Consumers must allow null `local_totals` and record counts with empty breakdowns for `collection_unavailable`, `snapshot_before_window`, `duration_unavailable` and `scope_unmappable`. Earlier versions could emit zero placeholders for missing data.
 
-For a source build, run `python3 scripts/install_tokscale.py target/debug` to install both helpers. `AITM_TOKSCALE_BIN` selects a matching Tokscale executable with the companion beside it. `aitm usage` retains the original CLI report. `aitm usage dashboard --all` reads the dashboard report from the local daemon. Use `--query '{"period":"All","group":"Agent","clients":["codex"]}'` to report all-time Codex usage. Omitted fields use their defaults. Unknown fields cause the command to exit with an error and no report.
+#### Read the dashboard from the CLI
+
+For a source build, run `python3 scripts/install_tokscale.py target/debug` to install both helpers before starting the collector. Restart it if it is already running. `AITM_TOKSCALE_BIN` selects a matching Tokscale executable with the companion beside it. `aitm usage` retains the original CLI report. `aitm usage dashboard --all` reads the dashboard report from the local daemon. Use `--query '{"period":"All","group":"Agent","clients":["codex"]}'` to report all-time Codex usage. Omitted fields use their defaults. Unknown fields cause the command to exit with an error and no report.
 
 For scripts that need a fresh report, run `aitm usage dashboard --all --refresh --wait 30`. `--wait` requires `--refresh` and accepts 1 to 240 whole seconds for collection and snapshot retrieval. The command prints one complete JSON report with status `ready` after collection succeeds. If collection fails, is unavailable, or exceeds the deadline, the command exits nonzero with a diagnostic on stderr and empty stdout. With a compatible daemon, `--refresh` alone returns immediately with the current status and any cached report.
 
@@ -358,16 +371,44 @@ Coverage describes the normalized records in this snapshot. Some clients omit co
 
 ## Viewing Already-Running Sessions
 
-Open **AITM → Monitor** to see local sessions and sessions observed through Orca. Select a row and inspect **Local Session Tracking** for the project, model, last action, or token counts reported by the client. You can search by project name, model, or Git branch. Press `⌘K` to search, then `↓` to jump to the first session. Press `Enter` to open the Session Detail sidebar.
+Open **Session Explorer** to see local sessions and sessions observed through Orca. Select **Needs Response**, **Unread Results** or **Running** to filter the list. Clear all three to include idle, paused, failed and unavailable sessions. AITM remembers your grouping and status filters across restarts. The collector keeps working after you close the main window.
 
-Sessions from Codex, OpenCode, or Hermes whose local metadata includes a parent session ID display **Parent Session** in Monitor and the **Needs Attention** list. If the parent session has also been observed, its name is shown and you can jump to it from Session Detail; otherwise, its ID is shown.
+Search by project name, model or Git branch. Press `⌘K` on macOS or `Ctrl+K` on Windows to search, `↓` to jump to the first match and `Enter` to open [Session Detail](docs/screens/gpui/inspector.png). Check **Local session tracking** for the project, model, last action or token counts reported by the client. For unread results, **Mark matching results as read** respects the current search and source filters. **Undo** restores just that batch.
+
+Handle approvals and input in the original session using the shortcut when available. On macOS you can also [connect a live Claude Code permission hook](docs/live-permissions-and-limits.md) to review a supported request once in Session Detail. This opt-in requires signed native Claude Code in manual (`default`) mode. Claude must already require a decision.
+
+**Status unavailable** means AITM cannot verify the current task. Check its last confirmed state and time. Select **Diagnose** on the row to check that session without starting a repair. **Tracking paused** means AITM has stopped collecting from that source. The task may continue in the original app. When the collector is unreachable, dashes replace live counts and confirmed results and failures stay available. See [session status and connections](docs/session-status.md).
+
+Switch from **By project** to **By bot** to follow Orca and Hermes work on the same time axis. Search, time range and the clock position stay in place. Each grouping keeps its own folded groups and selection. Open **Bot activity** to filter by provider or profile, **Needs you** for pending requests, or **History** for older work. Select a task or worker to inspect its source, delegation or runs. Use **N** to return to Now and **+** or **−** to zoom.
+
+### Local conversations and AI work summaries
+
+For a verified local Codex or Claude Code session, open **Session Detail → Conversation** and choose **Show local conversations**. This is off by default. Keep the source connected, tracking active and **Show Last Prompt** on. Scroll up or select **Load earlier messages**. The viewer reads local history into memory without uploading messages, calling a model or saving message bodies in the event database. Turn it off under **Settings → General → Show local conversations**.
+
+[AI work summaries](docs/work-summaries.md) are a separate opt-in. With **Show Last Prompt** on, enable **Settings → General → AI work summary**. Choose **Generate summary** in Session Detail or opt into **Refresh summaries automatically**. For eligible live Codex and Claude Code sessions, AITM sends short request and public reply excerpts and the kind of action to the session’s model. This uses your signed-in plan and may cost extra.
+
+### macOS Top Bar and Needs Attention
+
+Under **Settings → Top Bar → Display Mode**, choose **Auto** for the notch, **Menu bar** or **Floating Capsule** to see running sessions even with the main window closed. The default is **Off**. The demo starts in **Auto**.
+
+With **Floating Capsule** selected, pick one of nine positions in **Capsule position**. The default is **Top center**. Changes apply immediately on the same display and persist across restarts. When shown, the capsule chooses the display containing most of the active window. If it cannot identify a window, it tries the pointer’s display, then the primary display. Switching focus leaves it in place until you hide it or disconnect the display. See [macOS Top Bar](docs/macos-top-bar.md).
+
+Press **Control+Option+Command+A** to open **Needs Attention** for pending requests, unvisited web sessions and other unread results. This works with the main window closed. Disable it under **Settings → General → Global Attention Shortcut**.
+
+- Use `↑`/`↓` or `j`/`k` and press `Enter` to return to the matching Chrome tab, Terminal.app tab or tmux pane. The first jump to Terminal may request macOS Automation permission. If a jump fails, open Session Detail from the list.
+- In Unread Results, press `R` to acknowledge the latest listed result or `Shift+Enter` to review individual results in Session Detail.
+- Press `Esc` or click **×** to close the list. **Clear all** hides the listed events until AITM quits. New events still appear. Your tabs, sessions, history, acknowledgements and approval requests stay unchanged.
+
+### How AITM detects sessions
+
+Codex, OpenCode and Hermes sessions with a parent ID show **Parent session** in Session Explorer and **Needs Attention**. If AITM has observed the parent, select its name in Session Detail to jump to it. Otherwise, AITM shows its ID.
 
 - **Codex** matches open rollouts against thread IDs to show context usage percentage, input/output/cache tokens, account limits, and reset times.
 - **Antigravity** aggregates per-response usage from open conversation databases while deduplicating repeated records for the same response.
 - **Hermes** displays sessions registered with the current Gateway connection. When an active turn can be confirmed, it is shown as running; otherwise, the last activity timestamp and status verification state are shown.
 - **Copilot CLI, Gemini CLI, Cursor IDE, Droid, Pi, Qwen CLI, Grok Build, and others** are detected from session files correlated with running client processes. For clients that only keep files open briefly, AITM checks session files updated within the last 2 minutes after process startup. A file alone provides no proof of an active turn. Such sessions display **Status unavailable**.
-- When **Orca** reports a client's sessions and task states, AITM displays them in Monitor under that client's name, distinguishes running from waiting states, and reflects termination signals for already-observed sessions.
-- When a single process can be attributed to a single session, AITM displays its PID, child processes, and listening TCP ports. Resource usage for shared processes is shown per source in Performance.
+- When **Orca** reports a client's sessions and task states, AITM displays them in Session Explorer under that client's name, distinguishes running from waiting states, and reflects termination signals for already-observed sessions.
+- When a single process can be attributed to a single session, AITM displays its PID, child processes, and listening TCP ports. Resource usage for shared processes is shown per source in [Performance](docs/screens/gpui/performance.png).
 
 The collector re-scans roughly every 8 seconds. Local counter-based tok/s measures the actual output token increase between two observations. For finer-grained tool and approval events, combine auto-discovery with the hooks or streams below. Demo mode shows only sample sessions from a separate DB.
 
@@ -387,7 +428,7 @@ Live sessions now: 2  running=1  waiting=1  approval=1 input=0 other=0 unreporte
   status=running  Codex  model="fixture-mini"  session="sample-A"
 ```
 
-Search Monitor for `sample-B` to review the approval. Waiting sessions appear first, followed by running sessions. Each group is sorted by provider, current model and identifier. JSON includes `scope` (`now`), `running_sessions`, `waiting_sessions`, counts by wait reason in `reasons`, and a `sessions` array. Each row has a `status`. Only waiting rows include a `reason`. Inactivity alone never establishes a wait.
+Search Session Explorer for `sample-B` to review the approval. Waiting sessions appear first, followed by running sessions. Each group is sorted by provider, current model and identifier. JSON includes `scope` (`now`), `running_sessions`, `waiting_sessions`, counts by wait reason in `reasons`, and a `sessions` array. Each row has a `status`. Only waiting rows include a `reason`. Inactivity alone never establishes a wait.
 
 With `--live-sessions`, use `--provider` or `--model` alone or together. Both match the displayed names exactly, including case. For example, the last command excludes `fixture-mini-plus` and sessions using `fixture-mini` on other providers. The rows and all counts reflect only the matches, including in JSON. A session leaves the selection when its current model changes. Missing or hidden models never match `--model`. A successful search with no matches prints zero counts. If the collector is unavailable, the command exits nonzero without printing counts.
 
@@ -403,7 +444,7 @@ Running sessions now: 1
   Codex  model="fixture-mini"  session="sample-A"
 ```
 
-Search Monitor for `sample-A` under Codex. If that session goes idle and `sample-B` starts running the same model, the count stays at one and the ID changes to `sample-B`. JSON includes `scope` (`now`), `running_sessions` and a `sessions` array ordered by provider, current model and identifier.
+Search Session Explorer for `sample-A` under Codex. If that session goes idle and `sample-B` starts running the same model, the count stays at one and the ID changes to `sample-B`. JSON includes `scope` (`now`), `running_sessions` and a `sessions` array ordered by provider, current model and identifier.
 
 Use `--waiting-sessions` to decide where to respond first.
 
@@ -418,9 +459,9 @@ Waiting sessions now: 2
   Codex  model="fixture-mini"  session="sample-B"  reason=input
 ```
 
-Search Monitor for `sample-A` under Codex to review the approval request, or `sample-B` to answer the question. JSON includes `scope` (`now`), `waiting_sessions` and a `sessions` array ordered by provider, model and identifier. Each row includes a normalized `reason`.
+Search Session Explorer for `sample-A` under Codex to review the approval request, or `sample-B` to answer the question. JSON includes `scope` (`now`), `waiting_sessions` and a `sessions` array ordered by provider, model and identifier. Each row includes a normalized `reason`.
 
-All three session lists show a complete `session_id` for alphanumeric IDs of up to 32 characters with optional hyphens and for UUIDs. They use `ref` (`session_ref` in JSON) for other IDs, recognized credentials and sources grouped under a common provider, such as browser profiles. A reference lets you track the same session across snapshots. Monitor search requires the original ID. To match it privately, take the first 24 hex digits of the SHA-256 hash of the compact UTF-8 JSON pair `[source,id]` from the full snapshot. The lists hide unsafe provider and model labels as `Other` and `unreported`. Keep identifiers and model names free of sensitive text.
+All three session lists show a complete `session_id` for alphanumeric IDs of up to 32 characters with optional hyphens and for UUIDs. They use `ref` (`session_ref` in JSON) for other IDs, recognized credentials and sources grouped under a common provider, such as browser profiles. A reference lets you track the same session across snapshots. Session Explorer search requires the original ID. To match it privately, take the first 24 hex digits of the SHA-256 hash of the compact UTF-8 JSON pair `[source,id]` from the full snapshot. The lists hide unsafe provider and model labels as `Other` and `unreported`. Keep identifiers and model names free of sensitive text.
 
 For totals by provider and current model, use one of the grouped reports.
 
@@ -433,13 +474,13 @@ aitm snapshot --running-models --json
 
 Choose one report per command. Each counts live, unpaused sessions **now**, once per source and session ID even when runs overlap. A missing model appears as `unreported` in text and `null` in JSON.
 
-Waiting sessions follow Monitor’s Needs Response group. For example, `2  Codex  model="alpha"  approval=1 input=1 other=0 unreported=0` means one session needs approval and another needs input. Only the current run’s explicit `approval`, `input` or `user_input` reason identifies the request. Other nonempty reasons count as `other` without revealing their text. Missing or blank reasons and blocked agents count as `unreported`. Idle agents and resolved waits are excluded.
+Waiting sessions follow Session Explorer’s Needs Response group. For example, `2  Codex  model="alpha"  approval=1 input=1 other=0 unreported=0` means one session needs approval and another needs input. Only the current run’s explicit `approval`, `input` or `user_input` reason identifies the request. Other nonempty reasons count as `other` without revealing their text. Missing or blank reasons and blocked agents count as `unreported`. Idle agents and resolved waits are excluded.
 
-Running sessions follow Monitor’s Running group, which excludes idle, waiting, ended and stale sessions. All five reports show zero when no sessions match. If the snapshot is unavailable, they exit nonzero with a diagnostic on stderr and no counts. Plain `aitm snapshot` still returns the full JSON snapshot.
+Running sessions follow Session Explorer’s Running group, which excludes idle, waiting, ended and stale sessions. All five reports show zero when no sessions match. If the snapshot is unavailable, they exit nonzero with a diagnostic on stderr and no counts. Plain `aitm snapshot` still returns the full JSON snapshot.
 
 ### Connecting External Client Session State
 
-Use the CLI bundled with your ZIP to list the 64 Monitor client IDs and their display names, then send session events from an existing `events.jsonl` file. Start AITM normally to run the collector before replaying events. Run the commands from the folder containing `events.jsonl`.
+Use the CLI bundled with your ZIP to list the supported client IDs and their display names, then send session events from an existing `events.jsonl` file. Start AITM normally to run the collector before replaying events. Run the commands from the folder containing `events.jsonl`.
 
 If `AITM.app` is in `/Applications`, run these commands in Terminal.
 
@@ -479,7 +520,7 @@ Write one [session event](protocol/event-v1.schema.json) per line. The `--client
 {"schema_version":1,"event_id":"example-1","session_id":"example-session","request_id":"example-request","run_id":"example-run","observer_id":"example-observer","epoch":1,"seq":1,"observed_at":"2026-12-14T00:00:00Z","evidence":"local observer","kind":"generation.started"}
 ```
 
-After replaying, look for the session under **Cline** in Monitor's **Session Explorer**. Replace `cline` with another listed client ID to use that client's display name. Sources that only provide usage summaries require separate session events to appear in Monitor.
+After replaying, look for the session under **Cline** in **Session Explorer**. Replace `cline` with another listed client ID to use that client's display name. Sources that only provide usage summaries require separate session events to appear in Session Explorer.
 
 ## Connecting Live Sources
 
@@ -498,24 +539,26 @@ After replaying, look for the session under **Cline** in Monitor's **Session Exp
 | OpenCode | Auto-discovery in release bundles | Status, model, and usage of sessions attached to running processes. |
 | Local Processes | Daemon's OS process sampler | CPU and resident memory for identifiable executables. |
 
-In the commands above, `aitm` refers to the compiled `target/debug/aitm` binary (or `aitm.exe` on Windows). Source integration and test coverage are documented in the [Verification Log](docs/verification.md).
+For a source checkout, use `target/debug/aitm` (or `target/debug/aitm.exe` on Windows). See the [Verification Log](docs/verification.md) for integration and test coverage.
 
 ### Chrome
 
 #### From a release ZIP
 
-1. Keep the `extension/` folder from the ZIP that matches the version of AITM you're running. On macOS, keep `AITM/extension/` from the extracted ZIP after moving `AITM.app` to Applications, then open the app. On Windows, extract the entire ZIP, keep `extension/` beside `Start AITM.cmd`, and run that launcher. If **Getting Started** appears, click **Skip for now**.
+1. Keep the `extension/` folder from the ZIP that matches the version of AITM you're running. On macOS, keep `AITM/extension/` from the extracted ZIP after moving `AITM.app` to Applications, then open the app. On Windows, extract the entire ZIP, keep `extension/` beside `Start AITM.cmd`, and run that launcher.
 2. In Chrome, open `chrome://extensions`, turn on **Developer mode**, and click **Load unpacked**. Select the extracted `extension/` folder and copy the 32-character ID from the AITM extension card.
-3. In AITM, go to **Settings → Connections → How to Connect Chrome**. Paste the ID into **Chrome extension ID (32 chars)** and click **Register now**.
+3. Select **Chrome Web Chats** in **Getting Started** or open **Settings → Connections → How to Connect Chrome**. Paste the ID into **Chrome extension ID (32 chars)** and click **Register now** to connect the extension to AITM’s native host.
 4. Open or reload a ChatGPT, Gemini, Claude or Grok conversation in Chrome. Look for the conversation title and provider in AITM's **Session Explorer**.
 
-To update, replace the unpacked extension files with the matching release folder, click **Reload** in `chrome://extensions`, and refresh open chats. If Chrome assigns a new extension ID, register it again in AITM. Check that site access is allowed for the providers you use. The existing four host permissions cover these changes.
+To update, replace the unpacked extension files with the matching release folder, click **Reload** in `chrome://extensions`, and refresh open chats. If Chrome assigns a new extension ID, register it again in AITM. Check site access for the services you use on `chatgpt.com`, `gemini.google.com`, `claude.ai` (experimental) and `grok.com`.
 
 Gemini supports `/app` and `/u/N/app` on `gemini.google.com`. Grok supports the homepage and `/chat` on `grok.com`, plus existing `/c/ID` and `/chat/ID` conversations. A blank composer creates no session. A rendered turn without a permanent URL has a temporary tab-specific binding until the service assigns its ID or the tab disconnects. Only permanent conversations can be reopened by URL. Detection depends on the visible page structure. A missing completion control or a quiet tab alone cannot establish that a response finished. The extension reads no Gemini or Grok message bodies.
 
 The extension also attaches to already-open conversation tabs. Historical responses discovered on initial attach are recorded as already acknowledged. The Chrome guide shows **Chat tab detected** with the provider and title of the most recently observed live conversation. Click **Test opening original tab** to verify that Chrome focuses the tab. **Open Chrome tab** in Session Detail activates the tab in the observed profile. If the tab cannot be found, an option appears to open the URL in your default browser.
 
-Opening Session Detail for a ChatGPT session reads the current or most recent prompt from that conversation tab. The text is displayed up to 512 grapheme clusters and 2 KiB, and is never persisted to the AITM event DB or extension storage.
+**Unvisited web sessions** counts each ChatGPT, Gemini or Grok conversation once when a new answer finishes in the background. Viewing it in the active tab of a focused Chrome window removes it from this group. A later answer can bring it back. Visiting a tab and acknowledging a result in Session Detail are independent.
+
+With **Show Last Prompt** enabled, opening Session Detail for a ChatGPT session reads the current or most recent prompt from that tab. The preview is limited to 512 grapheme clusters and 2 KiB. AITM keeps the text in memory and never saves it to the event database or extension storage.
 
 #### Remove Chrome native host registration
 
@@ -547,7 +590,7 @@ The setup helper prints the manifest path. On macOS, it installs the bridge exec
 
 #### Find your first session from a release ZIP
 
-1. On macOS, extract `AITM-macos-arm64.zip`, move `AITM.app` from the extracted `AITM` folder to `/Applications` or `~/Applications`, and open it from there. On Windows, extract all of `AITM-windows-x64.zip` into one folder and run `Start AITM.cmd` from that folder. If **Getting Started** appears, click **Skip for now**.
+1. Start AITM normally using the [macOS](#macos-release) or [Windows](#windows-release) instructions. Open **Session Explorer** and clear the status filters so you can also see idle sessions.
 2. In a local terminal on the same machine, run `claude` in your project. Send a message in the interactive Claude Code session and leave it open.
 3. Give AITM about eight seconds for a discovery scan, then look for the **Claude Code** session in **Session Explorer**. AITM looks for a running `claude` process (`claude.exe` on Windows) and session metadata it can match to that process. The release bundle handles discovery without Python, Rust, a source checkout, or Claude Code hooks.
 
@@ -599,7 +642,7 @@ python3 scripts/configure.py claude --binary target/debug/aitm --output aitm-hoo
 claude --settings ./aitm-hooks.json
 ```
 
-The generated settings file embeds the absolute path to the `aitm` binary. When launching Claude Code from another directory, pass the absolute path to the settings file as well. Default collected fields are limited to status, timestamps, identifiers, and numeric metrics. Prompts, tool arguments, and response bodies passed to hooks are never stored in the DB.
+The generated settings file embeds the absolute path to the `aitm` binary. When launching Claude Code from another directory, pass the absolute path to the settings file as well. Hook events can include status, timestamps, identifiers, numeric metrics, command labels and redacted tool targets or error summaries. AITM does not store raw hook payloads in the event database.
 
 ## Development and Verification
 
