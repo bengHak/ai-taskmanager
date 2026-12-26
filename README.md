@@ -4,9 +4,9 @@ AITM brings terminal agents, Chrome chats, local models and bots into one deskto
 
 [Install on macOS](#macos-release) · [Install on Windows](#windows-release) · [Find your first session](#first-launch) · [Connect Chrome](#chrome) · [Usage history](#local-usage-history) · [Subscription limits](#subscription-limits)
 
-[![AITM demo showing how to open a local Codex conversation, find the peak hour in the 3D Usage Skyline and check a subscription reset](https://raw.githubusercontent.com/bengHak/ai-taskmanager/102ec540f809419890727cdc36688e94c9ebf0f6/docs/media/aitm-intro.gif)](https://cdn.jsdelivr.net/gh/bengHak/ai-taskmanager@102ec540f809419890727cdc36688e94c9ebf0f6/docs/media/aitm-intro.mp4)
+[![AITM demo showing how to open a local Codex conversation, drag to rotate the 3D Usage Skyline and check a subscription reset](https://raw.githubusercontent.com/bengHak/ai-taskmanager/33c1c9649ab4da5669d6a291ad59165299a0b5c4/docs/media/aitm-intro.gif)](https://cdn.jsdelivr.net/gh/bengHak/ai-taskmanager@33c1c9649ab4da5669d6a291ad59165299a0b5c4/docs/media/aitm-intro.mp4)
 
-[Watch the 33-second demo (1080p MP4)](https://cdn.jsdelivr.net/gh/bengHak/ai-taskmanager@102ec540f809419890727cdc36688e94c9ebf0f6/docs/media/aitm-intro.mp4) · Silent · AITM v0.1.126 with sample data
+[Watch the 40-second demo (1080p MP4)](https://cdn.jsdelivr.net/gh/bengHak/ai-taskmanager@33c1c9649ab4da5669d6a291ad59165299a0b5c4/docs/media/aitm-intro.mp4) · Silent · AITM v0.1.126 with sample data
 
 ![Session Explorer groups 12 sessions by project, with 10 running and two waiting for a response](https://raw.githubusercontent.com/bengHak/ai-taskmanager/102ec540f809419890727cdc36688e94c9ebf0f6/docs/screens/gpui/monitor.png)
 
