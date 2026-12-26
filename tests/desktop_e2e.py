@@ -1,5 +1,6 @@
 """Exercise the native macOS window with Orca Computer Use and a private collector."""
 import argparse
+import ctypes
 from contextlib import closing
 import json
 import mmap
@@ -785,6 +786,23 @@ def main():
             print(f"Passed desktop Doctor Fix GUI in {loc_tag} with auto-diagnosis, Explorer and Timeline, "
                   "global, source and single-session fixes, and healthy session Doctor.")
 
+        def verify_command_origin(tr):
+            # The log can still be visible beside the inspector. Match the
+            # inspector heading itself, not the session name on a log button.
+            wait(tr("세션 상세", "Session Detail"))
+            wait(tr("이름 편집", "Edit name"))
+            ax = foreground.accessibility
+            expected = {"session-detail": tr("세션 상세", "Session Detail"),
+                        "detail-title": "QA Command Session"}
+            with closing(ax.elements(desktop.pid)) as elements:
+                for identifier, element in elements:
+                    if identifier in expected:
+                        with ax.attribute(element, "AXTitle") as raw:
+                            buf = ctypes.create_string_buffer(512)
+                            assert raw and ax.cf.CFStringGetCString(raw, buf, len(buf), 0x08000100)
+                            assert buf.value.decode() == expected.pop(identifier), identifier
+            assert not expected, f"Missing inspector elements: {expected}"
+
         def command_drilldown():
             def tr(ko, en):
                 return en if env.get("AITM_LOCALE") == "en" else ko
@@ -825,8 +843,7 @@ def main():
             wait("2.40s (2400ms)")
             capture("03-failed-call")
             button(tr("세션 열기", "Open session") + " · QA Command Session")
-            wait(tr("세션 상세", "Session Detail"))
-            wait(tr("이름 편집", "Edit name"))
+            verify_command_origin(tr)
             capture("04-originating-session")
             button(tr("닫기", "Close"))
             button(f"{command_pill}: git status ✕")
@@ -950,8 +967,7 @@ def main():
             button("exec_command · git status qa-timed")
             wait("9.00s (9000ms)")
             button(tr("세션 열기", "Open session") + " · QA Command Session")
-            wait(tr("세션 상세", "Session Detail"))
-            wait(tr("이름 편집", "Edit name"))
+            verify_command_origin(tr)
             button(tr("닫기", "Close"))
             press("tc-log-pill-command")
             press("tc-layout-stats")
@@ -1232,8 +1248,7 @@ def main():
             top("qa-rank-slowest", "qa-rank-promoted", "qa-rank-added")
             absent(tr("이전 툴콜 더 보기", "Load more"))
             press("tc-log-session-0")
-            wait(tr("세션 상세", "Session Detail"))
-            wait(tr("이름 편집", "Edit name"))
+            verify_command_origin(tr)
             press("chat-activity")
             press("session-tool-calls-toggle")
             press("session-tool-calls-open-global")

@@ -294,6 +294,17 @@ function Click-Button([string]$Label, [string]$AutomationId, [switch]$Prefix, [s
     }
 }
 
+function Open-CommandOrigin {
+    $dot = [char]0x00B7
+    Click-Button "Open session $dot QA Command Session" -AutomationId 'tc-log-session-0'
+    $detail = Wait-UI 'Session Detail' -AutomationId 'session-detail'
+    if ($detail.Current.ControlType -ne [System.Windows.Automation.ControlType]::Group) {
+        throw 'Session Detail must be an accessible group.'
+    }
+    $null = Wait-UI 'QA Command Session' -AutomationId 'detail-title'
+    $null = Wait-UI 'Edit name' -AutomationId 'rename' -ExactButton
+}
+
 if ($Action -eq 'CommandDrilldown') {
     $dot = [char]0x00B7
     $arrow = [char]0x25BE
@@ -315,12 +326,13 @@ if ($Action -eq 'CommandDrilldown') {
     $null = Wait-UI "exec_command $dot git status --porcelain qa-legacy" -Prefix
     Click-Button 'Failed' -AutomationId 'tc-log-status-failed'
     $null = Wait-UI 'Tool Call Log (1)'
-    Click-Button (Wait-UI "exec_command $dot git status --short qa-failure" -Prefix).Current.Name
+    $failedRow = "exec_command $dot git status --short qa-failure $dot QA Command Session $dot Failed"
+    Click-Button $failedRow -AutomationId 'tc-log-row-0'
     $null = Wait-UI '2.40s (2400ms)'
-    Click-Button "Open session $dot QA Command Session"
-    $null = Wait-UI 'Session Detail'
-    $null = Wait-UI 'Edit name'
-    Click-Button 'Close'
+    Open-CommandOrigin
+    Click-Button 'Close' -AutomationId 'dismiss'
+    $null = Wait-UI $failedRow -AutomationId 'tc-log-row-0' -ExactButton
+    $null = Wait-UI 'Tool Call Log (1)'
     Click-Button "Command: git status $clear" -AutomationId 'tc-log-pill-command'
     $null = Wait-UI 'Tool Call Log (2)'
     $null = Wait-UI "exec_command $dot echo git status argument-only" -Prefix
@@ -484,9 +496,7 @@ if ($Action -eq 'SlowestToolCalls') {
     Send-LogKey 0x24
     Wait-LogRow 0 'git status qa-rank-slowest'
 
-    Click-Button "Open session $dot QA Command Session" -AutomationId 'tc-log-session-0'
-    $null = Wait-UI 'Session Detail'
-    $null = Wait-UI 'Edit name'
+    Open-CommandOrigin
     Click-Button -AutomationId 'chat-activity'
     Click-Button -AutomationId 'session-tool-calls-toggle'
     $null = Wait-UI -AutomationId 'session-tc-chip-0'
@@ -651,9 +661,10 @@ if ($Action -eq 'CommandMean') {
     $null = Wait-UI "exec_command $dot git status qa-untimed" -AutomationId 'tc-log-row-1' -Prefix
     Click-Button -AutomationId 'tc-log-row-0'
     $null = Wait-UI '9.00s (9000ms)'
-    Click-Button "Open session $dot QA Command Session" -AutomationId 'tc-log-session-0'
-    $null = Wait-UI 'Session Detail'
-    $null = Wait-UI 'Edit name'
+    Open-CommandOrigin
+    Click-Button 'Close' -AutomationId 'dismiss'
+    $null = Wait-UI "Command: git status $clear" -AutomationId 'tc-log-pill-command'
+    $null = Wait-UI "exec_command $dot git status qa-timed $dot QA Command Session $dot Failed" -AutomationId 'tc-log-row-0' -ExactButton
     Write-Output 'One-click mean ranking passed both tie breaks, zero before prior-only before fully untimed, sort changes, source/model/search/failures-only retention, exact current/prior Log and originating Session Detail.'
     return
 }
@@ -798,8 +809,8 @@ if ($Action -eq 'UsageComparison') {
         Click-Button $check
     }
     Check-Limits $limits
-    $null = Wait-UI '5h 63.0% used 37.0% left' -Prefix
-    $null = Wait-UI 'Weekly 41.0% used 59.0% left' -Prefix
+    $null = Wait-UI '5h 63.0% used 37.0% left' -AutomationId 'quota-win-Codex-0' -Prefix
+    $null = Wait-UI 'Weekly 41.0% used 59.0% left' -AutomationId 'quota-win-Codex-1' -Prefix
     Click-Button 'Details (1)'
     $null = Wait-UI 'normal'
     while ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -le $limits.rateLimits.primary.resetsAt) {
@@ -807,15 +818,21 @@ if ($Action -eq 'UsageComparison') {
     }
     Check-Limits @{request_error=$true}
     $null = Wait-UI 'Provider request failed. Check again.'
-    $null = Wait-UI '5h 63.0% used 37.0% left Elapsed' -Prefix
-    $weekly = Wait-UI 'Weekly 41.0% used 59.0% left' -Prefix
-    if ($weekly.Current.Name -notlike '* Stale') { throw 'Expected a stale weekly measurement.' }
+    # A failed check retains the last measurement but cannot report current remaining quota.
+    $elapsed = Wait-UI '5h 63.0% used ' -AutomationId 'quota-win-Codex-0' -Prefix
+    $weekly = Wait-UI 'Weekly 41.0% used ' -AutomationId 'quota-win-Codex-1' -Prefix
+    if ($elapsed.Current.Name -notlike '* Elapsed' -or $weekly.Current.Name -notlike '* Stale') {
+        throw 'Expected elapsed 5h and stale weekly measurements.'
+    }
+    if ($elapsed.Current.Name -like '*% left*' -or $weekly.Current.Name -like '*% left*') {
+        throw 'Unverified usage must not announce a remaining percentage.'
+    }
     $limits.rateLimits.primary.usedPercent = 0
     $limits.rateLimits.primary.resetsAt += 18000
     $limits.rateLimitResetCredits.availableCount = 0
     Check-Limits $limits
-    $null = Wait-UI '5h 0.0% used 100.0% left' -Prefix
-    $weekly = Wait-UI 'Weekly 41.0% used 59.0% left' -Prefix
+    $null = Wait-UI '5h 0.0% used 100.0% left' -AutomationId 'quota-win-Codex-0' -Prefix
+    $weekly = Wait-UI 'Weekly 41.0% used 59.0% left' -AutomationId 'quota-win-Codex-1' -Prefix
     if ($weekly.Current.Name -like '* Stale') { throw 'Expected a fresh weekly measurement.' }
     Write-Output 'Packaged desktop showed Codex 63/37, request failure with elapsed 5h and stale weekly 41/59, then measured 0/100 and fresh weekly 41/59.'
     return

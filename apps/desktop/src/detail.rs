@@ -906,12 +906,15 @@ impl Board {
                                     .min_w_0()
                                     .gap(px(8.))
                                     .child(
-                                        txt(heading, if wide { 25. } else { 18. }, TEXT)
+                                        txt(heading.clone(), if wide { 25. } else { 18. }, TEXT)
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .max_w_full()
                                             .min_w_0()
                                             .truncate()
                                             .id("detail-title")
+                                            .role(Role::Heading)
+                                            .accessibility_id("detail-title")
+                                            .aria_label(heading)
                                             .tooltip(tip(session_label(s))),
                                     )
                                     .when(wide, |d| {
@@ -1019,7 +1022,11 @@ impl Board {
                     )
                 },
             )
-            .child(self.chat_tabs(c));
+            .child(self.chat_tabs(c))
+            .id("session-detail")
+            .role(Role::Group)
+            .accessibility_id("session-detail")
+            .aria_label(tr(Msg::DetailSessionDetail));
         if !self.chat.activity {
             return col()
                 .flex_1()
