@@ -11,6 +11,7 @@ import shutil
 import socket
 import sqlite3
 import sys
+import subprocess
 import tempfile
 import threading
 import time
@@ -72,7 +73,7 @@ def usage(root, bins, now):
                      .replace("26,'resetsAt'", "64,'resetsAt'").replace("58980.14", "24.00"))
     records = []
     for day, load in enumerate([6, 11, 23, 9, 15, 5, 8]):
-        for hour in range(8, 19):
+        for hour in range(24):
             stamp = (now - timedelta(days=day)).replace(hour=hour, minute=12, second=0)
             if stamp > now:
                 continue
@@ -80,8 +81,13 @@ def usage(root, bins, now):
                 if (hour + day + i) % 3:
                     continue
                 weight = load * (3 + (hour * 13 + day * 7 + i * 5) % 12)
-                if day == 2 and hour in (13, 14):
-                    weight *= 3
+                # Overnight jobs, afternoon builds and a checkout migration.
+                if hour < 6:
+                    weight = max(1, weight // 3)
+                if (hour + 3*day) % 8 == 0 or (day, hour) in {(2, 14), (4, 17)}:
+                    weight *= 2
+                if day == 2 and hour == 14:
+                    weight *= 2
                 client, provider = {"Codex": ("codex", "openai"), "Claude Code": ("claude", "anthropic"),
                                     "Gemini CLI": ("gemini", "google"), "OpenCode": ("opencode", "openai")}[source]
                 records.append(dict(client=client, model=model, provider=provider,
@@ -206,10 +212,52 @@ class Capture(Journey):
                           stale=False, provenance="provider_rpc")
                      for age, value in [(165, 6), (135, 14), (115, 21), (90, 31), (65, 34), (45, 48), (20, 56)]]
         assert not self.ipc(op="record_quota_snapshots", snapshots=snapshots).get("error")
-        self.app = self.start(self.bins / "aitm-desktop")
+
+    def skyline(self):
+        self.click("usage-mode-3D")
+        # The async report may still be calculating after the click. The first
+        # chart frame has labels but no opaque paths during the 720 ms morph.
+        self.find("usage-skyline-3d", timeout=25)
+        time.sleep(1.6)  # includes the additional 550 ms settle ripple
+        previous = None
+        for _ in range(5):
+            self.shot("skyline")
+            pixels = subprocess.check_output([
+                "ffmpeg", "-v", "error", "-i", self.captures / "skyline.png",
+                "-vf", "crop=1420:704:56:642,format=rgb24", "-f", "rawvideo", "-"
+            ])
+            # Within this fixed 2x layout and fixture, the empty axes cover
+            # under 1% of the plot. Require stable, filled column faces.
+            faces = sum(pixels.count(bytes(rgb)) for rgb in [
+                (183, 187, 190), (131, 134, 137), (169, 93, 68), (98, 136, 199)
+            ])
+            print("Skyline face pixels:", faces, flush=True)
+            if faces > 20000 and pixels == previous:
+                return
+            previous = pixels
+        raise RuntimeError("The 2x Skyline never settled with visible bars")
+
+    def transition(self):
+        # Sample the app's own 720 ms morph with its visual QA clock. Each
+        # desktop uses the same isolated collector. Load the real 2D trend
+        # before toggling so the morph starts from its outgoing samples.
+        self.prepare()
+        for i in range(18):
+            self.env["AITM_CHART_MORPH_T"] = str(i / 18)
+            self.app = self.start(self.bins / "aitm-desktop")
+            self.find("view-projects", timeout=25)
+            self.click(self.loc["nav.usage"])
+            self.find("usage-chart-false", timeout=25)
+            self.click("usage-mode-3D")
+            self.find("usage-skyline-3d", timeout=25)
+            self.shot(f"morph-{i:02}")
+            self.app.terminate()
+            self.app.wait(timeout=15)
+            print("Native transition frame", i, flush=True)
 
     def run(self):
         self.prepare()
+        self.app = self.start(self.bins / "aitm-desktop")
         self.find("view-projects", timeout=20)
         time.sleep(1.5)
         self.click("filter-all")
@@ -229,9 +277,10 @@ class Capture(Journey):
         self.click("usage-Codex")
         self.shot("performance")
         self.click(self.loc["nav.usage"])
-        self.find("usage-mode-3D")
+        self.find("usage-chart-false", timeout=25)
         time.sleep(1.5)
         self.shot("overview")
+        self.skyline()
         self.click("usage-Subscriptions")
         self.shot("limits")
         self.click("quota-check-Codex")
@@ -241,14 +290,23 @@ class Capture(Journey):
 
 
 if __name__ == "__main__":
-    bins, output = map(lambda s: Path(s).resolve(), sys.argv[1:])
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("bins", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--transition", action="store_true")
+    args = parser.parse_args()
+    bins, output = args.bins.resolve(), args.output.resolve()
     with (bins / "aitm-desktop").open("rb") as exe, mmap.mmap(exe.fileno(), 0, access=mmap.ACCESS_READ) as data:
         if any(data.find(key) < 0 for key in (b"AITM_QA_BACKGROUND", b"AITM_QA_CAPTURE")):
             raise RuntimeError("Build the macOS desktop with --features visual-tests first")
     with tempfile.TemporaryDirectory(prefix="aitm-media-", dir="/tmp") as root, ForegroundCheck() as fg:
         ui = Capture(Path(root), bins, fg, "en", "wide", output)
         try:
-            ui.run()
+            if args.transition:
+                ui.transition()
+            else:
+                ui.run()
         finally:
             if hasattr(ui, "stop_refresh"):
                 ui.stop_refresh.set()

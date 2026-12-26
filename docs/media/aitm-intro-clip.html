@@ -1,7 +1,7 @@
 <title>AITM · From running sessions to subscription limits</title>
 <!--
   Silent motion-broll fragment. All the pixels inside the moving frame come
-  from the native v0.1.125 GPUI app, including the charts. The camera, pointer
+  from the native v0.1.126 GPUI app, including the charts. The camera, pointer
   and English captions are editorial. Rebuild from the repository root with
   Node 22+, Python 3 and FFmpeg with libx264. The source PNGs are checked in.
 
@@ -14,11 +14,12 @@
   export NODE_PATH="$work/node_modules" PLAYWRIGHT_BROWSERS_PATH="$work/browsers"
   npm install --prefix "$work" --ignore-scripts --no-audit --no-fund playwright@1.60.0
   node "$NODE_PATH/playwright/cli.js" install chromium --only-shell
-  cp docs/screens/gpui/{monitor,inspector}.png docs/screens/usage/{overview,subscriptions}.png "$work/"
+  cp docs/screens/gpui/{monitor,inspector}.png docs/screens/usage/{overview,skyline,subscriptions}.png "$work/"
   cp docs/media/{consent,limits}.png apps/desktop/assets/icon/aitm.svg "$work/"
+  ffmpeg -v error -i docs/media/skyline-transition.mkv -start_number 0 "$work/morph-%02d.png"
   python3 "$engine/build.py" "$work" docs/media/aitm-intro-clip.html
   page="$work/aitm-intro-clip.html"
-  node "$engine/beats.js" "$page" "$work/beats.png" 0 2.9 4.9 7.3 10.2 11.9 14.2 16.5 18.7 20.5 22.6 25.967
+  node "$engine/beats.js" "$page" "$work/beats.png" 0 2.9 4.9 7.3 10.2 11.9 14.2 15.9 16.45 16.8 18.5 21.6 22.9 24.9 27.8 29.9 32.967
   node "$engine/render.js" "$page" "$work/aitm-intro.mp4" 30
   vf='fps=10,scale=832:-1:flags=lanczos'
   ffmpeg -v error -i "$work/aitm-intro.mp4" -vf "$vf,palettegen=stats_mode=diff:max_colors=160" -frames:v 1 "$work/palette.png"
@@ -31,8 +32,13 @@
 
   cargo build --locked -p aitm-desktop --features visual-tests -p aitm --bins
   python3 docs/media/capture.py target/debug "$work/shots"
-  cp "$work/shots"/{monitor,inspector,consent,overview,limits,subscriptions}.png "$work/"
-  Review the seven PNGs, key frames and both encodes before publishing.
+  python3 docs/media/capture.py target/debug "$work/frames" --transition
+  cp "$work/shots"/{monitor,inspector,consent,overview,skyline,limits,subscriptions}.png "$work/"
+  ffmpeg -v error -framerate 25 -i "$work/frames/morph-%02d.png" -frames:v 18 -c:v libx264rgb -qp 0 -preset medium "$work/skyline-transition.mkv"
+  ffmpeg -v error -i "$work/shots/skyline.png" -vf crop=1580:894:0:508 -frames:v 1 "$work/skyline-detail.png"
+  The MKV stores whole native frames losslessly. Check all 18 decoded frames
+  and the settled 2x capture, then use them in the build above. The README
+  detail is a pixel crop of the full 3D screenshot with no redrawn content.
 -->
 <style>
 * { box-sizing:border-box }
@@ -71,6 +77,7 @@ em { color:#74e2d4; font-style:normal }
   <h1 id="usageNav" class="caption">Where did the <em>tokens</em> go?</h1>
   <div id="usageCopy" class="copy usage"><h1>Spot the<br><em>spike.</em></h1>
     <p>Compare daily token counts<br>and estimated costs.</p></div>
+  <h1 id="sky" class="caption">Find the peak <em>hour in 3D.</em></h1>
   <h1 id="check" class="caption">Check <em>subscription limits.</em></h1>
   <h1 id="window" class="caption">When does it <em>reset?</em></h1>
   <h1 id="pace" class="caption">Will the quota <em>last?</em></h1>
@@ -80,13 +87,14 @@ em { color:#74e2d4; font-style:normal }
   <img id="consent" src="consent.png" alt="Local conversation opt-in">
   <img id="inspector" src="inspector.png" alt="Conversation">
   <img id="overview" src="overview.png" alt="Weekly usage">
+  <img id="skyline" src="skyline.png" alt="3D token usage by date and hour">
   <img id="limits" src="limits.png" alt="Subscription providers">
   <img id="subscriptions" src="subscriptions.png" alt="Codex quota windows and trajectory">
 </div><!--/shape-->
 <script>
 const $ = id => document.getElementById(id);
-const T = 26;
-const openAt=3.45, allowAt=6.25, usageAt=12.05, tabsAt=16.1, checkAt=18.25, backAt=24.24;
+const T = 33;
+const openAt=3.45, allowAt=6.25, usageAt=12.05, skyAt=16.1, tabsAt=23.1, checkAt=25.25, backAt=31.24;
 // The frame is one continuous motion-broll surface. Camera rectangles use
 // logical GPUI points on the 1440 x 900 canvas, before Retina rasterization.
 // Each key gives time, stage centre, frame width, source left/top and width/height.
@@ -97,11 +105,14 @@ const camera=[
   [allowAt,1372,586,808,1060,475,380,400],
   [10.52,960,583,1660,0,0,828,415],
   [usageAt,1284,580,982,0,0,791,731],
+  [14.75,960,590,1660,0,0,1440,732],
+  [skyAt,960,590,1540,0,254,790,447],
+  [21.85,960,590,1660,0,0,1440,732],
   [tabsAt,960,586,1664,791,149,649,305],
   [checkAt,960,584,1656,0,0,1440,684],
-  [19.35,960,581,1680,791,202,649,184],
-  [21.7,960,581,1680,0,202,791,301],
-  [23.26,960,583,1680,0,0,1440,503],
+  [26.35,960,581,1680,791,202,649,184],
+  [28.7,960,581,1680,0,202,791,301],
+  [30.26,960,583,1680,0,0,1440,503],
   [backAt,960,590,1640,0,0,1440,732]
 ];
 const spring=[12.8,1], frames=camera.map(([t,x,y,w,l,u,cw,ch])=>({
@@ -111,7 +122,7 @@ const track=k=>M.track(frames[0][k],frames.slice(1).map(f=>[f.t,f[k]]),spring);
 const X=track('x'),Y=track('y'), Z=track('z'), L=track('l'), U=track('u');
 const shots=[
   [0,'monitor'],[openAt,'consent'],[allowAt,'inspector'],
-  [usageAt,'overview'],[tabsAt,'limits'],[checkAt,'subscriptions'],[backAt,'monitor']
+  [usageAt,'overview'],[skyAt,'skyline'],[tabsAt,'limits'],[checkAt,'subscriptions'],[backAt,'monitor']
 ];
 // Mount the cursor at the same screen control that AXPress selected. These
 // paths are stage pixels. Only the rendered clip contains a pointer.
@@ -120,18 +131,29 @@ const keys=[
   [3.2,444,520],[3.54,444,520],[4.48,1690,584],[5.25,1690,584],
   [6.05,1218,899],[6.33,1218,899],[7.18,1710,494],[9.88,1710,494],
   [10.92,1332,557],[11.88,935,218],[12.15,935,218],
-  [13.35,1495,600],[14.68,1495,600],[15.97,1541,248],[16.2,1541,248],
-  [17.04,1422,510],[18.09,1570,245],[18.35,1570,245],
-  [19.13,1301,632],[20.18,829,710],[21.28,829,710],[22.34,1191,714],
-  [22.97,1191,714],[23.55,806,584],[24.14,312,316],[24.32,312,316],
-  [25.35,1454,656],[26,1454,656]
+  [13.35,1495,600],[14.68,1495,600],[15.91,1750,280],[16.16,1750,280],
+  [16.97,1460,736],[17.42,1460,736],[18.45,933,519],[20.45,933,519],
+  [21.48,1307,771],[22.96,829,280],[23.18,829,280],
+  [24.04,1422,510],[25.09,1570,245],[25.35,1570,245],
+  [26.13,1301,632],[27.18,829,710],[28.28,829,710],[29.34,1191,714],
+  [29.97,1191,714],[30.55,806,584],[31.14,312,316],[31.32,312,316],
+  [32.35,1454,656],[33,1454,656]
 ];
 const captions=[
   ['running',null,openAt],['consentCopy',openAt,allowAt],['historyCopy',allowAt,10.52],
-  ['usageNav',10.52,usageAt],['usageCopy',usageAt,tabsAt],['check',tabsAt,checkAt],
-  ['window',checkAt,21.7],['pace',21.7,backAt],['running',backAt,null]
+  ['usageNav',10.52,usageAt],['usageCopy',usageAt,14.75],['sky',14.75,tabsAt],['check',tabsAt,checkAt],
+  ['window',checkAt,28.7],['pace',28.7,backAt],['running',backAt,null]
 ];
-const clicks=[openAt,allowAt,usageAt,tabsAt,checkAt,backAt];
+const clicks=[openAt,allowAt,usageAt,skyAt,tabsAt,checkAt,backAt];
+// Hold the camera on the app's real projected geometry after the 720 ms
+// transition. Select a complete native frame on each seek, never a chart overlay.
+const morph=Array.from({length:18},(_,i)=>{
+  const img=new Image();
+  img.src='morph-'+String(i).padStart(2,'0')+'.png';
+  img.style.visibility='hidden';
+  $('shape').append(img);
+  return img;
+});
 const marks=document.querySelectorAll('.index i');
 const reveal=(t,a,b)=>M.vis(t,a,b,{din:.12,lin:.33,lout:.15,blur:6});
 const fade=t=>M.eio(t/.21);
@@ -147,8 +169,14 @@ M.scene({
       M.apply($(id),reveal(t,a,b));
     }
     // Smoothly crop the same rendered pixels without stretching either axis.
-    for(const id of ['monitor','consent','inspector','overview','limits','subscriptions']){
-      const img=$(id);
+    for(const id of ['monitor','consent','inspector','overview','skyline','limits','subscriptions']){
+      let img=$(id);
+      if(id==='skyline'){
+        const index=Math.floor((t-skyAt)*25+1e-7);
+        img.style.visibility='hidden';
+        for(const f of morph) f.style.visibility='hidden';
+        img=morph[index]||img;
+      }
       let opacity=0;
       shots.forEach(([a,key],i)=>{
         if(id===key) opacity+=(i?fade(t-a):1)*(i+1<shots.length?1-fade(t-shots[i+1][0]):1);
