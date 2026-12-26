@@ -61,6 +61,8 @@ def exercise_command_sessions(cli, env, baseline=False):
         else:
             slow = dict(provider="Codex", session_id=a, **metrics(102, 102, 2, 101, 10300, 101))
             fast = dict(provider="Codex", session_id=b, **metrics(102, 102, 0, 102, 2400, 23))
+            timed = report(*scope, flag, "--latency")["by_command"][0]["by_session"]
+            assert timed == [dict(row, p50_elapsed_ms=20, p95_elapsed_ms=20) for row in (slow, fast)]
             for opts in ((), ("--outcomes",)):
                 if opts:
                     slow["outcomes"] = outcomes((100, 100, 2000), (2, 1, 8300))
@@ -80,7 +82,8 @@ def exercise_command_sessions(cli, env, baseline=False):
 
     if baseline:
         return
-    for args in [(), ("--stats",), ("--by-command",), (*mode, "--latency"), (*mode, "--failure-streaks"),
+    exercise_session_latency(dbpath, report, metrics)
+    for args in [(), ("--stats",), ("--by-command",), (*mode, "--latency", "--outcomes"), (*mode, "--failure-streaks"),
                  (*mode, "--by-model"), (*mode, "--canonical"), (*mode, "--ingest"), (*mode, "--limit", "1")]:
         bad = run(flag, *args, "--json", check=False)
         assert bad.returncode and not bad.stdout and b"--" in bad.stderr
@@ -117,6 +120,13 @@ def exercise_command_sessions(cli, env, baseline=False):
                         for i, source in enumerate(("Other #1", "PRIVATE_SOURCE"), 1)]
     assert other["by_session"] == [dict(provider="Codex", session_ref=reference("Codex", private[0]),
                                         **metrics(1, 0, None, 0, None, None))]
+    timed, untimed = report(*edge, "--latency")["by_command"]
+    for row, original in zip(timed["by_session"] + untimed["by_session"], rows + other["by_session"], strict=True):
+        # Every measured span is zero except the two UUID groups. Stored durations are stale.
+        p50 = 50 if original["provider"] == "Claude Code" else 0
+        p95 = 32 if original["timed"] == 2 and original.get("session_id") == uuid else p50
+        assert row == dict(original, p50_elapsed_ms=p50 if original["timed"] else None,
+                           p95_elapsed_ms=p95 if original["timed"] else None), row
     assert report(*edge, "--source", "Codex", "--model", "Orbit")["summary"] == metrics(1, 0, None, 1, 32, 32)
     assert report(*edge, "--model", "ORBIT")["by_command"] == []
     with closing(sqlite3.connect(dbpath)) as db, db:
@@ -128,3 +138,42 @@ def exercise_command_sessions(cli, env, baseline=False):
         db.execute("DELETE FROM tool_calls WHERE target_summary='PRIVATE_EDGE'")
     print("Session grouping passed source collisions, model changes, missing and private IDs, exact filters, "
           "overlap, zero vs unavailable timing, ignored stored duration, and invalid options.", flush=True)
+
+
+def exercise_session_latency(database, report, metrics):
+    """Move the long waits between sessions while preserving the model distribution."""
+    now = int(time.time() * 1000)
+    args = ("--by-session", "--latency", "--since", "1h")
+    for steady, variable in [("sample-A", "sample-B"), ("sample-B", "sample-A")]:
+        samples = [(steady, 200)] * 20 + [(variable, 100)] * 18 + [(variable, 1100)] * 2
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executemany("""INSERT INTO tool_calls
+                (source,session_id,call_uid,tool_name,canonical_name,category,target_summary,status,
+                 started_at,ended_at,duration_ms,model,origin,updated_at,command_label,command_failed)
+                VALUES ('Codex',?,?,'exec_command','shell','shell','PRIVATE_ARG','completed',
+                        ?,?,?,'orbit','transcript',?,'cargo test',0)""",
+                [(sid, f"PRIVATE_{i}", now-60000+i, now-60000+i+ms, ms, now)
+                 for i, (sid, ms) in enumerate(samples)])
+
+        data = report(*args)
+        assert data["period"] == "1h" and data["summary"] == metrics(40, 40, 0, 40, 8000, 200)
+        command, = data["by_command"]
+        groups = command.pop("by_session")
+        aggregate = dict(**data["summary"], p50_elapsed_ms=200, p95_elapsed_ms=200)
+        assert command == dict(command="cargo test", **aggregate)
+        model = report("--by-model", "--latency", "--since", "1h")
+        assert model["by_command"][0].pop("by_model") == [dict(provider="Codex", model="orbit", **aggregate)]
+        assert model == data
+        assert groups == [dict(provider="Codex", session_id=sid, **metrics(20, 20, 0, 20, 4000, 200),
+                               p50_elapsed_ms=200 if sid == steady else 100,
+                               p95_elapsed_ms=200 if sid == steady else 1100)
+                          for sid in ("sample-A", "sample-B")], groups
+        filtered = report(*args, "--source", "Codex", "--model", "orbit", "--session", variable,
+                          "--search", "CARGO TEST")
+        assert filtered["by_command"][0]["by_session"] == [r for r in groups if r["session_id"] == variable]
+        assert report(*args, "--model", "Orbit")["by_command"] == []
+        print(f"Command session latency text + JSON, cargo test 1h, orbit 40 timed, mean/P50/P95 200/200/200 ms. "
+              f"20 timed per session, {steady} 200/200/200 ms, {variable} 200/100/1100 ms.", flush=True)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("DELETE FROM tool_calls WHERE source='Codex' AND model='orbit' AND session_id IN "
+                       "('sample-A','sample-B')")

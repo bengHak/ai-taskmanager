@@ -88,10 +88,11 @@ def check(package, root, version, command, system_install=False, compare_cli=Non
             if compare_cli is not None:
                 assert version == "0.1.98"
                 exercise_command_sessions(cli, env, baseline=True)
-                mixed = subprocess.run([compare_cli, "tool-calls", "--stats", "--by-command", "--by-session",
-                                        "--json"], env=env, capture_output=True, timeout=15)
-                assert mixed.returncode and not mixed.stdout and b"matching AITM package" in mixed.stderr
-                print("Current CLI rejected an empty session breakdown from the v0.1.98 collector.", flush=True)
+                for opts in ((), ("--latency",)):
+                    mixed = subprocess.run([compare_cli, "tool-calls", "--stats", "--by-command", "--by-session",
+                                            *opts, "--json"], env=env, capture_output=True, timeout=15)
+                    assert mixed.returncode and not mixed.stdout and b"matching AITM package" in mixed.stderr
+                print("Current CLI rejected empty session reports with and without latency from v0.1.98.", flush=True)
                 return
             print(f"Running documented replay:\n{replay}", flush=True)
             run(replay)

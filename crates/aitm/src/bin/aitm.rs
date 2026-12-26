@@ -27,7 +27,7 @@ const TOOL_CALLS_HELP: &str = "Usage:
   aitm tool-calls [--source S] [--session ID] [--model NAME]
                   [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
                   [--tool NAME] [--canonical] [--status ST] [--limit N] [--offset N] [--oldest]
-  aitm tool-calls --stats [--canonical | --by-command [--failure-streaks | [--by-model] --latency | [--by-model | --by-session] [--outcomes]]]
+  aitm tool-calls --stats [--canonical | --by-command [--failure-streaks | [--by-model | --by-session] [--latency | --outcomes]]]
                   [--source S] [--session ID] [--model NAME]
                   [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
 --model matches the exact, case-sensitive model recorded on each call before paging
@@ -44,12 +44,12 @@ split each group's measured time by result. Requires the matching collector.
 Add --by-session to --stats --by-command to compare sessions within each command.
 Use --source and --model to narrow the report. Each row shows the provider and a
 searchable session ID, a private reference or unreported (null in JSON). Supports
---outcomes and requires the matching collector.
+--latency or --outcomes and requires the matching collector.
 Add --outcomes to --stats --by-command for succeeded and failed calls, timed counts
 and summed elapsed milliseconds per label and overall. Unknown outcomes are counted
 separately. Totals sum measured spans, including overlaps, and can exceed wall time.
 Add --latency to --stats --by-command for P50 and P95 elapsed milliseconds per label.
-Combine with --by-model to see both percentiles for each provider and model.
+Combine with --by-model or --by-session for percentiles and timed counts per group.
 These timings describe observed calls and do not establish the cause of a delay.
 Use all n timed calls after filters and before pagination, including zero. Each percentile
 is the value at rank ceil(p*n/100) in ascending order, starting at rank 1.
@@ -1395,7 +1395,8 @@ fn print_command_stats(
                     .context("missing session breakdown for command")?;
                 ensure!(
                     !groups.is_empty()
-                        && (!outcomes || groups.iter().all(|g| g.metrics.outcomes.is_some())),
+                        && (!outcomes || groups.iter().all(|g| g.metrics.outcomes.is_some()))
+                        && (!latency || groups.iter().all(|g| g.metrics.latency.is_some())),
                     "incomplete session breakdown, use the collector from the matching AITM package"
                 );
                 row.by_session = Some(
@@ -1553,8 +1554,8 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
         "--by-session requires --stats --by-command"
     );
     ensure!(
-        !by_session || !(by_model || latency || failure_streaks),
-        "--by-session cannot be combined with --by-model, --latency or --failure-streaks"
+        !by_session || !(by_model || failure_streaks),
+        "--by-session cannot be combined with --by-model or --failure-streaks"
     );
     ensure!(
         !by_model || (stats && by_command),

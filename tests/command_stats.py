@@ -143,7 +143,7 @@ def command_checks(cli, env):
                 f"{label} calls={row['calls']} known={row['known_outcomes']} "
                 f"failed={value('failed')} timed={row['timed']} total={value('total_elapsed_ms', 'ms')} "
                 f"mean={value('mean_elapsed_ms', 'ms')}")
-            if "--latency" in args and ("command" in row or "model" in row):
+            if "--latency" in args and ("command" in row or "provider" in row):
                 expected_line += f" p50={value('p50_elapsed_ms', 'ms')} p95={value('p95_elapsed_ms', 'ms')}"
             if streaks:
                 s = row["failure_streaks"]
