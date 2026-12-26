@@ -1,0 +1,109 @@
+# AITM setup and CLI
+
+[Install and find your first session](../README.md#install) · [Connections](#updates-and-connections) · [Doctor](#connection-doctor) · [Usage history](#local-usage-history) · [Source builds](#build-from-source)
+
+## Verify your download
+
+Open the [release for your version](https://github.com/bengHak/ai-taskmanager/releases) and find the SHA-256 beside your ZIP. Run the command below in the download folder. Compare the entire hash, ignoring letter case. Only extract the ZIP if the values match.
+
+### macOS Terminal
+
+```sh
+shasum -a 256 AITM-macos-arm64.zip
+```
+
+### Windows PowerShell
+
+```powershell
+(Get-FileHash -LiteralPath '.\AITM-windows-x64.zip' -Algorithm SHA256).Hash
+```
+
+## Updates and connections
+
+Check **Settings → General → Updates**. If you use [Chrome](../README.md#chrome), replace the unpacked extension files with those from the new ZIP, click **Reload** in `chrome://extensions` and refresh your chats. Register again if the extension ID changes. To disconnect, run `aitm chrome unregister` using the [bundled CLI](#use-the-bundled-cli) and remove the extension in Chrome.
+
+AITM looks for running clients and matching local session records. A file alone can’t confirm that work is still running. Claude Code works on both platforms without hooks. On macOS, AITM also discovers local Codex CLI and Antigravity CLI sessions. For other sources, check **Settings → Connections**.
+
+- **Orca** — Run `aitm orca` to follow sessions and task states from the local Orca CLI.
+- **Ollama** — Pipe the JSON lines from a streaming chat or generation request into `aitm ollama SESSION`. Replace `SESSION` with a unique name.
+- **OpenClaw** — Run `aitm openclaw` with a configured OpenClaw CLI to follow Gateway sessions.
+- **Hermes** — For detailed events, enable the bundled `adapters/hermes/aitm-observer` plugin in your user plugins folder. Set `AITM_BIN` to the absolute path of the CLI.
+
+### Optional Claude Code hooks
+
+For detailed tool and approval events, use Python 3 and the matching ZIP’s `configure.py`. The helper writes a separate settings file. To [review a live permission request on macOS](live-permissions-and-limits.md), use the dedicated in-app setup instead.
+
+In Terminal, start in the extracted folder containing the helper. Adjust the app path if you installed in `~/Applications`.
+
+```sh
+AITM_HOOK_SETTINGS="$PWD/aitm-hooks.json"
+python3 configure.py claude --binary "/Applications/AITM.app/Contents/MacOS/aitm" --output "$AITM_HOOK_SETTINGS"
+```
+
+In the same terminal, change to your project and run `claude --settings "$AITM_HOOK_SETTINGS"`.
+
+On Windows, start in the extracted folder in Command Prompt.
+
+```bat
+set "AITM_HOOK_SETTINGS=%CD%\aitm-hooks.json"
+py configure.py claude --binary "%CD%\aitm.exe" --output "%AITM_HOOK_SETTINGS%"
+```
+
+Change to your project in that window and run `claude --settings "%AITM_HOOK_SETTINGS%"`.
+
+## Use the bundled CLI
+
+Start AITM normally. In the examples, replace `aitm` with the executable for your installation.
+
+- macOS Terminal — `"/Applications/AITM.app/Contents/MacOS/aitm"` or `"$HOME/Applications/AITM.app/Contents/MacOS/aitm"`
+- Windows PowerShell — `.\aitm.exe` in the extracted folder
+
+Run `aitm snapshot --live-sessions` to list running and waiting sessions. Use `aitm tool-calls --help` for command statistics and `aitm usage dashboard --help` for report filters and comparisons.
+
+### Connection Doctor
+
+Run `aitm doctor` for a read-only check or `aitm doctor --source Codex --session SESSION_ID --json` for one session. Use the exact source name shown in AITM. See [session states](session-status.md) to interpret gaps.
+
+To review changes before applying them, use **Doctor Fix** in the app. The CLI’s `--fix` applies repairs directly within the chosen scope and may restart the collector or register the Chrome host. Check each result, even if the command succeeds. Run `aitm doctor --help` for individual repairs.
+
+### Command statistics from the CLI
+
+With the matching collector running, use `aitm tool-calls --stats --by-command --since 1h` to compare commands in the last hour. Add `--json` for structured results. Filter by source and exact model name to narrow the report.
+
+- **Slow calls** — Run `aitm tool-calls --stats --by-command --by-model --latency --since 1h` to compare median and P95 durations across models. Omit `--by-model` for command totals. Check the timed count alongside each percentile. Missing durations are excluded and measured zeros count.
+- **Sessions** — Run `aitm tool-calls --stats --by-command --by-session --since 1h` to rank sessions by failures and then total measured time. Use `--by-session` separately from `--by-model`, `--latency` and `--failure-streaks`. Review IDs before sharing. A masked reference cannot be used as a session filter.
+- **Failures** — Add `--outcomes` to the basic command report to split successful and failed calls. Use `--failure-streaks` on its own with `--stats --by-command` to find consecutive failures of the same command within a session.
+
+Each timed call contributes its full duration, so overlapping calls can add up to more than the elapsed wall time. A slow call alone can’t explain the cause of a delay.
+
+### Local usage history
+
+The collector saves counts, costs, timestamps, project labels and filtered identifiers in `events.sqlite3` in AITM’s data directory (`AITM_HOME` if set). **Usage → Overview → Recollect** scans for changes after you restore logs. AITM can’t recover activity lost before collection or rebuild history if both the database and source records are gone.
+
+- **Pause** a source to stop new observations and keep past usage. To hide saved dashboard usage and disable collection, set `AITM_TOKSCALE=0` and restart the collector.
+- **Delete** this profile’s dashboard history with `aitm usage dashboard --clear-history --yes` while the collector is running and no scan is active. Source logs, Session Explorer and subscription history stay intact. Automatic dashboard collection stays off across restarts until you choose **Recollect** or run `aitm usage dashboard --refresh`. Either can import remaining logs again.
+
+### External client events
+
+Run `aitm monitor-clients` for client IDs. Save one [session event](../protocol/event-v1.schema.json) per line in a UTF-8 `events.jsonl` file. The client ID supplies the source name. For example, to see sessions under **Cline**, run `aitm replay --client cline < events.jsonl` in Terminal.
+
+In Windows PowerShell, put the file beside `aitm.exe` and preserve UTF-8 during replay.
+
+```powershell
+& {
+    $previousInputEncoding = [Console]::InputEncoding
+    $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    try {
+        [Console]::InputEncoding = $OutputEncoding
+        Get-Content -Encoding UTF8 .\events.jsonl | .\aitm.exe replay --client cline
+    } finally {
+        [Console]::InputEncoding = $previousInputEncoding
+    }
+}
+```
+
+## Build from source
+
+Install Python 3 and the pinned Rust toolchain via rustup. From the repository root on macOS or Windows, run `python3 scripts/start.py --demo` for temporary sample sessions or `python3 scripts/start.py` for normal use. On Windows, you can use `py` in place of `python3`.
+
+Run `cargo build --locked --workspace` to build the CLI under `target/debug/`. See the [architecture](design.md) and [verification workflow](../.github/workflows/verify.yml) for tests and packaging.
