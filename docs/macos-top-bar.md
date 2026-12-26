@@ -7,7 +7,7 @@ The notch, floating capsule, menu bar and expanded panel show the current **Runn
 | Mode | Placement & Behavior |
 | --- | --- |
 | **Auto** | Shows the running status and count on either side of the built-in camera housing. Click either side to expand. The menu icon stays available when there are no running sessions or the notch geometry is unavailable. |
-| **Floating Capsule** | Opens below the safe area of the display containing most of the active window. If no window can be identified, it uses the pointer’s display or the primary display. The capsule stays on that display until hidden or disconnected and chooses again when shown. |
+| **Floating Capsule** | Opens at your chosen position on the display containing most of the active window. If no window can be identified, it uses the pointer’s display or the primary display. The capsule stays on that display until hidden or disconnected and chooses again when shown. |
 | **Menu Bar** | Shows the running count beside the AITM icon. Click to expand the panel. |
 | **Off** | Default. Hides the Top Bar UI. |
 
@@ -17,6 +17,7 @@ All Top Bar controls live in a dedicated **Settings → Top Bar** tab (macOS onl
 
 - **Top Bar Preview** shows the selected mode, current running count and expanded panel.
 - **Display Mode**: `Auto`, `Floating Capsule`, `Menu bar`, or `Off`.
+- **Capsule position** appears when **Floating Capsule** is selected. Pick one of nine positions in the grid. The check mark and text show the current choice, which takes effect immediately on the same display and survives restarts. The default is **Top center**, 8 points below the menu bar or camera safe area. The capsule and expanded panel stay inside the usable area, clear of the Dock.
 - **Maximum running sessions** (`3 / 4 / 6 / 8`, default **4**): Caps how many running session rows appear in the expanded panel before showing an overflow link to Explorer.
 - **Show live TPS & context** (default **On**): Toggles the right-side live metric (`tok/s`, context `%`, or recent activity age) on each running session row.
 - **Expand notch on hover** (default **On**): Expands the panel after hovering beside the notch or over the floating capsule for `240ms`.

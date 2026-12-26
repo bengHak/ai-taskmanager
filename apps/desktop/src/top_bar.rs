@@ -66,10 +66,53 @@ impl Mode {
     }
 }
 
+// AppKit receives the zero-based grid index. Persist stable names on disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub(super) enum CapsulePosition {
+    TopLeft,
+    #[default]
+    TopCenter,
+    TopRight,
+    MiddleLeft,
+    Center,
+    MiddleRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+impl CapsulePosition {
+    pub const GRID: [[Self; 3]; 3] = [
+        [Self::TopLeft, Self::TopCenter, Self::TopRight],
+        [Self::MiddleLeft, Self::Center, Self::MiddleRight],
+        [Self::BottomLeft, Self::BottomCenter, Self::BottomRight],
+    ];
+
+    pub fn label_for(self, loc: Locale) -> &'static str {
+        tr_for(
+            loc,
+            match self {
+                Self::TopLeft => Msg::SettingsCapsuleTopLeft,
+                Self::TopCenter => Msg::SettingsCapsuleTopCenter,
+                Self::TopRight => Msg::SettingsCapsuleTopRight,
+                Self::MiddleLeft => Msg::SettingsCapsuleMiddleLeft,
+                Self::Center => Msg::SettingsCapsuleCenter,
+                Self::MiddleRight => Msg::SettingsCapsuleMiddleRight,
+                Self::BottomLeft => Msg::SettingsCapsuleBottomLeft,
+                Self::BottomCenter => Msg::SettingsCapsuleBottomCenter,
+                Self::BottomRight => Msg::SettingsCapsuleBottomRight,
+            },
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Preferences {
     pub mode: Mode,
+    pub capsule_position: CapsulePosition,
     pub row_limit: usize,
     pub show_metrics: bool,
     pub hover_expand: bool,
@@ -79,6 +122,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             mode: Mode::Off,
+            capsule_position: CapsulePosition::default(),
             row_limit: DEFAULT_ROW_LIMIT,
             show_metrics: true,
             hover_expand: true,
@@ -89,6 +133,8 @@ impl Default for Preferences {
 #[derive(Default, Deserialize)]
 struct StoredPreferences {
     mode: Option<Mode>,
+    // Treat unknown or malformed positions independently of other preferences.
+    capsule_position: Option<Value>,
     row_limit: Option<usize>,
     show_metrics: Option<bool>,
     hover_expand: Option<bool>,
@@ -125,6 +171,9 @@ fn load_preferences_in(dir: &Path) -> Preferences {
     {
         if let Some(mode) = stored.mode {
             prefs.mode = mode;
+        }
+        if let Some(position @ Value::String(_)) = stored.capsule_position {
+            prefs.capsule_position = serde_json::from_value(position).unwrap_or_default();
         }
         if let Some(row_limit) = stored.row_limit {
             prefs.row_limit = normalize_row_limit(row_limit);
@@ -283,6 +332,11 @@ fn update_preferences(
 
 pub(super) fn set_mode(mode: Mode, c: &App) -> std::io::Result<()> {
     update_preferences(c, |prefs| prefs.mode = mode)?;
+    Ok(())
+}
+
+pub(super) fn set_capsule_position(position: CapsulePosition, c: &App) -> std::io::Result<()> {
+    update_preferences(c, |prefs| prefs.capsule_position = position)?;
     Ok(())
 }
 
@@ -516,6 +570,7 @@ fn summarize_with_prefs(feed: &Feed, prefs: Preferences, reduced: bool, loc: Loc
         "runningCount": running_count,
         "rows": rows,
         "rowLimit": row_limit,
+        "capsulePosition": prefs.capsule_position as u8,
         "showMetrics": prefs.show_metrics,
         "hover": prefs.hover_expand,
         "reduced": reduced,
@@ -549,7 +604,7 @@ pub(super) fn stop() {
 #[cfg(test)]
 mod tests {
     use super::{
-        Feed, Locale, Mode, Preferences, Session, Snapshot, feed::FeedSnapshot,
+        CapsulePosition, Feed, Locale, Mode, Preferences, Session, Snapshot, feed::FeedSnapshot,
         load_preferences_in, save_preferences_in, summarize_with_prefs,
     };
     use aitm::AgentState;
@@ -848,6 +903,7 @@ mod tests {
         std::fs::write(dir.join("top-bar-hover"), "off\n").unwrap();
         let legacy = load_preferences_in(&dir);
         assert_eq!(legacy.mode, Mode::Capsule);
+        assert_eq!(legacy.capsule_position, CapsulePosition::TopCenter);
         assert!(!legacy.hover_expand);
         assert!(
             serde_json::to_value(legacy)
@@ -861,6 +917,7 @@ mod tests {
         // Structured preferences round-trip cleanly and sync legacy files.
         let custom = Preferences {
             mode: Mode::Auto,
+            capsule_position: CapsulePosition::BottomRight,
             row_limit: 8,
             show_metrics: false,
             hover_expand: true,
@@ -875,6 +932,38 @@ mod tests {
             std::fs::read_to_string(dir.join("top-bar-hover")).unwrap(),
             "on"
         );
+
+        let feed = feed_with(vec![], vec![]);
+        for (index, position) in CapsulePosition::GRID.into_iter().flatten().enumerate() {
+            let prefs = Preferences {
+                mode: Mode::Capsule,
+                capsule_position: position,
+                ..custom
+            };
+            save_preferences_in(&dir, prefs).unwrap();
+            let restored = load_preferences_in(&dir);
+            assert_eq!(restored, prefs);
+            let data = summarize_with_prefs(&feed, restored, false, Locale::En);
+            assert_eq!(data["capsulePosition"], index);
+        }
+        for invalid in [
+            json!("unknown"),
+            json!(7),
+            json!(null),
+            json!({"bottom_left": null}),
+            json!(false),
+        ] {
+            let raw = json!({"capsule_position": invalid, "mode": "auto", "row_limit": 8,
+                             "show_metrics": false, "hover_expand": true});
+            std::fs::write(dir.join(super::PREFS_FILE), raw.to_string()).unwrap();
+            assert_eq!(
+                load_preferences_in(&dir),
+                Preferences {
+                    capsule_position: CapsulePosition::TopCenter,
+                    ..custom
+                }
+            );
+        }
 
         // Out-of-bounds row_limit in JSON is normalized safely.
         std::fs::write(dir.join("top-bar-prefs.json"), r#"{"row_limit": 0}"#).unwrap();
@@ -906,6 +995,17 @@ mod tests {
         assert!(!fallback.hover_expand);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capsule_grid_has_nine_distinct_accessible_names_in_each_locale() {
+        for loc in Locale::ALL {
+            let mut names = std::collections::BTreeSet::new();
+            for position in CapsulePosition::GRID.into_iter().flatten() {
+                let name = position.label_for(loc);
+                assert!(!name.trim().is_empty() && names.insert(name));
+            }
+        }
     }
 
     #[test]

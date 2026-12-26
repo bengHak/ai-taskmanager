@@ -429,11 +429,31 @@ static NSScreen *CapsuleScreen(NSArray<NSScreen *> *screens, NSNumber *pinnedDis
     return best ?: underPointer ?: screens.firstObject;
 }
 
-static CGFloat FloatingTop(NSScreen *screen) {
-    CGFloat top = NSMaxY(screen.visibleFrame);
-    if (@available(macOS 12.0, *)) top = MIN(top, NSMaxY(screen.frame) - screen.safeAreaInsets.top);
-    // Keep space for the system menu bar when it is configured to hide.
-    return MIN(top, NSMaxY(screen.frame) - [NSStatusBar systemStatusBar].thickness) - ScreenMargin;
+static NSRect CapsuleArea(NSScreen *screen, CGFloat menuHeight) {
+    NSEdgeInsets insets = NSEdgeInsetsMake(0, 0, 0, 0);
+    if (@available(macOS 12.0, *)) insets = screen.safeAreaInsets;
+    // Reserve the menu even when it auto-hides. visibleFrame already excludes the Dock.
+    insets.top = MAX(insets.top, menuHeight);
+    NSRect frame = screen.frame;
+    NSRect safe = NSMakeRect(NSMinX(frame) + insets.left, NSMinY(frame) + insets.bottom,
+                             NSWidth(frame) - insets.left - insets.right,
+                             NSHeight(frame) - insets.top - insets.bottom);
+    return NSInsetRect(NSIntersectionRect(screen.visibleFrame, safe), ScreenMargin, ScreenMargin);
+}
+
+static NSRect CapsuleFrame(NSRect area, CGFloat screenCenter, NSSize size, NSNumber *position) {
+    // Match CapsulePosition::GRID, with AppKit's Y axis pointing up.
+    NSInteger index = [position isKindOfClass:NSNumber.class] ? position.integerValue : 1;
+    if (index < 0 || index > 8) index = 1;
+    CGFloat width = MIN(size.width, NSWidth(area)), height = MIN(size.height, NSHeight(area));
+    // Preserve the original physical display center even with a side Dock.
+    CGFloat x = MAX(NSMinX(area), MIN(screenCenter - width / 2, NSMaxX(area) - width));
+    if (index % 3 == 0) x = NSMinX(area);
+    if (index % 3 == 2) x = NSMaxX(area) - width;
+    CGFloat y = NSMaxY(area) - height;
+    if (index / 3 == 1) y = NSMidY(area) - height / 2;
+    if (index / 3 == 2) y = NSMinY(area);
+    return NSMakeRect(x, y, width, height);
 }
 
 static CGFloat PanelHeightForRoom(CGFloat room) {
@@ -738,7 +758,9 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     CGFloat room = !detached && !NSIsEmptyRect(self.anchor)
         ? (attached ? NSMaxY(self.notch) : NSMaxY(self.anchor)) - NSMinY(self.anchor)
         : NSHeight(screen.visibleFrame);
-    CGFloat listMaxHeight = MAX(1, PanelHeightForRoom(room - ScreenMargin) - listY - bottom);
+    // The floating capsule area already includes the bottom margin.
+    if (attached || detached) room -= ScreenMargin;
+    CGFloat listMaxHeight = MAX(1, PanelHeightForRoom(room) - listY - bottom);
     NSString *message = [self localized:@"emptyMessage" fallback:@""];
     NSView *list = [self sessionList:rows width:listWidth message:message];
     BOOL scrolls = NSHeight(list.frame) > listMaxHeight;
@@ -839,14 +861,14 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
 }
 
 - (void)renderPanel:(BOOL)animate retainingDisplay:(NSNumber *)display {
-    if (self.mode == 2 && !self.panel.isVisible) {
+    if (self.mode == 2) {
+        // Re-read usable bounds on resize or preference changes, without following focus.
+        if (self.panel.isVisible) display = self.capsuleDisplay;
         NSScreen *screen = CapsuleScreen(NSScreen.screens, display, NSEvent.mouseLocation, ForegroundFrame);
         self.capsuleDisplay = screen.deviceDescription[@"NSScreenNumber"];
         self.anchor = NSZeroRect;
         if (screen) {
-            NSRect visible = screen.visibleFrame;
-            visible.size.height = FloatingTop(screen) - NSMinY(visible);
-            self.anchor = visible;
+            self.anchor = CapsuleArea(screen, NSStatusBar.systemStatusBar.thickness);
             self.anchorX = NSMidX(screen.frame);
         }
     }
@@ -863,19 +885,23 @@ static CGFloat PanelHeightForRoom(CGFloat room) {
     self.panel.attachedToNotch = attached;
     self.panel.level = attached ? NSStatusWindowLevel : NSFloatingWindowLevel;
     self.panel.hasShadow = !attached;
-    CGFloat available = NSWidth(self.anchor) - 2 * ScreenMargin;
+    CGFloat available = NSWidth(self.anchor) - (attached ? 2 * ScreenMargin : 0);
     CGFloat capsuleWidth = 72 + TextWidth(self.data[@"lead"][@"label"], 13, NSFontWeightSemibold, NO)
         + [self capsuleTrailingClusterWidth];
     CGFloat preferred = self.expanded ? PanelWidth : MAX(180, capsuleWidth);
     CGFloat width = MIN(available, attached ? MAX(preferred, NSWidth(self.notch) + 256) : preferred);
-    CGFloat x = MAX(NSMinX(self.anchor) + ScreenMargin, MIN(self.anchorX - width / 2,
-                    NSMaxX(self.anchor) - ScreenMargin - width));
     NSView *content = self.expanded ? [self dashboard:width detached:NO] : [self compactPanel:width];
     NSView *previous = self.panel.isVisible ? self.panel.contentView : nil;
     NSResponder *focused = self.panel.firstResponder;
     NSString *identifier = [focused isKindOfClass:NSView.class] ? ((NSView *)focused).identifier : nil;
-    CGFloat top = attached ? NSMaxY(self.notch) : NSMaxY(self.anchor);
-    NSRect frame = NSMakeRect(x, top - NSHeight(content.frame), width, NSHeight(content.frame));
+    NSRect frame;
+    if (attached) {
+        CGFloat x = MAX(NSMinX(self.anchor) + ScreenMargin, MIN(self.anchorX - width / 2,
+                        NSMaxX(self.anchor) - ScreenMargin - width));
+        frame = NSMakeRect(x, NSMaxY(self.notch) - NSHeight(content.frame), width, NSHeight(content.frame));
+    } else {
+        frame = CapsuleFrame(self.anchor, self.anchorX, content.frame.size, self.data[@"capsulePosition"]);
+    }
     BOOL motion = animate && ![self reduceMotion];
     BOOL resize = motion && self.panel.isVisible && !NSEqualRects(self.panel.frame, frame);
     if (!resize) [self.panel setFrame:frame display:NO];

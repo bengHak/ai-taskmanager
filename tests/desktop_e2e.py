@@ -1882,8 +1882,19 @@ def main():
             assert prefs["row_limit"] == 6, prefs
             assert prefs["show_metrics"] is False, prefs
             assert prefs["hover_expand"] is True, prefs
-            button("끔")
+            absent("캡슐 위치")
+            press("top-bar-Capsule")
+            wait("캡슐 위치 · 가운데 위")
             old_prefs = Path(env["AITM_HOME"]) / "top-bar-prefs.json"
+            assert json.loads(old_prefs.read_text())["capsule_position"] == "top_center"
+            press("capsule-position-8")
+            deadline = time.monotonic() + 5
+            while json.loads(old_prefs.read_text())["capsule_position"] != "bottom_right":
+                assert time.monotonic() < deadline, "Capsule position did not update"
+                time.sleep(.1)
+            capture("08-capsule-position")
+            button("끔")
+            absent("캡슐 위치")
             old_prefs.write_text(json.dumps({**json.loads(old_prefs.read_text()), "show_issue_indicator": True}))
             desktop.terminate()
             desktop.wait(timeout=10)
@@ -1904,7 +1915,12 @@ def main():
             wait("상단 바를 켜면 아래에 저장된 설정을 변경할 수 있습니다.")
             for label in ["관측 문제 인디케이터 표시", "실시간 속도·컨텍스트 표시", "마우스 호버로 펼치기"]:
                 assert not re.search(r"checkbox .*" + re.escape(label), tree())
+            absent("캡슐 위치")
+            press("top-bar-Capsule")
+            wait("캡슐 위치 · 오른쪽 아래")
+            assert json.loads(old_prefs.read_text())["capsule_position"] == "bottom_right"
             button("자동")
+            absent("캡슐 위치")
             wait("최대 6개 표시")
             top_bar_tree = tree()
             assert "관측 문제" not in top_bar_tree, top_bar_tree

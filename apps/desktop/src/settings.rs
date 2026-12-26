@@ -976,6 +976,54 @@ impl Board {
     }
 
     #[cfg(target_os = "macos")]
+    fn capsule_position_picker(selected: top_bar::CapsulePosition, c: &Context<Self>) -> Div {
+        let title = tr(Msg::SettingsCapsulePosition);
+        let mut grid = col().flex_none().gap(px(4.));
+        for positions in top_bar::CapsulePosition::GRID {
+            let mut line = row().gap(px(4.));
+            for position in positions {
+                let active = position == selected;
+                let label = position.label_for(locale());
+                line = line.child(
+                    control(
+                        format!("capsule-position-{}", position as u8),
+                        format!("{title} · {label}"),
+                        active,
+                        c,
+                        move |b, _, c| {
+                            b.notice = top_bar::set_capsule_position(position, c)
+                                .err()
+                                .map_or_else(String::new, |e| {
+                                    fmt(
+                                        Msg::SettingsSaveCapsulePositionFailed,
+                                        &[("err", &e.to_string())],
+                                    )
+                                });
+                        },
+                    )
+                    .w(px(38.))
+                    .h(px(26.))
+                    .justify_center()
+                    .aria_selected(active)
+                    .tooltip(tip(label))
+                    .when(active, |cell| cell.child(glyph("check", ACCENT, 15.)))
+                    .when(!active, |cell| {
+                        cell.child(div().w(px(12.)).h(px(5.)).rounded_full().bg(rgb(MUTED)))
+                    }),
+                );
+            }
+            grid = grid.child(line);
+        }
+        row()
+            .gap(px(16.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .child(preference_title(title, selected.label_for(locale())))
+            .child(grid)
+    }
+
+    #[cfg(target_os = "macos")]
     fn top_bar_settings(&self, body: Div, compact: bool, c: &Context<Self>) -> Div {
         use top_bar::{Mode, ROW_LIMIT_OPTIONS};
 
@@ -1350,6 +1398,9 @@ impl Board {
                 .child(mode_choices)
                 .child(txt(mode_description, 11.5, SUB).whitespace_normal()),
         );
+        let body = body.when(selected == Mode::Capsule, |body| {
+            body.child(Self::capsule_position_picker(prefs.capsule_position, c))
+        });
         if !selected.enabled() {
             // Read-only values have no click, keyboard or accessibility action.
             let value = |on| tr(if on { Msg::CommonOn } else { Msg::CommonOff }).to_owned();
