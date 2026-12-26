@@ -1074,7 +1074,7 @@ mod tests {
             observed: BTreeMap::from([("local-discovery".into(), now())]),
             observers: BTreeMap::from([("local-discovery".into(), true)]),
             local: Some(aitm::telemetry::LocalDetails {
-                summary_profile: Some(home.0.clone()),
+                conversation_profile: Some(home.0.clone()),
                 ..Default::default()
             }),
             ..Default::default()
@@ -1100,13 +1100,17 @@ mod tests {
             assert_eq!(board.chat.reads, 0);
             assert!(board.chat.log.is_none());
             board.chat.enabled = true;
-            let mut log = Log::new(source.clone(), c);
-            log.next = Instant::now() + Duration::from_secs(100);
-            log.apply(Fetch::Latest, read(Query::Latest));
-            board.chat.log = Some(log);
+            board.sync_chat(c);
+            assert_eq!(board.chat.reads, 1);
             board
         });
         let board = window.root(&mut app).unwrap();
+        app.run_until_parked();
+        board.update(&mut app, |b, _| {
+            let log = b.chat.log.as_mut().unwrap();
+            assert_eq!(log.entries.len(), 30);
+            log.next = Instant::now() + Duration::from_secs(100);
+        });
         let mut cx = VisualTestContext::from_window(window.into(), &app);
         let list = app.read(|c| board.read(c).chat.log.as_ref().unwrap().list.clone());
         cx.update(|w, c| w.draw(c).clear(c));

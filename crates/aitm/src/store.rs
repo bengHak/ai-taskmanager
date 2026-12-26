@@ -4693,6 +4693,7 @@ mod tests {
                     limit: Some(272_000),
                     turns: Some(3),
                     codex_home: Some(std::path::PathBuf::from("/tmp/codex-home")),
+                    conversation_profile: Some(std::path::PathBuf::from("/tmp/codex-home")),
                     parent_session_id: Some("parent-1".into()),
                     last_operation: Some("도구 호출 · exec".into()),
                     activity_at: Some(1_700_000_000_000),
@@ -4741,6 +4742,7 @@ mod tests {
         assert_eq!((d.context, d.limit), (Some(12_000), Some(272_000)));
         assert_eq!(d.turns, Some(3));
         assert_eq!(d.codex_home.as_deref(), Some(Path::new("/tmp/codex-home")));
+        assert!(d.conversation_profile.is_none());
         assert_eq!(d.parent_session_id.as_deref(), Some("parent-1"));
         assert_eq!(d.quotas.len(), 1);
         assert_eq!(d.last_operation.as_deref(), Some("도구 호출 · exec"));

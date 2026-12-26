@@ -143,10 +143,16 @@ impl Source {
             _ => return None,
         };
         let local = s.local.as_ref()?;
-        let home = local.summary_profile.as_ref()?;
+        // Older collectors only advertised a profile for summary-capable sessions.
+        // codex_home alone is sticky and may outlive its discovery evidence.
+        let home = local
+            .conversation_profile
+            .as_ref()
+            .or(local.summary_profile.as_ref())?;
         // A wrapper-only identity cannot establish which local account is active.
         if !home.is_absolute()
             || local.summary_owner_required
+            || local.summary_profile.as_ref().is_some_and(|p| p != home)
             || s.observers.get("local-discovery") != Some(&true)
             || uuid::Uuid::parse_str(&s.id).ok()?.to_string() != s.id
             || (codex && local.codex_home.as_ref() != Some(home))
@@ -823,6 +829,14 @@ mod tests {
         assert!(Source::new(&session).is_none());
         session.observers.insert("local-discovery".into(), true);
         assert!(Source::new(&session).is_some());
+        session.local.as_mut().unwrap().summary_profile = None;
+        // Display metadata may survive a sparse discovery tick.
+        assert!(Source::new(&session).is_none());
+        session.local.as_mut().unwrap().conversation_profile = Some(s.home.clone());
+        assert!(Source::new(&session).is_some());
+        session.local.as_mut().unwrap().summary_profile = Some(s.home.join("other"));
+        assert!(Source::new(&session).is_none());
+        session.local.as_mut().unwrap().summary_profile = None;
         session.local.as_mut().unwrap().summary_owner_required = true;
         assert!(Source::new(&session).is_none());
         for value in [

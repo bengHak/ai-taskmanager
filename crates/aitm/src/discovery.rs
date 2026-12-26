@@ -241,6 +241,38 @@ pub struct Candidate {
     session: Option<String>,
 }
 impl Candidate {
+    // Local history needs a native transcript in the observed process's own
+    // profile. Login and model eligibility are separate checks for summaries.
+    fn bind_conversation(
+        &self,
+        details: &mut crate::telemetry::LocalDetails,
+        id: &str,
+        cache: &mut Cache,
+    ) {
+        let Some(home) = self.home.as_deref().filter(|h| h.is_absolute()) else {
+            return;
+        };
+        if details.summary_owner_required
+            || details.conversation_profile.is_some()
+            || uuid(id).is_none()
+        {
+            return;
+        }
+        let found = match self.source {
+            "Codex" => {
+                details.codex_home.as_deref() == Some(home)
+                    && cache
+                        .codex_rollout_info(home, id)
+                        .is_some_and(|(path, _, _)| path.starts_with(home.join("sessions")))
+            }
+            "Claude Code" => cache.has_claude_transcript(home, id),
+            _ => false,
+        };
+        if found {
+            details.conversation_profile = Some(home.to_owned());
+        }
+    }
+
     pub fn new(p: &Process, source: &'static str) -> Self {
         let managed = env_path(p, "ORCA_AGENT_SESSION_ID=")
             .and_then(|s| uuid(s.trim_start_matches("orca_session_id:")));
@@ -754,6 +786,7 @@ fn collect(
                 details.last_prompt =
                     cache.claude_code_prompt(home, details.project.as_deref(), &id);
             }
+            p.bind_conversation(&mut details, &id, cache);
             if p.native_login
                 && ((p.source == "Codex"
                     && details.codex_home == p.home
@@ -2437,6 +2470,72 @@ mod tests {
                 .join("projects/acp-listing-sessions/hermes/run-example")
                 .to_string_lossy()
         ));
+    }
+
+    #[test]
+    fn local_conversations_do_not_require_a_summary_login() {
+        use crate::conversation::{Query, Source};
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let id = Uuid::new_v4().to_string();
+        let rollout = home.join("sessions").join(format!("rollout-{id}.jsonl"));
+        let transcript = home.join("projects/demo").join(format!("{id}.jsonl"));
+        std::fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let db = Connection::open(home.join("state_5.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, model TEXT, git_branch TEXT, tokens_used INTEGER, archived INTEGER, model_provider TEXT)").unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES(?,?,'/demo','model',NULL,0,0,'openai')",
+            rusqlite::params![id, rollout.to_str().unwrap()],
+        )
+        .unwrap();
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"openai"}});
+        let reply = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Ready"}]}});
+        std::fs::write(&rollout, format!("{meta}\n{reply}\n")).unwrap();
+        let answer = serde_json::json!({"sessionId":id,"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Ready"}]}});
+        std::fs::write(&transcript, format!("{answer}\n")).unwrap();
+
+        for source in ["Codex", "Claude Code"] {
+            let candidate = Candidate {
+                source,
+                pid: 43,
+                start: 17,
+                managed: None,
+                home: Some(home.clone()),
+                native_login: false,
+                session_roots: vec![],
+                gateway: false,
+                session: None,
+                cwd: Some("/demo".into()),
+                children: vec![],
+            };
+            let groups = collect(
+                &[candidate],
+                None,
+                &Ok(BTreeMap::from([(43, BTreeSet::from([id.clone()]))])),
+                &mut Cache::default(),
+                None,
+                &mut Default::default(),
+                None,
+                &ProviderHomes::default(),
+            );
+            let session = Session {
+                source: source.into(),
+                id: id.clone(),
+                local: groups[source].rows[&id].details.clone(),
+                observers: BTreeMap::from([("local-discovery".into(), true)]),
+                ..Default::default()
+            };
+            let session: Session =
+                serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();
+            assert!(session.local.as_ref().unwrap().summary_profile.is_none());
+            let reader =
+                Source::new(&session).expect("live local transcript without summary login");
+            let page = reader.page(Query::Latest, &AtomicBool::new(false)).unwrap();
+            assert_eq!(page.entries.iter().filter(|e| e.speech()).count(), 1);
+        }
     }
 
     #[test]

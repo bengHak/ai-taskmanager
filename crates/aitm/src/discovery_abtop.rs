@@ -156,6 +156,7 @@ pub(super) fn supplement(
                 _ => {}
             }
         }
+        p.bind_conversation(d, &id, cache);
         d.model = d.model.take().or(entry.model.filter(|s| !s.is_empty()));
         d.branch = d
             .branch

@@ -39,6 +39,10 @@ pub struct LocalDetails {
     pub activity_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codex_home: Option<PathBuf>,
+    // Process-bound profile for local reads. Never inherit this from display metadata
+    // or use it to authorize a model request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_profile: Option<PathBuf>,
     // Set only by live discovery. Never inherit from sticky display metadata.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary_profile: Option<PathBuf>,
@@ -1405,6 +1409,14 @@ impl Cache {
             },
         );
         Ok(entries)
+    }
+
+    // Prompt discovery already located this file, even for an empty or
+    // assistant-only transcript. Avoid scanning the projects directory twice.
+    pub(crate) fn has_claude_transcript(&self, home: &Path, id: &str) -> bool {
+        self.claude_prompts
+            .get(&(home.to_path_buf(), id.to_owned()))
+            .is_some_and(|entry| entry.path.is_file())
     }
 
     pub fn claude_code_prompt(

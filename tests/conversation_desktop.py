@@ -66,7 +66,13 @@ def test(binary, output, size, baseline):
                 )
 
         def say(text, user=False):
-            append("event_msg", type="user_message" if user else "agent_message", message=text)
+            append(
+                "response_item",
+                type="message",
+                role="user" if user else "assistant",
+                phase=None if user else "final_answer",
+                content=[{"type": "input_text" if user else "output_text", "text": text}],
+            )
 
         append.minute = 0
         append("session_meta", id=sid, model_provider="openai")
@@ -231,7 +237,7 @@ def test(binary, output, size, baseline):
                 details = {
                     "model": "gpt-5.3-codex",
                     "project": "/checkout",
-                    "summary_profile": str(profile),
+                    "conversation_profile": str(profile),
                     "codex_home": str(profile),
                 }
                 rows.append({"id": identity, "state": "working", "label": title, "details": details})
@@ -287,7 +293,7 @@ def test(binary, output, size, baseline):
                         "details": {
                             "model": "claude-sonnet-4-20250514",
                             "project": "/demo",
-                            "summary_profile": str(home / "claude"),
+                            "conversation_profile": str(home / "claude"),
                         },
                     }
                 ],
