@@ -8,7 +8,7 @@ AITM brings terminal agents, Chrome chats, local models and bots into one deskto
 
 [Watch the 33-second demo (1080p MP4)](https://cdn.jsdelivr.net/gh/bengHak/ai-taskmanager@102ec540f809419890727cdc36688e94c9ebf0f6/docs/media/aitm-intro.mp4) · Silent · AITM v0.1.126 with sample data
 
-![Session Explorer groups 12 sessions by project, with 10 running and two waiting for a response](docs/screens/gpui/monitor.png)
+![Session Explorer groups 12 sessions by project, with 10 running and two waiting for a response](https://raw.githubusercontent.com/bengHak/ai-taskmanager/102ec540f809419890727cdc36688e94c9ebf0f6/docs/screens/gpui/monitor.png)
 
 [Local conversation](docs/screens/gpui/inspector.png) · [Performance](docs/screens/gpui/performance.png) · [Daily token usage](docs/screens/usage/overview.png) · [3D Skyline](docs/screens/usage/skyline.png) · [Subscription limits](docs/screens/usage/subscriptions.png)
 
@@ -233,7 +233,7 @@ The chart sits beside a sortable table that scrolls independently. Drag the divi
 
 Choose **3D** in Overview to see usage by local date and hour. In Models and Agents, the third axis identifies the category. A one-day selection shows local hours. Longer selections use daily or wider intervals across the whole period. The numbered key pages through six categories at a time in name order, on a common scale. Select a key to find its row, or click a bar to see the sessions for that category and interval. The chart total covers the page in view. Undated records and account totals stay outside the time axis. **2D** returns to the trend or the Agents table with its inline token charts.
 
-[![3D Usage Skyline with token counts by date and local hour. The tallest bar marks 461.5k tokens at 14:00 on December 24.](docs/screens/usage/skyline-detail.png)](docs/screens/usage/skyline.png)
+[![3D Usage Skyline with token counts by date and local hour. The tallest bar marks 461.5k tokens at 14:00 on December 24.](https://raw.githubusercontent.com/bengHak/ai-taskmanager/102ec540f809419890727cdc36688e94c9ebf0f6/docs/screens/usage/skyline-detail.png)](docs/screens/usage/skyline.png)
 
 In **3D Skyline**, the nearest corner marks today's current hour in the report's time zone. Earlier hours recede from that corner, wrapping at midnight within each date. An empty outline means there is no record for that slot. For a past period, the latest recorded slot comes first. **Chart limit** sets the size of each date-by-hour page. Use the older and newer range controls to browse the rest of the report without changing the table. Drag to rotate, scroll to zoom and choose **Reset** to restore the initial view.
 
