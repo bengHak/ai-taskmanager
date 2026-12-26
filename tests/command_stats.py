@@ -143,7 +143,7 @@ def command_checks(cli, env):
                 f"{label} calls={row['calls']} known={row['known_outcomes']} "
                 f"failed={value('failed')} timed={row['timed']} total={value('total_elapsed_ms', 'ms')} "
                 f"mean={value('mean_elapsed_ms', 'ms')}")
-            if "--latency" in args and "command" in row:
+            if "--latency" in args and ("command" in row or "model" in row):
                 expected_line += f" p50={value('p50_elapsed_ms', 'ms')} p95={value('p95_elapsed_ms', 'ms')}"
             if streaks:
                 s = row["failure_streaks"]
@@ -242,10 +242,13 @@ def exercise_model_breakdown(cli, env):
     scope = ("--session", session, "--since", "1h")
     mode = ("--stats", "--by-command")
     assert b"--by-model" in run("--help").stdout
-    for args in [(), ("--stats",), ("--by-command",), (*mode, "--latency"), (*mode, "--failure-streaks"),
+    for args in [(), ("--stats",), ("--by-command",), (*mode, "--latency", "--outcomes"),
+                 (*mode, "--latency", "--by-session"), (*mode, "--failure-streaks"),
                  (*mode, "--canonical"), (*mode, "--ingest"), (*mode, "--limit", "1")]:
         bad = run("--by-model", *args, "--json", check=False)
         assert bad.returncode and not bad.stdout and b"--" in bad.stderr
+
+    exercise_model_latency(database, report, metrics)
 
     def expected(calls, split):
         def bucket(items):
@@ -329,12 +332,52 @@ def exercise_model_breakdown(cli, env):
                                    "vendor/orbit:1", "PRIVATE\u202e", "PRIVATE ARG")):
             db.execute("UPDATE tool_calls SET model=?,source=? WHERE session_id=? AND seq=?",
                        (model, f"PRIVATE_SOURCE_{i % 2}", session, i))
-    hidden = report(*scope, "--by-model", "--search", "PRIVATE_PREVIEW")["by_command"][0]["by_model"]
+    hidden = report(*scope, "--by-model", "--latency", "--search", "PRIVATE_PREVIEW")["by_command"][0]["by_model"]
+    timing = {(r["provider"], r["model"]): (r["calls"], r["timed"], r["p50_elapsed_ms"], r["p95_elapsed_ms"])
+              for r in hidden}
+    assert timing["Claude Code", "orbit"] == (1, 1, 0, 0)
+    assert timing["Codex", "orbit"] == (196, 196, 20, 20)
+    assert timing["Codex", "Orbit"] == (1, 0, None, None)
+    assert timing["Codex", None] == (2, 1, 0, 0)
     assert len({r["provider"] for r in hidden if r["provider"].startswith("Other #")}) == 2
     assert len({r["model"] for r in hidden if (r["model"] or "").startswith("Hidden #")}) == 5
     assert any(r["model"] == "vendor/orbit:1" for r in hidden)
     with closing(sqlite3.connect(database)) as db, db:
         db.execute("DELETE FROM tool_calls WHERE session_id=?", (session,))
+
+
+def exercise_model_latency(database, report, metrics):
+    """Swap the slow calls without changing either mean or the aggregate percentiles."""
+    now = int(time.time() * 1000)
+    args = ("--by-model", "--latency", "--since", "1h")
+    for steady, variable in [("A", "B"), ("B", "A")]:
+        samples = [(steady, 100)] * 100 + [(variable, 50)] * 90 + [(variable, 550)] * 10
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executemany("""INSERT OR REPLACE INTO tool_calls
+                (source,session_id,call_uid,tool_name,canonical_name,category,target_summary,status,
+                 started_at,ended_at,duration_ms,model,origin,updated_at,command_label,command_failed)
+                VALUES ('Codex','PRIVATE_TAIL',?,'exec_command','shell','shell','PRIVATE_ARG','completed',
+                        ?,?,?,?,'transcript',?,'cargo test',0)""",
+                [(f"PRIVATE_{i}", now-60000+i, now-60000+i+ms, ms, model, now)
+                 for i, (model, ms) in enumerate(samples)])
+
+        data = report(*args)
+        assert data["summary"] == metrics(200, 200, 0, 200, 20000, 100)
+        command, = data["by_command"]
+        groups = command.pop("by_model")
+        assert command == dict(command="cargo test", **data["summary"], p50_elapsed_ms=100, p95_elapsed_ms=100)
+        assert data == report("--latency", "--since", "1h")
+        assert groups == [dict(provider="Codex", model=m, **metrics(100, 100, 0, 100, 10000, 100),
+                               p50_elapsed_ms=100 if m == steady else 50, p95_elapsed_ms=100 if m == steady else 550)
+                          for m in ("A", "B")], groups
+        filtered = report(*args, "--source", "Codex", "--session", "PRIVATE_TAIL",
+                          "--model", variable, "--search", "PRIVATE_ARG")
+        assert filtered["by_command"][0]["by_model"] == [r for r in groups if r["model"] == variable]
+        assert report(*args, "--model", "a")["by_command"] == []
+        print(f"Command model latency text + JSON, cargo test 1h, 200 timed, mean/P50/P95 100/100/100 ms. "
+              f"100 timed per model, {steady} 100/100/100 ms, {variable} 100/50/550 ms.", flush=True)
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("DELETE FROM tool_calls WHERE session_id='PRIVATE_TAIL'")
 
 
 def exercise_model_filter(cli, env):

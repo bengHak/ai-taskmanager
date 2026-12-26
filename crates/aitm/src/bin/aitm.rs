@@ -27,7 +27,7 @@ const TOOL_CALLS_HELP: &str = "Usage:
   aitm tool-calls [--source S] [--session ID] [--model NAME]
                   [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
                   [--tool NAME] [--canonical] [--status ST] [--limit N] [--offset N] [--oldest]
-  aitm tool-calls --stats [--canonical | --by-command [--failure-streaks | --latency | [--by-model | --by-session] [--outcomes]]]
+  aitm tool-calls --stats [--canonical | --by-command [--failure-streaks | [--by-model] --latency | [--by-model | --by-session] [--outcomes]]]
                   [--source S] [--session ID] [--model NAME]
                   [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
 --model matches the exact, case-sensitive model recorded on each call before paging
@@ -49,6 +49,8 @@ Add --outcomes to --stats --by-command for succeeded and failed calls, timed cou
 and summed elapsed milliseconds per label and overall. Unknown outcomes are counted
 separately. Totals sum measured spans, including overlaps, and can exceed wall time.
 Add --latency to --stats --by-command for P50 and P95 elapsed milliseconds per label.
+Combine with --by-model to see both percentiles for each provider and model.
+These timings describe observed calls and do not establish the cause of a delay.
 Use all n timed calls after filters and before pagination, including zero. Each percentile
 is the value at rank ceil(p*n/100) in ascending order, starting at rank 1.
 Add --failure-streaks to --stats --by-command to rank by calls in runs of 2+ consecutive
@@ -1370,7 +1372,8 @@ fn print_command_stats(
                     .context("missing model breakdown for command")?;
                 ensure!(
                     !groups.is_empty()
-                        && (!outcomes || groups.iter().all(|g| g.metrics.outcomes.is_some())),
+                        && (!outcomes || groups.iter().all(|g| g.metrics.outcomes.is_some()))
+                        && (!latency || groups.iter().all(|g| g.metrics.latency.is_some())),
                     "incomplete model breakdown, use the collector from the matching AITM package"
                 );
                 row.by_model = Some(
@@ -1558,8 +1561,8 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
         "--by-model requires --stats --by-command"
     );
     ensure!(
-        !by_model || !(latency || failure_streaks),
-        "--by-model cannot be combined with --latency or --failure-streaks"
+        !by_model || !failure_streaks,
+        "--by-model cannot be combined with --failure-streaks"
     );
     ensure!(
         !outcomes || (stats && by_command),

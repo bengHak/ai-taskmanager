@@ -2480,8 +2480,7 @@ impl Store {
     ) -> Result<tool_calls::commands::CommandReport> {
         use std::collections::BTreeMap;
         use tool_calls::commands::{
-            CommandLatency, CommandReport, ModelMetrics, Observation, ReportLabels, SessionMetrics,
-            StreakTracker,
+            CommandReport, ModelMetrics, Observation, ReportLabels, SessionMetrics, StreakTracker,
         };
 
         let (mut filters, mut binds) = Self::stats_scope(query, now_ms);
@@ -2503,7 +2502,7 @@ impl Store {
             filters.push(&selected);
             binds.extend(values);
         }
-        let mut summary = Observation::new(outcomes);
+        let mut summary = Observation::new(outcomes, false);
         let mut groups = BTreeMap::new();
         self.scan_commands(
             &filters,
@@ -2518,20 +2517,16 @@ impl Store {
             },
             |command, _, elapsed, failed, source, key| {
                 summary.observe(elapsed, failed);
-                let (observed, samples, breakdown) = groups
+                let (observed, breakdown) = groups
                     .entry(command)
-                    .or_insert_with(|| (Observation::new(outcomes), Vec::new(), BTreeMap::new()));
+                    .or_insert_with(|| (Observation::new(outcomes, latency), BTreeMap::new()));
                 observed.observe(elapsed, failed);
                 if by_model || by_session {
                     let key = key.filter(|s| !s.trim().is_empty()).map(str::to_owned);
                     breakdown
                         .entry((source.to_owned(), key))
-                        .or_insert_with(|| Observation::new(outcomes))
+                        .or_insert_with(|| Observation::new(outcomes, latency))
                         .observe(elapsed, failed);
-                }
-                // Only the opt-in report retains samples, never call payloads.
-                if latency && let Some(ms) = elapsed {
-                    samples.push(ms);
                 }
             },
         )?;
@@ -2543,7 +2538,7 @@ impl Store {
         let mut labels = ReportLabels::default();
         let mut by_command: Vec<_> = groups
             .into_iter()
-            .map(|(command, (observed, mut samples, breakdown))| {
+            .map(|(command, (observed, breakdown))| {
                 let name = command.map_or_else(|| "Unclassified".into(), |command| command.label());
                 if let Some(rows) = &mut model_rows {
                     let models = breakdown
@@ -2588,7 +2583,6 @@ impl Store {
                     rows.insert(name.clone(), sessions);
                 }
                 let mut metrics = observed.metrics();
-                metrics.latency = latency.then(|| CommandLatency::from_samples(&mut samples));
                 metrics.failure_streaks = streaks.as_ref().map(|(_, groups)| {
                     command
                         .and_then(|key| groups.get(&key).copied())

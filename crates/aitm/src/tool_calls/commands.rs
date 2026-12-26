@@ -583,12 +583,15 @@ pub(crate) struct Observation {
     known_outcomes: u64,
     failed: u64,
     outcomes: Option<Box<CommandOutcomes>>,
+    // Only latency reports retain individual elapsed times.
+    samples: Option<Vec<i64>>,
 }
 
 impl Observation {
-    pub(crate) fn new(outcomes: bool) -> Self {
+    pub(crate) fn new(outcomes: bool, latency: bool) -> Self {
         Self {
             outcomes: outcomes.then(Box::default),
+            samples: latency.then(Vec::new),
             ..Self::default()
         }
     }
@@ -598,6 +601,9 @@ impl Observation {
         if let Some(elapsed) = elapsed {
             self.timed += 1;
             self.elapsed_ms += i128::from(elapsed);
+            if let Some(samples) = &mut self.samples {
+                samples.push(elapsed);
+            }
         }
         if let Some(failed) = failed {
             self.known_outcomes += 1;
@@ -619,7 +625,9 @@ impl Observation {
             known_outcomes: self.known_outcomes,
             failed: self.failed,
             failure_streaks: None,
-            latency: None,
+            latency: self
+                .samples
+                .map(|mut samples| CommandLatency::from_samples(&mut samples)),
             outcomes: self.outcomes,
         }
     }
@@ -705,7 +713,7 @@ mod tests {
 
     #[test]
     fn outcome_timing_keeps_unknown_terminal_spans_only_in_the_ordinary_total() {
-        let mut observed = Observation::new(true);
+        let mut observed = Observation::new(true, false);
         observed.observe(Some(350), None);
         observed.observe(None, Some(true));
         observed.observe(Some(0), Some(false));
