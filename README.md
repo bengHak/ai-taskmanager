@@ -4,11 +4,13 @@ AITM brings terminal agents, Chrome chats, local models and bots into one deskto
 
 [Install on macOS](#macos-release) · [Install on Windows](#windows-release) · [Find your first session](#first-launch) · [Connect Chrome](#chrome) · [Usage history](#local-usage-history) · [Subscription limits](#subscription-limits)
 
-[![AITM demo showing running models in Explorer, a 3D usage spike, a subscription reset, and the slowest command’s session details](docs/media/aitm-intro.gif)](https://raw.githubusercontent.com/bengHak/ai-taskmanager/main/docs/media/aitm-intro.mp4)
+[![AITM demo showing how to open a local Codex conversation, find a spike in daily token usage and check a subscription reset](docs/media/aitm-intro.gif)](https://cdn.jsdelivr.net/gh/bengHak/ai-taskmanager@bb83a6057c0b732f6e4da6f4a4ce52c1e76765a4/docs/media/aitm-intro.mp4)
 
-[Download the 24-second demo (1080p MP4)](https://raw.githubusercontent.com/bengHak/ai-taskmanager/main/docs/media/aitm-intro.mp4) · Silent, with sample data
+[Watch the 26-second demo (1080p MP4)](https://cdn.jsdelivr.net/gh/bengHak/ai-taskmanager@bb83a6057c0b732f6e4da6f4a4ce52c1e76765a4/docs/media/aitm-intro.mp4) · Silent · AITM v0.1.125 with sample data
 
-![AITM desktop displaying 9 sample sessions in timeline view](docs/screens/gpui/monitor.png)
+![Session Explorer groups 12 sessions by project, with 10 running and two waiting for a response](docs/screens/gpui/monitor.png)
+
+[Local conversation](docs/screens/gpui/inspector.png) · [Performance](docs/screens/gpui/performance.png) · [Daily token usage](docs/screens/usage/overview.png) · [Subscription limits](docs/screens/usage/subscriptions.png)
 
 ## Running
 
@@ -664,7 +666,7 @@ python3 tests/integration.py
 ```
 
 - [Architecture and Event Contract](docs/design.md) · [Event JSON Schema generated from Rust types](protocol/event-v1.schema.json) (`aitm schema`)
-- [Original UI Mockups](docs/reference/monitor.jpg) · [Observation Recovery](docs/reference/recovery.jpg) · [Performance](docs/reference/performance.jpg)
+- [Original design mockups](docs/reference/)
 - [Verification Log](docs/verification.md) · [Replayable Event Fixture](fixtures/session.jsonl)
 
 Project source code is licensed under the MIT License. Licenses for bundled components are included in each release package. User-provided UI mockups are design reference materials.
