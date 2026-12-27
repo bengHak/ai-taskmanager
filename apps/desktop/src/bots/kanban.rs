@@ -981,6 +981,9 @@ impl Board {
         } else if let Some(j) = e.worker {
             let r = &t.runs[j];
             date(r.end.unwrap_or(r.start))
+        } else if t.kind == Kind::Worker && lane == CLOSED {
+            // A standalone dispatch has no child row. Its start is never a finish time.
+            date(t.end.unwrap_or_default())
         } else if let Some(next) = t.next.filter(|_| t.state == State::Planned) {
             format!("{} {}", tr(Msg::BotsNext), date(next))
         } else if t.start > 0

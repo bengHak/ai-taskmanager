@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('Doctor', 'Register', 'Preview', 'Session', 'Unregister', 'Cleanup', 'CommandDrilldown', 'CommandTriage', 'CommandMean', 'UsageComparison', 'SlowestToolCalls')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Doctor', 'Register', 'Preview', 'Session', 'Unregister', 'Cleanup', 'CommandDrilldown', 'CommandTriage', 'CommandMean', 'UsageComparison', 'SlowestToolCalls', 'BotFinish')][string]$Action,
     [Parameter(Mandatory)][string]$Package,
     [string]$ExtensionId,
     [string]$SessionTitle
@@ -303,6 +303,74 @@ function Open-CommandOrigin {
     }
     $null = Wait-UI 'QA Command Session' -AutomationId 'detail-title'
     $null = Wait-UI 'Edit name' -AutomationId 'rename' -ExactButton
+}
+
+if ($Action -eq 'BotFinish') {
+    $dot = [char]0x00B7
+    $dash = [char]0x2014
+    $root = Join-Path ([IO.Path]::GetTempPath()) ("AITM Bot " + [guid]::NewGuid())
+    $null = [IO.Directory]::CreateDirectory($root)
+    $env:HOME = $env:USERPROFILE = $root
+    $env:APPDATA = Join-Path $root 'Roaming'
+    $env:LOCALAPPDATA = Join-Path $root 'Local'
+    $env:AITM_HOME = Join-Path $root 'Data'
+    $env:AITM_AUTO_DISCOVERY = '0'
+    $env:AITM_SKIP_ONBOARDING = $env:AITM_DISABLE_UPDATE_CHECK = '1'
+    $env:AITM_LOCALE = 'en'
+    $env:HERMES_HOME = Join-Path $root 'Hermes'
+    $env:ORCA_DATA_DIR = Join-Path $root 'Orca'
+    $env:ORCA_CLI_COMMAND = Join-Path $root 'orca.cmd'
+    $collector = $desktop = $null
+    try {
+        # The local CLI supplies dispatch metadata only. No item links supply a time.
+        @'
+@echo off
+if "%~1 %~2"=="bot list" echo {"ok":true,"result":{"bots":[{"id":"a","name":"Atlas"}]}}
+if "%~1 %~2"=="bot chats" echo {"ok":true,"result":{"chats":[]}}
+if "%~1 %~2"=="bot item" echo {"ok":true,"result":{"botId":"a","items":[]}}
+if "%~1 %~2"=="bot work" type "%~dp0work.json"
+if "%~1 %~2"=="agent list" echo {"ok":true,"result":{"agents":[]}}
+if "%~1 %~2"=="orchestration worker-show" echo {"ok":true,"result":{"dispatch":{"id":"%~4","taskId":"shared","runId":"run-%~4","status":"completed"}}}
+'@ | Set-Content -Encoding Ascii -LiteralPath $env:ORCA_CLI_COMMAND
+        $work = Join-Path $root 'work.json'
+        $rows = @(
+            @{dispatchId='solo'; state='succeeded'; startedAt=1798295008000; settledAt=1798297679000},
+            @{dispatchId='missing'; state='succeeded'; startedAt=1798294800000}
+        )
+        function Write-Work {
+            @{ok=$true; result=@{items=$rows}} | ConvertTo-Json -Depth 5 -Compress |
+                Set-Content -Encoding Ascii -LiteralPath $work
+        }
+        function Assert-Finish {
+            $local = [DateTimeOffset]::FromUnixTimeMilliseconds($rows[0].settledAt).LocalDateTime
+            $stamp = $local.ToString('MM/dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)
+            $prefix = "Orca / Atlas $dot Worker $dot"
+            $expected = @("$prefix solo $dot Completed $dot $stamp", "$prefix missing $dot Completed $dot $dash")
+            for ($i = 0; $i -lt $expected.Count; $i++) {
+                $row = Wait-UI $expected[$i] -Prefix -AutomationId "bots-row-3-$i"
+                $actual = $row.Current.Name.TrimEnd()
+                if ($actual -cne $expected[$i]) { throw "Unexpected worker label: $actual" }
+                Write-Output $actual
+            }
+        }
+        Write-Work
+        $collector = Start-Process (Join-Path $Package 'aitm-daemon.exe') -PassThru
+        $desktop = Start-Process $desktopExe -PassThru
+        Click-Button 'By bot' -AutomationId 'view-bots'
+        Assert-Finish
+        $rows[0].settledAt = 1798298341000
+        Write-Work
+        Assert-Finish
+    } finally {
+        foreach ($process in @($desktop, $collector)) {
+            if ($null -ne $process -and !$process.HasExited) {
+                $process.Kill()
+                $process.WaitForExit()
+            }
+        }
+        Remove-Item -Recurse -Force -LiteralPath $root
+    }
+    return
 }
 
 if ($Action -eq 'CommandDrilldown') {

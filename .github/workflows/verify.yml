@@ -94,6 +94,16 @@ jobs:
         name: Verify Usage Models comparison from the Windows ZIP
         run: python tests/usage_comparison.py target/AITM-windows-x64.zip
       - if: runner.os == 'Windows'
+        name: Verify standalone worker finish times from the Windows ZIP
+        shell: powershell
+        run: |
+          $zip = 'target/AITM-windows-x64.zip'
+          $package = Join-Path $env:RUNNER_TEMP 'Bot Finish ZIP'
+          Expand-Archive -LiteralPath $zip -DestinationPath $package
+          & (Join-Path $package 'aitm.exe') --version
+          Get-FileHash $zip -Algorithm SHA256 | Format-List
+          ./extension/test/windows-package.ps1 -Action BotFinish -Package $package
+      - if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: AITM-windows-x64
