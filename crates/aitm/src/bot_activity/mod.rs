@@ -180,6 +180,7 @@ pub struct Collector {
     file: PathBuf,
     previous: Arc<Snapshot>,
     fingerprint: Option<String>,
+    history_cursor: usize,
 }
 impl Collector {
     pub fn local(platform: Platform) -> Option<Self> {
@@ -200,13 +201,7 @@ impl Collector {
             root
         };
         let scope = scope(&root);
-        let file = crate::ipc::dir()
-            .ok()?
-            .join(format!("bots-v1-{}-{scope}.json", platform.name()));
-        let previous = std::fs::File::open(&file)
-            .ok()
-            .and_then(|f| serde_json::from_reader(f).ok())
-            .unwrap_or_default();
+        let (file, previous) = load_cache(&crate::ipc::dir().ok()?, platform, &scope);
         Some(Self {
             platform,
             root,
@@ -214,6 +209,7 @@ impl Collector {
             file,
             previous: Arc::new(previous),
             fingerprint: None,
+            history_cursor: 0,
         })
     }
     pub fn cached(&self) -> Arc<Snapshot> {
@@ -221,7 +217,9 @@ impl Collector {
     }
     pub fn refresh(&mut self) -> Arc<Snapshot> {
         let result = match self.platform {
-            Platform::Orca => orca::read(&self.scope, &self.previous.bots),
+            Platform::Orca => {
+                orca::read(&self.scope, &self.previous.bots, &mut self.history_cursor)
+            }
             Platform::Hermes => hermes::read(&self.root, &self.scope),
         };
         self.publish(result)
@@ -286,6 +284,35 @@ impl Collector {
         }
         self.cached()
     }
+}
+fn load_cache(dir: &Path, platform: Platform, scope: &str) -> (PathBuf, Snapshot) {
+    let load = |file: &Path| -> Option<Snapshot> {
+        serde_json::from_reader(std::fs::File::open(file).ok()?).ok()
+    };
+    let old = dir.join(format!("bots-v1-{}-{scope}.json", platform.name()));
+    if platform != Platform::Orca {
+        let snap = load(&old).unwrap_or_default();
+        return (old, snap);
+    }
+    let file = dir.join(format!("bots-v2-Orca-{scope}.json"));
+    let snap = load(&file).unwrap_or_else(|| {
+        // v1 did not record whether an item link described its successor.
+        // Preserve the item history and original refs, but do not replay
+        // unverified state, times or session links before the first refresh.
+        let mut snap = load(&old).unwrap_or_default();
+        for t in snap.bots.iter_mut().flat_map(|b| &mut b.tasks) {
+            if t.kind == Kind::Item {
+                for r in &mut t.runs {
+                    *r = Run {
+                        id: std::mem::take(&mut r.id),
+                        ..Default::default()
+                    };
+                }
+            }
+        }
+        snap
+    });
+    (file, snap)
 }
 fn save(file: &Path, snap: &Snapshot) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(file.parent().context("cache directory")?)?;

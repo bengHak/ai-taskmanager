@@ -210,9 +210,9 @@ def main():
             capture("00-project")
             if args.before:return
             action("view-bots")
-            wait(lambda:len(list(data.glob("bots-v1*.json")))==2)
+            wait(lambda:len(list(data.glob("bots-v*.json")))==2)
             time.sleep(.7)
-            assert all("private-test-marker" not in p.read_text() for p in data.glob("bots-v1*.json"))
+            assert all("private-test-marker" not in p.read_text() for p in data.glob("bots-v*.json"))
             hermes=json.loads(next(data.glob("bots-v1-Hermes*.json")).read_text())
             records={(b["id"],t["id"]):t["runs"] for b in hermes["bots"] for t in b["tasks"] if t["kind"]=="Cron"}
             for key,counts in [(("default","cron/daily"),(0,90,0)),(("studio","cron/daily"),(2,2,1)),(("studio","cron/backup"),(1,0,0))]:
@@ -310,7 +310,7 @@ def main():
                 item=records["Iris"]["items"][0]
                 item.update(status="done",version=8,closedAt=int(time.time()*1000))
                 (home/"records.json").write_text(json.dumps(records))
-                cache=next(data.glob("bots-v1-Orca*.json"))
+                cache=next(data.glob("bots-v2-Orca*.json"))
                 def refreshed():
                     snap=json.loads(cache.read_text())
                     return any(bot["id"]=="Iris" and any(task["id"]=="item/Iris-0" and

@@ -41,19 +41,39 @@ fn status(v: &Value) -> State {
         "needs_you" => State::NeedsYou,
         "waiting" => State::Waiting,
         "planned" => State::Planned,
-        "done" | "completed" => State::Done,
-        "stopped" | "canceled" => State::Stopped,
+        "done" | "completed" | "succeeded" => State::Done,
+        "stopped" | "canceled" | "cancelled" => State::Stopped,
         "failed" => State::Failed,
         _ => State::Unknown,
     }
 }
 fn run(v: &Value, key: &str) -> Result<Run> {
+    let end = time(v, "settledAt");
+    let state = status(&v["state"]);
     Ok(Run {
         id: id(v, key)?,
-        state: status(&v["state"]),
+        state: if end.is_some() && !settled(state) {
+            State::Ended
+        } else {
+            state
+        },
         start: time(v, "startedAt").unwrap_or_default(),
-        end: time(v, "settledAt"),
+        end,
         ..Default::default()
+    })
+}
+fn settled(state: State) -> bool {
+    matches!(
+        state,
+        State::Done | State::Stopped | State::Failed | State::Ended
+    )
+}
+fn dispatch_time(d: &Value, key: &str) -> Option<i64> {
+    // Orca also emits SQLite UTC timestamps for dispatchedAt.
+    time(d, key).or_else(|| {
+        chrono::NaiveDateTime::parse_from_str(d[key].as_str()?, "%Y-%m-%d %H:%M:%S%.f")
+            .ok()
+            .map(|t| t.and_utc().timestamp_millis())
     })
 }
 fn enrich(r: &mut Run, show: &Value) {
@@ -63,10 +83,42 @@ fn enrich(r: &mut Run, show: &Value) {
     }
     r.run_id = text(d, "runId");
     r.task_id = text(d, "taskId");
+    let worker = &show["worker"];
+    let matching = worker["dispatchId"].is_null() || worker["dispatchId"] == r.id;
+    let outcome = status(&d["status"]);
+    let worker_state = if matching {
+        status(&worker["state"])
+    } else {
+        State::Unknown
+    };
+    if let Some(start) = dispatch_time(d, "dispatchedAt") {
+        r.start = start;
+    }
+    if let Some(end) = dispatch_time(d, "completedAt") {
+        r.end = Some(end);
+    }
+    if settled(outcome) {
+        r.state = outcome;
+    } else if settled(worker_state) {
+        r.state = worker_state;
+    } else if r.end.is_some() || (matching && worker["stage"] == "settled") {
+        if !settled(r.state) {
+            r.state = State::Ended;
+        }
+    } else if !show["handedOnTo"].is_null() {
+        r.state = State::Unknown;
+    } else if outcome == State::Running
+        || (show["projection"]["dispatchId"] == r.id
+            && show["projection"]["outcome"] == "in_progress")
+    {
+        r.state = State::Running;
+    }
     if r.state == State::Running && show["observation"]["agentWait"].is_object() {
         r.state = State::NeedsYou;
     }
-    if !show["handedOnTo"].is_null() {
+    if !matching || !show["handedOnTo"].is_null() {
+        r.session = None;
+        r.provider = None;
         return;
     }
     let ids = ["effects", "residualResources"]
@@ -79,10 +131,18 @@ fn enrich(r: &mut Run, show: &Value) {
         r.session = ids.into_iter().next();
     }
 }
-pub(super) fn read(scope: &str, previous: &[Bot]) -> Result<Vec<Bot>> {
-    let mut bots = read_with(scope, call)?;
+pub(super) fn read(scope: &str, previous: &[Bot], cursor: &mut usize) -> Result<Vec<Bot>> {
+    read_with_history(scope, previous, cursor, call)
+}
+pub(super) fn read_with_history(
+    scope: &str,
+    previous: &[Bot],
+    cursor: &mut usize,
+    query: impl Fn(&[&str]) -> Result<Value>,
+) -> Result<Vec<Bot>> {
+    let mut bots = read_with(scope, &query)?;
     let mut providers = BTreeMap::new();
-    if let Ok(list) = call(&["agent", "list"])
+    if let Ok(list) = query(&["agent", "list"])
         && let Ok(agents) = rows(&list, "agents")
     {
         for a in agents {
@@ -98,9 +158,13 @@ pub(super) fn read(scope: &str, previous: &[Bot]) -> Result<Vec<Bot>> {
             }
         }
     }
-    // Stagger terminal lookups for settled workers. Never reassign the session
-    // of a handed-on terminal or guess links from matching titles/workspaces.
+    // Bound optional history lookups. Only a settled dispatch can be reused
+    // when an item link reports a different dispatch's state.
     let mut budget = 6;
+    // Resume after the last batch even if an unavailable dispatch could not
+    // be verified. Otherwise six failed probes would starve the whole history.
+    let skip = std::mem::take(cursor);
+    let mut visited = 0;
     for b in &mut bots {
         let old = previous
             .iter()
@@ -121,6 +185,10 @@ pub(super) fn read(scope: &str, previous: &[Bot]) -> Result<Vec<Bot>> {
             }
             for r in &mut t.runs {
                 if let Some(other) = known.get(&r.id) {
+                    if r.state == State::Unknown || (settled(r.state) && settled(other.state)) {
+                        r.clone_from(other);
+                        continue;
+                    }
                     r.task_id.clone_from(&other.task_id);
                     r.run_id.clone_from(&other.run_id);
                     r.session.clone_from(&other.session);
@@ -128,22 +196,30 @@ pub(super) fn read(scope: &str, previous: &[Bot]) -> Result<Vec<Bot>> {
                     continue;
                 }
                 if let Some(last) = old.get(&r.id) {
-                    if r.task_id.is_none() {
+                    if r.state == State::Unknown && r.start == 0 && settled(last.state) {
+                        r.clone_from(last);
+                    } else if r.task_id.is_none() && settled(r.state) && settled(last.state) {
                         r.task_id.clone_from(&last.task_id);
                         r.run_id.clone_from(&last.run_id);
-                    }
-                    if r.session.is_none() {
                         r.session.clone_from(&last.session);
                         r.provider.clone_from(&last.provider);
+                        r.end = r.end.or(last.end);
+                        if r.start == 0 {
+                            r.start = last.start;
+                        }
                     }
                 }
-                if budget > 0
-                    && r.task_id.is_none()
-                    && matches!(r.state, State::Done | State::Failed | State::Stopped)
+                visited += 1;
+                if visited > skip
+                    && budget > 0
+                    && (r.state == State::Unknown || settled(r.state) && r.task_id.is_none())
                     && !r.id.starts_with("remote:")
                 {
                     budget -= 1;
-                    if let Ok(show) = call(&[
+                    if budget == 0 {
+                        *cursor = visited;
+                    }
+                    if let Ok(show) = query(&[
                         "orchestration",
                         "worker-show",
                         "--dispatch",
@@ -160,7 +236,18 @@ pub(super) fn read(scope: &str, previous: &[Bot]) -> Result<Vec<Bot>> {
                 }
                 known.insert(r.id.clone(), r.clone());
             }
+            if t.kind == Kind::Worker
+                && let [r] = t.runs.as_slice()
+            {
+                t.state = r.state;
+                t.start = r.start;
+                t.end = r.end;
+                t.at = r.end.unwrap_or(r.start);
+            }
         }
+    }
+    if *cursor == visited {
+        *cursor = 0;
     }
     Ok(bots)
 }
@@ -245,11 +332,24 @@ pub(super) fn read_with(scope: &str, query: impl Fn(&[&str]) -> Result<Value>) -
                     if !refs.insert(r.id.clone()) {
                         continue;
                     }
+                    // A link's ref is the original dispatch. When latest differs,
+                    // Orca projects the successor's state AND times onto this ref.
+                    // Keep the relationship, never copy the successor onto it.
+                    let redirected = !l["latest"].is_null() && l["latest"] != l["ref"];
                     if let Some(w) = work.get(&r.id) {
                         linked.insert(r.id.clone());
-                        let end = r.end;
+                        let end = if !redirected && settled(w.state) {
+                            r.end
+                        } else {
+                            None
+                        };
                         r = w.clone();
-                        r.end = end;
+                        r.end = r.end.or(end);
+                    } else if redirected {
+                        r = Run {
+                            id: r.id,
+                            ..Default::default()
+                        };
                     }
                     t.runs.push(r);
                 }

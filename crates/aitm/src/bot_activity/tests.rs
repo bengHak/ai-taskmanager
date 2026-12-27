@@ -2,6 +2,190 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn orca_successor_does_not_revive_old_items_or_poison_the_cache() -> Result<()> {
+    // 28 closed items share 30 historical dispatches through 38 links.
+    // All links describe one current successor, which also has its own item.
+    let mut items = vec![
+        json!({"uid":"current","owner":{"botId":"a"},"status":"in_progress",
+        "links":[{"kind":"dispatch","ref":"new","latest":null,"state":"working","startedAt":9000}]}),
+    ];
+    let mut n = 0;
+    for i in 0..28 {
+        let count = if i < 19 {
+            1
+        } else if i < 27 {
+            2
+        } else {
+            3
+        };
+        let links = (0..count).map(|_| {
+            let id = format!("old-{}", n % 30);
+            n += 1;
+            json!({"kind":"dispatch","ref":id,"latest":"new","state":"working","startedAt":9000})
+        }).collect::<Vec<_>>();
+        items.push(
+            json!({"uid":format!("past-{i}"),"owner":{"botId":"a"},"status":"done",
+            "version":3,"closedAt":3000,"links":links}),
+        );
+    }
+    let query = |args: &[&str]| {
+        Ok(match (args[0], args[1]) {
+            ("bot", "list") => json!({"bots":[{"name":"alpha","id":"a"}]}),
+            ("bot", "chats") => json!({"chats":[]}),
+            ("bot", "work") => json!({"items":[]}),
+            ("bot", "item") => json!({"botId":"a","items":items}),
+            ("agent", "list") => json!({"agents":[]}),
+            ("orchestration", "worker-show") => {
+                let id = args[3];
+                assert!(id.starts_with("old-"));
+                let status = if id == "old-0" { "failed" } else { "completed" };
+                json!({"dispatch":{"id":id,"taskId":id,"runId":"shared","status":status,
+                    "dispatchedAt":"1970-01-01 00:00:01","completedAt":"1970-01-01T00:00:02Z"},
+                    "worker":{"stage":"settled","effects":[{"kind":"terminal","sessionId":"reused"}]},
+                    "observation":{"status":"live"},"handedOnTo":"new"})
+            }
+            _ => unreachable!(),
+        })
+    };
+    let mut legacy = orca::read_with("host", query)?;
+    for t in &mut legacy[0].tasks {
+        for r in &mut t.runs {
+            r.state = State::Running;
+            r.start = 9000;
+            r.task_id = Some("cached".into());
+        }
+    }
+    assert_eq!(legacy[0].tasks.iter().filter(|t| t.running()).count(), 29);
+    let dir = tempfile::tempdir()?;
+    let old_file = dir.path().join("bots-v1-Orca-host.json");
+    save(
+        &old_file,
+        &Snapshot {
+            bots: legacy,
+            checked: 10,
+            online: true,
+        },
+    )?;
+    let (file, cached) = load_cache(dir.path(), Platform::Orca, "host");
+    assert!(!cached.online);
+    assert_eq!(
+        cached.bots[0].tasks.iter().filter(|t| t.running()).count(),
+        1
+    );
+    let mut collector = Collector {
+        platform: Platform::Orca,
+        root: dir.path().into(),
+        scope: "host".into(),
+        file,
+        previous: Arc::new(cached),
+        fingerprint: None,
+        history_cursor: 0,
+    };
+    for _ in 0..5 {
+        let bots = orca::read_with_history(
+            "host",
+            &collector.previous.bots,
+            &mut collector.history_cursor,
+            query,
+        )?;
+        let snap = collector.publish(Ok(bots));
+        let active = snap.bots[0]
+            .tasks
+            .iter()
+            .filter(|t| t.running())
+            .collect::<Vec<_>>();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].runs[0].id, "new");
+        assert_eq!(active[0].runs[0].start, 9000);
+    }
+    let (_, restored) = load_cache(dir.path(), Platform::Orca, "host");
+    let old = restored.bots[0]
+        .tasks
+        .iter()
+        .filter(|t| t.state == State::Done)
+        .flat_map(|t| &t.runs)
+        .collect::<Vec<_>>();
+    assert_eq!(old.len(), 38);
+    assert_eq!(old.iter().map(|r| &r.id).collect::<BTreeSet<_>>().len(), 30);
+    for r in old {
+        assert_eq!(
+            r.state,
+            if r.id == "old-0" {
+                State::Failed
+            } else {
+                State::Done
+            }
+        );
+        assert_eq!((r.start, r.end, &r.session), (1000, Some(2000), &None));
+    }
+    assert!(old_file.exists());
+    Ok(())
+}
+
+#[test]
+fn orca_exact_dispatch_evidence_beats_successor_and_terminal_liveness() -> Result<()> {
+    let query = |args: &[&str]| {
+        Ok(match (args[0], args[1]) {
+            ("bot", "list") => json!({"bots":[{"name":"alpha","id":"a"}]}),
+            ("bot", "chats") => json!({"chats":[]}),
+            ("agent", "list") => json!({"agents":[]}),
+            ("bot", "work") => json!({"items":[
+                {"dispatchId":"resumed","state":"working","startedAt":400},
+                {"dispatchId":"finished","state":"working","startedAt":10},
+                {"dispatchId":"orphan","state":"working","startedAt":50},
+                {"dispatchId":"known","state":"stopped","startedAt":12,"settledAt":20}
+            ]}),
+            ("bot", "item") => json!({"botId":"a","items":[
+                {"uid":"x","owner":{"botId":"a"},"status":"done","closedAt":100,"links":[
+                    {"kind":"dispatch","ref":"resumed","latest":"other","state":"completed","settledAt":300},
+                    {"kind":"dispatch","ref":"finished","state":"working"},
+                    {"kind":"dispatch","ref":"known","latest":"other","state":"working","startedAt":900},
+                    {"kind":"dispatch","ref":"unknown","latest":"other","state":"working","startedAt":900},
+                    {"kind":"dispatch","ref":"remote","host":"server","latest":"other","state":"working"},
+                    {"kind":"dispatch","ref":"timed","state":"working","settledAt":99}
+                ]}
+            ]}),
+            ("orchestration", "worker-show") => match args[3] {
+                "resumed" => json!({"dispatch":{"id":"resumed","status":"dispatched"},
+                    "projection":{"dispatchId":"resumed","outcome":"in_progress"}}),
+                "finished" => {
+                    json!({"dispatch":{"id":"finished","status":"completed","completedAt":90},
+                    "observation":{"status":"live","agentWait":{}}})
+                }
+                "known" => json!({"dispatch":{"id":"known","status":"stopped"}}),
+                "orphan" => {
+                    json!({"dispatch":{"id":"orphan"},"worker":{"state":"succeeded","stage":"settled"}})
+                }
+                "unknown" => {
+                    json!({"dispatch":{"id":"other","status":"completed","completedAt":300}})
+                }
+                "timed" => anyhow::bail!("history unavailable"),
+                id => panic!("unexpected lookup for {id}"),
+            },
+            _ => unreachable!(),
+        })
+    };
+    let bots = orca::read_with_history("host", &[], &mut 0, query)?;
+    let tasks = &bots[0].tasks;
+    let t = &tasks[0];
+    assert!(t.running() && !t.needs_you());
+    assert_eq!(
+        t.runs.iter().filter(|r| r.state == State::Running).count(),
+        1
+    );
+    assert_eq!((t.runs[0].start, t.runs[0].end), (400, None));
+    assert_eq!((t.runs[1].state, t.runs[1].end), (State::Done, Some(90)));
+    assert_eq!((t.runs[2].state, t.runs[2].end), (State::Stopped, Some(20)));
+    for r in &t.runs[3..5] {
+        assert_eq!((r.state, r.start, r.end), (State::Unknown, 0, None));
+    }
+    assert_eq!(t.runs[5].state, State::Ended);
+    assert_eq!(tasks[1].state, State::Done);
+    assert!(!tasks[1].running());
+    Ok(())
+}
+
+#[test]
 fn isolated_profiles_and_cron_identity() -> Result<()> {
     let root = tempfile::tempdir()?;
     for name in ["", "profiles/ops", "profiles/deleted"] {
@@ -64,6 +248,7 @@ fn orca_linked_unlinked_and_partial_refresh() -> Result<()> {
         file: tmp.path().join("snap"),
         previous: Arc::default(),
         fingerprint: None,
+        history_cursor: 0,
     };
     let saved = collector.publish(Ok(bots));
     assert!(saved.online);
@@ -83,7 +268,10 @@ fn orca_linked_unlinked_and_partial_refresh() -> Result<()> {
 #[ignore = "Local read-only integration probe. Prints only counts."]
 fn live_sources() -> Result<()> {
     let root = crate::discovery::default_hermes_home().unwrap();
-    for bots in [hermes::read(&root, "test")?, orca::read("test", &[])?] {
+    for bots in [
+        hermes::read(&root, "test")?,
+        orca::read("test", &[], &mut 0)?,
+    ] {
         let tasks = bots.iter().flat_map(|b| &b.tasks).collect::<Vec<_>>();
         println!(
             "{} bots={} tasks={} runs={} active={} cron={} linked={} chats={}",

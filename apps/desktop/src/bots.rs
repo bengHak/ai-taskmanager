@@ -376,6 +376,30 @@ impl View {
                 }))
     }
 
+    fn task_stats(&self, key: Ref) -> (bool, bool, usize) {
+        let stats = self.index(key.p).stats[key.b].tasks[key.t];
+        let task = self.get(key).1;
+        if task.kind != Kind::Item || (self.provider.is_none() && self.model.is_none()) {
+            return stats;
+        }
+        // Only a worker that passes the session filter can pull an item into
+        // Running or contribute to its active-worker badge.
+        let matches = self.matches_session(task.provider.as_ref(), task.session.as_ref());
+        let mut running = 0;
+        let mut ask = matches && task.state == State::NeedsYou;
+        for r in &task.runs {
+            if self.matches_session(r.provider.as_ref(), r.session.as_ref()) {
+                running += usize::from(r.state == State::Running);
+                ask |= r.state == State::NeedsYou;
+            }
+        }
+        (
+            matches && task.state == State::Running || running > 0,
+            ask,
+            running,
+        )
+    }
+
     fn rebuild(&mut self, query: &str, selected: Option<(String, String)>) {
         self.last_query = query.into();
         self.total = 0;
@@ -416,7 +440,7 @@ impl View {
                     {
                         continue;
                     }
-                    let (running, ask, _) = index.stats[b].tasks[t];
+                    let (running, ask, _) = self.task_stats(key);
                     if selected
                         .as_ref()
                         .is_some_and(|(k, id)| k == &bot.key && id == &task.id)
@@ -536,7 +560,13 @@ impl View {
                 } else {
                     density::TIMELINE_GROUP_GAP
                 };
-            lines.push(Line::Header(key, count));
+            // Use the same unit as the filter totals. Inline workers already
+            // contribute to their item's status and have a separate badge.
+            let tasks = self.rows[first..first + count]
+                .iter()
+                .filter(|e| e.worker.is_none())
+                .count();
+            lines.push(Line::Header(key, tasks));
             tops.push(tops.last().unwrap() + height);
             if !self.collapsed.contains(&self.get(key).0.key) {
                 for i in first..first + count {
@@ -1032,11 +1062,8 @@ impl Board {
         if t.kind == Kind::Cron {
             subtitle = format!("{}  ·  {}", b.name, cron_summary(t));
         }
-        if !ask
-            && r.is_none()
-            && v.index(e.key.p).stats[e.key.b].tasks[e.key.t].1
-            && v.bot.as_ref().is_none_or(|k| k == &b.key)
-        {
+        let (_, needs_you, n) = v.task_stats(e.key);
+        if !ask && r.is_none() && needs_you && v.bot.as_ref().is_none_or(|k| k == &b.key) {
             subtitle.push_str(&format!("  ·  {}", tr(Msg::BotsReview)));
         }
         let (provider, session) = r.map_or((t.provider.as_deref(), t.session.as_deref()), |run| {
@@ -1052,7 +1079,6 @@ impl Board {
             }
             subtitle = format!("{context}  ·  {subtitle}");
         }
-        let n = v.index(e.key.p).stats[e.key.b].tasks[e.key.t].2;
         let label = if let Some(i) = e.worker {
             format!("{} {}  ·  {}", tr(Msg::BotsWorker), i + 1, name(t))
         } else {
@@ -1696,7 +1722,7 @@ impl Board {
         let ink = color(bot);
         let snapshot = &v.index(key.p).snapshot;
         let online = snapshot.online && !self.data.is_paused(bot.platform.name());
-        let ask = v.index(key.p).stats[key.b].tasks[key.t].1;
+        let ask = v.task_stats(key).1;
         let start = v.run_start.min(t.runs.len().saturating_sub(1) / 24 * 24);
         let selected = t
             .runs
@@ -2071,6 +2097,11 @@ impl Board {
             .child(content)
     }
 }
+fn track_end(start: i64, end: Option<i64>, live: bool, now: i64) -> Option<i64> {
+    end.or_else(|| live.then_some(now))
+        .filter(|&t| t > start && t <= now)
+}
+
 // Observed intervals use exactly the same clipped domain as session marks.
 fn bot_track(
     time: WindowRange,
@@ -2081,9 +2112,7 @@ fn bot_track(
     (status, ink): (&str, u32),
 ) -> Div {
     let mut track = div().relative().flex_1().min_w_0().h_full();
-    let until = end
-        .or_else(|| live.then_some(time.at))
-        .filter(|&t| t > start && t <= time.at);
+    let until = track_end(start, end, live, time.at);
     let mark = if start > 0 { start } else { at };
     let mut visible = false;
     if mark > 0
@@ -2329,6 +2358,61 @@ mod tests {
             );
             assert_eq!(v.rows.iter().filter(|e| e.worker.is_none()).count(), 1);
         }
+    }
+    #[core::prelude::v1::test]
+    fn running_counts_items_once_and_only_live_workers_extend_to_now() {
+        let mut snap = (*projection().snapshot).clone();
+        snap.bots.truncate(1);
+        let tasks = &mut snap.bots[0].tasks;
+        tasks.truncate(3);
+        for (i, state) in [State::Done, State::Unknown, State::Running]
+            .into_iter()
+            .enumerate()
+        {
+            let t = &mut tasks[i];
+            t.state = State::Done;
+            t.end = Some(80);
+            t.provider = Some("Codex".into());
+            t.runs = vec![activity::Run {
+                id: format!("dispatch-{i}"),
+                provider: Some("Claude Code".into()),
+                state,
+                start: if state == State::Unknown { 0 } else { 10 },
+                end: (state == State::Done).then_some(50),
+                ..Default::default()
+            }];
+        }
+        let mut v = View::default();
+        v.sources[0] = Some(Index::new(Arc::new(snap)));
+        v.rebuild("", None);
+        assert_eq!((v.total, v.running, v.rows.len()), (3, 1, 2));
+        assert!(matches!(v.lines[0], Line::Header(_, 1)));
+        assert_eq!(v.task_stats(v.rows[0].key), (true, false, 1));
+        assert_eq!(v.rows[1].worker, Some(0));
+        v.provider = Some("Codex".into());
+        v.rebuild("", None);
+        assert_eq!((v.total, v.running, v.rows.len()), (3, 0, 0));
+        v.provider = None;
+        v.history = true;
+        v.rebuild("", None);
+        assert_eq!((v.running, v.rows.len()), (1, 6));
+        assert!(matches!(v.lines[0], Line::Header(_, 3)));
+        let intervals = v.index(0).snapshot.bots[0]
+            .tasks
+            .iter()
+            .map(|t| {
+                let r = &t.runs[0];
+                track_end(r.start, r.end, r.state == State::Running, 100)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(intervals, [Some(50), None, Some(100)]);
+        assert!(monitor::segment_geometry(10, 50, false, 85, 100).is_none());
+        assert_eq!(
+            monitor::segment_geometry(10, 100, false, 85, 100)
+                .unwrap()
+                .width,
+            1.
+        );
     }
     #[core::prelude::v1::test]
     fn worker_families_stay_together_across_refresh_and_offline_sources() {
