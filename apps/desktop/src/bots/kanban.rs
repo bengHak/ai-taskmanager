@@ -41,6 +41,47 @@ pub(super) struct Lane {
     pub(super) scroll: ScrollHandle,
 }
 
+fn worker_total(n: usize) -> String {
+    plural(Msg::BotsWorkersTotalOne, Msg::BotsWorkersTotalOther, n)
+}
+
+#[cfg(test)]
+#[core::prelude::v1::test]
+fn worker_totals_are_not_worker_numbers() {
+    for loc in Locale::ALL {
+        aitm::locale::with_thread_locale(loc, || {
+            for n in [1, 2, 12] {
+                let total = worker_total(n);
+                let ordinal = format!("{} {n}", tr(Msg::BotsWorker));
+                assert_ne!(total, ordinal, "{loc:?}");
+                assert!(total.contains(&n.to_string()));
+                match loc {
+                    Locale::De => {
+                        assert_eq!(total, format!("{n} Worker"));
+                        assert_eq!(ordinal, format!("Worker {n}"));
+                    }
+                    Locale::En => assert_eq!(
+                        total,
+                        format!("{n} {}", if n == 1 { "worker" } else { "workers" })
+                    ),
+                    Locale::Es => assert_eq!(
+                        total,
+                        format!("{n} {}", if n == 1 { "ejecutor" } else { "ejecutores" })
+                    ),
+                    Locale::Fr => assert_eq!(
+                        total,
+                        format!("{n} {}", if n == 1 { "agent" } else { "agents" })
+                    ),
+                    Locale::Ko => assert_eq!(total, format!("워커 {n}개")),
+                    Locale::Ja => assert_eq!(total, format!("ワーカー {n} 件")),
+                    Locale::ZhCn => assert_eq!(total, format!("工作线程 {n} 个")),
+                    Locale::ZhTw => assert_eq!(total, format!("工作執行緒 {n} 個")),
+                }
+            }
+        });
+    }
+}
+
 fn meta(i: usize) -> (&'static str, u32) {
     match i {
         REVIEW => (tr(Msg::BotsReview), AMBER),
@@ -1038,7 +1079,7 @@ impl Board {
             return row_shell;
         };
         let open = v.expanded.contains(&v.task_id(e.key));
-        let mut caption = count(Msg::BotsWorkersTotal, children.len());
+        let mut caption = worker_total(children.len());
         let needs = children.iter().any(|&i| t.runs[i].state == State::NeedsYou);
         if needs {
             caption.push_str(&format!(" · {}", reason.unwrap_or(tr(Msg::BotsReview))));
