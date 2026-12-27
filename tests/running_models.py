@@ -32,6 +32,7 @@ def exercise_running_models(cli, daemon, env):
             for report in [(flag,) for flag in REPORTS] + [
                 ("--live-sessions", *SCOPE), ("--waiting-sessions", "--wait-age"),
                 ("--waiting-sessions", *SCOPE, "--wait-reason", "approval", "--wait-age"),
+                ("--waiting-models", *SCOPE, "--wait-reason", "approval", "--wait-age"),
             ]:
                 for options in ((), ("--json",)):
                     result = run("snapshot", *report, *options, check=False)
@@ -45,17 +46,17 @@ def exercise_running_models(cli, daemon, env):
             for options in ((), ("",), ("  ",), ("--json",), ("-h",), ("PRIVATE", flag, "again")):
                 invalid = run("snapshot", "--live-sessions", flag, *options, check=False)
                 assert invalid.returncode and not invalid.stdout and b"Usage:" in invalid.stderr
-            for report in [(), ("--running-sessions",), ("--running-models",), ("--waiting-models",)]:
+            for report in [(), ("--running-sessions",), ("--running-models",)]:
                 invalid = run("snapshot", *report, flag, "PRIVATE", check=False)
                 assert invalid.returncode and not invalid.stdout and b"Usage:" in invalid.stderr
         for options in [(), ("",), ("--json",), ("PRIVATE",), ("Approval",), ("user_input",),
                         ("other",), ("unreported",), ("approval", "--wait-reason", "input")]:
             result = run("snapshot", "--waiting-sessions", "--wait-reason", *options, check=False)
             assert result.returncode and not result.stdout and b"--wait-reason" in result.stderr
-        for report in [()] + [(flag,) for flag in REPORTS if flag != "--waiting-sessions"]:
+        for report in [()] + [(flag,) for flag in REPORTS if flag not in ("--waiting-sessions", "--waiting-models")]:
             result = run("snapshot", *report, "--wait-reason", "input", "--json", check=False)
             assert result.returncode and not result.stdout and b"requires --waiting-sessions" in result.stderr
-        for report in [(), ("--running-sessions",), ("--running-models",), ("--waiting-models",),
+        for report in [(), ("--running-sessions",), ("--running-models",), ("--waiting-models", "--wait-age"),
                        ("--live-sessions", "--wait-age"), ("--waiting-sessions", "--wait-age")]:
             invalid = run("snapshot", *report, "--wait-age", check=False)
             assert invalid.returncode and not invalid.stdout and b"Usage:" in invalid.stderr
@@ -485,6 +486,11 @@ def check_snapshots(run, db):
     expect_sessions(run, options=("--provider", "Hermes", "--wait-reason", "input"))
     expect_sessions(run, ("Codex", "shared", "ask", "approval"),
                     options=("--provider", "Codex", "--wait-reason", "approval"))
+    # The current input supersedes the same session's older approval.
+    filtered = json.loads(run("snapshot", "--waiting-models", *shared, "--wait-reason", "approval",
+                              "--wait-age", "--json").stdout)
+    assert filtered["waiting_sessions"] == 1 and filtered["groups"][0]["wait_age"] == dict(
+        oldest_wait_ms=None, measured=0, unknown=1, invalid=0), filtered
     shared_running = [r for r in running if r["provider"] == "Codex" and r["model"] == "shared"]
     shared_waits = [r for r in waits if r["provider"] == "Codex" and r["model"] == "shared"]
     expect_live(run, shared_waits, shared_running, options=shared)
@@ -520,6 +526,11 @@ def check_snapshots(run, db):
     expect_live(run, [r for r in waits if r["provider"] == "ChatGPT"], options=("--provider", "ChatGPT"))
     expect_live(run, options=("--provider", profiles[0]))
     expect_live(run, options=("--model", "provider/sk-proj-PRIVATE-model"))
+    hidden_groups = json.loads(run("snapshot", "--waiting-models", "--wait-age", "--json").stdout)
+    assert [(g["provider"], g["model"], g["sessions"]) for g in hidden_groups["groups"]] == [
+        ("ChatGPT", None, 2), ("Codex", None, len(hidden) + 2)]
+    assert not json.loads(run("snapshot", "--waiting-models", "--model", "provider/sk-proj-PRIVATE-model",
+                              "--json").stdout)["groups"]
     print("Waiting sessions passed: shared IDs across providers and browser profiles, concurrent waits, "
           "model changes, blocked agents, lost and expired leases, unsafe labels and stable references.", flush=True)
 
@@ -600,6 +611,14 @@ def check_snapshots(run, db):
         assert run("snapshot", *args).stdout.decode().splitlines() == [
             "Waiting sessions now: 1", session_line(expected) + "  wait=" + row["wait_age_status"]]
     expect_sessions(run, options=("--model", "other", "--wait-reason", "input"))
+    grouped = ("snapshot", "--waiting-models", "--wait-age")
+    untimed = json.loads(run(*grouped, "--json").stdout)
+    assert untimed["waiting_sessions"] == 2 and len(untimed["groups"]) == 1, untimed
+    assert untimed["groups"][0]["wait_age"] == dict(oldest_wait_ms=None, measured=0, unknown=1, invalid=1)
+    assert run(*grouped).stdout.rstrip().endswith(b"oldest=unavailable measured=0/2 unknown=1 invalid=1")
+    with db:
+        db.execute("DELETE FROM sessions")
+    check_model_ages(run, save, waiting, time.time_ns() // 1_000_000)
     print("Wait ages passed: missing and future timestamps, paused, stale, idle and ended exclusions.", flush=True)
 
 
@@ -693,4 +712,84 @@ def check_wait_ages(run, save, now):
     timed(("--live-sessions", *SCOPE), {a: ("input", 250)})
     emit(a, 8, 0, "run.ended", outcome="completed")
     assert not json.loads(run("snapshot", "--waiting-sessions", "--wait-age", "--json").stdout)["sessions"]
+    assert not json.loads(run("snapshot", "--waiting-models", "--wait-age", "--json").stdout)["groups"]
     print("Wait age swap, v0.1.128 compatibility, resolution, reopening and renewed input passed.", flush=True)
+
+
+def check_model_ages(run, save, waiting, now):
+    # Both providers have identical starts, activity and counts. Change only
+    # the request marks, keeping an even older user_input in each group.
+    labels = [("Claude Code", "alpha"), ("Codex", "beta")]
+    args = ("snapshot", "--waiting-models")
+    approvals = ("--wait-reason", "approval")
+
+    def timed(reason, expected, *scope):
+        options = ("--wait-reason", reason) if reason else ()
+        counts = {"approval": (4, 0, 2, 1, 1), "input": (0, 1, 1, 0, 0),
+                  None: (4, 1, 3, 1, 1)}
+        approval, inputs, measured, unknown, invalid = counts[reason]
+        size = approval + inputs
+        total = size * len(expected)
+
+        def reasons(n):
+            return dict(approval=n * approval, input=n * inputs, other=0, unreported=0)
+
+        def text_counts(n):
+            return " ".join(f"{k}={v}" for k, v in reasons(n).items())
+
+        for flags in [("--json",), ()]:
+            before = time.time_ns() // 1_000_000
+            data = run(*args, *scope, "--wait-age", *options, *flags).stdout
+            after = time.time_ns() // 1_000_000
+            if flags:
+                report = json.loads(data)
+                observed = [g["wait_age"]["oldest_wait_ms"] for g in report["groups"]]
+                groups = [dict(provider=p, model=m, sessions=size, reasons=reasons(1),
+                               wait_age=dict(oldest_wait_ms=ms, measured=measured, unknown=unknown, invalid=invalid))
+                          for ((p, m), _), ms in zip(expected, observed, strict=True)]
+                assert report == dict(scope="now", waiting_sessions=total,
+                                      reasons=reasons(len(groups)), groups=groups), report
+            else:
+                header, *lines = data.decode().splitlines()
+                assert header == f"Waiting sessions now: {total}  {text_counts(len(expected))}", header
+                observed = []
+                for ((provider, model), _), line in zip(expected, lines, strict=True):
+                    prefix = f'  {size}  {provider}  model="{model}"  {text_counts(1)}  oldest='
+                    suffix = f" measured={measured}/{size} unknown={unknown} invalid={invalid}"
+                    match = re.fullmatch(re.escape(prefix) + r"(\d+)\.(\d{3})s" + re.escape(suffix), line)
+                    assert match, line
+                    observed.append(int(match[1]) * 1000 + int(match[2]))
+            if expected:
+                instant, = {now - age + ms for (_, age), ms in zip(expected, observed, strict=True)}
+                assert before <= instant <= after, (before, instant, after)
+        print(f"Grouped waits text and JSON: {reason or 'all'} {scope}, sessions={total}, "
+              f"oldest_ms={list(zip([label for label, _ in expected], observed))}, "
+              f"per group measured={measured}/{size} unknown={unknown} invalid={invalid}.", flush=True)
+
+    for ages in [(90_000, 900_000), (900_000, 90_000)]:
+        for (provider, model), age in zip(labels, ages, strict=True):
+            for i, span in enumerate([age, 30_000, None, -600_000, 1_800_000]):
+                marks = [] if span is None else [dict(run="PRIVATE_RUN_0", phase="Waiting",
+                                                      at=now - span, call="", evidence="PRIVATE")]
+                row = waiting(provider, str(i), model, "user_input" if i == 4 else "approval",
+                              marks=marks, since=now - 3_600_000, last=now - 1_000, progress=now - 2_000,
+                              observed={"local-discovery": now - 1_000})
+                row["runs"]["PRIVATE_RUN_0"]["at"] = now - 2_000
+                save(row)
+        expect_waiting(run, *((p, m, 4, 1, 0, 0) for p, m in labels), expected_hashes=(
+            "618f2828da17720cc974c89dea9a4a5830eafa4e162eef473b1a2535469b6bcd",
+            "02ea881befc3259142771709330932e53fc0d2942dc38b5fd7ef1f0151e0c87c"))
+        timed("approval", sorted(zip(labels, ages), key=lambda pair: -pair[1]))
+    timed("input", [(label, 1_800_000) for label in labels])
+    timed(None, [(label, 1_800_000) for label in labels])
+    timed("approval", [(labels[1], 90_000)], "--provider", "Codex", "--model", "beta")
+    timed("approval", [], "--provider", "Codex", "--model", "alpha")
+    counts = json.loads(run(*args, *approvals, "--json").stdout)
+    assert counts["waiting_sessions"] == 8 and all("wait_age" not in g for g in counts["groups"])
+    # An untimed group sorts after both measured groups, even within a provider.
+    save(waiting("Claude Code", "missing", "aardvark", "approval"))
+    ranked = json.loads(run(*args, *approvals, "--wait-age", "--json").stdout)
+    assert [(g["provider"], g["model"]) for g in ranked["groups"]] == [*labels, ("Claude Code", "aardvark")]
+    assert ranked["groups"][-1]["wait_age"]["oldest_wait_ms"] is None
+    print("Grouped wait swap passed with identical v0.1.136 counts and activity, one instant per report, "
+          "input isolation, scope, ties, unavailable ages and private data checks.", flush=True)

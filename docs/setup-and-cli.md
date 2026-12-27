@@ -64,7 +64,15 @@ Run `aitm snapshot --live-sessions` to list running and waiting sessions. Use `a
 
 To review only outstanding approvals for one provider and model, run `aitm snapshot --waiting-sessions --provider Codex --model MODEL_NAME --wait-reason approval --wait-age`. Replace `MODEL_NAME` with the exact model shown in the list. Use `--wait-reason input` for requests for input, including those reported as `user_input`.
 
-The reason filter requires `--waiting-sessions`. It matches only the displayed reason of the current wait. Older waits in the same session, other reasons and unreported reasons are excluded. Provider and model filters are optional and case-sensitive. Text and JSON count only matching sessions. If nothing matches, the count is zero. If the collector is unavailable, the command exits with an error and no count.
+Use the reason filter with `--waiting-sessions` or `--waiting-models`. It matches only the displayed reason of the current wait. Older waits in the same session, other reasons and unreported reasons are excluded. Provider and model filters are optional and case-sensitive. Text and JSON count only matching sessions. If nothing matches, the count is zero. If the collector is unavailable, the command exits with an error and no count.
+
+### Compare waits across models
+
+Run `aitm snapshot --waiting-models --wait-reason approval --wait-age` to put the provider and current model with the oldest measured approval first. For example, `oldest=900.000s measured=2/4 unknown=1 invalid=1` means two of four approvals have usable request times. The oldest measured approval has been open for 15 minutes. Either untimed request could be older.
+
+Use `--wait-reason input` to compare input requests. Omit the reason filter to count all waits and compare measured approvals and input requests together. Narrow either report with `--provider` and `--model`. To find the individual requests, switch to `--waiting-sessions` with the same filters.
+
+With `--json`, each group's `wait_age` contains `oldest_wait_ms` in milliseconds and counts for `measured`, `unknown` and `invalid`. Zero is a measured duration. Groups without a measurement appear last with `oldest=unavailable` (`null` in JSON). Ties follow provider and model order. Omit `--wait-age` for counts alone.
 
 ### Find the longest wait
 

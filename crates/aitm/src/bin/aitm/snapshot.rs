@@ -12,12 +12,12 @@ use std::{
 };
 
 const HELP: &str =
-    "Usage: aitm snapshot [--live-sessions [--provider NAME] [--model NAME] [--wait-age] | --running-models | --running-sessions | --waiting-models | --waiting-sessions [--provider NAME] [--model NAME] [--wait-reason approval|input] [--wait-age]] [--json]
+    "Usage: aitm snapshot [--live-sessions [--provider NAME] [--model NAME] [--wait-age] | --running-models | --running-sessions | (--waiting-models | --waiting-sessions) [--provider NAME] [--model NAME] [--wait-reason approval|input] [--wait-age]] [--json]
 Print the full collector snapshot as JSON by default.
   --live-sessions     List waiting sessions first, then running sessions, with
                       counts and wait reasons from one snapshot.
-  --provider NAME     Match the exact provider in --live-sessions or --waiting-sessions.
-  --model NAME        Match the exact current model in either session list.
+  --provider NAME     Match the exact provider in live or waiting reports.
+  --model NAME        Match the exact current model in live or waiting reports.
                       Both filters are case-sensitive and can be combined.
                       Missing models never match --model.
   --running-models    Count running sessions by provider and model.
@@ -27,10 +27,12 @@ Print the full collector snapshot as JSON by default.
   --waiting-sessions  List each waiting session with its provider, model, ID
                       (or private reference) and reason. Search Monitor by ID.
   --wait-reason REASON
-                      With --waiting-sessions, count and list only approval
+                      With --waiting-models or --waiting-sessions, select approval
                       or input requests. Input includes user_input.
   --wait-age          With --live-sessions or --waiting-sessions, show approval
                       and input waits oldest first, in seconds (wait_ms in JSON).
+                      With --waiting-models, rank groups by oldest measured wait
+                      (oldest_wait_ms in JSON) and show measured coverage.
                       Missing evidence is unknown, bad or future times invalid.
   --json              Print the selected report as JSON.
 Each report counts live, unpaused sessions once, as of now. Wait reasons are
@@ -51,7 +53,7 @@ enum Mode {
     Sessions(Option<View>),
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct SessionOptions {
     provider: Option<String>,
     model: Option<String>,
@@ -103,11 +105,16 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             _ => anyhow::bail!("{HELP}"),
         }
     }
-    if scope.wait_reason.is_some() && !matches!(mode, Some(Mode::Sessions(Some(View::Waiting)))) {
-        anyhow::bail!("--wait-reason requires --waiting-sessions.\n{HELP}");
+    let waiting = matches!(
+        mode,
+        Some(Mode::Sessions(Some(View::Waiting)) | Mode::Models(View::Waiting))
+    );
+    if scope.wait_reason.is_some() && !waiting {
+        anyhow::bail!("--wait-reason requires --waiting-sessions or --waiting-models.\n{HELP}");
     }
     if (scope.provider.is_some() || scope.model.is_some() || scope.wait_age)
-        && !matches!(mode, Some(Mode::Sessions(None | Some(View::Waiting))))
+        && !waiting
+        && !matches!(mode, Some(Mode::Sessions(None)))
     {
         anyhow::bail!("{HELP}");
     }
@@ -137,7 +144,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         Mode::Sessions(filter) => {
             return session_report(&snapshot, now, filter, &scope).print(json);
         }
-        Mode::Models(view) => summarize(&snapshot, now, view),
+        Mode::Models(view) => summarize(&snapshot, now, view, &scope),
     };
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -154,9 +161,10 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         for group in report.groups {
             let model = model_label(group.model);
             let row = format!("  {}  {}  model={model}", group.sessions, group.provider);
-            match group.reasons {
-                Some(reasons) => println!("{row}  {reasons}"),
-                None => println!("{row}"),
+            match (group.reasons, group.wait_age) {
+                (Some(reasons), Some(age)) => println!("{row}  {reasons}  {age}"),
+                (Some(reasons), None) => println!("{row}  {reasons}"),
+                _ => println!("{row}"),
             }
         }
     }
@@ -194,6 +202,46 @@ struct Group<'a> {
     sessions: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasons: Option<Reasons>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wait_age: Option<GroupAge>,
+}
+
+#[derive(Default, Serialize)]
+struct GroupAge {
+    oldest_wait_ms: Option<i64>,
+    measured: usize,
+    unknown: usize,
+    invalid: usize,
+}
+
+impl GroupAge {
+    fn record(&mut self, age: WaitAge) {
+        match age {
+            WaitAge::Measured(Reverse(ms)) => {
+                self.measured += 1;
+                self.oldest_wait_ms = self.oldest_wait_ms.max(Some(ms));
+            }
+            WaitAge::Unknown => self.unknown += 1,
+            WaitAge::Invalid => self.invalid += 1,
+        }
+    }
+}
+
+impl fmt::Display for GroupAge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.oldest_wait_ms {
+            Some(ms) => write!(f, "oldest={}", WaitAge::Measured(Reverse(ms)))?,
+            None => f.write_str("oldest=unavailable")?,
+        }
+        write!(
+            f,
+            " measured={}/{} unknown={} invalid={}",
+            self.measured,
+            self.measured + self.unknown + self.invalid,
+            self.unknown,
+            self.invalid
+        )
+    }
 }
 
 #[derive(Default, Serialize)]
@@ -256,11 +304,20 @@ fn safe_label(label: &str) -> bool {
         })
 }
 
-fn live_sessions(
-    snapshot: &Snapshot,
+struct LiveSession<'a> {
+    session: &'a Session,
+    provider: &'a str,
+    model: Option<&'a str>,
+    view: View,
+    reason: Option<&'static str>,
+}
+
+fn live_sessions<'a>(
+    snapshot: &'a Snapshot,
     now: i64,
     filter: Option<View>,
-) -> impl Iterator<Item = (&Session, &str, Option<&str>, View)> {
+    scope: Option<&SessionOptions>,
+) -> impl Iterator<Item = LiveSession<'a>> {
     let mut seen = HashSet::new();
     snapshot.sessions.iter().filter_map(move |session| {
         let view = match session.monitor_group() {
@@ -276,34 +333,64 @@ fn live_sessions(
             return None;
         }
         let provider = session.browser_site().unwrap_or(&session.source);
-        let provider = if safe_label(provider) {
-            provider
-        } else {
-            "Other"
-        };
-        let model = session.current_model().filter(|m| safe_label(m));
-        Some((session, provider, model, view))
+        // Keep legacy counts byte-compatible. Scoped reports and session lists
+        // use the same stricter public labels before matching or grouping.
+        let public = |label: &str| safe_label(label) && (scope.is_none() || detail_label(label));
+        let provider = if public(provider) { provider } else { "Other" };
+        let model = session.current_model().filter(|m| public(m));
+        let reason = (view == View::Waiting).then(|| wait_reason(session));
+        if let Some(scope) = scope
+            && (scope.provider.as_deref().is_some_and(|p| p != provider)
+                || scope.model.as_deref().is_some_and(|m| Some(m) != model)
+                || scope.wait_reason.is_some_and(|r| Some(r) != reason))
+        {
+            return None;
+        }
+        Some(LiveSession {
+            session,
+            provider,
+            model,
+            view,
+            reason,
+        })
     })
 }
 
-fn summarize(snapshot: &Snapshot, now: i64, view: View) -> Report<'_> {
+fn summarize<'a>(
+    snapshot: &'a Snapshot,
+    now: i64,
+    view: View,
+    options: &SessionOptions,
+) -> Report<'a> {
     let mut counts = BTreeMap::new();
     let mut reasons = Reasons::default();
     let mut total = 0;
-    for (session, provider, model, _) in live_sessions(snapshot, now, Some(view)) {
+    let scope = (*options != SessionOptions::default()).then_some(options);
+    for row in live_sessions(snapshot, now, Some(view), scope) {
+        let LiveSession {
+            provider, model, ..
+        } = row;
         total += 1;
         let group = counts.entry((provider, model)).or_insert_with(|| Group {
             provider,
             model,
             sessions: 0,
             reasons: (view == View::Waiting).then(Reasons::default),
+            wait_age: options.wait_age.then(GroupAge::default),
         });
         group.sessions += 1;
-        if let Some(group_reasons) = &mut group.reasons {
-            let reason = wait_reason(session);
+        if let (Some(group_reasons), Some(reason)) = (&mut group.reasons, row.reason) {
             group_reasons.record(reason);
             reasons.record(reason);
+            if let Some(age) = &mut group.wait_age {
+                age.record(WaitAge::for_session(row.session, reason, now));
+            }
         }
+    }
+    let mut groups: Vec<_> = counts.into_values().collect();
+    if options.wait_age {
+        // Stable sort retains provider/model order for ties and untimed groups.
+        groups.sort_by_key(|group| Reverse(group.wait_age.as_ref().and_then(|a| a.oldest_wait_ms)));
     }
     Report {
         scope: "now",
@@ -316,7 +403,7 @@ fn summarize(snapshot: &Snapshot, now: i64, view: View) -> Report<'_> {
                 reasons,
             },
         },
-        groups: counts.into_values().collect(),
+        groups,
     }
 }
 
@@ -417,38 +504,21 @@ fn session_report<'a>(
     filter: Option<View>,
     scope: &SessionOptions,
 ) -> SessionReport<'a> {
-    let mut sessions: Vec<_> = live_sessions(snapshot, now, filter)
-        .filter_map(|(session, provider, model, view)| {
-            let provider = if detail_label(provider) {
-                provider
-            } else {
-                "Other"
-            };
-            // Match only public labels, before deriving identifiers or counting rows.
-            let model = model.filter(|m| detail_label(m));
-            if scope.provider.as_deref().is_some_and(|p| p != provider)
-                || scope.model.as_deref().is_some_and(|m| Some(m) != model)
-            {
-                return None;
-            }
-            let reason = (view == View::Waiting).then(|| wait_reason(session));
-            if scope.wait_reason.is_some_and(|r| Some(r) != reason) {
-                return None;
-            }
-            Some(SessionRow {
-                status: filter.is_none().then_some(view),
-                wait_age: reason
-                    .filter(|_| scope.wait_age)
-                    .map(|r| WaitAge::for_session(session, r, now)),
-                provider,
-                model,
-                identifier: session_identifier(
-                    &session.source,
-                    &session.id,
-                    session.source == provider,
-                ),
-                reason,
-            })
+    let mut sessions: Vec<_> = live_sessions(snapshot, now, filter, Some(scope))
+        .map(|row| SessionRow {
+            status: filter.is_none().then_some(row.view),
+            wait_age: row
+                .reason
+                .filter(|_| scope.wait_age)
+                .map(|r| WaitAge::for_session(row.session, r, now)),
+            provider: row.provider,
+            model: row.model,
+            identifier: session_identifier(
+                &row.session.source,
+                &row.session.id,
+                row.session.source == row.provider,
+            ),
+            reason: row.reason,
         })
         .collect();
     sessions.sort_unstable();
@@ -576,6 +646,15 @@ mod tests {
         assert_eq!(row["reason"], "input");
         assert_eq!(row["wait_age_status"], "measured");
         assert_eq!(row["wait_ms"], 0);
+        let groups =
+            serde_json::to_value(summarize(&snapshot, now, View::Waiting, &scope)).unwrap();
+        assert_eq!(groups["waiting_sessions"], 1);
+        assert_eq!(
+            groups["groups"][0]["wait_age"],
+            serde_json::json!({
+                "oldest_wait_ms": 0, "measured": 1, "unknown": 0, "invalid": 0
+            })
+        );
     }
 
     #[test]
@@ -606,7 +685,7 @@ mod tests {
                 row.observers.insert("lost".into(), false);
             }
             let report = |snapshot: &Snapshot, now| {
-                serde_json::to_value(summarize(snapshot, now, view)).unwrap()
+                serde_json::to_value(summarize(snapshot, now, view, &all)).unwrap()
             };
             let live = report(&snapshot, 45_001);
             assert_eq!(live[field], 1);
