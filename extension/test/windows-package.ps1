@@ -790,9 +790,10 @@ if ($Action -eq 'UsageComparison') {
     Write-Output 'The same-day comparison retained a prior-only model, separated the same model name across providers, recalculated provider and model filters, and explained both a bounded empty range and All.'
 
     # Stay in Usage and exercise three checks against the same desktop account.
-    Click-Button 'Subscriptions'
-    $check = "Check OpenAI $dot Codex"
-    $null = Wait-UI $check
+    Click-Button 'Subscriptions' -AutomationId 'usage-Subscriptions'
+    $check = 'Refresh Codex'
+    $codex = "OpenAI $dot Codex $dot"
+    $null = Wait-UI $check -AutomationId 'quota-check-Codex' -ExactButton
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $limits = @{
         rateLimits = @{
@@ -806,12 +807,12 @@ if ($Action -eq 'UsageComparison') {
     }
     function Check-Limits($Response) {
         $Response | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $env:TEST_SUBSCRIPTION_FILE -Encoding Ascii
-        Click-Button $check
+        Click-Button $check -AutomationId 'quota-check-Codex'
     }
     Check-Limits $limits
-    $null = Wait-UI '5h 63.0% used 37.0% left' -AutomationId 'quota-win-Codex-0' -Prefix
-    $null = Wait-UI 'Weekly 41.0% used 59.0% left' -AutomationId 'quota-win-Codex-1' -Prefix
-    Click-Button 'Details (1)'
+    $null = Wait-UI "$codex 5h 63.0% used 37.0% left" -AutomationId 'quota-win-Codex-0' -Prefix
+    $null = Wait-UI "$codex Weekly 41.0% used 59.0% left" -AutomationId 'quota-win-Codex-1' -Prefix
+    Click-Button 'Details (1)' -AutomationId 'quota-credits-Codex'
     $null = Wait-UI 'normal'
     while ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -le $limits.rateLimits.primary.resetsAt) {
         Start-Sleep -Milliseconds 200
@@ -819,8 +820,8 @@ if ($Action -eq 'UsageComparison') {
     Check-Limits @{request_error=$true}
     $null = Wait-UI 'Provider request failed. Check again.'
     # A failed check retains the last measurement but cannot report current remaining quota.
-    $elapsed = Wait-UI '5h 63.0% used ' -AutomationId 'quota-win-Codex-0' -Prefix
-    $weekly = Wait-UI 'Weekly 41.0% used ' -AutomationId 'quota-win-Codex-1' -Prefix
+    $elapsed = Wait-UI "$codex 5h 63.0% used " -AutomationId 'quota-win-Codex-0' -Prefix
+    $weekly = Wait-UI "$codex Weekly 41.0% used " -AutomationId 'quota-win-Codex-1' -Prefix
     if ($elapsed.Current.Name -notlike '* Elapsed' -or $weekly.Current.Name -notlike '* Stale') {
         throw 'Expected elapsed 5h and stale weekly measurements.'
     }
@@ -831,8 +832,8 @@ if ($Action -eq 'UsageComparison') {
     $limits.rateLimits.primary.resetsAt += 18000
     $limits.rateLimitResetCredits.availableCount = 0
     Check-Limits $limits
-    $null = Wait-UI '5h 0.0% used 100.0% left' -AutomationId 'quota-win-Codex-0' -Prefix
-    $weekly = Wait-UI 'Weekly 41.0% used 59.0% left' -AutomationId 'quota-win-Codex-1' -Prefix
+    $null = Wait-UI "$codex 5h 0.0% used 100.0% left" -AutomationId 'quota-win-Codex-0' -Prefix
+    $weekly = Wait-UI "$codex Weekly 41.0% used 59.0% left" -AutomationId 'quota-win-Codex-1' -Prefix
     if ($weekly.Current.Name -like '* Stale') { throw 'Expected a fresh weekly measurement.' }
     Write-Output 'Packaged desktop showed Codex 63/37, request failure with elapsed 5h and stale weekly 41/59, then measured 0/100 and fresh weekly 41/59.'
     return
