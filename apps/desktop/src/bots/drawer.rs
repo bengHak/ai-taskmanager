@@ -64,24 +64,75 @@ fn system_reduced_motion() -> bool {
 }
 
 pub(super) struct Layers {
-    grid: Entity<Grid>,
+    rows: [Entity<LaneRows>; 5],
     drawer: Entity<Drawer>,
     focus: FocusHandle,
 }
 
-struct Grid(WeakEntity<Board>);
+struct LaneRows(WeakEntity<Board>, usize);
 struct Drawer {
     board: WeakEntity<Board>,
     slide: Slide,
 }
 
-impl Render for Grid {
-    fn render(&mut self, w: &mut Window, c: &mut Context<Self>) -> impl IntoElement {
+impl Render for LaneRows {
+    fn render(&mut self, _: &mut Window, c: &mut Context<Self>) -> impl IntoElement {
         self.0
-            .update(c, |b, c| {
-                b.kanban_content(w.viewport_size().width.into(), c)
-            })
-            .unwrap_or_else(|_| div())
+            .update(c, |b, c| b.lane_rows(self.1, c))
+            .unwrap_or_else(|_| Empty.into_any_element())
+    }
+}
+
+// Header labels and their accessibility names keep their exact layout. At paint
+// time both the badge and the sliding panel have their final pixel-aligned bounds.
+pub(super) type PanelEdge = Rc<std::cell::Cell<Option<Pixels>>>;
+
+pub(super) struct CountBadge(pub AnyElement, pub PanelEdge);
+
+impl Element for CountBadge {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        w: &mut Window,
+        c: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.0.request_layout(w, c), ())
+    }
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        w: &mut Window,
+        c: &mut App,
+    ) {
+        self.0.prepaint(w, c);
+    }
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        w: &mut Window,
+        c: &mut App,
+    ) {
+        let cut = self
+            .1
+            .get()
+            .is_some_and(|edge| bounds.left() < edge && edge < bounds.right());
+        w.with_content_mask(cut.then(ContentMask::default), |w| self.0.paint(w, c));
     }
 }
 
@@ -113,7 +164,15 @@ impl Render for Drawer {
                 let focus = &v.layers.as_ref().unwrap().focus;
                 let label = v.selection.map_or_else(
                     || tr(Msg::BotsActivity).to_owned(),
-                    |key| name(v.get(key).1),
+                    |key| {
+                        let t = v.get(key).1;
+                        let title = detail_title(t);
+                        if let Some(n) = t.number {
+                            format!("{title} #{n}")
+                        } else {
+                            title
+                        }
+                    },
                 );
                 let panel = b
                     .monitor_side_panel(c)
@@ -226,9 +285,11 @@ impl Board {
         let layers = self.bots.layers.get_or_insert_with(|| {
             let board = c.entity();
             Layers {
-                grid: c.new(|c| {
-                    c.observe(&board, |_, _, c| c.notify()).detach();
-                    Grid(board.downgrade())
+                rows: std::array::from_fn(|i| {
+                    c.new(|c| {
+                        c.observe(&board, |_, _, c| c.notify()).detach();
+                        LaneRows(board.downgrade(), i)
+                    })
                 }),
                 drawer: c.new(|_| Drawer {
                     board: board.downgrade(),
@@ -237,18 +298,42 @@ impl Board {
                 focus: c.focus_handle(),
             }
         });
-        // GPUI replays paint and hitboxes, but not AccessKit nodes. Rebuild
-        // visible rows for assistive technology and whenever Board notifies.
-        let grid = layers.grid.clone();
-        let content = if w.is_a11y_active() {
-            grid.into_any_element()
+        let drawer = layers.drawer.clone();
+        let edge = PanelEdge::default();
+        let content = self.kanban_content(w, &edge, c);
+        board.child(col().flex_1().child(content)).child(
+            div()
+                .absolute()
+                .inset_0()
+                .child(drawer)
+                .on_children_prepainted(move |children, _, _| {
+                    edge.set(children.first().filter(|r| !r.is_empty()).map(|r| r.left()));
+                }),
+        )
+    }
+
+    // Cache only the virtualized rows. Headers must see the panel's current
+    // position, and GPUI's paint cache does not replay AccessKit nodes.
+    pub(super) fn painted_lane_rows(
+        &self,
+        i: usize,
+        height: f32,
+        w: &Window,
+        c: &Context<Self>,
+    ) -> AnyElement {
+        if w.is_a11y_active() {
+            self.lane_rows(i, c)
         } else {
-            grid.cached(StyleRefinement::default().size_full())
+            self.bots.layers.as_ref().unwrap().rows[i]
+                .clone()
+                .cached(
+                    StyleRefinement::default()
+                        .w_full()
+                        .flex_none()
+                        .h(px(height)),
+                )
                 .into_any_element()
-        };
-        board
-            .child(col().flex_1().child(content))
-            .child(layers.drawer.clone())
+        }
     }
 }
 

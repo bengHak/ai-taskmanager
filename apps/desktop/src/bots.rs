@@ -60,6 +60,14 @@ fn name(t: &Task) -> String {
         t.id.split_once('/').map_or(t.id.as_str(), |(_, s)| s)
     )
 }
+fn detail_title(t: &Task) -> String {
+    if t.title.is_empty() {
+        kind(t.kind).to_owned()
+    } else {
+        t.title.clone()
+    }
+}
+
 fn date(ms: i64) -> String {
     if ms <= 0 {
         return "—".into();
@@ -1094,7 +1102,11 @@ impl Board {
             .iter()
             .position(|r| Some(&r.id) == v.selected_worker.as_ref());
         let task_id = t.id.split_once('/').map_or(t.id.as_str(), |(_, id)| id);
-        let (badge, shade) = state(t.state);
+        let (badge, shade) = if t.state == State::Unknown {
+            (tr(Msg::DetailStatusUnverified), MUTED)
+        } else {
+            state(t.state)
+        };
         let next_page = |b: &mut Board| {
             if b.bots.runs >= 24 {
                 b.bots.run_start += 24;
@@ -1111,7 +1123,7 @@ impl Board {
             .p(px(14.))
             .gap(px(8.))
             .child(
-                txt(name(t), 16., TEXT)
+                txt(detail_title(t), 16., TEXT)
                     .font_weight(FontWeight::SEMIBOLD)
                     .flex_none()
                     .w_full()
@@ -1452,6 +1464,13 @@ impl Board {
                         13.,
                         ink,
                     ))
+                    .when_some(t.number, |header, n| {
+                        header.child(
+                            mono(format!("#{n}"), 12., SUB)
+                                .id("bot-detail-number")
+                                .debug_selector(|| "bot-detail-number".into()),
+                        )
+                    })
                     .child(
                         button("bots-close", tr(Msg::CommonClose), false, c, |b, w, c| {
                             b.close_bot_detail();
@@ -2192,6 +2211,81 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
+    fn a_cut_count_disappears_as_one_badge_without_reflow() {
+        aitm::locale::with_thread_locale(Locale::Ko, || {
+            let mut app = TestAppContext::single();
+            app.update(gpui::init);
+            let window = app.open_window(size(px(1020.), px(680.)), |w, c| {
+                let feed = c.new(|_| Feed::new());
+                let updater = c.new(|_| update::Updater::new());
+                let mut b = Board::new(w, c, &feed, &updater);
+                b.page = Page::Monitor;
+                b.status = None;
+                b.reduced = true;
+                b.bots.active = true;
+                b.bots.started = true;
+                let mut snapshot = (*projection().snapshot).clone();
+                snapshot.bots[0].tasks[3].state = State::Unknown;
+                b.bots.sources[0] = Some(Index::new(Arc::new(snapshot)));
+                b.bots.rebuild("", None);
+                b
+            });
+            let mut cx = VisualTestContext::from_window(window.into(), &app);
+            let draw = |cx: &mut VisualTestContext| cx.update(|w, c| w.draw(c).clear(c));
+            let geometry = |cx: &mut VisualTestContext| {
+                [
+                    "bot-count-0",
+                    "bot-count-1",
+                    "bot-count-2",
+                    "bot-count-3",
+                    "bot-count-4",
+                    "bot-event-0-0",
+                    "timeline-display",
+                ]
+                .map(|id| cx.debug_bounds(id).unwrap())
+            };
+            let painted = |cx: &mut VisualTestContext, rect: Bounds<Pixels>| {
+                cx.update(|w, _| {
+                    w.painted_quads().iter().any(|q| {
+                        q.bounds == rect.scale(w.scale_factor())
+                            && !q.content_mask.bounds.is_empty()
+                    })
+                })
+            };
+            let mut saw_cut = false;
+            let mut saw_clear = false;
+            // The width at which the edge meets the badge depends on the font.
+            for width in [1018., 1020., 1100.]
+                .into_iter()
+                .chain((940..1180).step_by(12).map(|width| width as f32))
+            {
+                cx.simulate_resize(size(px(width), px(680.)));
+                draw(&mut cx);
+                let initial = geometry(&mut cx);
+                assert!(painted(&mut cx, initial[3]));
+                cx.simulate_click(initial[5].center(), Modifiers::default());
+                draw(&mut cx);
+                let edge = cx.debug_bounds("bot-drawer").unwrap().left();
+                let cut = initial[3].left() < edge && edge < initial[3].right();
+                saw_cut |= cut;
+                saw_clear |= initial[3].right() <= edge;
+                assert_eq!(geometry(&mut cx), initial);
+                assert_eq!(painted(&mut cx, initial[3]), !cut);
+                assert!(painted(&mut cx, initial[2]));
+                assert!(cx.debug_bounds("bot-detail-number").is_none());
+                cx.simulate_keystrokes("escape");
+                draw(&mut cx);
+                assert_eq!(geometry(&mut cx), initial);
+                assert!(painted(&mut cx, initial[3]));
+                if saw_cut && saw_clear {
+                    break;
+                }
+            }
+            assert!(saw_cut && saw_clear);
+        });
+    }
+
+    #[core::prelude::v1::test]
     fn localized_virtual_board_fits_compact_and_wide() {
         for loc in Locale::ALL {
             aitm::locale::with_thread_locale(loc, || {
@@ -2232,6 +2326,7 @@ mod tests {
                             let mut snap = (*b.bots.index(0).snapshot).clone();
                             snap.bots[0].name = "A very long selected bot name".repeat(4);
                             snap.bots[0].tasks[0].chat = Some("opaque".repeat(40));
+                            snap.bots[0].tasks[0].number = Some(u64::MAX);
                             b.bots.sources[0] = Some(Index::new(Arc::new(snap)));
                             b.bots.bot = Some("scope:0".into());
                             b.bots.rebuild("", None);
@@ -2240,7 +2335,17 @@ mod tests {
                         })
                         .unwrap();
                     cx.update(|w, c| w.draw(c).clear(c));
-                    for id in ["bot-copy-destination", "bot-open-original"] {
+                    let number = cx.debug_bounds("bot-detail-number").unwrap();
+                    let close = cx.debug_bounds("bots-close").unwrap();
+                    let title = cx.debug_bounds("bot-detail-title").unwrap();
+                    assert!(number.right() < close.left() && number.left() > title.left());
+                    assert!(title.size.height > px(32.) && title.top() > close.bottom());
+                    for id in [
+                        "bot-copy-destination",
+                        "bot-open-original",
+                        "bots-close",
+                        "bot-detail-number",
+                    ] {
                         let r = cx
                             .debug_bounds(id)
                             .unwrap_or_else(|| panic!("{loc:?} {id}"));

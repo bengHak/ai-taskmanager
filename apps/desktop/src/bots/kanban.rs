@@ -612,7 +612,13 @@ impl Board {
         self.save_grouping();
         self.root.focus(w, c);
     }
-    fn lane_header(&self, i: usize, tabs: bool, c: &Context<Self>) -> Div {
+    fn lane_header(
+        &self,
+        i: usize,
+        tabs: bool,
+        edge: &drawer::PanelEdge,
+        c: &Context<Self>,
+    ) -> Div {
         let (name, ink) = meta(i);
         let n = self.bots.lanes[i].count.to_string();
         let on = self.bots.current_lane() == i;
@@ -633,15 +639,19 @@ impl Board {
                 .min_w_0()
                 .truncate(),
             )
-            .child(
+            .child(drawer::CountBadge(
                 txt(n.clone(), 12., ink)
                     .font_weight(FontWeight::SEMIBOLD)
                     .px(px(if tight { 4. } else { 6. }))
                     .py(px(1.))
                     .bg(tint(ink, 0.10))
                     .rounded(px(5.))
-                    .flex_none(),
-            );
+                    .flex_none()
+                    .id(format!("bot-count-{i}"))
+                    .debug_selector(|| format!("bot-count-{i}"))
+                    .into_any_element(),
+                edge.clone(),
+            ));
         let header = row().min_w_0().flex_1().h(px(38.)).gap_0();
         if !tabs {
             return header.px(px(5.)).child(label);
@@ -689,7 +699,13 @@ impl Board {
             .child(label),
         )
     }
-    pub(super) fn kanban_content(&mut self, width: f32, c: &Context<Self>) -> Div {
+    pub(super) fn kanban_content(
+        &mut self,
+        w: &Window,
+        edge: &drawer::PanelEdge,
+        c: &Context<Self>,
+    ) -> Div {
+        let width = w.viewport_size().width.into();
         let narrow = self.bots.narrow(width);
         let single = narrow || self.bots.mode != Mode::All;
         self.bots.reflow(single);
@@ -774,7 +790,7 @@ impl Board {
                 row()
                     .flex_none()
                     .gap(px(6.))
-                    .children((0..count).map(|i| self.lane_header(i, true, c))),
+                    .children((0..count).map(|i| self.lane_header(i, true, edge, c))),
             );
         }
         for i in 0..count {
@@ -833,30 +849,35 @@ impl Board {
                         }),
                 );
             } else {
-                let tops = lane.tops.clone();
-                list = list.child(virtual_rows::rows(
-                    c,
-                    0..lane.rows.len(),
-                    move |j| tops[j],
-                    move |b, range, c| {
-                        col()
-                            .w_full()
-                            .gap_0()
-                            .children(range.map(|j| b.kanban_row(i, j, c)))
-                    },
-                ));
+                list = list.child(self.painted_lane_rows(i, lane.tops[lane.rows.len()], w, c));
             }
             grid = grid.child(
                 col()
                     .flex_1()
                     .overflow_hidden()
                     .when(!narrow, |d| {
-                        d.child(self.lane_header(i, false, c).flex_none().w_full())
+                        d.child(self.lane_header(i, false, edge, c).flex_none().w_full())
                     })
                     .child(list),
             );
         }
         col().size_full().child(bar).child(pane.child(grid))
+    }
+    pub(super) fn lane_rows(&self, i: usize, c: &Context<Self>) -> AnyElement {
+        let lane = &self.bots.lanes[i];
+        let tops = lane.tops.clone();
+        virtual_rows::rows(
+            c,
+            0..lane.rows.len(),
+            move |j| tops[j],
+            move |b, range, c| {
+                col()
+                    .w_full()
+                    .gap_0()
+                    .children(range.map(|j| b.kanban_row(i, j, c)))
+            },
+        )
+        .into_any_element()
     }
     fn task_observation(&self, key: Ref, run: Option<usize>) -> (Option<&'static str>, bool) {
         let v = &self.bots;
