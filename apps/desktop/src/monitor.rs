@@ -753,7 +753,7 @@ impl Board {
             self.groups_for(&data, &query)
         };
         let viewport_width = f32::from(w.viewport_size().width);
-        let width = self.available_width(viewport_width, self.monitor_detail_open());
+        let width = self.available_width(viewport_width, !bots && self.monitor_detail_open());
         let narrow_board = width < 900.;
         #[cfg(target_os = "macos")]
         let compact_toolbar = width < 1260.;
@@ -929,7 +929,8 @@ impl Board {
             })
         };
         if bots {
-            return finish(self.kanban(board, width, c));
+            // Menus paint above the drawer, which never participates in board sizing.
+            return finish(self.kanban(board, w, c));
         }
         let mut notices = Vec::new();
         let batch = if self.enabled(2) {

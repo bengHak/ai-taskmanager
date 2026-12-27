@@ -1178,7 +1178,9 @@ impl Board {
             self.clear_return_notice();
             self.detail = false;
         }
-        if self.bots.active && f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT {
+        if self.bot_detail_open()
+            || (self.bots.active && f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT)
+        {
             self.close_bot_detail();
         }
         self.active_search().update(c, |s, c| s.focus(w, c));
@@ -1206,10 +1208,14 @@ impl Board {
             && self.host_review.is_none()
         {
             if key == "tab" && !self.search.focus_handle(c).is_focused(w) {
+                let leaving_drawer = self.bot_drawer_focused(w, c);
                 if k.modifiers.shift {
                     w.focus_prev(c);
                 } else {
                     w.focus_next(c);
+                }
+                if leaving_drawer && !self.bot_drawer_focused(w, c) {
+                    self.close_bot_detail();
                 }
                 c.stop_propagation();
                 c.notify();
@@ -1601,16 +1607,14 @@ impl Render for Board {
             self.short_search = compact;
             self.refresh_localized_placeholders(w, c);
         }
-        let full_detail = (self.detail && (compact || self.detail_expanded))
-            || (compact && self.bot_detail_open());
+        self.sync_bot_drawer(w, c);
+        let full_detail = self.detail && (compact || self.detail_expanded);
         if full_detail && self.row_focus.values().any(|f| f.is_focused(w)) {
             self.root.focus(w, c);
         }
         let split = !full_detail
             && self.page != Page::Onboarding
-            && (self.detail
-                || (self.page == Page::Monitor
-                    && (self.bot_detail_open() || self.bots.overview && !compact)));
+            && (self.detail || self.project_overview(compact));
         let left = if split {
             self.inspector_split.left_width(viewport_width)
         } else {
@@ -1638,16 +1642,10 @@ impl Render for Board {
             };
             center = center.child(content);
         }
-        if self.page == Page::Monitor
-            && (self.bot_detail_open() || (self.bots.overview && !compact))
-        {
+        if self.project_overview(compact) {
             center = center.child(
                 self.monitor_side_panel(c)
-                    .w(px(if compact {
-                        viewport_width
-                    } else {
-                        viewport_width - left
-                    }))
+                    .w(px(viewport_width - left))
                     .flex_none(),
             );
         }

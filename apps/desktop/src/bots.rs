@@ -1,4 +1,5 @@
 //! Read-only task board and session explorer inspector.
+mod drawer;
 mod kanban;
 use super::*;
 use aitm::bot_activity::{
@@ -239,6 +240,8 @@ pub(super) struct View {
     runs: usize,
     run_start: usize,
 
+    layers: Option<drawer::Layers>,
+    closing: bool,
     detail_scroll: ScrollHandle,
     failed: bool,
 }
@@ -302,6 +305,7 @@ impl View {
         Some((b.key.clone(), t.id.clone()))
     }
     fn reset(&mut self) {
+        self.closing = false;
         self.selection = None;
         self.selected_worker = None;
         self.cursor = None;
@@ -312,6 +316,7 @@ impl View {
         self.failed = false;
     }
     fn select(&mut self, e: Event) {
+        self.closing = false;
         self.cursor = Some(self.event_id(e));
         self.action_revision += 1;
         self.overview = false;
@@ -855,18 +860,15 @@ impl Board {
     }
     pub(super) fn monitor_detail_open(&self) -> bool {
         self.detail
-            || (self.page == Page::Monitor
-                && (self.bots.overview || self.bots.active && self.bots.selection.is_some()))
+            || (self.page == Page::Monitor && (self.bots.overview || self.bot_detail_open()))
     }
     pub(super) fn bot_detail_open(&self) -> bool {
-        self.bots.active && self.bots.selection.is_some()
+        self.bots.active && self.bots.selection.is_some() && !self.bots.closing
     }
     pub(super) fn close_bot_detail(&mut self) {
-        if self.bots.selection.is_some() {
-            self.bots.reveal_cursor();
-        }
-        self.bots.selection = None;
-        self.bots.selected_worker = None;
+        // Retain the live (identity-checked) selection until the last exit frame.
+        // Revealing a partially visible card here would move the board.
+        self.bots.closing = self.bots.selection.is_some();
         self.bots.overview = false;
     }
     pub(super) fn monitor_side_panel(&self, c: &Context<Self>) -> Div {
@@ -875,8 +877,7 @@ impl Board {
         {
             return self.bot_detail(key, c);
         }
-        // An open inspector keeps its width when the other grouping has no selection.
-        // Offer real destinations in the new scope, without guessing which item to open.
+        // Offer real destinations when the other grouping has no selection.
         let mut content = col().gap(px(5.)).p(px(12.));
         if self.bots.active {
             let v = &self.bots;
@@ -1451,16 +1452,13 @@ impl Board {
                         13.,
                         ink,
                     ))
-                    .child(button(
-                        "bots-close",
-                        tr(Msg::CommonClose),
-                        false,
-                        c,
-                        |b, w, c| {
+                    .child(
+                        button("bots-close", tr(Msg::CommonClose), false, c, |b, w, c| {
                             b.close_bot_detail();
                             b.root.focus(w, c);
-                        },
-                    )),
+                        })
+                        .debug_selector(|| "bots-close".into()),
+                    ),
             )
             .child(content)
     }
@@ -1894,6 +1892,306 @@ mod tests {
         }
     }
     #[core::prelude::v1::test]
+    fn drawer_preserves_lanes_and_routes_pointer_keyboard_and_refresh() {
+        let mut app = TestAppContext::single();
+        app.update(gpui::init);
+        let window = app.open_window(size(px(1440.), px(760.)), |w, c| {
+            let feed = c.new(|_| Feed::new());
+            let updater = c.new(|_| update::Updater::new());
+            let mut b = Board::new(w, c, &feed, &updater);
+            b.page = Page::Monitor;
+            b.status = None;
+            b.reduced = true;
+            b.bots.active = true;
+            b.bots.started = true;
+            let mut snap = (*projection().snapshot).clone();
+            for bot in &mut snap.bots {
+                bot.tasks[3].state = State::Unknown;
+                bot.tasks[1].runs = (0..16)
+                    .map(|i| activity::Run {
+                        id: format!("sample-{i}"),
+                        ..Default::default()
+                    })
+                    .collect();
+            }
+            b.bots.sources[0] = Some(Index::new(Arc::new(snap)));
+            b.bots.platform = Some(0);
+            b.bots.expanded.insert(("scope:0".into(), "item/1".into()));
+            b.bots.rebuild("", None);
+            b.bots.lanes[1].scroll.set_offset(point(px(0.), px(-17.)));
+            b.bots.lanes[4].scroll.set_offset(point(px(0.), px(-75.)));
+            b
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), &app);
+        let draw = |cx: &mut VisualTestContext| cx.update(|w, c| w.draw(c).clear(c));
+        let frame = |cx: &mut VisualTestContext| {
+            [
+                "bot-board",
+                "bot-event-0-0",
+                "bot-event-1-0",
+                "bot-event-1-1",
+                "bot-event-2-0",
+                "bot-event-3-0",
+                "bot-event-4-1",
+                "bots-history-1",
+                "timeline-display",
+            ]
+            .map(|id| {
+                cx.debug_bounds(id)
+                    .unwrap_or_else(|| panic!("missing {id}"))
+            })
+        };
+        let click = |cx: &mut VisualTestContext, p| {
+            cx.simulate_click(p, Modifiers::default());
+            draw(cx);
+        };
+        draw(&mut cx);
+        let initial = frame(&mut cx);
+        click(&mut cx, initial[2].center());
+        assert_eq!(frame(&mut cx), initial);
+        let panel = cx.debug_bounds("bot-drawer").unwrap();
+        assert_eq!((panel.left(), panel.right()), (px(1060.), px(1440.)));
+        assert!(panel.top() >= initial[8].bottom());
+        let covered = initial[6].center();
+        assert!(panel.contains(&covered));
+        click(&mut cx, covered);
+        cx.simulate_event(ScrollEvent {
+            position: covered,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-160.))),
+            ..Default::default()
+        });
+        draw(&mut cx);
+        window
+            .update(&mut app, |b, w, c| {
+                assert!(b.bot_drawer_focused(w, c));
+                assert_eq!(b.bots.selection, Some(b.bots.lanes[RUNNING].rows[0].key));
+                assert!(b.bots.detail_scroll.offset().y < px(0.));
+                assert_eq!(b.bots.lanes[4].scroll.offset().y, px(-75.));
+                println!(
+                    "covered {covered:?} panel={panel:?}, detail={:?}, lane={:?}",
+                    b.bots.detail_scroll.offset(),
+                    b.bots.lanes[4].scroll.offset()
+                );
+            })
+            .unwrap();
+        click(&mut cx, initial[1].center());
+        window
+            .update(&mut app, |b, _, c| {
+                assert!(b.bot_detail_open());
+                assert_eq!(b.bots.selection, Some(b.bots.lanes[REVIEW].rows[0].key));
+                assert_eq!(b.bots.detail_scroll.offset().y, px(0.));
+                let selected = b.bots.identity();
+                let mut snap = (*b.bots.index(0).snapshot).clone();
+                snap.bots.reverse();
+                b.receive_bots(b.bots.generation, 0, Index::new(Arc::new(snap)), c);
+                assert_eq!(b.bots.identity(), selected);
+            })
+            .unwrap();
+        draw(&mut cx);
+        assert_eq!(frame(&mut cx), initial);
+        click(&mut cx, point(px(4.), px(300.)));
+        assert!(cx.debug_bounds("bot-drawer").is_none());
+        assert_eq!(frame(&mut cx), initial);
+        click(&mut cx, covered);
+        window
+            .update(&mut app, |b, _, _| {
+                assert!(b.bot_detail_open());
+                assert_eq!(b.bots.current_lane(), 4);
+            })
+            .unwrap();
+        cx.simulate_keystrokes("escape");
+        draw(&mut cx);
+        assert_eq!(frame(&mut cx), initial);
+        cx.simulate_keystrokes("enter");
+        draw(&mut cx);
+        assert_eq!(cx.debug_bounds("bot-drawer"), Some(panel));
+        cx.simulate_keystrokes("tab");
+        draw(&mut cx);
+        window
+            .update(&mut app, |b, w, c| assert!(b.bot_drawer_focused(w, c)))
+            .unwrap();
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse_with_os("enter", app.read(|c| c.platform_info().os))
+                .unwrap(),
+        });
+        draw(&mut cx);
+        assert!(
+            cx.debug_bounds("bot-drawer").is_none(),
+            "Tab enters the close control"
+        );
+        assert_eq!(frame(&mut cx), initial);
+        for width in [1300., 1299., 1260., 1259., 1020., 1019., 820., 1440.] {
+            cx.simulate_resize(size(px(width), px(650.)));
+            draw(&mut cx);
+            let geometry = |cx: &mut VisualTestContext| {
+                [
+                    "bot-board",
+                    "bot-list-4",
+                    "bot-event-4-1",
+                    "bots-total",
+                    "bots-history-1",
+                    "timeline-display",
+                ]
+                .map(|id| cx.debug_bounds(id))
+            };
+            let before = geometry(&mut cx);
+            assert_eq!(before[3].is_some(), width < 1300.);
+            assert_eq!(before[4].is_some(), width >= 1300.);
+            cx.simulate_keystrokes("enter");
+            draw(&mut cx);
+            assert_eq!(before, geometry(&mut cx));
+            let panel = cx.debug_bounds("bot-drawer").unwrap();
+            assert!(panel.left() > px(0.) && panel.right() == px(width));
+            cx.simulate_keystrokes("escape");
+            draw(&mut cx);
+            assert_eq!(before, geometry(&mut cx));
+            println!("width={width} {before:?}");
+        }
+        window
+            .update(&mut app, |b, w, _| {
+                assert!(b.root.is_focused(w));
+                assert_eq!(b.bots.platform, Some(0));
+                assert_eq!(b.bots.expanded.len(), 1);
+                assert_eq!(b.bots.lanes[1].scroll.offset().y, px(-17.));
+            })
+            .unwrap();
+    }
+    #[core::prelude::v1::test]
+    fn drawer_survives_resize_and_yields_to_menu_search_and_navigation() {
+        let mut app = TestAppContext::single();
+        app.update(|c| {
+            gpui::init(c);
+            c.set_reduce_motion(true);
+        });
+        let window = app.open_window(size(px(1440.), px(760.)), |w, c| {
+            let feed = c.new(|_| Feed::new());
+            let updater = c.new(|_| update::Updater::new());
+            let mut b = Board::new(w, c, &feed, &updater);
+            b.page = Page::Monitor;
+            b.status = None;
+            b.reduced = false;
+            b.bots.active = true;
+            b.bots.started = true;
+            b.bots.sources[0] = Some(projection());
+            b.search.update(c, |s, c| s.set_value("test item", w, c));
+            b.refresh_bot_filter(c);
+            b.root.focus(w, c);
+            b
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), &app);
+        let draw = |cx: &mut VisualTestContext| cx.update(|w, c| w.draw(c).clear(c));
+        draw(&mut cx);
+        cx.simulate_keystrokes("down enter");
+        draw(&mut cx);
+        for width in [1440., 1040., 1039., 820., 1440.] {
+            cx.simulate_resize(size(px(width), px(540.)));
+            draw(&mut cx);
+            assert_eq!(cx.debug_bounds("bots-total").is_some(), width < 1040.);
+            assert!(cx.debug_bounds("bot-event-0-0").is_some());
+            assert_eq!(cx.debug_bounds("bot-drawer").unwrap().right(), px(width));
+            assert!(cx.debug_bounds("inspector-divider").is_none());
+        }
+        let close = cx.debug_bounds("bots-close").unwrap().center();
+        cx.simulate_click(close, Modifiers::default());
+        draw(&mut cx);
+        assert!(cx.debug_bounds("bot-drawer").is_none());
+        cx.simulate_keystrokes("enter");
+        draw(&mut cx);
+        let display = cx.debug_bounds("timeline-display").unwrap().center();
+        cx.simulate_click(display, Modifiers::default());
+        draw(&mut cx);
+        window
+            .update(&mut app, |b, _, _| {
+                assert!(b.display && !b.bot_detail_open())
+            })
+            .unwrap();
+        cx.simulate_keystrokes("escape enter");
+        draw(&mut cx);
+        window
+            .update(&mut app, |b, w, c| {
+                assert!(!b.display);
+                assert_eq!(b.query(c), "test item");
+                b.focus_search(w, c);
+                assert!(b.search.focus_handle(c).is_focused(w));
+                b.go(Page::History);
+                c.notify();
+            })
+            .unwrap();
+        draw(&mut cx);
+        assert!(cx.debug_bounds("bot-drawer").is_none());
+        assert!(cx.debug_bounds("bot-board").is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[core::prelude::v1::test]
+    fn attention_visit_restores_the_drawer_focus_and_cached_lanes() {
+        let mut app = TestAppContext::single();
+        app.update(gpui::init);
+        let window = app.open_window(size(px(1440.), px(760.)), |w, c| {
+            let feed = c.new(|_| Feed::new());
+            let updater = c.new(|_| update::Updater::new());
+            let mut b = Board::new(w, c, &feed, &updater);
+            b.page = Page::Monitor;
+            b.status = None;
+            b.reduced = true;
+            b.bots.active = true;
+            b.bots.started = true;
+            b.bots.sources[0] = Some(projection());
+            b.bots.rebuild("", None);
+            b.data = Rc::new(feed::FeedSnapshot::from_snapshot(Snapshot {
+                sessions: vec![Session {
+                    source: "Codex".into(),
+                    id: "fixture".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }));
+            b
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), &app);
+        let draw = |cx: &mut VisualTestContext| cx.update(|w, c| w.draw(c).clear(c));
+        draw(&mut cx);
+        cx.simulate_keystrokes("down enter");
+        draw(&mut cx);
+        virtual_rows::GENERATED.set(0);
+        draw(&mut cx);
+        assert_eq!(
+            virtual_rows::GENERATED.get(),
+            0,
+            "clean lane paint was not reused"
+        );
+        assert_eq!(
+            cx.update(|w, c| w.simulate_next_frame(c)),
+            0,
+            "reduced motion scheduled a frame"
+        );
+        window
+            .update(&mut app, |b, w, c| {
+                assert!(b.bot_drawer_focused(w, c));
+                b.visit_attention(("Codex".into(), "fixture".into()), w, c);
+                c.notify();
+            })
+            .unwrap();
+        draw(&mut cx);
+        assert!(cx.debug_bounds("bot-drawer").is_none());
+        window
+            .update(&mut app, |b, w, c| {
+                assert!(b.detail);
+                assert!(b.restore_visit(w, c));
+                c.notify();
+            })
+            .unwrap();
+        draw(&mut cx);
+        window
+            .update(&mut app, |b, w, c| assert!(b.bot_drawer_focused(w, c)))
+            .unwrap();
+        cx.simulate_keystrokes("escape");
+        draw(&mut cx);
+        assert!(cx.debug_bounds("bot-drawer").is_none());
+    }
+
+    #[core::prelude::v1::test]
     fn localized_virtual_board_fits_compact_and_wide() {
         for loc in Locale::ALL {
             aitm::locale::with_thread_locale(loc, || {
@@ -2100,9 +2398,13 @@ mod tests {
                             .unwrap();
                         draw(&mut cx);
                         if bots {
-                            assert!(
-                                cx.debug_bounds("bot-board").unwrap().right()
-                                    <= inspector[6].right()
+                            assert_eq!(
+                                cx.debug_bounds("bot-board").unwrap().right(),
+                                px(width - 14.)
+                            );
+                            assert_eq!(
+                                cx.debug_bounds("bot-drawer").unwrap().left(),
+                                inspector[6].right()
                             );
                         } else {
                             assert_eq!(frame(&mut cx), inspector, "detail {loc:?} {width}");

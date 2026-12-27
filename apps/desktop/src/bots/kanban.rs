@@ -334,7 +334,7 @@ impl View {
         }
     }
     // Scroll handles survive layout changes. Rebase offsets on the visible
-    // task, since a sidebar can switch all columns to two-line cards.
+    // task when a resize or status filter switches to two-line cards.
     fn reflow(&mut self, dense: bool) {
         if self.dense == dense {
             return;
@@ -475,10 +475,10 @@ impl Board {
             self.root.focus(w, c);
             return true;
         }
-        let v = &mut self.bots;
-        if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT && v.selection.is_some() {
-            return false;
+        if !search && self.bot_drawer_focused(w, c) {
+            return virtual_rows::scroll_key(&self.bots.detail_scroll, key);
         }
+        let v = &mut self.bots;
         if search && key != "down" {
             return false;
         }
@@ -493,7 +493,7 @@ impl Board {
         {
             let e = v.lanes[i].rows[j];
             if key == "enter" {
-                v.select(e);
+                self.open_bot_event(e, w, c);
                 return true;
             }
             if key == "space" && e.worker.is_none() && v.children.contains_key(&e.key) {
@@ -689,7 +689,7 @@ impl Board {
             .child(label),
         )
     }
-    pub(crate) fn kanban(&mut self, board: Div, width: f32, c: &Context<Self>) -> Div {
+    pub(super) fn kanban_content(&mut self, width: f32, c: &Context<Self>) -> Div {
         let narrow = self.bots.narrow(width);
         let single = narrow || self.bots.mode != Mode::All;
         self.bots.reflow(single);
@@ -856,7 +856,7 @@ impl Board {
                     .child(list),
             );
         }
-        board.child(bar).child(pane.child(grid))
+        col().size_full().child(bar).child(pane.child(grid))
     }
     fn task_observation(&self, key: Ref, run: Option<usize>) -> (Option<&'static str>, bool) {
         let v = &self.bots;
@@ -923,7 +923,7 @@ impl Board {
         let (bot, t) = v.get(e.key);
         let id = v.event_id(e);
         let focused = v.cursor.as_ref() == Some(&id);
-        let active = v.selection == Some(e.key) && v.selected_worker == id.2;
+        let active = !v.closing && v.selection == Some(e.key) && v.selected_worker == id.2;
         let online = v.online(e.key.p);
         let (reason, unread) = self.task_observation(e.key, e.worker);
         let (running, ask, _) = v.task_stats(e.key);
@@ -993,14 +993,13 @@ impl Board {
             c,
             move |b, w, c| {
                 if let Some((l, j)) = b.bots.position(&target) {
-                    b.bots.select(b.bots.lanes[l].rows[j]);
-                    b.root.focus(w, c);
+                    b.open_bot_event(b.bots.lanes[l].rows[j], w, c);
                 }
             },
         )
         .debug_selector(|| format!("bot-event-{lane}-{i}"))
         .aria_selected(active)
-        .tooltip(tip(label))
+        .when(!self.bot_detail_open(), |d| d.tooltip(tip(label)))
         .w_full()
         .min_w_0()
         .px(px(12.))

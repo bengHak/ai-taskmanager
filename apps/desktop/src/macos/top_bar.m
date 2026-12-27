@@ -4,6 +4,10 @@
 #include <stdint.h>
 #include <sys/sysctl.h>
 
+bool aitm_system_reduce_motion(void) {
+    return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+}
+
 void aitm_set_unbundled_dock_icon(const uint8_t *bytes, size_t len) {
     if ([NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleIconFile"]) return;
     NSData *data = [NSData dataWithBytes:bytes length:len];
