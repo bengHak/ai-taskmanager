@@ -564,7 +564,7 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
             click(loc("Usage","사용량","Nutzung"))
             if subscriptions_only:
                 click(loc("Subscriptions","구독","Abos"))
-                click(loc("Check all","전체 확인","Alle prüfen"))
+                click(loc("Refresh all limits","모든 한도 새로고침","Alle Limits aktualisieren"))
                 ui("wait","--text","58,980.14","--timeout","25000")
                 ui("wait","--text","SuperGrok","--timeout","25000")
                 ui("wait","--text","Premium","--timeout","25000")
@@ -663,9 +663,9 @@ def journey(bins, output, lang, size, custom_dates_only=False, connection_only=F
             export_formats()
             capture("activity")
             click(loc("Subscriptions","구독"))
-            click(loc("Check OpenAI · Codex","OpenAI · Codex 확인"))
+            click(loc("Refresh Codex","Codex 새로고침"))
             click(loc("Details (2)","상세 (2)"))
-            click(loc("Check Claude","Claude 확인"))
+            click(loc("Refresh Claude","Claude 새로고침"))
             ui("wait","--text","Opus")
             capture("subscriptions")
         finally:

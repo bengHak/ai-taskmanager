@@ -57,11 +57,11 @@ mod copy {
         tr(Msg::SettingsUpdatesCheckingEllipsis)
     }
     pub(super) fn pct_used(pct: f64) -> String {
-        let pct_s = format!("{pct:.1}");
+        let pct_s = crate::charts::quota_trajectory::percent_value(pct);
         fmt(Msg::UsageSubPctUsed, &[("pct", &pct_s)])
     }
     pub(super) fn pct_left(pct: f64) -> String {
-        let pct_s = format!("{pct:.1}");
+        let pct_s = crate::charts::quota_trajectory::percent_value(pct);
         fmt(Msg::UsageQuotaPctLeft, &[("pct", &pct_s)])
     }
     pub(super) fn status_unavailable() -> &'static str {
@@ -97,9 +97,6 @@ mod copy {
     }
     pub(super) fn local_section_heading() -> &'static str {
         tr(Msg::UsageQuotaLocalHeading)
-    }
-    pub(super) fn local_section_caveat() -> &'static str {
-        tr(Msg::UsageQuotaLocalCaveat)
     }
     pub(super) fn basis_badge(effective: AttributionBasis) -> &'static str {
         match effective {
@@ -154,6 +151,7 @@ mod copy {
         match filter {
             WindowFilter::FiveHour => tr(Msg::UsageQuotaNoWindow5h),
             WindowFilter::Weekly => tr(Msg::UsageQuotaNoWindowWeekly),
+            WindowFilter::Monthly => tr(Msg::UsageQuotaNoWindowMonthly),
             WindowFilter::All => tr(Msg::UsageQuotaNoWindowAll),
         }
     }
@@ -183,9 +181,6 @@ mod copy {
     }
     pub(super) fn col_folder() -> &'static str {
         tr(Msg::UsageQuotaColFolder)
-    }
-    pub(super) fn col_local_share() -> &'static str {
-        tr(Msg::UsageQuotaColLocalShare)
     }
     pub(super) fn col_tokens() -> &'static str {
         tr(Msg::UsageTableTokens)
@@ -274,9 +269,6 @@ mod copy {
     }
 }
 
-pub(super) fn countdown(ts: i64, now: i64) -> String {
-    copy::countdown(ts, now)
-}
 pub(super) fn duration_badge(duration: Option<i64>) -> String {
     copy::window_duration_badge(duration)
 }
@@ -284,17 +276,14 @@ fn bar_color(status: ReportedWindowStatus, used_percent: Option<f64>) -> u32 {
     match status {
         ReportedWindowStatus::Unavailable => MUTED,
         ReportedWindowStatus::Stale | ReportedWindowStatus::Elapsed => AMBER,
-        ReportedWindowStatus::Measured => match used_percent {
-            Some(v) if v >= 90.0 => RED,
-            Some(v) if v >= 75.0 => AMBER,
-            Some(0.0) => GREEN,
-            _ => ACCENT,
-        },
+        ReportedWindowStatus::Measured => used_percent
+            .map(crate::charts::quota_trajectory::measured_tone)
+            .unwrap_or(MUTED),
     }
 }
 
 fn fmt_share(share: f64) -> String {
-    format!("{share:.1}%")
+    format!("{}%", crate::charts::quota_trajectory::percent_value(share))
 }
 
 fn fmt_cost_opt(cost: Option<f64>) -> String {
@@ -354,6 +343,13 @@ fn fmt_range(start_ms: i64, end_ms: i64, zone: chrono_tz::Tz) -> String {
     let end = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(end_ms)
         .map(|dt| dt.with_timezone(&zone));
     match (start, end) {
+        (Some(s), Some(e)) if s.year() != e.year() || s.offset() != e.offset() => {
+            format!(
+                "{} – {}",
+                s.format("%Y-%m-%d %H:%M %:z"),
+                e.format("%Y-%m-%d %H:%M %:z")
+            )
+        }
         (Some(s), Some(e)) if s.date_naive() == e.date_naive() => {
             format!("{} – {}", s.format("%m-%d %H:%M"), e.format("%H:%M"))
         }
@@ -407,9 +403,9 @@ pub(super) fn unmatched(filter: WindowFilter) -> &'static str {
 }
 
 impl Board {
-    pub(super) fn quota_controls(&self, c: &Context<Self>) -> Div {
+    pub(super) fn quota_controls(&self, visible: &[Provider], c: &Context<Self>) -> Div {
         let q = &self.usage.quota;
-        let checking_any = Provider::ALL.into_iter().any(|p| q.is_checking(p));
+        let checking_all = Provider::ALL.into_iter().all(|p| q.is_checking(p));
         let mut bar = strip().bg(rgb(SURFACE_DIM)).gap(px(5.));
 
         for (id, filter, label) in [
@@ -420,22 +416,70 @@ impl Board {
                 WindowFilter::Weekly,
                 copy::filter_weekly(),
             ),
+            (
+                "quota-filter-monthly",
+                WindowFilter::Monthly,
+                tr(Msg::UsageQuotaBadgeMonthly),
+            ),
         ] {
-            bar = bar.child(compact_button(
-                id,
-                label,
-                q.window_filter == filter,
-                c,
-                move |b, _, _| {
+            let target = visible
+                .iter()
+                .copied()
+                .enumerate()
+                .find(|(_, p)| q.has_period(*p, filter));
+            bar = bar.child(
+                compact_button(id, label, q.window_filter == filter, c, move |b, _, _| {
                     b.usage.quota.window_filter = filter;
-                    b.usage.chart_scroll.set_offset(Point::default());
-                    b.usage.sub_scroll.set_offset(Point::default());
-                },
-            ));
+                    let index = if let Some((index, p)) = target {
+                        b.usage.location.quota_provider = Some(p);
+                        index
+                    } else {
+                        0
+                    };
+                    b.usage.chart_scroll.scroll_to_top_of_item(index);
+                    b.usage.sub_scroll.scroll_to_top_of_item(index);
+                })
+                .aria_selected(q.window_filter == filter),
+            );
         }
 
-        bar = bar.child(div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(LINE)));
+        bar = bar.child(div().flex_1());
+        if checking_all {
+            return bar.child(
+                txt(copy::checking(), 11.5, SUB)
+                    .h(px(24.))
+                    .line_height(px(24.)),
+            );
+        }
+        bar = bar.child(compact_button(
+            "quota-check-all",
+            copy::check_all(),
+            false,
+            c,
+            |b, _, c| {
+                for p in Provider::ALL {
+                    b.check_subscription(p, c);
+                }
+            },
+        ));
+        bar
+    }
 
+    fn activity_controls(
+        &self,
+        provider: Provider,
+        act: &WindowLocalActivity,
+        c: &Context<Self>,
+    ) -> Div {
+        let q = &self.usage.quota;
+        let mut bar = strip().bg(rgb(SURFACE_DIM));
+        let control_id = |id: &str| {
+            if provider == Provider::Codex {
+                id.to_owned()
+            } else {
+                format!("{id}-{provider:?}")
+            }
+        };
         for (id, group, label) in [
             ("quota-group-repo", BreakdownGroup::Repo, copy::by_repo()),
             (
@@ -445,10 +489,16 @@ impl Board {
             ),
         ] {
             bar = bar.child(
-                compact_button(id, label, q.breakdown_group == group, c, move |b, _, _| {
-                    b.usage.quota.breakdown_group = group;
-                })
-                .debug_selector(move || id.to_owned()),
+                compact_button(
+                    control_id(id),
+                    label,
+                    q.breakdown_group == group,
+                    c,
+                    move |b, _, _| {
+                        b.usage.quota.breakdown_group = group;
+                    },
+                )
+                .aria_selected(q.breakdown_group == group),
             );
         }
 
@@ -467,30 +517,32 @@ impl Board {
             ),
         ] {
             bar = bar.child(
-                compact_button(id, label, q.basis == basis, c, move |b, _, _| {
-                    b.usage.quota.basis = basis;
-                })
-                .debug_selector(move || id.to_owned()),
+                compact_button(
+                    control_id(id),
+                    label,
+                    q.basis == basis,
+                    c,
+                    move |b, _, _| {
+                        b.usage.quota.basis = basis;
+                    },
+                )
+                .aria_selected(q.basis == basis),
             );
         }
 
-        bar = bar.child(div().flex_1());
-        bar = bar.child(compact_button(
-            "quota-check-all",
-            if checking_any {
-                copy::checking()
-            } else {
-                copy::check_all()
-            },
-            false,
-            c,
-            |b, _, c| {
-                for p in Provider::ALL {
-                    b.check_subscription(p, c);
-                }
-            },
-        ));
-        bar
+        if let Some(reason) = &act.basis.fallback_reason {
+            let text = match reason {
+                BasisFallbackReason::UnpricedRecords { count } => copy::fallback_unpriced(*count),
+                BasisFallbackReason::ZeroTotalCost => copy::fallback_zero_cost().into(),
+            };
+            bar = bar.child(tag(text, AMBER).whitespace_normal().max_w_full());
+        }
+        let total = match act.basis.effective {
+            AttributionBasis::EstimatedCost => fmt_cost_opt(act.local_totals.cost_usd),
+            AttributionBasis::Tokens => amount(Some(act.local_totals.tokens)),
+        };
+        bar.child(div().flex_1())
+            .child(txt(fmt(Msg::QuotaTotal, &[("value", &total)]), 11., SUB))
     }
 
     pub(super) fn quota_windows_and_breakdown(
@@ -544,7 +596,7 @@ impl Board {
                     .find(|(_, w)| quota_attribution::window_key(w) == key)
             })
             .unwrap_or(matching[0]);
-        let active_key = quota_attribution::window_key(active_pair.1);
+
         let active_win = active_pair.1.clone();
         let active_reported = quota_attribution::summarize_reported_window(
             &active_win,
@@ -552,16 +604,33 @@ impl Board {
             sample.stale,
             now,
         );
-        let (active_scope, active_dur_badge) =
-            pill_header_parts(active_win.scope.as_deref(), active_win.duration_minutes);
+        let scope_for =
+            |scope: &&str| !scope.eq_ignore_ascii_case(quota_attribution::provider_id(provider));
+        let (active_scope, active_dur_badge) = pill_header_parts(
+            active_win.scope.as_deref().filter(scope_for),
+            active_win.duration_minutes,
+        );
         let active_window_label = match active_scope {
             Some(scope) => format!("{scope} · {active_dur_badge}"),
             None => active_dur_badge,
         };
 
+        let account = sample
+            .account
+            .as_deref()
+            .map(|s| {
+                format!(
+                    "{} {}",
+                    tr(Msg::UsageSubAccount),
+                    s.chars().take(6).collect::<String>()
+                )
+            })
+            .unwrap_or_else(|| tr(Msg::UsageSubCurrentAccount).to_owned());
+        let active_window_label = format!("{active_window_label}  ·  {account}");
+
         // ── Section A: Provider-reported quota window cards ──
         let avail = width - density::PAGE_PAD_X * 2.;
-        let pill_w = if width < 600. {
+        let pill_w = if matching.len() == 1 || (width < 600. && provider != Provider::Codex) {
             avail
         } else {
             ((avail - 8.) / 2.).min(376.)
@@ -581,9 +650,9 @@ impl Board {
                 sample.stale,
                 now,
             );
-            let selected = summary.window_key == active_key;
+            let selected = *orig_idx == active_pair.0;
             let (distinct_scope, dur_badge) =
-                pill_header_parts(win.scope.as_deref(), win.duration_minutes);
+                pill_header_parts(win.scope.as_deref().filter(scope_for), win.duration_minutes);
             let header_summary = match &distinct_scope {
                 Some(scope) => format!("{scope} · {dur_badge}"),
                 None => dur_badge.clone(),
@@ -607,6 +676,13 @@ impl Board {
                 ReportedWindowStatus::Stale => Some(copy::status_stale()),
                 ReportedWindowStatus::Elapsed => Some(copy::status_elapsed()),
                 ReportedWindowStatus::Unavailable | ReportedWindowStatus::Measured => None,
+            };
+            let reached = summary.status == ReportedWindowStatus::Measured
+                && summary.used_percent.is_some_and(|v| v >= 100.);
+            let status_badge = if reached {
+                Some(tr(Msg::QuotaReached))
+            } else {
+                status_badge
             };
             let mut tip_lines = vec![format!("{header_summary} · {used_text}")];
             if let Some(rem) = &rem_text {
@@ -676,6 +752,12 @@ impl Board {
                         b.usage.chart_scroll.scroll_to_top_of_item(pair_index);
                     }
                 })
+                .track_focus(
+                    &self
+                        .usage
+                        .quota
+                        .window_focus(provider, &summary.window_key, c),
+                )
                 .aria_selected(selected)
                 .debug_selector(move || win_dbg.clone())
                 .min_h(px(76.))
@@ -703,7 +785,11 @@ impl Board {
                                 .gap(px(5.))
                                 .child(left_group)
                                 .when_some(status_badge, |r, badge| {
-                                    r.child(tag(badge, AMBER).flex_shrink_0().whitespace_nowrap())
+                                    r.child(
+                                        tag(badge, if reached { RED } else { AMBER })
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap(),
+                                    )
                                 })
                                 .child(
                                     mono(used_text, 11.5, accent)
@@ -786,7 +872,7 @@ impl Board {
             .unwrap_or_else(|| "—".into());
 
         // Clear heading + provenance strip explicitly separating local activity from provider quota.
-        // Keep the `?` help badge pinned to the right so it never orphans onto a second row at 820px.
+        // The same evidence is available via keyboard and pointer.
         let mut prov_items = row()
             .flex_1()
             .min_w_0()
@@ -796,17 +882,17 @@ impl Board {
                 txt(copy::local_section_heading(), 11.5, TEXT_SOFT)
                     .font_weight(FontWeight::SEMIBOLD),
             )
-            .child(txt(copy::local_section_caveat(), 11., MUTED))
-            .child(mono(range_label.clone(), 11., SUB))
-            .child(tag(copy::basis_badge(act.basis.effective), VIOLET));
+            .child(
+                txt(tr(Msg::QuotaScopeNote), 11.5, TEXT_SOFT)
+                    .whitespace_normal()
+                    .max_w_full(),
+            )
+            .child(
+                mono(range_label.clone(), 11., SUB)
+                    .whitespace_normal()
+                    .max_w_full(),
+            );
 
-        if let Some(reason) = &act.basis.fallback_reason {
-            let text = match reason {
-                BasisFallbackReason::UnpricedRecords { count } => copy::fallback_unpriced(*count),
-                BasisFallbackReason::ZeroTotalCost => copy::fallback_zero_cost().into(),
-            };
-            prov_items = prov_items.child(tag(text, AMBER));
-        }
         if let Some(bounds) = &act.bounds {
             if bounds.used_rolling_fallback {
                 prov_items = prov_items.child(tag(copy::rolling_fallback(), AMBER));
@@ -832,7 +918,13 @@ impl Board {
                 MUTED,
             ));
         }
-        let help_tip = copy::provenance_tooltip(provider, &act, &range_label);
+        let expanded = self.usage.quota.activity_details(provider);
+        let help_tip = copy::provenance_tooltip(provider, &act, &format!("{range_label} ({zone})"));
+        let info = format!(
+            "{} · {}",
+            copy::local_section_heading(),
+            tr(Msg::CommonDetails)
+        );
         let prov = row()
             .w_full()
             .flex_none()
@@ -843,22 +935,31 @@ impl Board {
             .bg(rgb(BG))
             .child(prov_items)
             .child(
-                div()
-                    .id(format!("quota-help-{provider:?}"))
-                    .flex_none()
-                    .px(px(5.))
-                    .py(px(1.))
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(rgb(CONTROL_BORDER))
-                    .bg(rgb(RAISED))
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(SUB))
-                    .child("?")
-                    .tooltip(tip(help_tip)),
+                compact_button(
+                    format!("quota-help-{provider:?}"),
+                    tr(Msg::CommonDetails),
+                    expanded,
+                    c,
+                    move |b, _, _| b.usage.quota.toggle_activity_details(provider),
+                )
+                .aria_expanded(expanded)
+                .aria_label(info)
+                .tooltip(tip(help_tip.clone())),
             );
         out = out.child(line()).child(prov);
+        if expanded {
+            let details = format!("{}\n{}", help_tip, tr(Msg::QuotaRounding));
+            out = out.child(
+                txt(details.clone(), 11.5, SUB)
+                    .px(px(density::PAGE_PAD_X))
+                    .py(px(5.))
+                    .w_full()
+                    .whitespace_normal()
+                    .id(format!("quota-source-{provider:?}"))
+                    .role(Role::Label)
+                    .aria_label(details),
+            );
+        }
 
         match act.status {
             LocalActivityStatus::DurationUnavailable => {
@@ -910,7 +1011,8 @@ impl Board {
         {
             out = out.child(self.quota_sessions(provider, &act, c));
         }
-        out.child(self.quota_breakdown_table(provider, &act, width, c))
+        out.child(self.activity_controls(provider, &act, c))
+            .child(self.quota_breakdown_table(provider, &act, width, c))
     }
 
     fn quota_sessions(
@@ -919,6 +1021,14 @@ impl Board {
         act: &WindowLocalActivity,
         c: &Context<Self>,
     ) -> Div {
+        let expanded = self.usage.quota.activity_details(provider);
+        let units = |n| {
+            if expanded {
+                exact_amount(Some(n))
+            } else {
+                amount(Some(n))
+            }
+        };
         let totals = &act.local_sessions;
         let denominator = act.local_totals.tokens;
         let complete =
@@ -935,28 +1045,20 @@ impl Board {
             .gap(px(7.))
             .child(txt(tr(Msg::QuotaSessions), 12., TEXT).font_weight(FontWeight::SEMIBOLD))
             .child(mono(
-                format!(
-                    "{} {}",
-                    exact_amount(Some(denominator)),
-                    tr(Msg::UsageTableTokensLower)
-                ),
+                format!("{} {}", units(denominator), tr(Msg::UsageTableTokensLower)),
                 11.,
                 SUB,
             ));
         if !complete {
             header = header.child(tag(tr(Msg::QuotaPartial), AMBER));
         }
-        out = out.child(header).child(
-            txt(tr(Msg::QuotaScopeNote), 11., SUB)
-                .w_full()
-                .whitespace_normal(),
-        );
+        out = out.child(header);
         let amount = |tokens: i64| {
-            let mut label = exact_amount(Some(tokens));
+            let mut label = units(tokens);
             if complete && denominator > 0 {
                 label.push_str(&format!(
-                    " · {:.1}%",
-                    tokens as f64 * 100. / denominator as f64
+                    " · {}",
+                    fmt_share(tokens as f64 * 100. / denominator as f64)
                 ));
             }
             label
@@ -976,9 +1078,16 @@ impl Board {
                 .filter(|s| item.matches(s));
             let id = format!("quota-session-{provider:?}-{idx}");
             let numbers = amount(item.tokens);
+            let short_id = item.id.chars().take(8).collect::<String>();
             let label = linked.map_or_else(
-                || format!("{source} · {}", item.id),
-                |s| format!("{} · {}", session_label(s), s.id),
+                || format!("{source} · {short_id}"),
+                |s| {
+                    if s.name() == s.id {
+                        format!("{source} · {short_id}")
+                    } else {
+                        session_label(s)
+                    }
+                },
             );
             if let Some(session) = linked {
                 let key = (session.source.clone(), session.id.clone());
@@ -989,8 +1098,10 @@ impl Board {
                 }
                 let origin = focus.clone();
                 let ax = format!(
-                    "{} · {source} · {label} · {numbers}",
-                    tr(Msg::DetailSessionDetail)
+                    "{} · {source} · {label} · {numbers} · {} {}",
+                    tr(Msg::DetailSessionDetail),
+                    exact_amount(Some(item.tokens)),
+                    tr(Msg::UsageTableTokensLower)
                 );
                 out = out.child(
                     raw_control(id.clone(), ax.clone(), false, c, move |b, w, c| {
@@ -1040,7 +1151,10 @@ impl Board {
                     .child(mono(amount(rest), 11., SUB)),
             );
         }
-        if complete && let Some([input, read, output]) = totals.components {
+        if expanded
+            && complete
+            && let Some([input, read, output]) = totals.components
+        {
             out = out.child(
                 row()
                     .w_full()
@@ -1078,8 +1192,12 @@ impl Board {
         let show_tokens = width >= 520.;
         let show_branch = width >= 960.;
         let bar_w = if width >= 980. { 72. } else { 52. };
-        let share_w = if width >= 940. { 88. } else { 78. };
-        let tok_w = 72.;
+        let share_w = 116.;
+        let tok_w = if self.usage.quota.activity_details(provider) {
+            106.
+        } else {
+            72.
+        };
         let cost_w = if width >= 940. { 84. } else { 76. };
 
         let mut header = row()
@@ -1106,7 +1224,7 @@ impl Board {
             header = header.child(div().w(px(bar_w)).flex_none());
         }
         header = header.child(
-            txt(copy::col_local_share(), 11., SUB)
+            txt(copy::basis_badge(act.basis.effective), 11., VIOLET)
                 .w(px(share_w))
                 .flex_none()
                 .text_right()
@@ -1139,6 +1257,7 @@ impl Board {
             .child(header)
             .child(line());
         let bounds = act.bounds.clone();
+        let share_title = copy::basis_badge(act.basis.effective);
 
         if by_folder {
             for (idx, folder) in act.folders.iter().enumerate() {
@@ -1146,6 +1265,7 @@ impl Board {
                     provider,
                     idx,
                     folder,
+                    share_title,
                     bounds.clone(),
                     (show_bar, show_tokens, bar_w, share_w, tok_w, cost_w),
                     c,
@@ -1165,6 +1285,7 @@ impl Board {
                     r_idx,
                     repo,
                     expanded,
+                    share_title,
                     bounds.clone(),
                     (show_bar, show_tokens, bar_w, share_w, tok_w, cost_w),
                     c,
@@ -1177,6 +1298,7 @@ impl Board {
                             wt_idx,
                             repo.kind == RepoBucketKind::Repository,
                             wt,
+                            share_title,
                             bounds.clone(),
                             (
                                 show_bar,
@@ -1204,6 +1326,7 @@ impl Board {
         r_idx: usize,
         repo: &RepoBreakdown,
         expanded: bool,
+        share_title: &'static str,
         bounds: Option<quota_attribution::WindowBounds>,
         cols: (bool, bool, f32, f32, f32, f32),
         c: &Context<Self>,
@@ -1235,11 +1358,15 @@ impl Board {
         };
 
         let share_str = fmt_share(repo.local_share_percent);
-        let tok_str = amount(Some(repo.tokens));
+        let tok_str = if self.usage.quota.activity_details(provider) {
+            exact_amount(Some(repo.tokens))
+        } else {
+            amount(Some(repo.tokens))
+        };
         let cost_str = fmt_cost_opt(repo.cost_usd);
         let mut tooltip_lines = vec![format!(
             "{name} · {} {share_str} · {} {} · {}",
-            copy::col_local_share(),
+            share_title,
             exact_amount(Some(repo.tokens)),
             copy::col_tokens(),
             cost_str
@@ -1281,7 +1408,7 @@ impl Board {
         let repo_dbg = repo_id_str.clone();
         let mut click_row = raw_control(
             repo_id_str,
-            format!("{name} {share_str} {}", copy::col_local_share()),
+            format!("{name} {share_str} {}", share_title),
             false,
             c,
             move |b, w, c| {
@@ -1402,6 +1529,7 @@ impl Board {
         wt_idx: usize,
         is_git_repo: bool,
         wt: &WorktreeBreakdown,
+        share_title: &'static str,
         bounds: Option<quota_attribution::WindowBounds>,
         cols: (bool, bool, bool, f32, f32, f32, f32),
         c: &Context<Self>,
@@ -1423,13 +1551,17 @@ impl Board {
         };
 
         let share_str = fmt_share(wt.local_share_percent);
-        let tok_str = amount(Some(wt.tokens));
+        let tok_str = if self.usage.quota.activity_details(provider) {
+            exact_amount(Some(wt.tokens))
+        } else {
+            amount(Some(wt.tokens))
+        };
         let cost_str = fmt_cost_opt(wt.cost_usd);
 
         let mut tip_parts = vec![format!(
             "{} · {} {share_str} · {} {} · {}",
             wt.worktree_name,
-            copy::col_local_share(),
+            share_title,
             exact_amount(Some(wt.tokens)),
             copy::col_tokens(),
             cost_str
@@ -1474,11 +1606,7 @@ impl Board {
         let wt_dbg = wt_id_str.clone();
         let mut click_row = raw_control(
             wt_id_str,
-            format!(
-                "{} {share_str} {}",
-                wt.worktree_name,
-                copy::col_local_share()
-            ),
+            format!("{} {share_str} {}", wt.worktree_name, share_title),
             false,
             c,
             move |b, w, c| {
@@ -1576,6 +1704,7 @@ impl Board {
         provider: Provider,
         idx: usize,
         folder: &FolderBreakdown,
+        share_title: &'static str,
         bounds: Option<quota_attribution::WindowBounds>,
         cols: (bool, bool, f32, f32, f32, f32),
         c: &Context<Self>,
@@ -1597,12 +1726,16 @@ impl Board {
         };
 
         let share_str = fmt_share(folder.local_share_percent);
-        let tok_str = amount(Some(folder.tokens));
+        let tok_str = if self.usage.quota.activity_details(provider) {
+            exact_amount(Some(folder.tokens))
+        } else {
+            amount(Some(folder.tokens))
+        };
         let cost_str = fmt_cost_opt(folder.cost_usd);
 
         let mut tip_parts = vec![format!(
             "{name} · {} {share_str} · {} {} · {}",
-            copy::col_local_share(),
+            share_title,
             exact_amount(Some(folder.tokens)),
             copy::col_tokens(),
             cost_str
@@ -1643,7 +1776,7 @@ impl Board {
         let folder_dbg = folder_id_str.clone();
         let mut click_row = raw_control(
             folder_id_str,
-            format!("{name} {share_str} {}", copy::col_local_share()),
+            format!("{name} {share_str} {}", share_title),
             false,
             c,
             move |b, w, c| {
@@ -2422,22 +2555,19 @@ mod tests {
         );
 
         // Toggle By Folder and verify flat folder rows appear within width.
-        let folder_btn = cx.debug_bounds("quota-group-folder").unwrap();
-        cx.simulate_click(folder_btn.center(), Modifiers::default());
+        click_in_sub(&mut cx, &mut app, &board, "quota-group-folder");
         draw(&mut cx);
         let folder0 = cx.debug_bounds("quota-folder-Codex-0").unwrap();
         assert!(folder0.right() <= px(width + 1.));
 
         // Toggle Tokens basis and switch back to By Repo.
-        let tok_btn = cx.debug_bounds("quota-basis-tokens").unwrap();
-        cx.simulate_click(tok_btn.center(), Modifiers::default());
+        click_in_sub(&mut cx, &mut app, &board, "quota-basis-tokens");
         draw(&mut cx);
         assert_eq!(
             app.read(|c| board.read(c).usage.quota.basis),
             AttributionBasis::Tokens
         );
-        let repo_btn = cx.debug_bounds("quota-group-repo").unwrap();
-        cx.simulate_click(repo_btn.center(), Modifiers::default());
+        click_in_sub(&mut cx, &mut app, &board, "quota-group-repo");
         draw(&mut cx);
 
         // Click Repo row to drill down into Projects & Sessions (Worktrees view),
@@ -2472,6 +2602,39 @@ mod tests {
                 "returning to Subscriptions must preserve Copilot sample"
             );
         });
+    }
+
+    #[core::prelude::v1::test]
+    fn quota_months_and_local_offsets_are_explicit() {
+        for days in 28..=31 {
+            assert!(WindowFilter::Monthly.matches(Some(days * 1440)));
+        }
+        for mins in [
+            None,
+            Some(300),
+            Some(10080),
+            Some(27 * 1440),
+            Some(32 * 1440),
+        ] {
+            assert!(!WindowFilter::Monthly.matches(mins));
+        }
+        let ms = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .timestamp_millis()
+        };
+        let range = fmt_range(
+            ms("2026-12-31T14:00:00Z"),
+            ms("2026-12-31T16:00:00Z"),
+            chrono_tz::Asia::Seoul,
+        );
+        assert_eq!(range, "2026-12-31 23:00 +09:00 – 2027-01-01 01:00 +09:00");
+        let dst = fmt_range(
+            ms("2026-11-01T05:30:00Z"),
+            ms("2026-11-01T06:30:00Z"),
+            chrono_tz::America::New_York,
+        );
+        assert!(dst.contains("-04:00") && dst.contains("-05:00"));
     }
 
     #[core::prelude::v1::test]
@@ -2731,6 +2894,96 @@ mod tests {
                 Some("Codex:10080")
             );
         });
+    }
+
+    #[core::prelude::v1::test]
+    fn quota_alert_crosses_search_and_period_without_stealing_the_selection() {
+        for (width, height) in [(820., 540.), (1020., 700.), (1060., 760.), (1440., 900.)] {
+            let mut app = TestAppContext::single();
+            app.update(gpui::init);
+            let window = app.open_window(size(px(width), px(height)), |w, c| {
+                let feed = c.new(|_| Feed::new());
+                let updater = c.new(|_| update::Updater::new());
+                let mut b = Board::new(w, c, &feed, &updater);
+                seed_board(&mut b);
+                b.usage.quota.window_filter = WindowFilter::Weekly;
+                b.usage
+                    .quota
+                    .set_selected_window(Provider::Codex, "Codex:10080".into());
+                b.usage.location.quota_provider = Some(Provider::Codex);
+                b.usage_search.update(c, |s, c| s.set_value("codex", w, c));
+                b.reduced = true;
+                b
+            });
+            let board = window.root(&mut app).unwrap();
+            let mut cx = VisualTestContext::from_window(window.into(), &app);
+            draw(&mut cx);
+            draw(&mut cx);
+            assert!(cx.debug_bounds("quota-win-Copilot-2").is_none());
+            let alert = cx.debug_bounds("quota-priority").unwrap();
+            let weekly = cx.debug_bounds("quota-filter-weekly").unwrap();
+            assert!(alert.bottom() <= weekly.top() && alert.right() <= px(width));
+            cx.simulate_click(weekly.center(), Modifiers::default());
+            draw(&mut cx);
+            cx.simulate_keystrokes("shift-tab shift-tab shift-tab");
+            draw(&mut cx);
+            app.read(|c| {
+                let u = &board.read(c).usage;
+                assert_eq!(u.location.quota_provider, Some(Provider::Codex));
+                assert_eq!(u.quota.window_filter, WindowFilter::Weekly);
+            });
+            cx.simulate_keystrokes("enter");
+            cx.simulate_event(KeyUpEvent {
+                keystroke: Keystroke::parse_with_os("enter", app.read(|c| c.platform_info().os))
+                    .unwrap(),
+            });
+            draw(&mut cx);
+            draw(&mut cx);
+            cx.update(|w, c| {
+                board.update(c, |b, c| {
+                    assert_eq!(b.usage.location.quota_provider, Some(Provider::Copilot));
+                    assert_eq!(b.usage.quota.window_filter, WindowFilter::All);
+                    assert!(b.usage_search.read(c).value().is_empty());
+                    assert_eq!(
+                        b.usage.quota.selected_window(Provider::Codex),
+                        Some("Codex:10080")
+                    );
+                    assert_eq!(
+                        b.usage.quota.selected_window(Provider::Copilot),
+                        Some("Premium:44640")
+                    );
+                    assert!(
+                        b.usage
+                            .quota
+                            .window_focus(Provider::Copilot, "Premium:44640", c)
+                            .is_focused(w)
+                    );
+                })
+            });
+            let target = cx.debug_bounds("quota-win-Copilot-2").unwrap();
+            let list = cx.debug_bounds("quota-lists").unwrap();
+            println!(
+                "quota {width}x{height} alert={alert:?}, weekly={weekly:?}, target={target:?}, list={list:?}"
+            );
+            assert!(target.top() >= list.top() && target.bottom() <= list.bottom());
+            assert!(cx.debug_bounds("quota-condensed-Copilot").is_some());
+            assert!(cx.debug_bounds("quota-traj-plot-Copilot").is_none());
+            let before = app.read(|c| board.read(c).usage.chart_scroll.offset());
+            cx.simulate_keystrokes("home");
+            draw(&mut cx);
+            app.read(|c| {
+                let usage = &board.read(c).usage;
+                assert_eq!(usage.sub_scroll.offset().y, px(0.));
+                assert_eq!(usage.chart_scroll.offset(), before);
+            });
+            let monthly = cx.debug_bounds("quota-filter-monthly").unwrap();
+            cx.simulate_click(monthly.center(), Modifiers::default());
+            draw(&mut cx);
+            draw(&mut cx);
+            assert!(cx.debug_bounds("quota-win-Codex-1").is_none());
+            let target = cx.debug_bounds("quota-win-Copilot-2").unwrap();
+            assert!(list.contains(&target.center()));
+        }
     }
 
     #[core::prelude::v1::test]

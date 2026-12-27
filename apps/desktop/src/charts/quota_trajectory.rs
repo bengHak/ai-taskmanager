@@ -86,9 +86,25 @@ impl Reading {
     }
 }
 
-pub struct WindowTab {
-    pub key: String,
-    pub label: String,
+/// Never round a positive reading to zero or a near-limit reading to exhaustion.
+pub(crate) fn percent_value(v: f64) -> String {
+    let rounded = format!("{v:.1}");
+    match rounded.as_str() {
+        "0.0" if v > 0. => "<0.1".into(),
+        "100.0" if v < 100. => ">99.9".into(),
+        _ => rounded,
+    }
+}
+
+/// Provider readings use the same scale in both panes. A forecast has its own tone.
+pub(crate) fn measured_tone(pct: f64) -> u32 {
+    if pct >= 100. {
+        RED
+    } else if pct >= 80. {
+        AMBER
+    } else {
+        ACCENT
+    }
 }
 
 const PLOT_TOP: f32 = 8.;
@@ -113,22 +129,19 @@ fn format_clock_short(ts_sec: i64, span_minutes: i64) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
-fn format_countdown_short(delta_sec: i64) -> String {
-    copy::countdown_short(delta_sec)
-}
-
-fn curve_tone(traj: &QuotaTrajectory) -> u32 {
-    if let Some(ex) = traj.projection.projected_exhaustion_sec
-        && ex < traj.window_end_sec
-    {
-        return RED;
-    }
-    if let Some(last) = traj.points.iter().rev().find(|p| !p.stale)
-        && (last.used_percent >= 80.0 || last.used_percent > traj.elapsed_fraction * 100.0 + 12.0)
-    {
-        return AMBER;
-    }
-    ACCENT
+/// Keep each annotation over its own time coordinate. Near an edge, shift the
+/// text inside the plot. Use a second lane only if the two labels would collide.
+fn annotation_positions(width: f32, now: f32, end: Option<f32>) -> (f32, Option<(f32, bool)>) {
+    let anchor =
+        |x: f32, span: f32| (x.clamp(0., 1.) * width - span / 2.).clamp(0., (width - span).max(0.));
+    let current = anchor(now, 100.);
+    (
+        current,
+        end.map(|f| {
+            let x = anchor(f, 110.);
+            (x, x < current + 104.)
+        }),
+    )
 }
 
 /// Emit glowing phosphor micro-particles along the verified trajectory curve and gradient ribbon.
@@ -249,8 +262,8 @@ fn traj_hash(provider: Provider, window_key: &str, traj: &QuotaTrajectory) -> u6
 pub(crate) fn render_quota_trajectory(
     provider: Provider,
     state: &mut QuotaChartState,
-    tabs: &[WindowTab],
-    active_window_badge: Option<&str>,
+    checked: i64,
+    active_window_badge: &str,
     active_key: &str,
     reading: Reading,
     trajectory: Option<&QuotaTrajectory>,
@@ -262,34 +275,16 @@ pub(crate) fn render_quota_trajectory(
 ) -> Div {
     let now = Instant::now();
 
-    // Header row with active window badge (or optional tabs) + opt-in local overlay + 15m auto-track.
     let mut header = row()
-        .gap(px(6.))
+        .gap(px(7.))
         .flex_wrap()
-        .child(txt(copy::trajectory_title(), 12., TEXT).font_weight(FontWeight::SEMIBOLD));
-
-    if tabs.is_empty() {
-        if let Some(badge) = active_window_badge {
-            header = header.child(tag(badge.to_owned(), ACCENT));
-        }
-    } else {
-        for tab in tabs {
-            let on = tab.key == active_key;
-            let tab_key = tab.key.clone();
-            header = header.child(chart_pill(
-                format!("quota-win-{provider:?}-{}", tab.key),
-                tab.label.clone(),
-                on,
-                c,
-                move |b, _, _| {
-                    b.usage.quota_chart_mut(provider).selected_window = Some(tab_key.clone());
-                    b.usage.quota_chart_mut(provider).hovered_point = None;
-                },
-            ));
-        }
-    }
-    header = header.child(div().flex_1());
-
+        .child(
+            txt(active_window_badge.to_owned(), 12.5, TEXT)
+                .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_normal()
+                .max_w_full(),
+        )
+        .child(div().flex_1());
     let overlay_on = state.show_local_overlay;
     let active_options = overlay_on || state.bg_auto_track;
     let options_label = format!(
@@ -361,10 +356,34 @@ pub(crate) fn render_quota_trajectory(
             .border_color(rgb(BORDER_SUBTLE))
             .child(header)
             .children(notice)
-            .child(txt(copy::trajectory_bounds_unavailable(), 11.5, SUB));
+            .when_some(
+                match reading {
+                    Reading::Current(v) => Some(v),
+                    _ => None,
+                },
+                |d, v| {
+                    d.child(txt(
+                        format!(
+                            "{} · {}",
+                            fmt(Msg::UsageSubPctUsed, &[("pct", &percent_value(v))]),
+                            fmt(Msg::UsageQuotaPctLeft, &[("pct", &percent_value(100. - v))])
+                        ),
+                        12.,
+                        measured_tone(v),
+                    ))
+                },
+            )
+            .child(
+                txt(copy::trajectory_bounds_unavailable(), 11.5, SUB)
+                    .whitespace_normal()
+                    .max_w_full(),
+            );
     };
 
-    let line_color = if verified { curve_tone(traj) } else { MUTED };
+    let line_color = match reading {
+        Reading::Current(v) => measured_tone(v),
+        _ => MUTED,
+    };
     let budget = crate::charts::morph::budget_for_width(width);
     let key = traj_hash(provider, active_key, traj);
     state.morph.sync(
@@ -381,7 +400,7 @@ pub(crate) fn render_quota_trajectory(
         w.request_animation_frame();
     }
 
-    // Projection status pill
+    // Keep the state of the forecast separate from the observed percentage.
     let (proj_label, proj_color) = match traj.projection.kind {
         ProjectionKind::Unavailable => (copy::trajectory_empty().to_owned(), SUB),
         ProjectionKind::TooEarly => (tr(Msg::QuotaInsufficient).to_owned(), SUB),
@@ -390,9 +409,8 @@ pub(crate) fn render_quota_trajectory(
             if let Some(ex_sec) = traj.projection.projected_exhaustion_sec
                 && ex_sec < traj.window_end_sec
             {
-                let early = format_countdown_short(traj.window_end_sec - ex_sec);
-                let at_str = format_clock_short(ex_sec, traj.duration_minutes);
-                (copy::trajectory_est_exhaust(&at_str, &early), RED)
+                let at_str = format_clock_short(ex_sec, i64::MAX);
+                (format!("{} · {at_str}", tr(Msg::QuotaExpected)), AMBER)
             } else if let Some(end_pct) = traj.projection.projected_end_percent {
                 (copy::trajectory_projected_reset(end_pct), GREEN)
             } else {
@@ -401,44 +419,113 @@ pub(crate) fn render_quota_trajectory(
         }
     };
 
-    let sample_meta = if traj.rollout_count > 0 {
-        copy::trajectory_samples_breakdown(traj.points.len(), traj.rpc_count, traj.rollout_count)
+    let reached = matches!(reading, Reading::Current(v) if v >= 100.);
+    let (proj_label, proj_color) = if reached {
+        (tr(Msg::QuotaReached).to_owned(), RED)
     } else {
-        traj.points.len().to_string()
+        (proj_label, proj_color)
     };
-
-    // The curve can morph between windows. Its labels must agree with the
-    // selected card, reset and forecast even on the first frame of a switch.
-    // An older history point cannot substitute for a missing current reading.
-    let used = match reading {
-        Reading::Current(v) => format!("{v:.1}%"),
-        _ => "—".to_owned(),
-    };
+    let evidence = fmt(
+        Msg::QuotaEvidence,
+        &[
+            ("rpc", &traj.rpc_count.to_string()),
+            ("logs", &traj.rollout_count.to_string()),
+        ],
+    );
     let elapsed = format!("{:.1}%", traj.elapsed_fraction * 100.);
-    let kpi_strip = row()
-        .debug_selector(|| format!("quota-kpis-{provider:?}-{active_key}-{used}-{elapsed}"))
-        .gap(px(16.))
-        .flex_wrap()
-        .child(
+    let mut summary = col().gap(px(4.));
+    if let Reading::Current(v) = reading {
+        let used = format!("{}%", percent_value(v));
+        let remaining = fmt(
+            Msg::UsageQuotaPctLeft,
+            &[("pct", &percent_value((100. - v).max(0.)))],
+        );
+        let reset = fmt(
+            Msg::UsageQuotaResetAtLine,
+            &[("ts", &format_clock_short(traj.window_end_sec, i64::MAX))],
+        );
+        summary = summary.child(
             row()
-                .gap(px(6.))
-                .child(txt(copy::trajectory_used_label(), 11., SUB))
-                .child(mono(used, 16., line_color).font_weight(FontWeight::SEMIBOLD)),
-        )
-        .child(
-            row()
-                .gap(px(6.))
-                .child(txt(copy::trajectory_elapsed_label(), 11., SUB))
-                .child(mono(elapsed, 13., TEXT).font_weight(FontWeight::MEDIUM)),
-        )
-        .child(
-            row()
-                .gap(px(6.))
-                .child(txt(copy::trajectory_samples_label(), 11., SUB))
-                .child(mono(sample_meta, 11.5, SUB)),
-        )
-        .child(div().flex_1())
-        .child(status_pill(proj_label, proj_color, true));
+                .debug_selector(|| format!("quota-kpis-{provider:?}-{active_key}-{used}-{elapsed}"))
+                .gap(px(12.))
+                .flex_wrap()
+                .child(
+                    row()
+                        .gap(px(5.))
+                        .child(txt(copy::trajectory_used_label(), 11.5, SUB))
+                        .child(mono(used, 16., line_color).font_weight(FontWeight::SEMIBOLD)),
+                )
+                .child(txt(remaining, 12., TEXT_SOFT))
+                .child(
+                    txt(proj_label, 12., proj_color)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .max_w_full()
+                        .whitespace_normal(),
+                )
+                .child(txt(reset, 11.5, TEXT_SOFT)),
+        );
+    }
+    if state.options_open {
+        let mut details = format!(
+            "{evidence} · {} {}",
+            tr(Msg::UsageSubLastChecked),
+            chrono::DateTime::from_timestamp(checked, 0)
+                .map(|at| at
+                    .with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M %:z")
+                    .to_string())
+                .unwrap_or_else(|| "—".into())
+        );
+        if verified && !reached {
+            let method = if traj.projection.sample_count >= 2 {
+                fmt(
+                    Msg::QuotaMethod,
+                    &[("n", &traj.projection.sample_count.to_string())],
+                )
+            } else {
+                tr(Msg::QuotaRequirements).to_owned()
+            };
+            details.push_str(&format!("\n{method}"));
+            if let Some(ex) = traj
+                .projection
+                .projected_exhaustion_sec
+                .filter(|ex| *ex < traj.window_end_sec)
+            {
+                details.push_str(&format!(
+                    " · {}",
+                    fmt(
+                        Msg::UsageEarly,
+                        &[("gap", &copy::countdown_short(traj.window_end_sec - ex))]
+                    )
+                ));
+            }
+        }
+        summary = summary.child(
+            txt(details.clone(), 11.5, SUB)
+                .whitespace_normal()
+                .w_full()
+                .id(format!("quota-evidence-{provider:?}"))
+                .role(Role::Label)
+                .aria_label(details),
+        );
+    }
+    let collapsed = traj.points.len() < 2 && !state.options_open && !overlay_on;
+    if collapsed {
+        return col()
+            .mx(px(14.))
+            .my(px(5.))
+            .px(px(10.))
+            .py(px(6.))
+            .gap(px(3.))
+            .rounded(px(7.))
+            .bg(rgb(SURFACE))
+            .border_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .debug_selector(move || format!("quota-condensed-{provider:?}"))
+            .child(header)
+            .children(notice)
+            .child(summary);
+    }
 
     // Immutable canvas payload (compact height on <960px keeps layout crisp without crushing plot)
     let short = f32::from(w.viewport_size().height) <= 620.;
@@ -548,16 +635,7 @@ pub(crate) fn render_quota_trajectory(
                     .filter(|(_, p)| !p.stale)
                     .collect();
 
-                if fresh.len() == 1 && verified {
-                    let (_, pt) = fresh[0];
-                    // Faint dotted anchor from window start to 1st observation (prior path unobserved).
-                    let mut anchor = PathBuilder::stroke(px(1.1)).dash_array(&[px(2.0), px(3.0)]);
-                    anchor.move_to(xy(0.0, 0.0));
-                    anchor.line_to(xy(pt.elapsed_fraction as f32, pt.used_percent as f32));
-                    if let Ok(path) = anchor.build() {
-                        w.paint_path(path, rgba_with_alpha(line_color, 0.36 * target_opacity));
-                    }
-                } else if fresh.len() >= 2 {
+                if fresh.len() >= 2 {
                     // Vertical linear gradient fill under observed segment (reference video signature!)
                     let mut area = PathBuilder::fill();
                     let first = xy(
@@ -602,9 +680,13 @@ pub(crate) fn render_quota_trajectory(
                 if matches!(
                     proj_kind,
                     ProjectionKind::SingleSampleWindowAvg | ProjectionKind::RecentBurnRate
-                ) && let Some(&(_, last_pt)) = fresh.last()
+                ) && let Reading::Current(value) = reading
                 {
-                    let start_p = xy(last_pt.elapsed_fraction as f32, last_pt.used_percent as f32);
+                    // The forecast uses the current RPC reading even if a rollout is newer.
+                    let start_p = xy(
+                        (checked - w_start) as f32 / (w_end - w_start) as f32,
+                        value as f32,
+                    );
                     let end_p = if let Some(ex) = proj_ex
                         && ex < w_end
                         && w_end > w_start
@@ -616,6 +698,17 @@ pub(crate) fn render_quota_trajectory(
                     };
                     if let Some(end_p) = end_p {
                         let mut ray = PathBuilder::stroke(px(1.5)).dash_array(&[px(5.0), px(4.0)]);
+                        if proj_ex.is_some_and(|ex| ex < w_end) {
+                            paint_circle_quad(
+                                w,
+                                origin,
+                                f32::from(end_p.x - origin.x),
+                                PLOT_TOP,
+                                3.,
+                                proj_color,
+                                target_opacity,
+                            );
+                        }
                         ray.move_to(start_p);
                         ray.line_to(end_p);
                         if let Ok(path) = ray.build() {
@@ -737,31 +830,61 @@ pub(crate) fn render_quota_trajectory(
             .text_right()
         }));
 
-    // X-axis window start / Now / Reset labels
     let x_axis = row()
         .pl(px(36.))
+        .justify_between()
         .child(mono(
-            format_clock_short(traj.window_start_sec, traj.duration_minutes),
-            10.,
-            MUTED,
+            format_clock_short(w_start, traj.duration_minutes),
+            10.5,
+            SUB,
         ))
-        .child(div().flex_1())
         .child(mono(
-            format!(
-                "┆ {} · {}",
-                copy::trajectory_now(),
-                format_clock_short(traj.now_sec, traj.duration_minutes)
-            ),
-            10.,
-            TEXT_SOFT,
-        ))
-        .child(div().flex_1())
-        .child(mono(
-            format_clock_short(traj.window_end_sec, traj.duration_minutes),
-            10.,
-            MUTED,
+            format_clock_short(w_end, traj.duration_minutes),
+            10.5,
+            SUB,
         ));
-
+    let current = (w_start..w_end).contains(&clock_sec);
+    let projected = proj_ex
+        .filter(|&t| verified && t > clock_sec && t < w_end)
+        .map(|t| (t - w_start) as f32 / (w_end - w_start) as f32);
+    let axis_width = width - 28. - 2. - if short { 12. } else { 20. } - 36.;
+    let (at, forecast) = annotation_positions(axis_width, elapsed_frac, projected);
+    let stack = forecast.is_some_and(|(_, overlap)| overlap);
+    let annotations = div()
+        .relative()
+        .ml(px(36.))
+        .h(px(if stack { 30. } else { 15. }))
+        .flex_none()
+        .child(
+            txt(
+                format!(
+                    "{} {}",
+                    copy::trajectory_now(),
+                    format_clock_short(clock_sec, 1)
+                ),
+                11.,
+                TEXT_SOFT,
+            )
+            .debug_selector(move || format!("quota-now-{provider:?}"))
+            .absolute()
+            .bottom_0()
+            .left(px(at))
+            .w(px(100.))
+            .text_center()
+            .whitespace_nowrap(),
+        )
+        .when_some(forecast, |d, (x, _)| {
+            d.child(
+                txt(tr(Msg::QuotaForecast), 11., proj_color)
+                    .debug_selector(move || format!("quota-end-{provider:?}"))
+                    .absolute()
+                    .top_0()
+                    .left(px(x))
+                    .w(px(110.))
+                    .text_center()
+                    .whitespace_nowrap(),
+            )
+        });
     // Bottom reading strip or legend
     let footer = if let Some(idx) = state.hovered_point
         && let Some(pt) = traj.points.get(idx)
@@ -799,9 +922,24 @@ pub(crate) fn render_quota_trajectory(
             .into_any_element()
     } else {
         row()
-            .gap(px(12.))
+            .gap(px(10.))
             .flex_wrap()
             .items_center()
+            .child(txt(
+                format!("{} {elapsed}", copy::trajectory_elapsed_label()),
+                11.,
+                TEXT_SOFT,
+            ))
+            .when(
+                proj_end.is_some() && matches!(proj_kind, ProjectionKind::RecentBurnRate),
+                |r| {
+                    r.child(txt(
+                        format!("– – {}", tr(Msg::QuotaProjection)),
+                        10.5,
+                        proj_color,
+                    ))
+                },
+            )
             .child(txt(
                 format!("--- {}", copy::trajectory_even_pace()),
                 10.5,
@@ -840,7 +978,8 @@ pub(crate) fn render_quota_trajectory(
         .border_color(rgb(BORDER_SUBTLE))
         .child(header)
         .children(notice)
-        .when(verified, |card| card.child(kpi_strip))
+        .child(summary)
+        .when(current, |d| d.child(annotations))
         .child(
             row()
                 .gap_0()
@@ -863,6 +1002,43 @@ pub(crate) fn render_quota_trajectory(
 mod tests {
     use super::{Msg, Reading, quota_y, tr};
     use aitm::usage::{quota_attribution::summarize_reported_window, subscriptions::Window};
+
+    #[test]
+    fn quota_endpoints_are_never_implied_by_rounding() {
+        for (value, label) in [
+            (0., "0.0"),
+            (0.01, "<0.1"),
+            (53., "53.0"),
+            (99.99, ">99.9"),
+            (100., "100.0"),
+        ] {
+            assert_eq!(super::percent_value(value), label);
+        }
+    }
+
+    #[test]
+    fn quota_annotations_fit_at_cycle_edges_and_rapid_exhaustion() {
+        for width in [398., 454., 705.] {
+            for (now, end) in [
+                (0., 0.0001),
+                (0.058, 0.103),
+                (0.2, 0.86),
+                (0.96, 0.9999),
+                (0.999, 1.),
+            ] {
+                let (x, forecast) = super::annotation_positions(width, now, Some(end));
+                let (y, stacked) = forecast.unwrap();
+                assert!(x >= 0. && x + 100. <= width && y >= 0. && y + 110. <= width);
+                assert!(stacked || x + 104. <= y);
+                assert!((x..=x + 100.).contains(&(now * width)));
+                assert!((y..=y + 110.).contains(&(end * width)));
+                println!(
+                    "plot {width} current {now} -> {x}, forecast {end} -> {y}, two rows {stacked}"
+                );
+            }
+            assert!(super::annotation_positions(width, 0.5, None).1.is_none());
+        }
+    }
 
     #[test]
     fn current_previous_missing_and_reset_are_distinct_in_every_locale() {

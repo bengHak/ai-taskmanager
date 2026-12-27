@@ -211,25 +211,6 @@ pub fn trajectory_projected_reset(pct: f64) -> String {
     let pct_s = format!("{:.0}", pct.clamp(0.0, 100.0));
     fmt(Msg::ChartsTrajectoryProjectedReset, &[("pct", &pct_s)])
 }
-pub fn trajectory_est_exhaust(time: &str, remaining: &str) -> String {
-    fmt(
-        Msg::ChartsTrajectoryEstExhaust,
-        &[("time", time), ("remaining", remaining)],
-    )
-}
-pub fn trajectory_samples_breakdown(total: usize, rpc: usize, rollout: usize) -> String {
-    let total_s = total.to_string();
-    let rpc_s = rpc.to_string();
-    let rollout_s = rollout.to_string();
-    fmt(
-        Msg::ChartsTrajectorySamplesBreakdown,
-        &[
-            ("total", &total_s),
-            ("rpc", &rpc_s),
-            ("rollout", &rollout_s),
-        ],
-    )
-}
 pub fn countdown_short(delta_sec: i64) -> String {
     let mins = (delta_sec.max(0) + 59) / 60;
     if mins >= 1440 {
@@ -263,10 +244,6 @@ pub fn trajectory_elapsed_label() -> &'static str {
 pub fn trajectory_used_label() -> &'static str {
     tr(Msg::ChartsTrajectoryUsed)
 }
-pub fn trajectory_samples_label() -> &'static str {
-    tr(Msg::ChartsTrajectorySamples)
-}
-
 // --- Chart 2-2: Session 3D Cluster Scatter ---
 pub fn scatter_title() -> &'static str {
     tr(Msg::ChartsScatterTitle)

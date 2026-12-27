@@ -177,6 +177,7 @@ fn assessment(
 struct Priority {
     provider: Provider,
     index: usize,
+    clear_search: bool,
     identity: (Option<String>, Option<String>),
     checked: i64,
     window: api::Window,
@@ -187,6 +188,7 @@ impl Priority {
         let Self {
             provider,
             index,
+            clear_search,
             identity,
             checked,
             window,
@@ -213,29 +215,26 @@ impl Priority {
             Risk::Insufficient => (Msg::QuotaInsufficient, SUB),
             Risk::Measured => (Msg::QuotaMeasured, SUB),
         };
-        let now = quota_now();
-        let when = |ts| {
-            format!(
-                "{} ({})",
-                local_time(ts),
-                super::quota_breakdown::countdown(ts, now)
-            )
-        };
-        let label = format!("{name} · {display} · {scope} {window_name} · {pct:.1}%");
-        let mut details = fmt(Msg::UsageQuotaResetAtLine, &[("ts", &when(reset))]);
+        let window_name = format!("{scope} {window_name}");
+        let label = format!(
+            "{name} · {} · {}%",
+            window_name.trim(),
+            crate::charts::quota_trajectory::percent_value(pct)
+        );
+        let mut details = fmt(Msg::UsageQuotaResetAtLine, &[("ts", &brief_time(reset))]);
         if let Risk::BeforeReset(ts) = risk {
-            let gap = super::quota_breakdown::countdown(reset, ts);
-            let early = fmt(Msg::UsageEarly, &[("gap", &gap)]);
-            details = format!("{} · {early} · {details}", local_time(ts));
+            details = format!("{} · {details}", brief_time(ts));
         }
+        let action = tr(Msg::QuotaView);
         let checked_label = format!("{} {}", tr(Msg::UsageSubLastChecked), local_time(checked));
         let ax = format!(
-            "{} · {label} · {details} · {checked_label} · {}",
+            "{} · {label} · {display} · {details} · {checked_label} · {} · {action}",
             tr(title),
             tr(Msg::QuotaAllProviders)
         );
+        let identity_visible = identity.1.is_some();
         let tip_text = ax.clone();
-        let btn = raw_control("quota-priority", ax, false, c, move |b, _, _| {
+        let btn = raw_control("quota-priority", ax, false, c, move |b, w, c| {
             let card = b.usage.quota.card(provider);
             if !card.last.as_ref().is_some_and(|o| {
                 o.failure.is_none()
@@ -248,9 +247,15 @@ impl Priority {
             }) {
                 return;
             }
-            b.usage
-                .quota
-                .set_selected_window(provider, quota_attribution::window_key(&window));
+            if clear_search {
+                b.usage_search.update(c, |s, c| s.set_value("", w, c));
+            }
+            if !b.usage.quota.window_filter.matches(window.duration_minutes) {
+                b.usage.quota.window_filter = WindowFilter::All;
+            }
+            let key = quota_attribution::window_key(&window);
+            b.usage.quota.window_focus(provider, &key, c).focus(w, c);
+            b.usage.quota.set_selected_window(provider, key);
             b.usage.location.quota_provider = Some(provider);
             b.usage.quota_chart_mut(provider).hovered_point = None;
             b.usage.sub_scroll.scroll_to_top_of_item(index);
@@ -263,29 +268,35 @@ impl Priority {
         .py(px(5.))
         .gap(px(8.))
         .tooltip(tip(tip_text))
+        .bg(tint(color, 0.09))
+        .border_color(tint(color, 0.40))
         .child(
-            col()
+            row()
                 .flex_1()
                 .min_w_0()
-                .gap(px(2.))
+                .gap(px(8.))
+                .flex_wrap()
+                .child(txt(tr(Msg::QuotaAllProviders), 11., SUB))
+                .child(tag(tr(title), color))
                 .child(
-                    row()
-                        .gap(px(6.))
-                        .w_full()
-                        .flex_wrap()
-                        .child(txt(tr(Msg::QuotaAllProviders), 11., SUB))
-                        .child(tag(tr(title), color))
-                        .child(txt(label, 11.5, TEXT).whitespace_normal().max_w_full())
-                        .child(
-                            txt(checked_label, 10.5, SUB)
-                                .whitespace_normal()
-                                .max_w_full(),
-                        ),
+                    txt(label, 12., TEXT)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .whitespace_normal()
+                        .max_w_full(),
                 )
-                .child(txt(details, 11., TEXT_SOFT).w_full().whitespace_normal()),
+                .when(identity_visible, |r| r.child(txt(display, 11., SUB)))
+                .child(
+                    txt(details, 11.5, TEXT_SOFT)
+                        .whitespace_normal()
+                        .max_w_full(),
+                ),
         )
-        .child(glyph("arrow-down", ACCENT, 14.));
-        col().w_full().flex_none().px(px(12.)).pb(px(5.)).child(btn)
+        .child(
+            txt(action, 11.5, ACCENT)
+                .flex_none()
+                .font_weight(FontWeight::SEMIBOLD),
+        );
+        col().w_full().flex_none().px(px(12.)).pt(px(5.)).child(btn)
     }
 }
 
@@ -293,6 +304,8 @@ type Overlay = (i64, i64, i64, Vec<(f32, f32)>);
 
 #[derive(Default)]
 struct Card {
+    window_focus: std::cell::RefCell<BTreeMap<String, FocusHandle>>,
+    activity_details: bool,
     session_focus: std::cell::RefCell<BTreeMap<Key, FocusHandle>>,
     last: Option<Outcome>,
     task: Option<Task<()>>,
@@ -400,6 +413,21 @@ impl State {
         }
     }
 
+    pub(super) fn window_focus(&self, p: Provider, key: &str, c: &Context<Board>) -> FocusHandle {
+        self.card(p)
+            .window_focus
+            .borrow_mut()
+            .entry(key.to_owned())
+            .or_insert_with(|| c.focus_handle().tab_stop(true))
+            .clone()
+    }
+    pub(super) fn activity_details(&self, p: Provider) -> bool {
+        self.card(p).activity_details
+    }
+    pub(super) fn toggle_activity_details(&mut self, p: Provider) {
+        self.card_mut(p).activity_details ^= true;
+    }
+
     pub(super) fn session_focus(
         &self,
         p: Provider,
@@ -413,6 +441,14 @@ impl State {
             .or_insert_with(|| c.focus_handle().tab_stop(true))
             .clone()
     }
+    pub(super) fn has_period(&self, p: Provider, filter: WindowFilter) -> bool {
+        self.card(p)
+            .last
+            .as_ref()
+            .and_then(|o| o.sample.as_ref())
+            .is_some_and(|s| s.windows.iter().any(|w| filter.matches(w.duration_minutes)))
+    }
+
     pub(super) fn is_checking(&self, p: Provider) -> bool {
         self.card(p).task.is_some()
     }
@@ -540,11 +576,20 @@ fn reason(f: Failure) -> &'static str {
         Failure::Request => tr(Msg::UsageSubErrRequest),
     }
 }
+fn brief_time(ts: i64) -> String {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|v| {
+            v.with_timezone(&chrono::Local)
+                .format("%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "—".into())
+}
 pub(super) fn local_time(ts: i64) -> String {
     chrono::DateTime::from_timestamp(ts, 0)
         .map(|v| {
             v.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S %:z")
+                .format("%Y-%m-%d %H:%M %:z")
                 .to_string()
         })
         .unwrap_or_else(|| "—".into())
@@ -711,6 +756,8 @@ impl Board {
                     != out.sample.as_ref().map(account);
                 if changed {
                     card.session_focus.get_mut().clear();
+                    card.window_focus.get_mut().clear();
+                    card.activity_details = false;
                     card.expanded = false;
                     card.selected_window = None;
                 }
@@ -933,6 +980,14 @@ impl Board {
                 .selected_window(provider)
                 .map(str::to_owned),
         );
+        let checked = self
+            .usage
+            .quota
+            .card(provider)
+            .last
+            .as_ref()
+            .and_then(|o| o.sample.as_ref())
+            .map_or(now, |s| s.checked_at);
         let chart = self.usage.quota_chart_mut(provider);
         if chart.choice != choice && chart.selected_window.as_ref() != Some(&active_key) {
             chart.morph.request_transition();
@@ -942,8 +997,8 @@ impl Board {
         crate::charts::quota_trajectory::render_quota_trajectory(
             provider,
             chart,
-            &[],
-            Some(active_window_label),
+            checked,
+            active_window_label,
             &active_key,
             reading,
             traj.as_ref(),
@@ -970,7 +1025,9 @@ impl Board {
         let mut lists = Vec::new();
         let needle = self.usage_search.read(c).value().trim().to_lowercase();
         let mut visible = Vec::new();
-        for provider in Provider::ALL {
+        let mut best: Option<Priority> = None;
+        let mut boundaries = Vec::new();
+        for (all_index, provider) in Provider::ALL.into_iter().enumerate() {
             let name = quota_attribution::provider_label(provider);
             let (matches_filter, checked_at, has_no_sample, checking, failure, sample) = {
                 let card = self.usage.quota.card(provider);
@@ -995,6 +1052,49 @@ impl Board {
                     card.last.as_ref().and_then(|r| r.sample.clone()),
                 )
             };
+            // Rank the full inventory independently of the visible period, search and selection.
+            if let Some(s) = &sample {
+                boundaries.push(s.checked_at.saturating_add(301));
+                for win in &s.windows {
+                    boundaries.extend(win.resets_at);
+                    if failure.is_some() {
+                        continue;
+                    }
+                    let key = history_window_key(win.scope.as_deref(), win.duration_minutes);
+                    let history = self
+                        .usage
+                        .quota
+                        .card(provider)
+                        .history
+                        .get(&key)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    let Some((risk, _)) = assessment(provider, s, win, history, now) else {
+                        continue;
+                    };
+                    if let Risk::BeforeReset(at) = risk {
+                        boundaries.push(at);
+                    }
+                    if best.as_ref().is_none_or(|prior| {
+                        risk < prior.risk
+                            || risk == prior.risk && win.used_percent > prior.window.used_percent
+                    }) {
+                        best = Some(Priority {
+                            provider,
+                            index: if matches_filter {
+                                visible.len()
+                            } else {
+                                all_index
+                            },
+                            clear_search: !matches_filter,
+                            identity: account(s),
+                            checked: s.checked_at,
+                            window: win.clone(),
+                            risk,
+                        });
+                    }
+                }
+            }
             if !matches_filter {
                 continue;
             }
@@ -1008,56 +1108,7 @@ impl Board {
                 sample,
             ));
         }
-        let mut best: Option<Priority> = None;
-        for (index, (provider, _, _, _, _, failure, sample)) in visible.iter().enumerate() {
-            let Some(sample) = sample.as_ref().filter(|_| failure.is_none()) else {
-                continue;
-            };
-            for win in sample
-                .windows
-                .iter()
-                .filter(|w| self.usage.quota.window_filter.matches(w.duration_minutes))
-            {
-                let key = history_window_key(win.scope.as_deref(), win.duration_minutes);
-                let history = self
-                    .usage
-                    .quota
-                    .card(*provider)
-                    .history
-                    .get(&key)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
-                let Some((risk, _)) = assessment(*provider, sample, win, history, now) else {
-                    continue;
-                };
-                if best.as_ref().is_none_or(|prior| {
-                    risk < prior.risk
-                        || risk == prior.risk && win.used_percent > prior.window.used_percent
-                }) {
-                    best = Some(Priority {
-                        provider: *provider,
-                        index,
-                        identity: account(sample),
-                        checked: sample.checked_at,
-                        window: win.clone(),
-                        risk,
-                    });
-                }
-            }
-        }
-        let deadline = visible
-            .iter()
-            .filter_map(|row| row.6.as_ref())
-            .flat_map(|s| {
-                std::iter::once(s.checked_at.saturating_add(301))
-                    .chain(s.windows.iter().filter_map(|w| w.resets_at))
-            })
-            .chain(best.as_ref().and_then(|v| match v.risk {
-                Risk::BeforeReset(t) => Some(t),
-                _ => None,
-            }))
-            .filter(|t| *t > now)
-            .min();
+        let deadline = boundaries.into_iter().filter(|t| *t > now).min();
         if self.usage.quota.boundary.as_ref().map(|v| v.0) != deadline {
             self.usage.quota.boundary = deadline.map(|at| {
                 (
@@ -1078,6 +1129,7 @@ impl Board {
                 )
             });
         }
+        let controls = self.quota_controls(&visible.iter().map(|v| v.0).collect::<Vec<_>>(), c);
         let untouched = !visible.is_empty() && visible.iter().all(|v| v.2.is_none() && !v.4);
         let selected = self
             .usage
@@ -1194,12 +1246,18 @@ impl Board {
                             txt(name, 13., if active { ACCENT } else { TEXT })
                                 .font_weight(FontWeight::SEMIBOLD),
                         )
-                        .child(txt(target, 11., SUB))
-                        .child(glyph(
-                            if plot { "arrow-right" } else { "arrow-left" },
+                        .child(txt(
+                            tr(if plot {
+                                Msg::UsageQuotaTrajectory
+                            } else {
+                                Msg::UsageQuotaLimits
+                            }),
+                            11.,
                             SUB,
-                            12.,
-                        )),
+                        ))
+                        .when(active && plot, |r| {
+                            r.child(txt(tr(Msg::QuotaSelected), 11., ACCENT))
+                        }),
                     );
                 } else {
                     heading = heading
@@ -1225,7 +1283,17 @@ impl Board {
             if !checking {
                 head = head.child(compact_button(
                     format!("quota-check-{provider:?}"),
-                    fmt(Msg::UsageSubCheckProvider, &[("name", name)]),
+                    fmt(
+                        Msg::UsageSubCheckProvider,
+                        &[(
+                            "name",
+                            if provider == Provider::Codex {
+                                "Codex"
+                            } else {
+                                name
+                            },
+                        )],
+                    ),
                     false,
                     c,
                     move |b, _, c| b.check_subscription(provider, c),
@@ -1313,10 +1381,24 @@ impl Board {
                         .min_w_0()
                         .child(line())
                         .child(heading)
+                        .when_some(failure.filter(|_| sample.is_some()), |d, f| {
+                            d.child(txt(reason(f), 11.5, AMBER).px(px(14.)).whitespace_normal())
+                        })
                         .child(plot),
                 );
             }
         }
+        // Key events bubble from the focused control to its own scroll pane.
+        let scroll_keys = |handle: ScrollHandle| {
+            move |e: &KeyDownEvent, w: &mut Window, c: &mut App| {
+                if !e.keystroke.modifiers.modified()
+                    && crate::virtual_rows::scroll_key(&handle, &e.keystroke.key)
+                {
+                    c.stop_propagation();
+                    w.refresh();
+                }
+            }
+        };
         let mut panes = row()
             .relative()
             .items_stretch()
@@ -1349,6 +1431,7 @@ impl Board {
                         .flex_none()
                         .min_h_0()
                         .overflow_y_scroll()
+                        .on_key_down(scroll_keys(self.usage.chart_scroll.clone()))
                         .track_scroll(&self.usage.chart_scroll)
                         .children(charts),
                 )
@@ -1362,6 +1445,7 @@ impl Board {
                 .min_w_0()
                 .min_h_0()
                 .overflow_y_scroll()
+                .on_key_down(scroll_keys(self.usage.sub_scroll.clone()))
                 .track_scroll(&self.usage.sub_scroll)
                 .children(lists),
         );
@@ -1374,9 +1458,14 @@ impl Board {
             .min_h_0()
             .bg(rgb(BG))
             .child(self.usage_header(false, c))
-            .child(self.quota_controls(c))
+            .children(
+                best.filter(|p| {
+                    matches!(p.risk, Risk::Reached | Risk::BeforeReset(_) | Risk::High)
+                })
+                .map(|v| v.render(c)),
+            )
+            .child(controls)
             .children(switcher)
-            .children(best.map(|v| v.render(c)))
             .child(line())
             .child(panes)
     }
@@ -1604,6 +1693,27 @@ mod priority_tests {
             );
         }
     }
+    #[core::prelude::v1::test]
+    fn quota_weekly_forecast_uses_only_two_checks_among_432_logs() {
+        let p = Provider::Codex;
+        let s = report(10080, 53., NOW + 604800 - 35160);
+        let mut first = prior(p, &s, 6.);
+        first.observed_at_sec = NOW - 27360;
+        let mut points: Vec<_> = (0..432)
+            .map(|i| QuotaSnapshot {
+                provenance: QuotaProvenance::CodexRollout,
+                observed_at_sec: NOW - 34600 + i * 79,
+                used_percent: 52.5 * i as f64 / 432.,
+                ..first.clone()
+            })
+            .collect();
+        assert_eq!(risk(p, &s, &points), Some(Risk::Insufficient));
+        points.push(first);
+        let (r, projection) = assessment(p, &s, &s.windows[0], &points, NOW).unwrap();
+        assert_eq!(r, Risk::BeforeReset(NOW + 27360));
+        assert_eq!(projection.unwrap().sample_count, 2);
+    }
+
     #[core::prelude::v1::test]
     fn priority_expires_between_manual_and_background_checks() {
         let sample = report(10080, 100., NOW + 86400);

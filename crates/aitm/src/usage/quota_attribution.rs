@@ -44,6 +44,7 @@ pub enum WindowFilter {
     All,
     FiveHour,
     Weekly,
+    Monthly,
 }
 
 impl WindowFilter {
@@ -52,6 +53,7 @@ impl WindowFilter {
             Self::All => true,
             Self::FiveHour => duration_minutes == Some(300),
             Self::Weekly => duration_minutes == Some(10080),
+            Self::Monthly => matches!(duration_minutes, Some(40_320..=44_640)),
         }
     }
 }
