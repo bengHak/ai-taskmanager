@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -15,7 +16,35 @@ REPORTS = ("--running-models", "--waiting-models", "--waiting-sessions", "--runn
 SCOPE = ("--provider", "Codex", "--model", "fixture-mini")
 
 
+def filetime_ms(ticks):
+    # FILETIME is in 100 ns intervals since 1601. Floor just as Chrono does.
+    return (ticks - 116_444_736_000_000_000) // 10_000
+
+
+if sys.platform == "win32":
+    import ctypes
+
+    # Match Rust SystemTime. Python < 3.13 uses GetSystemTimeAsFileTime,
+    # which can still show the previous tick after the CLI has exited.
+    precise_time = ctypes.WinDLL("kernel32").GetSystemTimePreciseAsFileTime
+    precise_time.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
+    precise_time.restype = None
+
+    def snapshot_clock_ms():
+        ticks = ctypes.c_uint64()
+        precise_time(ctypes.byref(ticks))
+        return filetime_ms(ticks.value)
+else:
+    def snapshot_clock_ms():
+        return time.time_ns() // 1_000_000
+
+
 def exercise_running_models(cli, daemon, env):
+    # Both sides of the millisecond boundary in the Windows package regression.
+    assert filetime_ms(134_428_625_488_459_999) == 1_798_388_948_845
+    assert filetime_ms(134_428_625_488_460_000) == 1_798_388_948_846
+    clock = "GetSystemTimePreciseAsFileTime" if sys.platform == "win32" else time.get_clock_info("time").implementation
+    print(f"Snapshot clock: {clock}, Python default: {time.get_clock_info('time').implementation}", flush=True)
     assert env["AITM_AUTO_DISCOVERY"] == "0"
     with tempfile.TemporaryDirectory(prefix="aitm-models-") as profile:
         env = dict(env, AITM_HOME=profile)
@@ -177,7 +206,11 @@ def expect_live(run, waiting=(), running=(), *, options=()):
 
 
 def replay_event(run, provider, session_id, seq, kind, *, at_ms=None, **payload):
-    observed = datetime.now(timezone.utc) if at_ms is None else datetime.fromtimestamp(at_ms / 1000, timezone.utc)
+    if at_ms is None:
+        observed = datetime.now(timezone.utc)
+    else:
+        seconds, millis = divmod(at_ms, 1000)
+        observed = datetime.fromtimestamp(seconds, timezone.utc).replace(microsecond=millis * 1000)
     event = dict(schema_version=1, source_id=provider, session_id=session_id,
                  observer_id=f"PRIVATE_observer_{session_id}", epoch=1, seq=seq,
                  event_id=f"PRIVATE_{session_id}_{seq}", request_id="PRIVATE_request", run_id="PRIVATE_run",
@@ -279,7 +312,7 @@ def check_waiting_replay(run, expect_running):
 
 
 def check_snapshots(run, db):
-    now = int(time.time() * 1000)
+    now = snapshot_clock_ms()
 
     def session(source, name, model, *phases, **fields):
         runs = {f"PRIVATE_RUN_{i}": dict(request="PRIVATE_REQUEST", phase=phase, at=now - len(phases) + i,
@@ -378,7 +411,7 @@ def check_snapshots(run, db):
           "Claude Code beta -> Codex alpha-next -> none (2 -> 2 -> 1 -> 0).", flush=True)
 
     run("unobserve", "Hermes")
-    now = int(time.time() * 1000)
+    now = snapshot_clock_ms()
     save(
         session("Codex", "first", " shared ", "Completed", "Generating", "Tool"),
         session("Codex", "second", "shared", "Submitted"),
@@ -509,7 +542,7 @@ def check_snapshots(run, db):
     # long ID into a misleading common prefix or print untrusted raw data.
     with db:
         db.execute("DELETE FROM sessions")
-    now = int(time.time() * 1000)
+    now = snapshot_clock_ms()
     profiles = ["ChatGPT · a1b2c3d4", "ChatGPT · a1b2c3d5"]
     hidden = ["/PRIVATE/path", "echo PRIVATE", "sk-proj-PRIVATE-key", "PRIVATE\x1b[2J",
               "PRIVATE\u202e", "z" * 50 + "A", "z" * 50 + "B"]
@@ -550,7 +583,7 @@ def check_snapshots(run, db):
 
     with db:
         db.execute("DELETE FROM sessions")
-    now = int(time.time() * 1000)
+    now = snapshot_clock_ms()
     save(session("Codex", "a", "fixture-mini", "Generating", "Tool", id="sample-A"),
          waiting("Codex", "b", "fixture-mini", "approval", id="sample-B"),
          waiting("Codex", "c", "fixture-mini-plus", "input", id="sample-C"),
@@ -584,7 +617,7 @@ def check_snapshots(run, db):
 
     with db:
         db.execute("DELETE FROM sessions")
-    now = time.time_ns() // 1_000_000
+    now = snapshot_clock_ms()
     save(*(session("Codex", sid, "fixture-mini", id=sid, observers={}, observed={}, last=0, progress=0, since=0)
            for sid in ("sample-A", "sample-B")))
     check_wait_ages(run, save, now)
@@ -618,7 +651,7 @@ def check_snapshots(run, db):
     assert run(*grouped).stdout.rstrip().endswith(b"oldest=unavailable measured=0/2 unknown=1 invalid=1")
     with db:
         db.execute("DELETE FROM sessions")
-    check_model_ages(run, save, waiting, time.time_ns() // 1_000_000)
+    check_model_ages(run, save, waiting, snapshot_clock_ms())
     print("Wait ages passed: missing and future timestamps, paused, stale, idle and ended exclusions.", flush=True)
 
 
@@ -641,12 +674,13 @@ def check_wait_ages(run, save, now):
         assert row["since"] == now - 3_600_000 and row["last"] == now - 1_000
         assert row["runs"]["PRIVATE_run"]["at"] == now - 2_000
         assert row["marks"][-1]["phase"] == "Waiting"
+        assert row["marks"][-1]["at"] == now - {a: 90_000, b: 900_000}[row["id"]]
 
     def timed(args, expected):
         for options in [("--json",), ()]:
-            before = time.time_ns() // 1_000_000
+            before = snapshot_clock_ms()
             data = run("snapshot", "--wait-age", *args, *options).stdout
-            after = time.time_ns() // 1_000_000
+            after = snapshot_clock_ms()
             if options:
                 report = json.loads(data)
                 assert report["waiting_sessions"] == len(expected), report
@@ -738,9 +772,9 @@ def check_model_ages(run, save, waiting, now):
             return " ".join(f"{k}={v}" for k, v in reasons(n).items())
 
         for flags in [("--json",), ()]:
-            before = time.time_ns() // 1_000_000
+            before = snapshot_clock_ms()
             data = run(*args, *scope, "--wait-age", *options, *flags).stdout
-            after = time.time_ns() // 1_000_000
+            after = snapshot_clock_ms()
             if flags:
                 report = json.loads(data)
                 observed = [g["wait_age"]["oldest_wait_ms"] for g in report["groups"]]

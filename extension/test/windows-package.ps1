@@ -320,6 +320,16 @@ if ($Action -eq 'BotFinish') {
     $env:HERMES_HOME = Join-Path $root 'Hermes'
     $env:ORCA_DATA_DIR = Join-Path $root 'Orca'
     $env:ORCA_CLI_COMMAND = Join-Path $root 'orca.cmd'
+    # As in the package preview, only the harness may start the collector.
+    # Otherwise the desktop can win the startup race and leave its own daemon.
+    $env:AITM_PREVIEW_MANAGES_COLLECTOR = '1'
+    function Stop-BotFixtureProcess($Process) {
+        if ($null -eq $Process) { return }
+        try {
+            if (!$Process.HasExited) { $Process.Kill() }
+            if (!$Process.WaitForExit(10000)) { throw "Fixture PID $($Process.Id) did not stop." }
+        } finally { $Process.Dispose() }
+    }
     $collector = $desktop = $null
     try {
         # The local CLI supplies dispatch metadata only. No item links supply a time.
@@ -355,20 +365,27 @@ if "%~1 %~2"=="orchestration worker-show" echo {"ok":true,"result":{"dispatch":{
         }
         Write-Work
         $collector = Start-Process (Join-Path $Package 'aitm-daemon.exe') -PassThru
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        while (!(Test-Path -LiteralPath (Join-Path $env:AITM_HOME 'ipc.key'))) {
+            if ($collector.HasExited -or $timer.Elapsed.TotalSeconds -ge 15) {
+                throw 'The isolated BotFinish collector did not start.'
+            }
+            Start-Sleep -Milliseconds 50
+        }
+        $null = & (Join-Path $Package 'aitm.exe') snapshot
+        if ($LASTEXITCODE -ne 0 -or $collector.HasExited) { throw 'BotFinish collector is unavailable.' }
         $desktop = Start-Process $desktopExe -PassThru
+        $previewDesktopId = $desktop.Id
         Click-Button 'By bot' -AutomationId 'view-bots'
         Assert-Finish
         $rows[0].settledAt = 1798298341000
         Write-Work
         Assert-Finish
+        if ($collector.HasExited) { throw 'The owned BotFinish collector exited early.' }
     } finally {
-        foreach ($process in @($desktop, $collector)) {
-            if ($null -ne $process -and !$process.HasExited) {
-                $process.Kill()
-                $process.WaitForExit()
-            }
-        }
+        try { Stop-BotFixtureProcess $desktop } finally { Stop-BotFixtureProcess $collector }
         Remove-Item -Recurse -Force -LiteralPath $root
+        Write-Output 'Stopped the owned BotFinish desktop and collector and removed the isolated profile.'
     }
     return
 }
