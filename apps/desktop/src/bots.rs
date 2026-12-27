@@ -207,6 +207,9 @@ pub(super) struct View {
     pub overview: bool,
     pub preferred: bool,
     mode: Mode,
+    dense: bool,
+    outside: usize,
+    restore_period: Option<(i64, Mode, Option<usize>)>,
     lanes: [Lane; 5],
     focused_lane: Option<usize>,
     expanded: BTreeSet<Key>,
@@ -406,12 +409,18 @@ impl Board {
             return;
         }
         if let Ok(dir) = aitm::ipc::dir() {
+            // A temporary visit to out-of-range requests must not replace
+            // the status the user selected for the next launch.
+            let saved_mode = self
+                .bots
+                .restore_period
+                .map_or(self.bots.mode, |(_, mode, _)| mode);
             let prefs = Preferences {
                 by_bot: self.bots.preferred,
                 filters: self.group_filters.saved_filters(),
                 kanban: true,
-                history: self.bots.mode == Mode::All,
-                review: self.bots.mode == Mode::Review,
+                history: saved_mode == Mode::All,
+                review: saved_mode == Mode::Review,
                 platform: self.bots.platform,
             };
             if let Ok(bytes) = serde_json::to_vec(&prefs) {
@@ -593,11 +602,10 @@ impl Board {
             Some(1) => Mode::Running,
             _ => Mode::All,
         };
-        if self.bots.mode == mode && self.bots.focused_lane.is_none() {
+        if self.bots.mode == mode {
             return;
         }
-        self.bots.mode = mode;
-        self.refresh_bot_filter(c);
+        self.bots.change_mode(mode, &self.query(c));
         self.save_grouping();
     }
 
@@ -854,7 +862,11 @@ impl Board {
         self.bots.active && self.bots.selection.is_some()
     }
     pub(super) fn close_bot_detail(&mut self) {
+        if self.bots.selection.is_some() {
+            self.bots.reveal_cursor();
+        }
         self.bots.selection = None;
+        self.bots.selected_worker = None;
         self.bots.overview = false;
     }
     pub(super) fn monitor_side_panel(&self, c: &Context<Self>) -> Div {
@@ -1100,7 +1112,11 @@ impl Board {
             .child(
                 txt(name(t), 16., TEXT)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .truncate(),
+                    .flex_none()
+                    .w_full()
+                    .whitespace_normal()
+                    .id("bot-detail-title")
+                    .debug_selector(|| "bot-detail-title".into()),
             )
             .child(
                 row()
@@ -1745,6 +1761,65 @@ mod tests {
         assert_eq!(counts(&v), [0; 5]);
     }
     #[core::prelude::v1::test]
+    fn outside_requests_use_only_the_time_difference_and_restore_the_previous_scope() {
+        let mut snap = (*projection().snapshot).clone();
+        snap.bots.truncate(2);
+        let b = &mut snap.bots[1];
+        b.tasks.truncate(5);
+        for (i, t) in b.tasks.iter_mut().enumerate() {
+            t.state = State::NeedsYou;
+            t.at = now() - if i == 0 { 1000 } else { 120_000 };
+            t.from_bot = Some("0".into());
+            t.title = if i == 4 { "other" } else { "audit" }.into();
+            t.provider = Some(if i == 3 { "Hermes" } else { "Codex" }.into());
+            t.session = Some(format!("s-{i}"));
+            t.runs = vec![activity::Run {
+                id: format!("w{i}"),
+                state: State::NeedsYou,
+                ..Default::default()
+            }];
+        }
+        b.tasks.push(b.tasks[1].clone());
+        let mut v = View {
+            minutes: Some(1),
+            platform: Some(0),
+            bot: Some("scope:0".into()),
+            provider: Some("Codex".into()),
+            model: Some("fixture".into()),
+            matching_sessions: (0..5)
+                .filter(|&i| i != 2)
+                .map(|i| ("Codex".into(), format!("s-{i}")))
+                .collect(),
+            sources: [Some(Index::new(Arc::new(snap))), None],
+            ..Default::default()
+        };
+        for mode in [Mode::All, Mode::Review, Mode::Running] {
+            v.mode = mode;
+            v.rebuild("audit", None);
+            assert_eq!((v.outside, counts(&v)), (1, [1, 0, 0, 0, 0]));
+            v.toggle_period("audit");
+            assert_eq!(
+                (v.minutes, v.outside, counts(&v)),
+                (None, 0, [2, 0, 0, 0, 0])
+            );
+            assert_eq!(v.related["scope:0"], 2);
+            assert_eq!(v.related["scope:1"], 2);
+            v.toggle_period("audit");
+            assert!(v.mode == mode);
+            assert_eq!(
+                (v.minutes, v.outside, counts(&v)),
+                (Some(1), 1, [1, 0, 0, 0, 0])
+            );
+        }
+        v.rebuild("s-1", None);
+        assert_eq!((v.outside, counts(&v)), (1, [0; 5]));
+        v.toggle_period("s-1");
+        assert_eq!(counts(&v), [1, 0, 0, 0, 0]);
+        v.toggle_period("s-1");
+        v.rebuild("missing", None);
+        assert_eq!((v.outside, counts(&v)), (0, [0; 5]));
+    }
+    #[core::prelude::v1::test]
     fn keyboard_moves_within_and_between_lanes_and_restores_the_card() {
         for (width, height) in [(820., 540.), (1440., 900.)] {
             let mut app = TestAppContext::single();
@@ -1765,6 +1840,8 @@ mod tests {
             let mut cx = VisualTestContext::from_window(window.into(), &app);
             let draw = |cx: &mut VisualTestContext| cx.update(|w, c| w.draw(c).clear(c));
             draw(&mut cx);
+            assert_eq!(cx.debug_bounds("bots-total").is_some(), width == 820.);
+            assert_eq!(cx.debug_bounds("bots-history-1").is_some(), width != 820.);
             cx.simulate_keystrokes("down right");
             draw(&mut cx);
             cx.simulate_keystrokes("end");
@@ -1793,6 +1870,27 @@ mod tests {
                     assert!(b.root.is_focused(w));
                 })
                 .unwrap();
+            for mode in [Mode::Running, Mode::All] {
+                window
+                    .update(&mut app, |b, _, c| {
+                        b.bots.change_mode(mode, "");
+                        c.notify();
+                    })
+                    .unwrap();
+                for new_width in [820., 1440., 1020., width] {
+                    cx.simulate_resize(size(px(new_width), px(height)));
+                    draw(&mut cx);
+                    window
+                        .update(&mut app, |b, _, _| {
+                            assert!(b.bots.mode == mode);
+                            assert_eq!(b.bots.current_lane(), RUNNING);
+                            assert_eq!(b.bots.cursor, id);
+                            assert!(b.bots.scroll().offset().y < px(0.));
+                        })
+                        .unwrap();
+                    assert!(cx.debug_bounds("bot-event-1-15").is_some());
+                }
+            }
         }
     }
     #[core::prelude::v1::test]

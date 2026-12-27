@@ -803,12 +803,16 @@ impl Board {
             .border_b_1()
             .border_color(rgb(BORDER_SUBTLE))
             .child(switch);
-        top = top.child(self.timeline_filters(
-            row().min_w_0().flex_1().gap(px(2.)),
-            &groups,
-            width,
-            c,
-        ));
+        top = if bots && self.bots.narrow(width) {
+            top.child(self.bots.total_label())
+        } else {
+            top.child(self.timeline_filters(
+                row().min_w_0().flex_1().gap(px(2.)),
+                &groups,
+                width,
+                c,
+            ))
+        };
         #[cfg(target_os = "macos")]
         {
             let entry = attention_entry_copy(compact_toolbar, attention::registered());

@@ -8,6 +8,7 @@ const WAITING: usize = 2;
 const CLOSED: usize = 3;
 const UNVERIFIED: usize = 4;
 const CARD: f32 = 96.;
+const DENSE_CARD: f32 = 68.;
 const EXTRA: f32 = 21.;
 const TOGGLE: f32 = 29.;
 const WORKER: f32 = 35.;
@@ -95,6 +96,25 @@ impl View {
             }
         }
     }
+    pub(crate) fn narrow(&self, width: f32) -> bool {
+        width < 260. * self.lane_count() as f32
+    }
+    pub(crate) fn total_label(&self) -> Div {
+        let label = count(Msg::BotsTotal, self.lanes.iter().map(|l| l.count).sum());
+        row().flex_1().min_w_0().pl(px(8.)).child(
+            txt(label.clone(), 12., SUB)
+                .min_w_0()
+                .truncate()
+                .id("bots-total")
+                .debug_selector(|| "bots-total".into())
+                .accessibility_id("bots-total")
+                .role(Role::Label)
+                .aria_label(label),
+        )
+    }
+    fn card_height(&self) -> f32 {
+        if self.dense { DENSE_CARD } else { CARD }
+    }
     fn lane_count(&self) -> usize {
         4 + usize::from(self.lanes[UNVERIFIED].count > 0)
     }
@@ -120,6 +140,7 @@ impl View {
 
     pub(super) fn rebuild(&mut self, query: &str, selected: Option<Key>) {
         self.last_query = query.into();
+        self.outside = 0;
         let mut tasks: [Vec<Ref>; 5] = Default::default();
         let mut cards = vec![];
         let mut related = BTreeMap::new();
@@ -154,11 +175,6 @@ impl View {
                     {
                         continue;
                     }
-                    if min.is_some_and(|min| {
-                        task.at < min && !workers().any(|(_, r)| r.end.unwrap_or(r.start) >= min)
-                    }) {
-                        continue;
-                    }
                     if !bot_match
                         && !sender.is_some_and(|s| matches(&s.name) || matches(&s.id))
                         && !matches(&task.title)
@@ -172,17 +188,23 @@ impl View {
                         continue;
                     }
                     let lane = self.lane_for(key);
+                    let related_bot = self
+                        .bot
+                        .as_ref()
+                        .is_none_or(|id| id == &bot.key || sender.is_some_and(|s| id == &s.key));
+                    if min.is_some_and(|min| {
+                        task.at < min && !workers().any(|(_, r)| r.end.unwrap_or(r.start) >= min)
+                    }) {
+                        self.outside += usize::from(related_bot && lane == REVIEW);
+                        continue;
+                    }
                     if self.mode.lane().is_none_or(|i| i == lane) {
                         *related.entry(bot.key.clone()).or_default() += 1;
                         if let Some(from) = sender {
                             *related.entry(from.key.clone()).or_default() += 1;
                         }
                     }
-                    if self
-                        .bot
-                        .as_ref()
-                        .is_some_and(|id| id != &bot.key && !sender.is_some_and(|s| id == &s.key))
-                    {
+                    if !related_bot {
                         continue;
                     }
                     if selected
@@ -236,7 +258,7 @@ impl View {
             let mut top = 0.;
             for key in keys {
                 rows.push(Event::task(key));
-                top += CARD + if self.extra(key).is_some() { EXTRA } else { 0. };
+                top += self.card_height() + if self.extra(key).is_some() { EXTRA } else { 0. };
                 if let Some(workers) = self.children.get(&key) {
                     top += TOGGLE;
                     if self.expanded.contains(&self.task_id(key)) {
@@ -270,6 +292,74 @@ impl View {
             }
         }
     }
+    // Scroll handles survive layout changes. Rebase offsets on the visible
+    // task, since a sidebar can switch all columns to two-line cards.
+    fn reflow(&mut self, dense: bool) {
+        if self.dense == dense {
+            return;
+        }
+        let anchors = self.anchors();
+        let delta = if dense {
+            DENSE_CARD - CARD
+        } else {
+            CARD - DENSE_CARD
+        };
+        self.dense = dense;
+        for lane in &mut self.lanes {
+            let mut adjustment = 0.;
+            let tops = Rc::make_mut(&mut lane.tops);
+            for (row, top) in lane.rows.iter().zip(tops.iter_mut().skip(1)) {
+                if row.worker.is_none() {
+                    adjustment += delta;
+                }
+                *top += adjustment;
+            }
+        }
+        self.restore_anchors(anchors);
+        self.reveal_cursor();
+    }
+    pub(super) fn reveal_cursor(&self) {
+        if let Some((lane, i)) = self.cursor.as_ref().and_then(|id| self.position(id)) {
+            self.reveal(lane, i);
+        }
+    }
+    pub(super) fn change_mode(&mut self, mode: Mode, query: &str) {
+        self.mode = mode;
+        if let Some(lane) = mode.lane() {
+            self.focused_lane = Some(lane);
+            if self
+                .cursor
+                .as_ref()
+                .and_then(|id| self.position(id))
+                .is_some_and(|(i, _)| i != lane)
+            {
+                self.cursor = None;
+            }
+            if self.selection.is_some_and(|key| self.lane_for(key) != lane) {
+                self.selection = None;
+                self.selected_worker = None;
+            }
+        }
+        self.rebuild(query, self.identity());
+    }
+    pub(super) fn toggle_period(&mut self, query: &str) {
+        if let Some((m, mode, lane)) = self.restore_period.take() {
+            self.minutes = Some(m);
+            self.mode = mode;
+            self.focused_lane = lane;
+        } else if let Some(m) = self.minutes.take() {
+            self.restore_period = Some((m, self.mode, self.focused_lane));
+            self.mode = Mode::Review;
+            self.focused_lane = Some(REVIEW);
+        } else {
+            return;
+        }
+        self.cursor = None;
+        self.selected_worker = None;
+        self.rebuild(query, None);
+        self.lanes[REVIEW].scroll.set_offset(Point::default());
+    }
+
     pub(super) fn anchors(&self) -> [Anchor; 5] {
         std::array::from_fn(|i| {
             let l = &self.lanes[i];
@@ -304,7 +394,7 @@ impl View {
         let h = f32::from(list.scroll.bounds().size.height);
         let next = y
             .min(list.tops[i])
-            .max(list.tops[i + 1] - h.max(CARD + GAP))
+            .max(list.tops[i + 1] - h.max(self.card_height() + GAP))
             .max(0.);
         list.scroll.set_offset(point(px(0.), px(-next)));
     }
@@ -351,7 +441,11 @@ impl Board {
         if search && key != "down" {
             return false;
         }
-        let current = v.cursor.as_ref().and_then(|id| v.position(id));
+        let current = v
+            .cursor
+            .as_ref()
+            .and_then(|id| v.position(id))
+            .filter(|(lane, _)| v.mode.lane().is_none_or(|i| i == *lane));
         if !search
             && self.root.is_focused(w)
             && let Some((i, j)) = current
@@ -374,7 +468,8 @@ impl Board {
         }
         let (mut lane, mut i) = current.unwrap_or((v.current_lane(), 0));
         let list = &v.lanes[lane];
-        let page = (f32::from(list.scroll.bounds().size.height) / (CARD + GAP)).max(1.) as usize;
+        let page = (f32::from(list.scroll.bounds().size.height) / (v.card_height() + GAP)).max(1.)
+            as usize;
         if search {
             lane = v.current_lane();
             i = 0;
@@ -415,12 +510,13 @@ impl Board {
     pub(crate) fn bot_range_button(&self, c: &Context<Self>) -> Div {
         let label = self.bots.minutes.map_or_else(
             || tr(Msg::BotsAllTime).to_owned(),
-            |m| fmt(Msg::MonitorLastMinutes, &[("n", &m.to_string())]),
+            |m| fmt(Msg::MonitorMinutes, &[("n", &m.to_string())]),
         );
+        let label = format!("{} · {label}", tr(Msg::BotsRecent));
         row().flex_none().child(
             control(
                 "time-range",
-                format!("{} · {label}", tr(Msg::LocalLastActivity)),
+                label.clone(),
                 self.range_menu,
                 c,
                 |b, _, _| {
@@ -453,6 +549,7 @@ impl Board {
                 };
                 let on = self.bots.minutes == val;
                 button(format!("range-{m}"), label, on, c, move |b, _, c| {
+                    b.bots.restore_period = None;
                     b.bots.minutes = val;
                     b.range_menu = false;
                     b.refresh_bot_filter(c);
@@ -464,7 +561,9 @@ impl Board {
         self.bots.bot = None;
         self.bots.platform = None;
         self.bots.minutes = None;
+        self.bots.restore_period = None;
         self.bots.mode = Mode::All;
+        self.bots.focused_lane = None;
         self.source = None;
         self.model = None;
         self.search.update(c, |s, c| s.set_value("", w, c));
@@ -476,21 +575,27 @@ impl Board {
         let (name, ink) = meta(i);
         let n = self.bots.lanes[i].count.to_string();
         let on = self.bots.current_lane() == i;
+        let tight = tabs && self.bots.lane_count() > 4;
         let label = row()
             .min_w_0()
             .flex_1()
-            .gap(px(7.))
-            .child(dot(ink))
+            .gap(px(if tight { 5. } else { 7. }))
+            .when(!tight, |d| d.child(dot(ink)))
             .child(
-                txt(name, 13., if !tabs || on { TEXT } else { SUB })
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .min_w_0()
-                    .truncate(),
+                txt(
+                    name,
+                    if tight { 11.5 } else { 13. },
+                    if !tabs || on { TEXT } else { SUB },
+                )
+                .flex_shrink_1()
+                .font_weight(FontWeight::SEMIBOLD)
+                .min_w_0()
+                .truncate(),
             )
             .child(
                 txt(n.clone(), 12., ink)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .px(px(6.))
+                    .px(px(if tight { 4. } else { 6. }))
                     .py(px(1.))
                     .bg(tint(ink, 0.10))
                     .rounded(px(5.))
@@ -507,7 +612,15 @@ impl Board {
                 on,
                 c,
                 move |b, w, c| {
-                    b.bots.mode = Mode::All;
+                    if b.bots.current_lane() == i {
+                        return;
+                    }
+                    b.bots.mode = match (b.bots.mode, i) {
+                        (Mode::All, _) => Mode::All,
+                        (_, REVIEW) => Mode::Review,
+                        (_, RUNNING) => Mode::Running,
+                        _ => Mode::All,
+                    };
                     b.bots.focused_lane = Some(i);
                     b.bots.cursor = None;
                     b.close_bot_detail();
@@ -519,7 +632,8 @@ impl Board {
             .min_w_0()
             .w_full()
             .h(px(33.))
-            .px(px(8.))
+            .tooltip(tip(format!("{name} · {n}")))
+            .px(px(if tight { 5. } else { 8. }))
             .aria_selected(on)
             .bg(if on {
                 tint(ink, 0.09)
@@ -534,11 +648,12 @@ impl Board {
             .child(label),
         )
     }
-    pub(crate) fn kanban(&self, board: Div, width: f32, c: &Context<Self>) -> Div {
+    pub(crate) fn kanban(&mut self, board: Div, width: f32, c: &Context<Self>) -> Div {
+        let narrow = self.bots.narrow(width);
+        let single = narrow || self.bots.mode != Mode::All;
+        self.bots.reflow(single);
         let v = &self.bots;
         let count = v.lane_count();
-        let narrow = width < 260. * count as f32;
-        let single = narrow || v.mode != Mode::All;
         let active = v.current_lane();
         let filtered = v.filtered()
             || !v.last_query.is_empty()
@@ -571,6 +686,27 @@ impl Board {
             )
             .child(self.bot_heading(c))
             .child(div().flex_1());
+        if v.outside > 0 || v.restore_period.is_some() {
+            let label = if let Some((m, _, _)) = v.restore_period {
+                super::count(Msg::BotsRestorePeriod, m as usize)
+            } else {
+                super::count(Msg::BotsOutside, v.outside)
+            };
+            bar = bar.child(
+                control("bots-period-review", label.clone(), false, c, |b, w, c| {
+                    b.bots.toggle_period(&b.query(c));
+                    b.root.focus(w, c);
+                })
+                .h(px(25.))
+                .px(px(8.))
+                .min_w_0()
+                .flex_shrink_1()
+                .border_color(tint(AMBER, 0.45))
+                .bg(tint(AMBER, 0.08))
+                .tooltip(tip(label.clone()))
+                .child(txt(label, 11.5, AMBER).min_w_0().flex_shrink_1().truncate()),
+            );
+        }
         if filtered {
             bar = bar.child(
                 button(
@@ -592,7 +728,7 @@ impl Board {
             .gap(px(12.))
             .id("bot-board")
             .debug_selector(|| "bot-board".into());
-        if single {
+        if narrow {
             pane = pane.child(
                 row()
                     .flex_none()
@@ -618,7 +754,7 @@ impl Board {
                     });
                 let empty = if loading {
                     Msg::BotsLoading
-                } else if i == REVIEW {
+                } else if i == REVIEW && v.outside == 0 {
                     Msg::BotsClear
                 } else if filtered {
                     Msg::BotsEmpty
@@ -673,7 +809,7 @@ impl Board {
                 col()
                     .flex_1()
                     .overflow_hidden()
-                    .when(!single, |d| {
+                    .when(!narrow, |d| {
                         d.child(self.lane_header(i, false, c).flex_none().w_full())
                     })
                     .child(list),
@@ -852,7 +988,27 @@ impl Board {
                     .child(txt(when, 11., MUTED)),
             );
         }
-        let h = CARD + if extra.is_some() { EXTRA } else { 0. };
+        let h = v.card_height() + if extra.is_some() { EXTRA } else { 0. };
+        let owner_line = row()
+            .min_w_0()
+            .gap(px(7.))
+            .child(avatar(bot, 23.))
+            .child(truncate(owner, 13., TEXT_SOFT).font_weight(FontWeight::SEMIBOLD))
+            .children(provider_icon::source_icon_opt(bot.platform.name(), 13.))
+            .child(txt(bot.platform.name(), 11., MUTED).flex_none());
+        let status_line = row()
+            .min_w_0()
+            .gap(px(6.))
+            .child(dot(tone))
+            .child(truncate(status, 11.5, tone))
+            .when(unread, |d| {
+                d.child(
+                    txt(tr(Msg::MonitorUnreadResultsLower), 11., GREEN)
+                        .min_w_0()
+                        .truncate(),
+                )
+            })
+            .child(txt(when, 11., MUTED).flex_none());
         let body = col()
             .w_full()
             .gap(px(6.))
@@ -865,33 +1021,18 @@ impl Board {
                         r.child(mono(format!("#{n}"), 11., MUTED).flex_none())
                     }),
             )
-            .child(
+            .child(if v.dense {
                 row()
+                    .gap(px(16.))
                     .min_w_0()
-                    .gap(px(7.))
-                    .child(avatar(bot, 23.))
-                    .child(truncate(owner, 13., TEXT_SOFT).font_weight(FontWeight::SEMIBOLD))
-                    .children(provider_icon::source_icon_opt(bot.platform.name(), 13.))
-                    .child(txt(bot.platform.name(), 11., MUTED)),
-            )
+                    .child(owner_line.flex_1())
+                    .child(status_line.flex_1())
+            } else {
+                col().gap(px(6.)).child(owner_line).child(status_line)
+            })
             .when_some(extra, |d, text| {
                 d.child(txt(text, 11.5, BLUE).min_w_0().truncate())
-            })
-            .child(
-                row()
-                    .min_w_0()
-                    .gap(px(6.))
-                    .child(dot(tone))
-                    .child(truncate(status, 11.5, tone))
-                    .when(unread, |d| {
-                        d.child(
-                            txt(tr(Msg::MonitorUnreadResultsLower), 11., GREEN)
-                                .min_w_0()
-                                .truncate(),
-                        )
-                    })
-                    .child(txt(when, 11., MUTED).flex_none()),
-            );
+            });
         let row_shell = outer.child(click.h(px(h)).child(body));
         let Some(children) = v.children.get(&e.key) else {
             return row_shell;

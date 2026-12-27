@@ -172,7 +172,9 @@ fn scope(p: &Path) -> String {
     crate::workspace::sha256_hex(&format!("{host}\0{}", root.to_string_lossy()))
 }
 fn label(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).take(104).collect()
+    // The inspector needs the full title, including an unbroken identifier.
+    // Task::title is display-only and skipped when serializing the cache.
+    text.chars().filter(|c| !c.is_control()).collect()
 }
 fn millis(s: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(s)

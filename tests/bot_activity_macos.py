@@ -138,6 +138,8 @@ def main():
                 time.sleep(.15)
             raise AssertionError("timed out")
         def action(key):
+            if args.window=="compact":
+                key={"bots-history-1":"bots-lane-0","bots-history-0":"bots-lane-1","bots-review":"bots-lane-0"}.get(key,key)
             if key.startswith(("bots-platform-", "bots-card-", "bots-next", "bots-clear")):
                 if "bots-platform-0" not in labels():
                     action("display")
@@ -175,6 +177,7 @@ def main():
             wait(matching)
             action(matching()[0])
         def delegation(scope, expected):
+            if args.window=="compact":action("bots-lane-1")
             capture("04-"+scope)
             action("display")
             wait(lambda:"bots-close" not in labels() and "bots-card-2" in labels())
@@ -185,8 +188,9 @@ def main():
             assert "문서 링크 검증" in label and "Orbit → Atlas" not in label,label
             if args.locale=="ko":
                 assert expected in label,label
-                assert "관련 작업 3건" in controls["bots-card-0"],controls
-                assert "관련 작업 1건" in controls["bots-card-2"],controls
+                expected_counts=(9,8) if args.window=="compact" else (3,1)
+                for index,n in zip([0,2],expected_counts):
+                    assert f"관련 작업 {n}건" in controls[f"bots-card-{index}"],controls
             print(scope,label,controls["bots-card-0"],controls["bots-card-2"],flush=True)
             action("display")
             action(matches[0])
@@ -233,7 +237,7 @@ def main():
                 assert len(set(r["run_id"] for r in ledger))==len(ledger)
                 print("Ledger / unconfirmed sessions / linked sessions",key,actual,flush=True)
             capture("01-board")
-            wait(lambda:"70" in labels().get("bots-history-1",""))
+            wait(lambda:"70" in labels().get("bots-total" if args.window=="compact" else "bots-history-1",""))
             action("bots-review")
             choose(0,"Pico")
             capture("02-review")
@@ -254,6 +258,7 @@ def main():
             action("bots-history-0")
             action("bots-platform-1")
             action("bots-card-1")
+            if args.window=="compact":action("bots-lane-1")
             capture("02-no-running")
             action("bots-history-1")
             capture("02-history-review")

@@ -102,11 +102,15 @@ def exercise(ui, root, compact, stopped):
         ui.absent("bots-close")
         ui.find("present")
     ui.click("view-bots")
-    ui.click("bots-history-1")
+    if compact:
+        ui.find("bots-total")
+        ui.absent("bots-history-1")
+    else:
+        ui.click("bots-history-1")
     ui.app.terminate()
     ui.app.wait(timeout=10)
     ui.app = ui.start(ui.bins / "aitm-desktop")
-    ui.find("bots-history-1")
+    ui.find("bots-total" if compact else "bots-history-1")
     ui.find("bots-row-")
     ui.find("time-range")
     prefs = json.loads((ui.home / "explorer-v1.json").read_text())
