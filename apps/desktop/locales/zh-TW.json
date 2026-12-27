@@ -12,6 +12,7 @@
   "quota.total": "總計 {value}",
   "quota.rounding": "占比已四捨五入，工作樹計入儲存庫合計。",
   "usage.quota.no_window_monthly": "未回報每月額度。",
+  "quota.top": "頂端",
   "quota.jump": "前往",
   "quota.all_providers": "所有供應商",
   "quota.last_verified": "上次確認",

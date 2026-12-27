@@ -12,6 +12,7 @@
   "quota.total": "合計 {value}",
   "quota.rounding": "比率は丸めて表示します。ワークツリーはリポジトリの合計に含まれます。",
   "usage.quota.no_window_monthly": "月間上限の報告はありません。",
+  "quota.top": "上部",
   "quota.jump": "移動",
   "quota.all_providers": "全プロバイダー",
   "quota.last_verified": "最終確認",

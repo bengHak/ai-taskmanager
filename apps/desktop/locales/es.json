@@ -12,6 +12,7 @@
   "quota.total": "Total {value}",
   "quota.rounding": "Los porcentajes se redondean. Los árboles de trabajo se incluyen en el total del repositorio.",
   "usage.quota.no_window_monthly": "No hay límite mensual comunicado.",
+  "quota.top": "Arriba",
   "quota.jump": "Ir a",
   "quota.all_providers": "Todos los proveedores",
   "quota.last_verified": "Última verificación",

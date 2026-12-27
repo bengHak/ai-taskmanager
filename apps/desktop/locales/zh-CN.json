@@ -12,6 +12,7 @@
   "quota.total": "总计 {value}",
   "quota.rounding": "占比已四舍五入，工作树计入仓库合计。",
   "usage.quota.no_window_monthly": "未报告月度限额。",
+  "quota.top": "顶部",
   "quota.jump": "跳转",
   "quota.all_providers": "所有提供商",
   "quota.last_verified": "上次确认",

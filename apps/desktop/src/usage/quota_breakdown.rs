@@ -282,6 +282,22 @@ fn bar_color(status: ReportedWindowStatus, used_percent: Option<f64>) -> u32 {
     }
 }
 
+fn session_amount(tokens: i64, total: Option<i64>, expanded: bool) -> String {
+    let value = if expanded {
+        exact_amount(Some(tokens))
+    } else {
+        amount(Some(tokens))
+    };
+    let mut label = format!("{value} {}", tr(Msg::UsageTableTokensLower));
+    if let Some(denominator) = total.filter(|v| *v > 0) {
+        label.push_str(&format!(
+            " · {}",
+            fmt_share(tokens as f64 * 100. / denominator as f64)
+        ));
+    }
+    label
+}
+
 fn fmt_share(share: f64) -> String {
     format!("{}%", crate::charts::quota_trajectory::percent_value(share))
 }
@@ -403,7 +419,12 @@ pub(super) fn unmatched(filter: WindowFilter) -> &'static str {
 }
 
 impl Board {
-    pub(super) fn quota_controls(&self, visible: &[Provider], c: &Context<Self>) -> Div {
+    pub(super) fn quota_controls(
+        &self,
+        visible: &[Provider],
+        context: Div,
+        c: &Context<Self>,
+    ) -> Div {
         let q = &self.usage.quota;
         let checking_all = Provider::ALL.into_iter().all(|p| q.is_checking(p));
         let mut bar = strip().bg(rgb(SURFACE_DIM)).gap(px(5.));
@@ -443,7 +464,7 @@ impl Board {
             );
         }
 
-        bar = bar.child(div().flex_1());
+        bar = bar.child(context.pl(px(8.)));
         if checking_all {
             return bar.child(
                 txt(copy::checking(), 11.5, SUB)
@@ -626,7 +647,9 @@ impl Board {
                 )
             })
             .unwrap_or_else(|| tr(Msg::UsageSubCurrentAccount).to_owned());
-        let active_window_label = format!("{active_window_label}  ·  {account}");
+        let provider_name = quota_attribution::provider_label(provider);
+        let active_window_label =
+            format!("{provider_name}  ·  {active_window_label}  ·  {account}");
 
         // ── Section A: Provider-reported quota window cards ──
         let avail = width - density::PAGE_PAD_X * 2.;
@@ -693,7 +716,7 @@ impl Board {
                 tip_lines.push(badge.into());
             }
             let accessible = format!(
-                "{header_summary} {used_text} {sub_line} {reset_time_line}{}",
+                "{provider_name} · {header_summary} {used_text} {sub_line} {reset_time_line}{}",
                 status_badge.map(|b| format!(" {b}")).unwrap_or_default()
             );
             let select_key = summary.window_key.clone();
@@ -879,8 +902,12 @@ impl Board {
             .flex_wrap()
             .gap(px(6.))
             .child(
-                txt(copy::local_section_heading(), 11.5, TEXT_SOFT)
-                    .font_weight(FontWeight::SEMIBOLD),
+                txt(
+                    format!("{provider_name} · {}", copy::local_section_heading()),
+                    11.5,
+                    TEXT_SOFT,
+                )
+                .font_weight(FontWeight::SEMIBOLD),
             )
             .child(
                 txt(tr(Msg::QuotaScopeNote), 11.5, TEXT_SOFT)
@@ -1053,16 +1080,8 @@ impl Board {
             header = header.child(tag(tr(Msg::QuotaPartial), AMBER));
         }
         out = out.child(header);
-        let amount = |tokens: i64| {
-            let mut label = units(tokens);
-            if complete && denominator > 0 {
-                label.push_str(&format!(
-                    " · {}",
-                    fmt_share(tokens as f64 * 100. / denominator as f64)
-                ));
-            }
-            label
-        };
+        let amount =
+            |tokens: i64| session_amount(tokens, complete.then_some(denominator), expanded);
         let mut rest = denominator;
         for (idx, item) in totals.rows.iter().enumerate() {
             let Some(source) = aitm::monitor_clients::source(&item.client) else {
@@ -1122,7 +1141,10 @@ impl Board {
                     .px(px(6.))
                     .gap(px(6.))
                     .child(txt(label, 11.5, TEXT).flex_1().min_w_0().truncate())
-                    .child(mono(numbers, 11.5, ACCENT))
+                    .child(
+                        mono(numbers, 11.5, ACCENT)
+                            .debug_selector(move || format!("quota-unit-{provider:?}-{idx}")),
+                    )
                     .child(glyph("chevron-right", ACCENT, 12.)),
                 );
             } else {
@@ -1132,7 +1154,10 @@ impl Board {
                         .px(px(6.))
                         .gap(px(6.))
                         .child(txt(label, 11.5, SUB).flex_1().min_w_0().truncate())
-                        .child(mono(numbers, 11.5, TEXT_SOFT)),
+                        .child(
+                            mono(numbers, 11.5, TEXT_SOFT)
+                                .debug_selector(move || format!("quota-unit-{provider:?}-{idx}")),
+                        ),
                 );
             }
         }
@@ -2984,6 +3009,169 @@ mod tests {
             let target = cx.debug_bounds("quota-win-Copilot-2").unwrap();
             assert!(list.contains(&target.center()));
         }
+    }
+
+    #[core::prelude::v1::test]
+    fn quota_session_units_survive_partial_records_and_narrow_splits() {
+        for loc in Locale::ALL {
+            aitm::locale::with_thread_locale(loc, || {
+                let unit = tr(Msg::UsageTableTokensLower);
+                assert_eq!(
+                    session_amount(382_600_000, Some(2_250_000_000), false),
+                    format!("382.6M {unit} · 17.0%")
+                );
+                assert_eq!(
+                    session_amount(382_600_000, None, false),
+                    format!("382.6M {unit}")
+                );
+                assert_eq!(
+                    session_amount(382_600_000, Some(0), true),
+                    format!("382,600,000 {unit}")
+                );
+                let mut app = TestAppContext::single();
+                app.update(gpui::init);
+                let window = app.open_window(size(px(1020.), px(700.)), |w, c| {
+                    let feed = c.new(|_| Feed::new());
+                    let updater = c.new(|_| update::Updater::new());
+                    let mut b = Board::new(w, c, &feed, &updater);
+                    seed_board(&mut b);
+                    b
+                });
+                let mut cx = VisualTestContext::from_window(window.into(), &app);
+                for width in [1020., 820.] {
+                    cx.simulate_resize(size(px(width), px(540.)));
+                    draw(&mut cx);
+                    draw(&mut cx);
+                    let list = cx.debug_bounds("quota-lists").unwrap();
+                    let value = cx.debug_bounds("quota-unit-Codex-0").unwrap();
+                    assert!(
+                        value.left() > list.left() + px(120.)
+                            && value.right() <= list.right()
+                            && value.size.height < px(24.)
+                    );
+                    println!("token row {loc:?} {width} {value:?} list={list:?}");
+                }
+            });
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn quota_scroll_context_tracks_geometry_without_changing_selection_or_focus() {
+        let mut app = TestAppContext::single();
+        app.update(gpui::init);
+        let window = app.open_window(size(px(820.), px(540.)), |w, c| {
+            let feed = c.new(|_| Feed::new());
+            let updater = c.new(|_| update::Updater::new());
+            let mut b = Board::new(w, c, &feed, &updater);
+            seed_board(&mut b);
+            b.usage.location.quota_provider = Some(Provider::Codex);
+            b.usage
+                .quota
+                .set_selected_window(Provider::Codex, "Codex:10080".into());
+            b.reduced = true;
+            b
+        });
+        let board = window.root(&mut app).unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), &app);
+        let paint = |cx: &mut VisualTestContext| {
+            draw(cx);
+            draw(cx);
+        };
+        paint(&mut cx);
+        let focus = cx.update(|w, c| {
+            board.update(c, |b, c| {
+                let focus = b
+                    .usage
+                    .quota
+                    .window_focus(Provider::Codex, "Codex:10080", c);
+                focus.focus(w, c);
+                focus
+            })
+        });
+        paint(&mut cx);
+        let handle = app.read(|c| board.read(c).usage.sub_scroll.clone());
+        let mid = handle.bounds_for_item(2).unwrap().top() - handle.bounds().top() + px(55.);
+        let mixed = handle.bounds_for_item(4).unwrap().top() - handle.bounds().top() - px(90.);
+        let end = handle.max_offset().y;
+        for (y, top, only) in [
+            (px(0.), None, Some("Codex")),
+            (mid, Some("Antigravity"), Some("Antigravity")),
+            (mixed, Some("Grok"), None),
+            (end + px(1500.), Some("Copilot"), Some("Copilot")),
+            (px(-300.), None, Some("Codex")),
+        ] {
+            cx.simulate_event(ScrollEvent {
+                position: handle.bounds().center(),
+                delta: ScrollDelta::Pixels(point(px(0.), -y - handle.offset().y)),
+                ..Default::default()
+            });
+            paint(&mut cx);
+            let actual = handle.offset().y;
+            println!(
+                "viewport y={actual:?} first={:?} last={:?} expected top={top:?} sole={only:?}",
+                handle.top_item(),
+                handle.bottom_item()
+            );
+            assert_eq!(actual, (-y).clamp(-end, px(0.)));
+            for (name, id, marker) in [
+                ("Codex", "quota-top-list-Codex", "quota-visible-Codex"),
+                ("Claude", "quota-top-list-Claude", "quota-visible-Claude"),
+                (
+                    "Antigravity",
+                    "quota-top-list-Antigravity",
+                    "quota-visible-Antigravity",
+                ),
+                ("Grok", "quota-top-list-Grok", "quota-visible-Grok"),
+                ("Copilot", "quota-top-list-Copilot", "quota-visible-Copilot"),
+            ] {
+                let indicator = cx.debug_bounds(id);
+                assert_eq!(indicator.is_some(), Some(name) == top, "{name} {actual:?}");
+                if let Some(rect) = indicator {
+                    assert!(rect.bottom() <= handle.bounds().top() && rect.size.width > px(50.));
+                }
+                let visible = cx.debug_bounds(marker).is_some();
+                assert_eq!(visible, Some(name) == only, "{name} {actual:?}");
+            }
+            cx.update(|w, c| {
+                assert!(focus.is_focused(w));
+                let v = &board.read(c).usage;
+                assert_eq!(v.location.quota_provider, Some(Provider::Codex));
+                assert_eq!(
+                    v.quota.selected_window(Provider::Codex),
+                    Some("Codex:10080")
+                );
+                assert_eq!(v.quota.selected_window(Provider::Copilot), None);
+            });
+        }
+        // A taller window can hold every condensed chart. Force actual overflow
+        // here, then scroll the panes to two different providers independently.
+        cx.simulate_resize(size(px(1060.), px(540.)));
+        paint(&mut cx);
+        let charts = app.read(|c| board.read(c).usage.chart_scroll.clone());
+        let left = charts.bounds();
+        let right = handle.bounds();
+        assert!(charts.max_offset().y > px(35.));
+        cx.simulate_event(ScrollEvent {
+            position: left.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), -px(35.))),
+            ..Default::default()
+        });
+        paint(&mut cx);
+        assert!(cx.debug_bounds("quota-top-chart-Codex").is_some());
+        assert!(cx.debug_bounds("quota-top-list-Codex").is_none());
+        cx.simulate_event(ScrollEvent {
+            position: right.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), -handle.max_offset().y)),
+            ..Default::default()
+        });
+        paint(&mut cx);
+        let left_context = cx.debug_bounds("quota-top-chart-Codex").unwrap();
+        let right_context = cx.debug_bounds("quota-top-list-Copilot").unwrap();
+        assert!(left_context.right() <= right_context.left());
+        assert_eq!(charts.offset().y, -px(35.));
+        assert!(cx.debug_bounds("quota-visible-Codex").is_none());
+        assert!(cx.debug_bounds("quota-visible-Copilot").is_none());
+        println!("split top left Codex {left_context:?}, right Copilot {right_context:?}");
     }
 
     #[core::prelude::v1::test]

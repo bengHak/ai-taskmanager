@@ -49,6 +49,44 @@ fn history_window_key(scope: Option<&str>, duration_minutes: Option<i64>) -> Str
     )
 }
 
+/// A viewport hint never changes the user's provider, selected window or focus.
+/// ScrollHandle stores child bounds before applying the current scroll offset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Viewport {
+    only: Option<usize>,
+    clipped: Option<usize>,
+}
+
+impl Viewport {
+    fn read(scroll: &ScrollHandle) -> Self {
+        let view = scroll.bounds();
+        // Wheel deltas can overshoot the content before GPUI clamps them in prepaint.
+        let offset = scroll.offset().y.clamp(-scroll.max_offset().y, px(0.));
+        let mut visible = (0..Provider::ALL.len()).filter_map(|i| {
+            let bounds = scroll.bounds_for_item(i)?;
+            let top = bounds.top() + offset;
+            (top < view.bottom() && bounds.bottom() + offset > view.top()).then_some((i, top))
+        });
+        let Some((first, top)) = visible.next() else {
+            return Self::default();
+        };
+        Self {
+            only: visible.next().is_none().then_some(first),
+            clipped: (top < view.top() - px(1.)).then_some(first),
+        }
+    }
+
+    // GPUI applies jumps and clamps scroll offsets during prepaint, after render.
+    // Repaint once when layout changed which provider is visible.
+    fn watch(self, scroll: ScrollHandle) -> Div {
+        div().on_children_prepainted(move |_, w, _| {
+            if Self::read(&scroll) != self {
+                w.request_animation_frame();
+            }
+        })
+    }
+}
+
 /// One block in each scroll view, with matching indices even when no sample exists.
 pub(super) struct Pair {
     pub index: usize,
@@ -1129,7 +1167,46 @@ impl Board {
                 )
             });
         }
-        let controls = self.quota_controls(&visible.iter().map(|v| v.0).collect::<Vec<_>>(), c);
+        let list_view = Viewport::read(&self.usage.sub_scroll);
+        let chart_view = Viewport::read(&self.usage.chart_scroll);
+        let providers: Vec<_> = visible.iter().map(|v| v.0).collect();
+        let mut context = row().gap(px(12.)).min_w_0().flex_1();
+        for (pane, view) in [("chart", chart_view), ("list", list_view)] {
+            let plot = pane == "chart";
+            if plot && chart_width.is_none() {
+                continue;
+            }
+            let Some(&provider) = view.clipped.and_then(|index| providers.get(index)) else {
+                continue;
+            };
+            let section = if chart_width.is_none() {
+                String::new()
+            } else {
+                format!(
+                    "{} ",
+                    tr(if plot {
+                        Msg::UsageQuotaTrajectory
+                    } else {
+                        Msg::UsageQuotaLimits
+                    })
+                )
+            };
+            let name = quota_attribution::provider_label(provider);
+            let text = format!("{section}{} · {name}", tr(Msg::QuotaTop));
+            let id = format!("quota-top-{pane}-{provider:?}");
+            context = context.child(
+                txt(text.clone(), 11.5, TEXT_SOFT)
+                    .min_w_0()
+                    .flex_shrink_1()
+                    .truncate()
+                    .id(id.clone())
+                    .accessibility_id(id.clone())
+                    .role(Role::Label)
+                    .aria_label(text)
+                    .debug_selector(move || id.clone()),
+            );
+        }
+        let controls = self.quota_controls(&providers, context, c);
         let untouched = !visible.is_empty() && visible.iter().all(|v| v.2.is_none() && !v.4);
         let selected = self
             .usage
@@ -1155,7 +1232,9 @@ impl Board {
                 .child(txt(tr(Msg::QuotaJump), 11.5, SUB).flex_none());
             for (i, (provider, name, ..)) in visible.iter().enumerate() {
                 let provider = *provider;
-                let active = selected == Some(provider);
+                // Jump targets are not tabs. Multiple visible providers or
+                // independently scrolled panes have no single current target.
+                let active = chart_width.is_none() && list_view.only == Some(i);
                 tabs = tabs.child(
                     control(
                         format!("quota-switch-{provider:?}"),
@@ -1169,7 +1248,15 @@ impl Board {
                         },
                     )
                     .debug_selector(move || format!("quota-switch-{provider:?}"))
-                    .aria_selected(active)
+                    .when(active, |button| {
+                        button.child(
+                            div()
+                                .size(px(5.))
+                                .rounded_full()
+                                .bg(rgb(ACCENT))
+                                .debug_selector(move || format!("quota-visible-{provider:?}")),
+                        )
+                    })
                     .flex_1()
                     .min_w_0()
                     .justify_center()
@@ -1424,7 +1511,8 @@ impl Board {
         if let Some(chart) = chart_width {
             panes = panes
                 .child(
-                    div()
+                    chart_view
+                        .watch(self.usage.chart_scroll.clone())
                         .id("quota-charts")
                         .debug_selector(|| "quota-charts".into())
                         .w(px(chart))
@@ -1438,7 +1526,8 @@ impl Board {
                 .child(div().flex_none().w(px(1.)).bg(rgb(LINE)));
         }
         panes = panes.child(
-            div()
+            list_view
+                .watch(self.usage.sub_scroll.clone())
                 .id("usage-subscriptions")
                 .debug_selector(|| "quota-lists".into())
                 .flex_1()

@@ -12,6 +12,7 @@
   "quota.total": "Total {value}",
   "quota.rounding": "Les parts sont arrondies. Les arbres de travail sont inclus dans le total du dépôt.",
   "usage.quota.no_window_monthly": "Aucun plafond mensuel signalé.",
+  "quota.top": "En haut",
   "quota.jump": "Accéder à",
   "quota.all_providers": "Tous les fournisseurs",
   "quota.last_verified": "Dernière vérification",

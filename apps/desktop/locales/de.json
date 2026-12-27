@@ -12,6 +12,7 @@
   "quota.total": "Gesamt {value}",
   "quota.rounding": "Anteile sind gerundet. Worktrees sind in den Repository-Summen enthalten.",
   "usage.quota.no_window_monthly": "Kein monatliches Limit gemeldet.",
+  "quota.top": "Oben",
   "quota.jump": "Springen zu",
   "quota.all_providers": "Alle Anbieter",
   "quota.last_verified": "Zuletzt bestätigt",

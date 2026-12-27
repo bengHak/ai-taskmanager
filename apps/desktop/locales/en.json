@@ -12,6 +12,7 @@
   "quota.total": "Total {value}",
   "quota.rounding": "Shares are rounded. Worktrees are included in repository totals.",
   "usage.quota.no_window_monthly": "No monthly limit reported.",
+  "quota.top": "At top",
   "quota.jump": "Jump to",
   "quota.all_providers": "All providers",
   "quota.last_verified": "Last verified",

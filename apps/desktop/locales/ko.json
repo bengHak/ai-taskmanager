@@ -12,6 +12,7 @@
   "quota.total": "전체 {value}",
   "quota.rounding": "표시 비율은 반올림하며 하위 워크트리는 상위 합계에 포함됩니다.",
   "usage.quota.no_window_monthly": "이 제공자가 보고한 월간 한도가 없습니다.",
+  "quota.top": "상단",
   "quota.jump": "이동",
   "quota.all_providers": "전체 공급자",
   "quota.last_verified": "마지막 확인",
