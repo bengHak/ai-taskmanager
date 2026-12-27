@@ -1310,7 +1310,7 @@
   "usage.quota.show_all": "Mostrar todo",
   "usage.quota.status_elapsed": "Expirado",
   "usage.quota.status_stale": "Desactualizado",
-  "usage.quota.subtitle": "Límites y reinicios del proveedor · La actividad local se estima por separado",
+  "usage.quota.subtitle": "La actividad local incluye todas las cuentas de cada proveedor. No se sabe cuánto se descuenta de la cuota.",
   "usage.quota.tip_branch": "Rama: {name}",
   "usage.quota.tip_repo": "Repositorio: {name}",
   "usage.quota.trajectory": "Evolución",

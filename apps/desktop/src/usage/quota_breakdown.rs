@@ -825,7 +825,7 @@ impl Board {
                                         .max_w_full(),
                                 )
                                 .child(
-                                    mono(reset_time_line, 11., reset_color)
+                                    txt(reset_time_line, 11., reset_color)
                                         .whitespace_normal()
                                         .max_w_full()
                                         .debug_selector(move || reset_dbg.clone()),

@@ -1310,7 +1310,7 @@
   "usage.quota.show_all": "顯示全部",
   "usage.quota.status_elapsed": "已過期",
   "usage.quota.status_stale": "過舊",
-  "usage.quota.subtitle": "顯示供應商限制和重設時間。本機活動占比為另外估算的數值。",
+  "usage.quota.subtitle": "本機活動涵蓋各供應商的所有帳號，無法得知訂閱額度扣除量。",
   "usage.quota.tip_branch": "分支：{name}",
   "usage.quota.tip_repo": "儲存庫：{name}",
   "usage.quota.trajectory": "用量趨勢",

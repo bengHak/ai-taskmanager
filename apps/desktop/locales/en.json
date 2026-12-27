@@ -1310,7 +1310,7 @@
   "usage.quota.show_all": "Show all",
   "usage.quota.status_elapsed": "Elapsed",
   "usage.quota.status_stale": "Stale",
-  "usage.quota.subtitle": "Provider limits and reset times · Local activity is a separate estimate",
+  "usage.quota.subtitle": "Local activity covers all accounts per provider. Quota deductions are unknown.",
   "usage.quota.tip_branch": "Branch: {name}",
   "usage.quota.tip_repo": "Repository: {name}",
   "usage.quota.trajectory": "Trajectory",

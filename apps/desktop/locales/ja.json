@@ -1310,7 +1310,7 @@
   "usage.quota.show_all": "すべて表示",
   "usage.quota.status_elapsed": "経過済",
   "usage.quota.status_stale": "古い値",
-  "usage.quota.subtitle": "プロバイダーの上限とリセット時刻を表示します。ローカル活動の割合は別の推定値です。",
+  "usage.quota.subtitle": "ローカル活動は各プロバイダーの全アカウントが対象です。上限からの消費量は不明です。",
   "usage.quota.tip_branch": "ブランチ: {name}",
   "usage.quota.tip_repo": "リポジトリ: {name}",
   "usage.quota.trajectory": "消費推移",

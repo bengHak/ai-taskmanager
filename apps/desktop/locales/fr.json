@@ -1310,7 +1310,7 @@
   "usage.quota.show_all": "Tout afficher",
   "usage.quota.status_elapsed": "Expiré",
   "usage.quota.status_stale": "Ancien",
-  "usage.quota.subtitle": "Limites et réinitialisations du fournisseur · Activité locale estimée séparément",
+  "usage.quota.subtitle": "L’activité locale regroupe tous les comptes de chaque fournisseur. Le débit du quota est inconnu.",
   "usage.quota.tip_branch": "Branche : {name}",
   "usage.quota.tip_repo": "Dépôt : {name}",
   "usage.quota.trajectory": "Évolution",

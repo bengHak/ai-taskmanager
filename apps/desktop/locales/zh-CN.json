@@ -1310,7 +1310,7 @@
   "usage.quota.show_all": "显示全部",
   "usage.quota.status_elapsed": "已过期",
   "usage.quota.status_stale": "过旧",
-  "usage.quota.subtitle": "显示提供方限额和重置时间。本地活动占比为单独估算值。",
+  "usage.quota.subtitle": "本地活动涵盖每个提供商的所有账号，无法确定订阅额度扣减量。",
   "usage.quota.tip_branch": "分支：{name}",
   "usage.quota.tip_repo": "仓库：{name}",
   "usage.quota.trajectory": "消耗趋势",

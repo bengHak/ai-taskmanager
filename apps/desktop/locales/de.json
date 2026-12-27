@@ -1310,7 +1310,7 @@
   "usage.quota.show_all": "Alle anzeigen",
   "usage.quota.status_elapsed": "Abgelaufen",
   "usage.quota.status_stale": "Veraltet",
-  "usage.quota.subtitle": "Anbieterlimits und Rücksetzzeiten · Lokale Aktivität wird separat geschätzt",
+  "usage.quota.subtitle": "Lokale Aktivität umfasst alle Konten je Anbieter. Der Verbrauch des Abo-Limits ist unbekannt.",
   "usage.quota.tip_branch": "Branch: {name}",
   "usage.quota.tip_repo": "Repository: {name}",
   "usage.quota.trajectory": "Verlauf",
