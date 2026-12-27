@@ -1162,7 +1162,7 @@ impl Board {
     }
     fn clear(&mut self, w: &mut Window, c: &mut Context<Self>) {
         self.group_filters.clear();
-        self.share_project_status(c);
+        self.save_grouping();
         self.source = None;
         self.model = None;
         self.search.update(c, |s, c| s.set_value("", w, c));
@@ -1360,6 +1360,7 @@ impl Board {
         } else if !search
             && self.page == Page::Monitor
             && list_visible
+            && !self.bots.active
             && matches!(key, "n" | "+" | "=" | "-")
         {
             if key == "n" {

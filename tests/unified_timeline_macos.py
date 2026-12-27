@@ -39,10 +39,24 @@ def exercise(ui, root, compact, stopped):
     reply = ui.ipc(op="inventory", report=report)
     assert not reply.get("error"), reply
 
+    heartbeat_errors = []
+
     def heartbeat():
         while not stopped.wait(6):
-            reply = ui.ipc(op="inventory", report=report)
-            assert not reply.get("error"), reply
+            # The desktop can reopen the daemon socket during the restart below.
+            deadline = time.monotonic() + 6
+            while True:
+                try:
+                    reply = ui.ipc(op="inventory", report=report)
+                    if reply.get("error"):
+                        heartbeat_errors.append(reply)
+                    break
+                except (ConnectionRefusedError, FileNotFoundError) as error:
+                    if time.monotonic() >= deadline:
+                        heartbeat_errors.append(error)
+                        return
+                    if stopped.wait(0.2):
+                        return
 
     threading.Thread(target=heartbeat, daemon=True).start()
     ui.find("session-Codex-qa-119")
@@ -57,7 +71,7 @@ def exercise(ui, root, compact, stopped):
     ui.find("present")
     ui.shot("folded-past")
     ui.click("view-bots")
-    ui.find("present")
+    ui.absent("present")
     ui.find("bots-row-")
     ui.click("display")
     ui.click("bots-platform-1")
@@ -65,8 +79,10 @@ def exercise(ui, root, compact, stopped):
     ui.find("Orca / Atlas", timeout=60, label=True)
     ui.click("bots-card-0")
     ui.click("display")
+    if compact:
+        ui.click("bots-lane-1")
     ui.shot("profile")
-    ui.click("bots-row-0")
+    ui.click("bots-row-1-0")
     ui.find("bots-close")
     if compact:
         ui.absent("view-bots")
@@ -101,8 +117,7 @@ def exercise(ui, root, compact, stopped):
     ui.click("filter-1")
     ui.click("project-0")
     ui.click("view-bots")
-    ui.click("pan-left")
-    ui.find("present")
+    ui.absent("pan-left")
     event = dict(schema_version=1, source_id="Claude Code", session_id="qa-001",
                  observer_id="fixture", event_id="focus", epoch=1, seq=1, request_id="id",
                  run_id="test", evidence="fixture", observed_at=datetime.now(timezone.utc).isoformat(),
@@ -114,9 +129,9 @@ def exercise(ui, root, compact, stopped):
     ui.absent("bots-close")
     ui.shot("attention")
     ui.click("dismiss")
-    # A queue visit is temporary. Return to the same bot view and past range.
+    # The queue visit must return to the board without exposing project controls.
     ui.find("bots-row-")
-    ui.find("present")
+    ui.absent("present")
     ui.absent("session-Claude Code-qa-001")
     ui.shot("attention-return")
     (ui.home / "qa-open-session.json").write_text(json.dumps(["Codex", "qa-001"]))
@@ -125,6 +140,7 @@ def exercise(ui, root, compact, stopped):
     ui.shot("notification")
     ui.click("dismiss")
     ui.find("session-Codex-qa-001")
+    assert not heartbeat_errors, heartbeat_errors
     print("Passed 120 sessions, same ID across sources, legacy settings, folds, pan, rapid switches, "
           "bot profile, restart, attention and top-bar callback.")
 

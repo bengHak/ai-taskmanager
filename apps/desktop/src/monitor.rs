@@ -868,7 +868,11 @@ impl Board {
                 )
             }),
         );
-        top = top.child(self.range_button(c));
+        top = top.child(if bots {
+            self.bot_range_button(c)
+        } else {
+            self.range_button(c)
+        });
         let board = panel().relative().flex_1().child(top);
         let tl = TimelineLayout::compute(width);
         let mut list = col()
@@ -881,7 +885,11 @@ impl Board {
             .overflow_y_scroll()
             .track_scroll(self.monitor_scroll(c));
         let menu = if self.range_menu {
-            Some(self.range_options(c))
+            Some(if bots {
+                self.bot_range_options(c)
+            } else {
+                self.range_options(c)
+            })
         } else if self.display {
             Some(if bots {
                 self.bot_options(width, c).child(
@@ -917,7 +925,7 @@ impl Board {
             })
         };
         if bots {
-            return finish(self.timeline(board, list, tl, &groups, w, c, None));
+            return finish(self.kanban(board, width, c));
         }
         let mut notices = Vec::new();
         let batch = if self.enabled(2) {
@@ -1077,9 +1085,9 @@ impl Board {
                             tr(Msg::MonitorShowAllSessions),
                             true,
                             c,
-                            |b, _, c| {
+                            |b, _, _| {
                                 b.group_filters.clear();
-                                b.share_project_status(c);
+                                b.save_grouping();
                             },
                         )
                         .h(px(32.))

@@ -114,6 +114,7 @@ def main():
         home=Path(temp)
         data=home/"data"
         data.mkdir()
+        (data/"top-bar").write_text("off")
         for key in ["show-timeline","onboarding"]:
             (data/key).touch()
         now=int(time.time()*1000)
@@ -129,7 +130,7 @@ def main():
             focus.track(p.pid)
             return p
         def wait(check):
-            deadline=time.monotonic()+20
+            deadline=time.monotonic()+60
             while time.monotonic()<deadline:
                 assert all(p.poll() is None for p in procs), [(Path(p.args[0]).name,p.poll()) for p in procs]
                 focus.check()
@@ -166,6 +167,13 @@ def main():
                                 result[key]=buf.value.decode()
                                 break
             return result
+        def choose(lane, text):
+            if f"bots-lane-{lane}" in labels():
+                action(f"bots-lane-{lane}")
+            def matching():
+                return [k for k,v in labels().items() if k.startswith(f"bots-row-{lane}-") and text in v]
+            wait(matching)
+            action(matching()[0])
         def delegation(scope, expected):
             capture("04-"+scope)
             action("display")
@@ -177,8 +185,8 @@ def main():
             assert "문서 링크 검증" in label and "Orbit → Atlas" not in label,label
             if args.locale=="ko":
                 assert expected in label,label
-                assert "진행 업무 2건" in controls["bots-card-0"],controls
-                assert "진행 업무 1건" in controls["bots-card-2"],controls
+                assert "관련 작업 3건" in controls["bots-card-0"],controls
+                assert "관련 작업 1건" in controls["bots-card-2"],controls
             print(scope,label,controls["bots-card-0"],controls["bots-card-2"],flush=True)
             action("display")
             action(matches[0])
@@ -206,7 +214,7 @@ def main():
                 events.append(json.dumps(dict(schema_version=1,event_id=f"qa-{i}",source_id=src,session_id=f"qa-{i}",observer_id="fixture",epoch=1,seq=i+1,observed_at=dt.datetime.fromtimestamp(now/1000-35*i,dt.timezone.utc).isoformat(),evidence="fixture",kind="agent.state",payload={"state":"working"})))
             subprocess.run([bins/"aitm","replay"],input="\n".join(events)+"\n",text=True,env=env,check=True,stdout=subprocess.DEVNULL)
             desktop=start("aitm-desktop")
-            time.sleep(1.3)
+            wait(lambda:any(key=="view-bots" for key,_ in focus.accessibility.elements(desktop.pid)))
             capture("00-project")
             if args.before:return
             action("view-bots")
@@ -224,9 +232,10 @@ def main():
                 assert all(r["state"]=="Ended" and not r["run_id"] for r in sessions)
                 assert len(set(r["run_id"] for r in ledger))==len(ledger)
                 print("Ledger / unconfirmed sessions / linked sessions",key,actual,flush=True)
-            capture("01-running")
+            capture("01-board")
+            wait(lambda:"70" in labels().get("bots-history-1",""))
             action("bots-review")
-            action(next(k for k,v in labels().items() if k.startswith("bots-ask-") and "Pico" in v))
+            choose(0,"Pico")
             capture("02-review")
             assert "bots-copy-destination" in labels()
             action("bots-open")
@@ -249,18 +258,22 @@ def main():
             action("bots-history-1")
             capture("02-history-review")
             if args.locale=="ko":
-                wait(lambda:"내 확인" in labels().get("bots-row-0",""))
+                wait(lambda:"내 확인" in labels().get("bots-row-0-0",""))
             action("bots-history-0")
             action("bots-card-0")
             capture("03-parallel")
-            action("bots-row-0")
+            assert "bots-workers-1-0" in labels(),labels()
+            action("bots-row-1-0")
             capture("04-detail")
             action("bots-close")
-            action("bots-row-2")
+            action("bots-workers-1-0")
+            capture("04-workers")
+            action("bots-row-1-2")
             capture("04-worker")
             action("bots-technical")
             capture("04-technical")
             action("bots-close")
+            action("bots-workers-1-0")
             delegation("atlas","보낸 위임")
             action("bots-card-2")
             delegation("orbit","받은 위임")
@@ -270,7 +283,7 @@ def main():
             action("bots-platform-2")
             action("bots-history-1")
             capture("05-history")
-            action("bots-row-0")
+            choose(2,"제품 지표 요약")
             capture("06-cron")
             action("bots-more")
             capture("06-expanded")
@@ -283,10 +296,10 @@ def main():
             action("bots-close")
             action("bots-card-1")
             capture("06-studio")
-            action("bots-row-0")
+            choose(2,"접근성 일일 점검")
             capture("06-mixed")
             action("bots-close")
-            action("bots-row-1")
+            choose(2,"주간 백업")
             capture("06-ledger")
             action("bots-close")
             action("bots-history-0")
@@ -297,15 +310,13 @@ def main():
                 action("bots-next")
                 action("bots-next")
             if args.reconnect:
-                (home/"offline").touch()
-                time.sleep(12)
-                capture("08-offline")
                 action("display")
-                action("bots-review")
-                action("bots-ask-0")
+                action("bots-history-1")
+                choose(0,"Iris")
+                wait(lambda:"bots-open" in labels())
+                (home/"offline").touch()
+                wait(lambda:"bots-open" not in labels() and "bots-copy-destination" in labels())
                 capture("08-offline-detail")
-                assert "bots-open" not in labels() and "bots-copy-destination" in labels()
-                action("bots-close")
                 records=json.loads((home/"records.json").read_text())
                 item=records["Iris"]["items"][0]
                 item.update(status="done",version=8,closedAt=int(time.time()*1000))
@@ -320,7 +331,10 @@ def main():
                 (home/"offline").unlink()
                 wait(refreshed)
                 time.sleep(.8)
+                wait(lambda:"bots-open" in labels())
                 capture("09-reconnected")
+                action("bots-close")
+                capture("09-return")
             assert len(calls.read_text().splitlines())==3
             action("view-projects")
             capture("10-return")

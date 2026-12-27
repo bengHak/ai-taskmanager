@@ -114,8 +114,17 @@ impl Task {
         self.state == State::NeedsYou || self.runs.iter().any(|r| r.state == State::NeedsYou)
     }
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Assignment {
+    #[default]
+    Assigned,
+    Unassigned,
+    Unresolved,
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Bot {
+    #[serde(default)]
+    pub assignment: Assignment,
     pub key: String,
     pub id: String,
     pub name: String,
@@ -127,6 +136,7 @@ pub struct Bot {
 impl Bot {
     fn new(platform: Platform, scope: &str, id: &str, name: &str) -> Self {
         Self {
+            assignment: Assignment::Assigned,
             key: format!("{}:{scope}:{id}", platform.name()),
             id: id.into(),
             name: name.into(),

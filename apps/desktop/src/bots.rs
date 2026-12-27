@@ -1,15 +1,21 @@
-//! Bot task groups for the shared Explorer clock and inspector.
+//! Read-only task board and session explorer inspector.
+mod kanban;
 use super::*;
-use aitm::bot_activity::{self as activity, Bot, Collector, Kind, Platform, State, Task};
+use aitm::bot_activity::{
+    self as activity, Assignment, Bot, Collector, Kind, Platform, State, Task,
+};
+use kanban::*;
 use std::sync::Arc;
 
-use monitor::timeline::{TimelineLayout, WindowRange};
 const COLORS: [u32; 12] = [
     0x69dfc0, 0xffad76, 0xb39aff, 0x69b6ff, 0xf58ab7, 0xb4da73, 0xf3c460, 0x73d4ec, 0xff8888,
     0x89a7ff, 0xc990e5, 0x75d995,
 ];
-const ROW: f32 = density::TIMELINE_ROW_BASE;
+
 fn color(b: &Bot) -> u32 {
+    if b.assignment != Assignment::Assigned {
+        return MUTED;
+    }
     COLORS[b
         .key
         .bytes()
@@ -117,29 +123,20 @@ fn avatar(b: &Bot, size: f32) -> Div {
             .font_weight(FontWeight::BOLD),
         )
 }
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct Ref {
     p: usize,
     b: usize,
     t: usize,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Event {
     key: Ref,
-    at: i64,
     worker: Option<usize>,
-    depth: usize,
-    pinned: bool,
 }
 impl Event {
-    fn task(key: Ref, at: i64) -> Self {
-        Self {
-            key,
-            at,
-            worker: None,
-            depth: 0,
-            pinned: false,
-        }
+    fn task(key: Ref) -> Self {
+        Self { key, worker: None }
     }
 }
 #[derive(Default)]
@@ -149,9 +146,6 @@ struct Index {
 }
 #[derive(Default)]
 struct Stats {
-    pending: Option<usize>,
-    active: usize,
-    first: Option<usize>,
     tasks: Vec<(bool, bool, usize)>,
 }
 impl Index {
@@ -161,16 +155,9 @@ impl Index {
             .iter()
             .map(|b| {
                 let mut s = Stats::default();
-                for (i, t) in b.tasks.iter().enumerate() {
+                for t in &b.tasks {
                     let running = t.running();
                     let ask = t.needs_you();
-                    if ask {
-                        s.pending.get_or_insert(i);
-                    }
-                    if running && t.kind != Kind::Worker {
-                        s.active += 1;
-                        s.first.get_or_insert(i);
-                    }
                     s.tasks.push((
                         running,
                         ask,
@@ -189,6 +176,8 @@ impl Index {
 const PREFERENCES: &str = "explorer-v1.json";
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Preferences {
+    #[serde(default)]
+    kanban: bool,
     by_bot: bool,
     filters: [bool; 5],
     platform: Option<usize>,
@@ -210,12 +199,6 @@ impl Preferences {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Line {
-    Header(Ref, usize),
-    Event(usize),
-}
-
 #[derive(Default)]
 pub(super) struct View {
     pub project_detail: Option<(Key, [bool; 5])>,
@@ -223,13 +206,15 @@ pub(super) struct View {
     project_anchor: Option<(Key, String, [bool; 5])>,
     pub overview: bool,
     pub preferred: bool,
-    review: bool,
-    total: usize,
-    running: usize,
-    lines: Vec<Line>,
-    tops: Rc<Vec<f32>>,
-    collapsed: BTreeSet<String>,
-    cursor: Option<(String, String, Option<String>)>,
+    mode: Mode,
+    lanes: [Lane; 5],
+    focused_lane: Option<usize>,
+    expanded: BTreeSet<Key>,
+    children: BTreeMap<Ref, Vec<usize>>,
+    related: BTreeMap<String, usize>,
+    paused: [bool; 2],
+    minutes: Option<i64>,
+    cursor: Option<EventId>,
     last_query: String,
     provider: Option<String>,
     model: Option<String>,
@@ -242,27 +227,24 @@ pub(super) struct View {
     sources: [Option<Index>; 2],
     platform: Option<usize>,
     bot: Option<String>,
-    history: bool,
     cards: Vec<(usize, usize)>,
     offset: usize,
-    rows: Vec<Event>,
-    asks: Vec<Event>,
     selection: Option<Ref>,
     selected_worker: Option<String>,
-    selected_pin: bool,
+
     technical: bool,
     runs: usize,
     run_start: usize,
-    scroll: ScrollHandle,
+
     detail_scroll: ScrollHandle,
     failed: bool,
 }
 impl View {
     pub(super) fn scroll(&self) -> &ScrollHandle {
-        &self.scroll
+        &self.lanes[self.current_lane()].scroll
     }
     pub(super) fn filtered(&self) -> bool {
-        self.bot.is_some() || self.platform.is_some()
+        self.bot.is_some() || self.platform.is_some() || self.minutes.is_some()
     }
     pub(super) fn filter(
         &self,
@@ -270,24 +252,24 @@ impl View {
     ) -> Option<(&'static str, u32, String, bool, String)> {
         let (msg, ink, n, on, id) = match id {
             None => (
-                Msg::BotsHistory,
+                Msg::CommonAll,
                 SUB,
-                self.total,
-                self.history,
+                self.lanes.iter().map(|l| l.count).sum::<usize>(),
+                self.mode == Mode::All,
                 "bots-history-1",
             ),
             Some(1) => (
                 Msg::CommonRunning,
                 ACCENT,
-                self.running,
-                !self.history && !self.review,
+                self.lanes[RUNNING].count,
+                self.mode == Mode::Running,
                 "bots-history-0",
             ),
             Some(0) => (
                 Msg::BotsReview,
                 AMBER,
-                self.asks.len(),
-                self.review,
+                self.lanes[REVIEW].count,
+                self.mode == Mode::Review,
                 "bots-review",
             ),
             _ => return None,
@@ -320,7 +302,10 @@ impl View {
         self.selection = None;
         self.selected_worker = None;
         self.cursor = None;
-        self.scroll.set_offset(Point::default());
+        self.focused_lane = None;
+        for lane in &self.lanes {
+            lane.scroll.set_offset(Point::default());
+        }
         self.failed = false;
     }
     fn select(&mut self, e: Event) {
@@ -328,7 +313,7 @@ impl View {
         self.action_revision += 1;
         self.overview = false;
         self.selection = Some(e.key);
-        self.selected_pin = e.pinned;
+        self.focused_lane = Some(self.lane_for(e.key));
         self.selected_worker = e.worker.map(|i| self.get(e.key).1.runs[i].id.clone());
         self.technical = false;
         self.runs = if e.worker.is_some_and(|i| i >= 8) {
@@ -362,8 +347,8 @@ impl View {
         };
         Some(format!(
             "{} → {}  ·  {}",
-            sender.map_or(from, |bot| &bot.name),
-            recipient.name,
+            sender.map_or_else(|| from.clone(), |bot| self.bot_label(bot)),
+            self.bot_label(recipient),
             tr(label)
         ))
     }
@@ -399,192 +384,6 @@ impl View {
             running,
         )
     }
-
-    fn rebuild(&mut self, query: &str, selected: Option<(String, String)>) {
-        self.last_query = query.into();
-        self.total = 0;
-        self.running = 0;
-        let mut rows = vec![];
-        let mut asks = vec![];
-        let mut cards = vec![];
-        let mut found = None;
-        let mut worker_ids = BTreeSet::new();
-        for p in 0..2 {
-            if self.platform.is_some_and(|x| x != p) {
-                continue;
-            }
-            let Some(index) = self.sources[p].as_ref() else {
-                continue;
-            };
-            for (b, bot) in index.snapshot.bots.iter().enumerate() {
-                cards.push((p, b));
-                let own = self.bot.as_ref().is_none_or(|s| s == &bot.key);
-                let bot_match = query.is_empty() || bot.name.to_lowercase().contains(query);
-                for (t, task) in bot.tasks.iter().enumerate() {
-                    if !self.matches_session(task.provider.as_ref(), task.session.as_ref())
-                        && !task.runs.iter().any(|run| {
-                            self.matches_session(run.provider.as_ref(), run.session.as_ref())
-                        })
-                    {
-                        continue;
-                    }
-                    let key = Ref { p, b, t };
-                    let sender = self.sender(key);
-                    if !own && !sender.is_some_and(|s| self.bot.as_ref() == Some(&s.key)) {
-                        continue;
-                    }
-                    if !bot_match
-                        && !sender.is_some_and(|s| s.name.to_lowercase().contains(query))
-                        && !task.title.to_lowercase().contains(query)
-                        && !task.id.to_lowercase().contains(query)
-                    {
-                        continue;
-                    }
-                    let (running, ask, _) = self.task_stats(key);
-                    if selected
-                        .as_ref()
-                        .is_some_and(|(k, id)| k == &bot.key && id == &task.id)
-                    {
-                        found = Some(key);
-                    }
-                    if ask && own {
-                        asks.push(Event {
-                            pinned: true,
-                            ..Event::task(key, task.at)
-                        });
-                    }
-                    self.total += 1;
-                    self.running += usize::from(running);
-                    if self.review || !running && !self.history {
-                        continue;
-                    }
-                    rows.push(Event::task(key, task.at));
-                }
-            }
-        }
-        asks.sort_by_key(|e| e.at);
-        if self.review {
-            rows.clone_from(&asks);
-        }
-        rows.sort_by_key(|e| (e.key.p, e.key.b, std::cmp::Reverse(e.at)));
-        // Only an explicit session parent within this profile establishes a branch.
-        let mut by_session = BTreeMap::new();
-        for e in &rows {
-            if let Some(id) = self.get(e.key).1.session.as_deref() {
-                by_session.insert((e.key.p, e.key.b, id), e.key.t);
-            }
-        }
-        let mut children = BTreeMap::<_, Vec<_>>::new();
-        let mut roots = vec![];
-        for &e in &rows {
-            let k = e.key;
-            let parent = self
-                .get(k)
-                .1
-                .parent
-                .as_deref()
-                .and_then(|id| by_session.get(&(k.p, k.b, id)))
-                .copied();
-            if let Some(t) = parent.filter(|&t| t != k.t) {
-                children.entry((k.p, k.b, t)).or_default().push(e);
-            } else {
-                roots.push(e);
-            }
-        }
-        let mut seen = BTreeSet::new();
-        let mut grouped = Vec::with_capacity(rows.len());
-        for root in roots.into_iter().chain(rows) {
-            let mut stack = vec![root];
-            while let Some(e) = stack.pop() {
-                let key = e.key;
-                if !seen.insert((key.p, key.b, key.t)) {
-                    continue;
-                }
-                let (bot, task) = self.get(key);
-                grouped.push(e);
-                if let Some(nodes) = children.get(&(key.p, key.b, key.t)) {
-                    stack.extend(nodes.iter().rev().map(|child| Event {
-                        depth: e.depth + 1,
-                        ..*child
-                    }));
-                }
-                if task.kind == Kind::Item && self.bot.as_ref().is_none_or(|k| k == &bot.key) {
-                    for (i, r) in task.runs.iter().enumerate() {
-                        if !self.history && !matches!(r.state, State::Running | State::NeedsYou) {
-                            continue;
-                        }
-                        if !self.matches_session(r.provider.as_ref(), r.session.as_ref()) {
-                            continue;
-                        }
-                        if !worker_ids.insert((key.p, key.b, &r.id)) {
-                            continue;
-                        }
-                        grouped.push(Event {
-                            worker: Some(i),
-                            at: r.end.unwrap_or(r.start),
-                            depth: e.depth + 1,
-                            ..e
-                        });
-                    }
-                }
-            }
-        }
-        grouped.sort_by_key(|e| (e.key.p, e.key.b));
-        if let Some(id) = &self.selected_worker
-            && !found.is_some_and(|key| self.get(key).1.runs.iter().any(|r| &r.id == id))
-        {
-            self.selected_worker = None;
-            found = None;
-        }
-        self.selection = found;
-        self.cards = cards;
-        self.rows = grouped;
-        self.layout_rows();
-        self.asks = asks;
-        self.offset = self.offset.min(self.cards.len().saturating_sub(1));
-    }
-
-    fn layout_rows(&mut self) {
-        let mut lines = vec![];
-        let mut tops = vec![0.];
-        let mut first = 0;
-        while first < self.rows.len() {
-            let key = self.rows[first].key;
-            let count = self.rows[first..]
-                .iter()
-                .take_while(|e| (e.key.p, e.key.b) == (key.p, key.b))
-                .count();
-            let height = density::TIMELINE_GROUP_H
-                + if first == 0 {
-                    0.
-                } else {
-                    density::TIMELINE_GROUP_GAP
-                };
-            // Use the same unit as the filter totals. Inline workers already
-            // contribute to their item's status and have a separate badge.
-            let tasks = self.rows[first..first + count]
-                .iter()
-                .filter(|e| e.worker.is_none())
-                .count();
-            lines.push(Line::Header(key, tasks));
-            tops.push(tops.last().unwrap() + height);
-            if !self.collapsed.contains(&self.get(key).0.key) {
-                for i in first..first + count {
-                    lines.push(Line::Event(i));
-                    tops.push(tops.last().unwrap() + ROW);
-                }
-            }
-            first += count;
-        }
-        self.lines = lines;
-        self.tops = Rc::new(tops);
-    }
-    fn line_id(&self, line: Line) -> (String, String, Option<String>) {
-        match line {
-            Line::Header(key, _) => (self.get(key).0.key.clone(), String::new(), None),
-            Line::Event(i) => self.event_id(self.rows[i]),
-        }
-    }
 }
 impl Board {
     pub(super) fn restore_grouping(&mut self) {
@@ -594,8 +393,13 @@ impl Board {
         self.group_filters.timeline = prefs.filters;
         self.bots.preferred = prefs.by_bot;
         self.bots.platform = prefs.platform;
-        self.bots.history = prefs.history;
-        self.bots.review = prefs.review;
+        self.bots.mode = if prefs.review {
+            Mode::Review
+        } else if prefs.kanban && !prefs.history {
+            Mode::Running
+        } else {
+            Mode::All
+        };
     }
     pub(super) fn save_grouping(&self) {
         if cfg!(test) {
@@ -605,26 +409,15 @@ impl Board {
             let prefs = Preferences {
                 by_bot: self.bots.preferred,
                 filters: self.group_filters.saved_filters(),
-                history: self.bots.history,
-                review: self.bots.review,
+                kanban: true,
+                history: self.bots.mode == Mode::All,
+                review: self.bots.mode == Mode::Review,
                 platform: self.bots.platform,
             };
             if let Ok(bytes) = serde_json::to_vec(&prefs) {
                 let _ = std::fs::write(dir.join(PREFERENCES), bytes);
             }
         }
-    }
-    pub(super) fn share_project_status(&mut self, c: &Context<Self>) {
-        if !self.bots.review
-            && (self.group_filters.is_running_only() || !self.group_filters.has_active())
-        {
-            let history = !self.group_filters.has_active();
-            if self.bots.history != history {
-                self.bots.history = history;
-                self.refresh_bot_filter(c);
-            }
-        }
-        self.save_grouping();
     }
     pub(super) fn show_bots(&mut self, c: &mut Context<Self>) {
         self.bots.active = true;
@@ -714,10 +507,16 @@ impl Board {
         if p == 1
             && self.status.is_none()
             && index.snapshot.online
-            && index.snapshot.bots.len() == 1
-            && index.snapshot.bots[0].id == "default"
+            && index
+                .snapshot
+                .bots
+                .iter()
+                .filter(|b| b.assignment == Assignment::Assigned)
+                .count()
+                == 1
+            && let Some(profile) = index.snapshot.bots.iter().position(|b| b.id == "default")
         {
-            for (i, t) in index.snapshot.bots[0].tasks.iter().enumerate() {
+            for (i, t) in index.snapshot.bots[profile].tasks.iter().enumerate() {
                 if t.end.is_none()
                     && let Some(id) = &t.session
                     && let Some(s) = self.data.get_session("Hermes", id)
@@ -734,20 +533,13 @@ impl Board {
                             && m.evidence == "Hermes observer"
                     })
                 {
-                    index.stats[0].tasks[i].1 = true;
-                    index.stats[0].pending.get_or_insert(i);
+                    index.stats[profile].tasks[i].1 = true;
                 }
             }
         }
         let selected = self.bots.identity();
         let v = &self.bots;
-        let y = -f32::from(v.scroll.offset().y);
-        let line = v.tops.partition_point(|&top| top <= y).saturating_sub(1);
-        let anchor = v
-            .lines
-            .get(line)
-            .filter(|_| y > 0.)
-            .map(|&l| (v.line_id(l), y - v.tops[line]));
+        let anchors = v.anchors();
         if v.sources[p]
             .as_ref()
             .is_some_and(|old| old.snapshot.checked > index.snapshot.checked)
@@ -755,24 +547,20 @@ impl Board {
             return;
         }
         self.bots.sources[p] = Some(index);
+        self.sync_bot_pause();
         let q = self.query(c);
         self.bots.rebuild(&q, selected);
-        let v = &self.bots;
-        if let Some((id, inset)) = anchor
-            && let Some(i) = v.lines.iter().position(|&l| v.line_id(l) == id)
-        {
-            v.scroll.set_offset(point(px(0.), px(-v.tops[i] - inset)));
-        }
+        self.bots.restore_anchors(anchors);
         c.notify();
     }
     // A provider is required to join a bot execution to a monitored model.
     // IDs alone can be reused by other clients.
     pub(super) fn sync_bot_models(&mut self, c: &Context<Self>) {
-        if !self.bots.active || self.model.is_none() {
+        if !self.bots.active {
             return;
         }
         let matches = self.matching_bot_sessions();
-        if self.bots.matching_sessions != matches {
+        if self.sync_bot_pause() || self.bots.matching_sessions != matches {
             self.bots.matching_sessions = matches;
             self.bots.rebuild(&self.query(c), self.bots.identity());
         }
@@ -791,6 +579,7 @@ impl Board {
     }
 
     pub(super) fn refresh_bot_filter(&mut self, c: &Context<Self>) {
+        self.sync_bot_pause();
         self.bots.provider.clone_from(&self.source);
         self.bots.model.clone_from(&self.model);
         self.bots.matching_sessions = self.matching_bot_sessions();
@@ -799,19 +588,15 @@ impl Board {
         self.bots.rebuild(&q, None);
     }
     pub(super) fn set_bot_status(&mut self, id: Option<usize>, c: &Context<Self>) {
-        if (self.bots.history, self.bots.review) == (id.is_none(), id == Some(0)) {
+        let mode = match id {
+            Some(0) => Mode::Review,
+            Some(1) => Mode::Running,
+            _ => Mode::All,
+        };
+        if self.bots.mode == mode && self.bots.focused_lane.is_none() {
             return;
         }
-        self.bots.history = id.is_none();
-        self.bots.review = id == Some(0);
-        if self.group_filters.is_running_only() || !self.group_filters.has_active() {
-            if id.is_none() {
-                self.group_filters.clear();
-            }
-            if id == Some(1) {
-                self.group_filters.timeline = monitor::DEFAULT_TIMELINE_GROUPS;
-            }
-        }
+        self.bots.mode = mode;
         self.refresh_bot_filter(c);
         self.save_grouping();
     }
@@ -857,7 +642,7 @@ impl Board {
             bar = bar.child(
                 control(
                     "bots-clear",
-                    format!("{} · {}", bot.name, tr(Msg::BotsClearFilter)),
+                    format!("{} · {}", v.bot_label(bot), tr(Msg::BotsClearFilter)),
                     true,
                     c,
                     |b, _, c| {
@@ -871,7 +656,7 @@ impl Board {
                 .max_w(px(180.))
                 .px(px(7.))
                 .gap(px(4.))
-                .child(truncate(bot.name.clone(), 12., TEXT))
+                .child(truncate(v.bot_label(bot), 12., TEXT))
                 .child(glyph("x", SUB, 12.)),
             );
         }
@@ -935,21 +720,18 @@ impl Board {
         }
         for (i, &(p, b)) in v.cards.iter().enumerate().skip(start).take(page) {
             let bot = v.bot_at(p, b);
-            let stats = &v.index(p).stats[b];
+            let label = v.bot_label(bot);
+            let n = v.related.get(&bot.key).copied().unwrap_or(0);
             let ink = color(bot);
             let key = bot.key.clone();
             let on = v.bot.as_ref() == Some(&key);
             let live = v.index(p).snapshot.online && !self.data.is_paused(bot.platform.name());
             let caption = if !live {
-                tr(Msg::BotsLastKnown).to_string()
+                tr(Msg::BotsLastKnown)
             } else if bot.paused {
-                tr(Msg::BotsPaused).to_owned()
-            } else if let Some(t) = stats.first {
-                name(&bot.tasks[t])
-            } else if let Some(t) = stats.pending {
-                format!("{} · {}", tr(Msg::BotsReview), name(&bot.tasks[t]))
+                tr(Msg::BotsPaused)
             } else {
-                tr(Msg::BotsNoActive).to_owned()
+                bot.platform.name()
             };
             strip = strip.child(
                 raw_control(
@@ -957,12 +739,8 @@ impl Board {
                     format!(
                         "{} / {} · {} · {}",
                         bot.platform.name(),
-                        bot.name,
-                        if live {
-                            count(Msg::BotsAssigned, stats.active)
-                        } else {
-                            tr(Msg::BotsLastKnown).to_string()
-                        },
+                        label,
+                        count(Msg::BotsRelated, n),
                         caption
                     ),
                     on,
@@ -991,26 +769,12 @@ impl Board {
                         .child(
                             row()
                                 .gap(px(5.))
-                                .child(
-                                    truncate(bot.name.clone(), 13., TEXT)
-                                        .font_weight(FontWeight::SEMIBOLD),
-                                )
+                                .child(truncate(label, 13., TEXT).font_weight(FontWeight::SEMIBOLD))
                                 .when_some(
                                     provider_icon::source_icon_opt(bot.platform.name(), 13.),
                                     |x, icon| x.child(icon),
                                 )
-                                .child(
-                                    txt(
-                                        if live {
-                                            count(Msg::BotsAssigned, stats.active)
-                                        } else {
-                                            "—".into()
-                                        },
-                                        10.5,
-                                        SUB,
-                                    )
-                                    .font_weight(FontWeight::BOLD),
-                                ),
+                                .child(txt(n.to_string(), 10.5, SUB).font_weight(FontWeight::BOLD)),
                         )
                         .child(truncate(caption, 11., MUTED)),
                 ),
@@ -1024,221 +788,6 @@ impl Board {
 }
 
 impl Board {
-    fn bot_row(
-        &self,
-        i: usize,
-        e: Event,
-        tl: TimelineLayout,
-        time: WindowRange,
-        c: &Context<Self>,
-    ) -> Control {
-        let ask = e.pinned;
-        let v = &self.bots;
-        let (b, t) = v.get(e.key);
-        let r = e.worker.map(|i| &t.runs[i]);
-        let online = v.index(e.key.p).snapshot.online && !self.data.is_paused(b.platform.name());
-        let ink = if online { color(b) } else { MUTED };
-        let group = v.selection == Some(e.key);
-        let active = group
-            && v.selected_pin == ask
-            && v.selected_worker.as_deref() == r.map(|r| r.id.as_str());
-        let (badge, shade) = state(if ask {
-            State::NeedsYou
-        } else {
-            r.map_or(t.state, |r| r.state)
-        });
-        let role = if r.is_some() {
-            tr(Msg::BotsWorker)
-        } else {
-            kind(t.kind)
-        };
-        let mut subtitle = if r.is_none()
-            && let Some(link) = v.delegation(e.key)
-        {
-            link
-        } else {
-            format!("{}   ·   {}", b.name, role)
-        };
-        if t.kind == Kind::Cron {
-            subtitle = format!("{}  ·  {}", b.name, cron_summary(t));
-        }
-        let (_, needs_you, n) = v.task_stats(e.key);
-        if !ask && r.is_none() && needs_you && v.bot.as_ref().is_none_or(|k| k == &b.key) {
-            subtitle.push_str(&format!("  ·  {}", tr(Msg::BotsReview)));
-        }
-        let (provider, session) = r.map_or((t.provider.as_deref(), t.session.as_deref()), |run| {
-            (run.provider.as_deref(), run.session.as_deref())
-        });
-        if let Some(source) = provider {
-            let mut context = source.to_string();
-            if let Some(model) = session
-                .and_then(|id| self.data.get_session(source, id))
-                .and_then(|s| s.current_model())
-            {
-                context.push_str(&format!(" · {model}"));
-            }
-            subtitle = format!("{context}  ·  {subtitle}");
-        }
-        let label = if let Some(i) = e.worker {
-            format!("{} {}  ·  {}", tr(Msg::BotsWorker), i + 1, name(t))
-        } else {
-            name(t)
-        };
-        let when = if ask {
-            tr(Msg::BotsReview)
-        } else if r.is_some() {
-            if r.is_some_and(|r| r.end.is_some()) {
-                tr(Msg::BotsEndTime)
-            } else {
-                tr(Msg::BotsStarted)
-            }
-        } else if t.end.is_some() && t.state == State::Done {
-            tr(Msg::BotsFinished)
-        } else {
-            tr(Msg::LocalLastActivity)
-        };
-        let at = if r.is_none() && !ask && t.state == State::Done {
-            t.end.unwrap_or(e.at)
-        } else {
-            e.at
-        };
-        let status = if online {
-            badge.to_string()
-        } else {
-            format!("{} · {badge}", tr(Msg::BotsLastKnown))
-        };
-        let (start, end, live) = if let Some(run) = r {
-            (run.start, run.end, run.state == State::Running)
-        } else {
-            (
-                if t.kind == Kind::Cron { 0 } else { t.start },
-                t.end,
-                t.state == State::Running,
-            )
-        };
-        let mut activity = bot_track(
-            time,
-            start,
-            end,
-            e.at,
-            live && online,
-            (&status, if online { shade } else { MUTED }),
-        );
-        // A scheduled task is a sequence of runs, not one continuous
-        // interval between the earliest and most recent execution.
-        if t.kind == Kind::Cron {
-            for run in &t.runs {
-                let end = run
-                    .end
-                    .or_else(|| (online && run.state == State::Running).then_some(time.at))
-                    .filter(|&end| end > run.start && end <= time.at);
-                if run.start > 0
-                    && run.start <= time.at
-                    && let Some(g) = monitor::segment_geometry(
-                        run.start,
-                        end.unwrap_or(run.start),
-                        end.is_none(),
-                        time.start,
-                        time.end,
-                    )
-                {
-                    let color = if online { state(run.state).1 } else { MUTED };
-                    activity = activity.child(
-                        div()
-                            .absolute()
-                            .left(relative(g.left))
-                            .top(px(ROW / 2. - 2.))
-                            .h(px(4.))
-                            .rounded_full()
-                            .bg(rgb(color))
-                            .when(g.ended, |d| d.size(px(6.)).ml(px(-3.)).mt(px(-1.)))
-                            .when(!g.ended, |d| d.w(relative(g.width)).min_w(px(1.))),
-                    );
-                }
-            }
-        }
-        let node_id = v.event_id(e);
-        let focused = v.cursor.as_ref() == Some(&node_id);
-        let tooltip = format!("{label} · {subtitle} · {status} · {when} {}", date(at));
-        let indent = (e.depth.min(5) as f32) * 14.;
-        raw_control(
-            format!("bots-{}-{i}", if ask { "ask" } else { "row" }),
-            format!(
-                "{} / {} · {role} · {label} · {subtitle} · {status} · {when} {}",
-                b.platform.name(),
-                b.name,
-                date(at)
-            ),
-            active,
-            c,
-            move |b, w, c| {
-                if let Some(event) = b
-                    .bots
-                    .rows
-                    .iter()
-                    .copied()
-                    .find(|&row| b.bots.event_id(row) == node_id)
-                {
-                    b.bots.select(event);
-                    b.root.focus(w, c);
-                }
-            },
-        )
-        .debug_selector(|| format!("bot-event-{ask}-{i}"))
-        .aria_selected(active)
-        .tooltip(tip(tooltip))
-        .relative()
-        .w_full()
-        .h(px(ROW))
-        .gap_0()
-        .rounded(px(5.))
-        .border_0()
-        .bg(if active {
-            rgb(SELECTED)
-        } else if focused {
-            rgb(FOCUS)
-        } else if group {
-            tint(ink, 0.045)
-        } else {
-            gpui::transparent_black().into()
-        })
-        .when(!active, |r| r.hover(|s| s.bg(tint(ACCENT, 0.07))))
-        .focus_visible(|s| s.bg(rgb(FOCUS)))
-        .child(monitor::timeline::connector(
-            indent,
-            ROW / 2.,
-            v.rows.get(i + 1).is_none_or(|next| {
-                next.key.b != e.key.b || next.key.p != e.key.p || next.depth < e.depth
-            }),
-        ))
-        .child(
-            row()
-                .w(px(tl.left))
-                .flex_none()
-                .pl(px(27. + indent))
-                .pr(px(18.))
-                .gap(px(6.))
-                .children(provider_icon::source_icon_opt(b.platform.name(), 16.))
-                .child(
-                    txt(label, 13., TEXT)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .min_w_0()
-                        .flex_shrink_1()
-                        .max_w(relative(0.62))
-                        .truncate(),
-                )
-                .child(truncate(
-                    if n > 0 && r.is_none() && t.kind == Kind::Item {
-                        count(Msg::BotsWorkers, n)
-                    } else {
-                        subtitle
-                    },
-                    11.,
-                    if t.from_bot.is_some() { ink } else { MUTED },
-                )),
-        )
-        .child(activity)
-    }
     pub(super) fn bot_heading(&self, c: &Context<Self>) -> Div {
         let v = &self.bots;
         let mut head = row().gap(px(8.)).min_w_0();
@@ -1251,7 +800,7 @@ impl Board {
             return head.child(
                 control(
                     "bots-clear-heading",
-                    format!("{} · {}", bot.name, tr(Msg::BotsClearFilter)),
+                    format!("{} · {}", v.bot_label(bot), tr(Msg::BotsClearFilter)),
                     true,
                     c,
                     |b, _, c| {
@@ -1263,7 +812,7 @@ impl Board {
                 .flex_shrink_1()
                 .gap(px(5.))
                 .px(px(6.))
-                .child(truncate(bot.name.clone(), 11.5, TEXT))
+                .child(truncate(v.bot_label(bot), 11.5, TEXT))
                 .child(glyph("x", SUB, 12.)),
             );
         }
@@ -1296,145 +845,6 @@ impl Board {
         }
         head
     }
-    pub(super) fn bot_rows(
-        &self,
-        list: Stateful<Div>,
-        tl: TimelineLayout,
-        time: WindowRange,
-        c: &Context<Self>,
-    ) -> Stateful<Div> {
-        let v = &self.bots;
-        if v.lines.is_empty() {
-            let loading = v.sources.iter().enumerate().any(|(p, s)| {
-                s.is_none()
-                    && v.platform.is_none_or(|x| x == p)
-                    && !self.data.is_paused(if p == 0 { "Orca" } else { "Hermes" })
-            });
-            return list.child(
-                col()
-                    .items_center()
-                    .mt(px(54.))
-                    .gap(px(10.))
-                    .child(glyph("activity", MUTED, 23.))
-                    .child(txt(
-                        tr(if loading {
-                            Msg::BotsLoading
-                        } else if v.review {
-                            Msg::BotsClear
-                        } else {
-                            Msg::BotsEmpty
-                        }),
-                        13.,
-                        SUB,
-                    ))
-                    .when(!v.history, |d| {
-                        d.child(button(
-                            "bots-empty-history",
-                            tr(Msg::BotsHistory),
-                            false,
-                            c,
-                            |b, _, c| b.set_bot_status(None, c),
-                        ))
-                    })
-                    .when(v.filtered() || !v.last_query.is_empty(), |d| {
-                        d.child(button(
-                            "clear-filter",
-                            tr(Msg::CommonClearFilters),
-                            false,
-                            c,
-                            |b, w, c| {
-                                b.bots.bot = None;
-                                b.bots.platform = None;
-                                b.save_grouping();
-                                b.search.update(c, |s, c| s.set_value("", w, c));
-                                b.refresh_bot_filter(c);
-                            },
-                        ))
-                    }),
-            );
-        }
-        let tops = v.tops.clone();
-        list.child(virtual_rows::rows(
-            c,
-            0..v.lines.len(),
-            move |i| tops[i],
-            move |b, range, c| {
-                let v = &b.bots;
-                col()
-                    .w_full()
-                    .gap_0()
-                    .children(range.map(|line| match v.lines[line] {
-                        Line::Event(i) => b.bot_row(i, v.rows[i], tl, time, c).into_any_element(),
-                        Line::Header(key, n) => {
-                            let bot = v.get(key).0;
-                            let id = bot.key.clone();
-                            let closed = v.collapsed.contains(&id);
-                            let waiting = v
-                                .asks
-                                .iter()
-                                .filter(|e| e.key.p == key.p && e.key.b == key.b && e.pinned)
-                                .count();
-                            let name = bot.name.clone();
-                            let label = fmt(
-                                Msg::MonitorGroupHeading,
-                                &[("name", &name), ("count", &n.to_string())],
-                            );
-                            let label = if closed && waiting > 0 {
-                                format!("{label} · {} {waiting}", tr(Msg::CommonNeedsResponse))
-                            } else {
-                                label
-                            };
-                            let header = raw_control(
-                                format!("bot-group-{}-{}", key.p, key.b),
-                                label,
-                                false,
-                                c,
-                                move |b, _, _| {
-                                    if !b.bots.collapsed.remove(&id) {
-                                        b.bots.collapsed.insert(id.clone());
-                                    }
-                                    b.bots.layout_rows();
-                                },
-                            )
-                            .aria_expanded(!closed)
-                            .tooltip(tip(format!("{} · {}", bot.platform.name(), name)))
-                            .bg(gpui::transparent_black())
-                            .border_0()
-                            .h_full()
-                            .gap(px(7.))
-                            .max_w(px(tl.left - 10.))
-                            .pr(px(8.))
-                            .hover(|s| s.bg(rgb(HOVER)))
-                            .focus_visible(|s| s.bg(rgb(SELECTED)))
-                            .child(glyph(
-                                if closed {
-                                    "chevron-right"
-                                } else {
-                                    "chevron-down"
-                                },
-                                SUB,
-                                15.,
-                            ))
-                            .child(dot(color(bot)))
-                            .child(
-                                txt(name, 14., TEXT)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .flex_shrink_1()
-                                    .min_w_0()
-                                    .truncate(),
-                            )
-                            .child(mono(n.to_string(), 11., MUTED))
-                            .when(closed && waiting > 0, |h| h.child(waiting_count(waiting)));
-                            monitor::timeline_group_header_shell()
-                                .when(line != 0, |d| d.mt(px(density::TIMELINE_GROUP_GAP)))
-                                .child(header)
-                                .into_any_element()
-                        }
-                    }))
-            },
-        ))
-    }
-
     pub(super) fn monitor_detail_open(&self) -> bool {
         self.detail
             || (self.page == Page::Monitor
@@ -1461,11 +871,14 @@ impl Board {
             for (i, &(p, b)) in v.cards.iter().enumerate() {
                 let bot = v.bot_at(p, b);
                 let id = bot.key.clone();
-                let label = count(Msg::BotsAssigned, v.index(p).stats[b].active);
+                let label = count(
+                    Msg::BotsRelated,
+                    v.related.get(&bot.key).copied().unwrap_or(0),
+                );
                 content = content.child(
                     control(
                         format!("profile-{i}"),
-                        format!("{} · {label}", bot.name),
+                        format!("{} · {label}", v.bot_label(bot)),
                         v.bot.as_ref() == Some(&id),
                         c,
                         move |b, _, c| {
@@ -1481,7 +894,7 @@ impl Board {
                     .px(px(8.))
                     .gap(px(7.))
                     .child(avatar(bot, 21.))
-                    .child(truncate(bot.name.clone(), 12., TEXT))
+                    .child(truncate(v.bot_label(bot), 12., TEXT))
                     .child(txt(label, 11., SUB)),
                 );
             }
@@ -1507,9 +920,9 @@ impl Board {
                         name,
                         self.active_groups()[i],
                         c,
-                        move |b, _, c| {
+                        move |b, _, _| {
                             b.group_filters.select_only(i);
-                            b.share_project_status(c);
+                            b.save_grouping();
                         },
                     )
                     .h(px(36.))
@@ -1632,67 +1045,6 @@ impl Board {
             }
         }
     }
-    pub(super) fn bot_key(
-        &mut self,
-        key: &str,
-        search: bool,
-        w: &mut Window,
-        c: &mut Context<Self>,
-    ) -> bool {
-        let v = &mut self.bots;
-        if key == "escape" && !search && !self.display && !self.range_menu {
-            self.close_bot_detail();
-            self.root.focus(w, c);
-            return true;
-        }
-        if f32::from(w.viewport_size().width) < COMPACT_BREAKPOINT && v.selection.is_some() {
-            return false;
-        }
-        if search && key != "down" {
-            return false;
-        }
-        let current = v
-            .cursor
-            .as_ref()
-            .and_then(|id| v.lines.iter().position(|&line| v.line_id(line) == *id));
-        if key == "enter"
-            && self.root.is_focused(w)
-            && let Some(i) = current
-            && let Line::Event(row) = v.lines[i]
-        {
-            v.select(v.rows[row]);
-            self.root.focus(w, c);
-            return true;
-        }
-        if !matches!(key, "j" | "k" | "up" | "down") {
-            return false;
-        }
-        let mut positions = v
-            .lines
-            .iter()
-            .enumerate()
-            .filter_map(|(i, l)| matches!(l, Line::Event(_)).then_some(i));
-        let next = if search {
-            positions.next()
-        } else if matches!(key, "up" | "k") {
-            current.map_or_else(
-                || positions.next(),
-                |i| (0..i).rev().find(|&j| matches!(v.lines[j], Line::Event(_))),
-            )
-        } else {
-            positions.find(|&i| current.is_none_or(|j| i > j))
-        };
-        if let Some(i) = next {
-            v.cursor = Some(v.line_id(v.lines[i]));
-            let y = -f32::from(v.scroll.offset().y);
-            let h = f32::from(v.scroll.bounds().size.height);
-            let next = y.min(v.tops[i]).max(v.tops[i + 1] + 8. - h);
-            v.scroll.set_offset(point(px(0.), px(-next)));
-            self.root.focus(w, c);
-        }
-        true
-    }
-
     fn session_link(&self, key: &str, source: Option<&str>, id: &str, c: &Context<Self>) -> Div {
         let mut part =
             col()
@@ -2079,7 +1431,7 @@ impl Board {
                     .border_color(rgb(LINE))
                     .child(avatar(bot, 27.))
                     .child(truncate(
-                        format!("{}   /   {}", bot.platform.name(), bot.name),
+                        format!("{}   /   {}", bot.platform.name(), v.bot_label(bot)),
                         13.,
                         ink,
                     ))
@@ -2089,100 +1441,13 @@ impl Board {
                         false,
                         c,
                         |b, w, c| {
-                            b.bots.selection = None;
+                            b.close_bot_detail();
                             b.root.focus(w, c);
                         },
                     )),
             )
             .child(content)
     }
-}
-fn track_end(start: i64, end: Option<i64>, live: bool, now: i64) -> Option<i64> {
-    end.or_else(|| live.then_some(now))
-        .filter(|&t| t > start && t <= now)
-}
-
-// Observed intervals use exactly the same clipped domain as session marks.
-fn bot_track(
-    time: WindowRange,
-    start: i64,
-    end: Option<i64>,
-    at: i64,
-    live: bool,
-    (status, ink): (&str, u32),
-) -> Div {
-    let mut track = div().relative().flex_1().min_w_0().h_full();
-    let until = track_end(start, end, live, time.at);
-    let mark = if start > 0 { start } else { at };
-    let mut visible = false;
-    if mark > 0
-        && mark <= time.at
-        && let Some(g) = monitor::segment_geometry(
-            mark,
-            until.unwrap_or(mark),
-            until.is_none() || start <= 0,
-            time.start,
-            time.end,
-        )
-    {
-        visible = true;
-        track = track.child(
-            div()
-                .absolute()
-                .left(relative(g.left))
-                .top(px(ROW / 2. - 2.))
-                .h(px(4.))
-                .rounded_full()
-                .bg(rgb(if live && time.following { ACCENT } else { ink }))
-                .when(g.ended, |d| d.size(px(6.)).ml(px(-3.)).mt(px(-1.)))
-                .when(!g.ended, |d| d.w(relative(g.width)).min_w(px(1.))),
-        );
-    }
-    if at != mark
-        && at > 0
-        && at <= time.at
-        && let Some(g) = monitor::segment_geometry(at, at, true, time.start, time.end)
-    {
-        visible = true;
-        track = track.child(
-            div()
-                .absolute()
-                .left(relative(g.left))
-                .ml(px(-3.))
-                .top(px(ROW / 2. - 3.))
-                .size(px(6.))
-                .rounded_full()
-                .bg(rgb(ink)),
-        );
-    }
-    if live && time.following {
-        track = track.child(
-            div()
-                .absolute()
-                .right(px(-5.))
-                .top(px(ROW / 2. - 5.))
-                .size(px(10.))
-                .rounded_full()
-                .bg(rgb(BG))
-                .border_2()
-                .border_color(rgb(ACCENT)),
-        );
-    } else {
-        let label = if time.following {
-            status.into()
-        } else {
-            format!("{} · {status}", tr(Msg::MonitorNow))
-        };
-        track = track.child(
-            txt(label, 11.5, ink)
-                .absolute()
-                .right(px(7.))
-                .top(px(if visible { 0. } else { 9. }))
-                .max_w(relative(0.94))
-                .truncate(),
-        );
-    }
-    track
 }
 fn pair(label: &'static str, value: String) -> Div {
     row()
@@ -2221,9 +1486,13 @@ fn copy_id(key: &str, label: &'static str, id: &str, c: &Context<Board>) -> Div 
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
+    fn counts(v: &View) -> [usize; 5] {
+        std::array::from_fn(|i| v.lanes[i].count)
+    }
     fn projection() -> Index {
         let bots = (0..16)
             .map(|i| Bot {
+                assignment: Assignment::Assigned,
                 key: format!("scope:{i}"),
                 name: format!("Example {i}"),
                 id: i.to_string(),
@@ -2257,19 +1526,19 @@ mod tests {
         let mut v = View::default();
         v.sources[0] = Some(projection());
         v.rebuild("", None);
-        assert_eq!((v.rows.len(), v.asks.len()), (16, 16));
-        v.select(v.rows[0]);
+        assert_eq!(counts(&v), [16, 16, 16, 1552, 0]);
+        v.select(v.lanes[RUNNING].rows[0]);
         let identity = v.identity();
-        v.history = true;
+        v.mode = Mode::All;
         v.rebuild("", identity.clone());
         assert_eq!(v.identity(), identity);
-        assert_eq!(v.rows.len(), 1600);
+        assert_eq!(counts(&v).iter().sum::<usize>(), 1600);
         v.bot = Some("scope:1".into());
         v.rebuild("", identity);
         assert!(v.selection.is_none());
-        assert_eq!(v.rows.len(), 100);
+        assert_eq!(counts(&v).iter().sum::<usize>(), 100);
         v.rebuild("missing", None);
-        assert!(v.rows.is_empty() && v.asks.is_empty());
+        assert_eq!(counts(&v), [0; 5]);
     }
     #[core::prelude::v1::test]
     fn delayed_card_action_does_not_target_a_reordered_or_replaced_bot() {
@@ -2309,17 +1578,16 @@ mod tests {
             tasks[i].session = Some("shared".into());
         }
         let mut v = View {
-            history: true,
             model: Some("model".into()),
             matching_sessions: [("Codex".into(), "shared".into())].into(),
             sources: [Some(Index::new(Arc::new(snap))), None],
             ..Default::default()
         };
         v.rebuild("", None);
-        assert_eq!((v.rows.len(), v.asks.len()), (1, 1));
+        assert_eq!(counts(&v), [1, 0, 0, 0, 0]);
         v.provider = Some("Claude Code".into());
         v.rebuild("", None);
-        assert!(v.rows.is_empty() && v.asks.is_empty());
+        assert_eq!(counts(&v), [0; 5]);
     }
 
     #[core::prelude::v1::test]
@@ -2338,29 +1606,26 @@ mod tests {
         });
         let mut v = View::default();
         v.sources[0] = Some(Index::new(Arc::new(snap)));
-        for (filter, role, children) in [
-            (Some("scope:0"), Msg::BotsSent, 0),
-            (Some("scope:1"), Msg::BotsReceived, 1),
-            (None, Msg::BotsDelegation, 1),
+        for (filter, role) in [
+            (Some("scope:0"), Msg::BotsSent),
+            (Some("scope:1"), Msg::BotsReceived),
+            (None, Msg::BotsDelegation),
         ] {
             v.bot = filter.map(String::from);
             v.rebuild("verify", None);
-            assert_eq!(v.rows.len(), 1 + children);
-            let key = v.rows[0].key;
+            assert_eq!(counts(&v), [0, 1, 0, 0, 0]);
+            let key = v.lanes[RUNNING].rows[0].key;
+            assert_eq!(v.children[&key], vec![0]);
             assert_eq!(v.get(key).0.name, "Orbit");
             assert_eq!(
                 v.delegation(key).unwrap(),
                 format!("Atlas → Orbit  ·  {}", tr(role))
             );
-            assert_eq!(
-                (v.index(0).stats[0].active, v.index(0).stats[1].active),
-                (1, 1)
-            );
-            assert_eq!(v.rows.iter().filter(|e| e.worker.is_none()).count(), 1);
+            assert_eq!((v.related["scope:0"], v.related["scope:1"]), (1, 1));
         }
     }
     #[core::prelude::v1::test]
-    fn running_counts_items_once_and_only_live_workers_extend_to_now() {
+    fn running_counts_items_once_and_only_matching_live_workers_contribute() {
         let mut snap = (*projection().snapshot).clone();
         snap.bots.truncate(1);
         let tasks = &mut snap.bots[0].tasks;
@@ -2385,34 +1650,15 @@ mod tests {
         let mut v = View::default();
         v.sources[0] = Some(Index::new(Arc::new(snap)));
         v.rebuild("", None);
-        assert_eq!((v.total, v.running, v.rows.len()), (3, 1, 2));
-        assert!(matches!(v.lines[0], Line::Header(_, 1)));
-        assert_eq!(v.task_stats(v.rows[0].key), (true, false, 1));
-        assert_eq!(v.rows[1].worker, Some(0));
+        assert_eq!(counts(&v), [0, 1, 0, 2, 0]);
+        assert_eq!(v.task_stats(v.lanes[RUNNING].rows[0].key), (true, false, 1));
         v.provider = Some("Codex".into());
         v.rebuild("", None);
-        assert_eq!((v.total, v.running, v.rows.len()), (3, 0, 0));
-        v.provider = None;
-        v.history = true;
+        assert_eq!(counts(&v), [0, 0, 0, 3, 0]);
+        assert!(v.children.is_empty());
+        v.provider = Some("Claude Code".into());
         v.rebuild("", None);
-        assert_eq!((v.running, v.rows.len()), (1, 6));
-        assert!(matches!(v.lines[0], Line::Header(_, 3)));
-        let intervals = v.index(0).snapshot.bots[0]
-            .tasks
-            .iter()
-            .map(|t| {
-                let r = &t.runs[0];
-                track_end(r.start, r.end, r.state == State::Running, 100)
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(intervals, [Some(50), None, Some(100)]);
-        assert!(monitor::segment_geometry(10, 50, false, 85, 100).is_none());
-        assert_eq!(
-            monitor::segment_geometry(10, 100, false, 85, 100)
-                .unwrap()
-                .width,
-            1.
-        );
+        assert_eq!(counts(&v), [0, 1, 0, 2, 0]);
     }
     #[core::prelude::v1::test]
     fn worker_families_stay_together_across_refresh_and_offline_sources() {
@@ -2427,26 +1673,130 @@ mod tests {
                 .collect();
         }
         let mut v = View::default();
-        for online in [true, false] {
+        snap.bots[0].tasks[1].runs[1].state = State::NeedsYou;
+        v.sources[0] = Some(Index::new(Arc::new(snap.clone())));
+        v.rebuild("run-1", None);
+        assert_eq!(counts(&v), [1, 15, 0, 0, 0]);
+        let child = v.lanes[REVIEW].rows[0];
+        assert_eq!(v.lanes[REVIEW].rows.len(), 1);
+        v.toggle_workers(&v.event_id(child));
+        assert_eq!(v.lanes[REVIEW].rows.len(), 3);
+        v.select(v.lanes[REVIEW].rows[2]);
+        let selected = v.identity();
+        let cursor = v.cursor.clone().unwrap();
+        snap.bots.reverse();
+        snap.bots.last_mut().unwrap().tasks[1].runs.reverse();
+        for online in [false, true] {
             snap.online = online;
             v.sources[0] = Some(Index::new(Arc::new(snap.clone())));
-            v.rebuild("", None);
-            assert_eq!(v.rows.len(), 48);
-            assert!(v.asks.iter().all(|e| e.depth == 0));
-            for family in v.rows.as_chunks::<3>().0 {
-                assert_eq!(family[0].worker, None);
-                assert_eq!(family.each_ref().map(|e| e.depth), [0, 1, 1]);
-                for e in family {
-                    assert_eq!(e.key, family[0].key);
-                }
-            }
-            v.select(v.rows[2]);
-            v.rebuild("", v.identity());
+            v.rebuild("run-1", selected.clone());
+            assert_eq!(v.identity(), selected);
             assert_eq!(v.selected_worker.as_deref(), Some("run-1"));
+            assert_eq!(v.position(&cursor).unwrap().0, if online { 0 } else { 4 });
+            assert_eq!(
+                counts(&v),
+                if online {
+                    [1, 15, 0, 0, 0]
+                } else {
+                    [0, 0, 0, 0, 16]
+                }
+            );
+        }
+        snap.bots.last_mut().unwrap().tasks[1].runs.clear();
+        v.sources[0] = Some(Index::new(Arc::new(snap)));
+        v.rebuild("", selected);
+        assert!(v.selection.is_none());
+    }
+    #[core::prelude::v1::test]
+    fn board_intersects_filters_disambiguates_names_and_keeps_failures_visible() {
+        let mut snap = (*projection().snapshot).clone();
+        snap.bots.truncate(2);
+        let stamp = now();
+        for b in &mut snap.bots {
+            b.name = "Atlas".into();
+            b.tasks.truncate(5);
+            for (i, t) in b.tasks.iter_mut().enumerate() {
+                t.at = stamp - 10000 * i as i64;
+                t.number = Some(300 + i as u64);
+                t.provider = Some("Codex".into());
+                t.session = Some(format!("{}-{i}", b.id));
+            }
+            b.tasks[4].state = State::Failed;
+            b.tasks[1].at = stamp - 600000;
+        }
+        let mut v = View {
+            sources: [Some(Index::new(Arc::new(snap))), None],
+            ..Default::default()
+        };
+        v.rebuild("atlas", None);
+        assert_eq!(counts(&v), [2, 2, 2, 4, 0]);
+        assert_ne!(v.bot_label(v.bot_at(0, 0)), v.bot_label(v.bot_at(0, 1)));
+        assert_eq!(v.get(v.lanes[3].rows[0].key).1.state, State::Failed);
+        v.minutes = Some(1);
+        v.bot = Some("scope:0".into());
+        v.rebuild("", None);
+        assert_eq!(counts(&v), [1, 0, 1, 2, 0]);
+        v.provider = Some("Codex".into());
+        v.model = Some("fixture".into());
+        v.matching_sessions.insert(("Codex".into(), "0-4".into()));
+        v.rebuild("#304", None);
+        assert_eq!(counts(&v), [0, 0, 0, 1, 0]);
+        v.rebuild("0-3", None);
+        assert_eq!(counts(&v), [0; 5]);
+    }
+    #[core::prelude::v1::test]
+    fn keyboard_moves_within_and_between_lanes_and_restores_the_card() {
+        for (width, height) in [(820., 540.), (1440., 900.)] {
+            let mut app = TestAppContext::single();
+            app.update(gpui::init);
+            let window = app.open_window(size(px(width), px(height)), |w, c| {
+                let feed = c.new(|_| Feed::new());
+                let updater = c.new(|_| update::Updater::new());
+                let mut b = Board::new(w, c, &feed, &updater);
+                b.page = Page::Monitor;
+                b.status = None;
+                b.bots.active = true;
+                b.bots.started = true;
+                b.bots.sources[0] = Some(projection());
+                b.bots.rebuild("", None);
+                b.root.focus(w, c);
+                b
+            });
+            let mut cx = VisualTestContext::from_window(window.into(), &app);
+            let draw = |cx: &mut VisualTestContext| cx.update(|w, c| w.draw(c).clear(c));
+            draw(&mut cx);
+            cx.simulate_keystrokes("down right");
+            draw(&mut cx);
+            cx.simulate_keystrokes("end");
+            draw(&mut cx);
+            let (id, offset) = window
+                .update(&mut app, |b, _, _| {
+                    let v = &b.bots;
+                    assert_eq!(v.current_lane(), RUNNING);
+                    assert!(v.scroll().offset().y < px(0.));
+                    assert_eq!(v.position(v.cursor.as_ref().unwrap()), Some((RUNNING, 15)));
+                    (v.cursor.clone(), v.scroll().offset())
+                })
+                .unwrap();
+            cx.simulate_keystrokes("enter");
+            draw(&mut cx);
+            window
+                .update(&mut app, |b, _, _| assert!(b.bot_detail_open()))
+                .unwrap();
+            cx.simulate_keystrokes("escape");
+            draw(&mut cx);
+            window
+                .update(&mut app, |b, w, _| {
+                    assert!(!b.bot_detail_open());
+                    assert_eq!(b.bots.cursor, id);
+                    assert_eq!(b.bots.scroll().offset(), offset);
+                    assert!(b.root.is_focused(w));
+                })
+                .unwrap();
         }
     }
     #[core::prelude::v1::test]
-    fn localized_virtual_timeline_fits_compact_and_wide() {
+    fn localized_virtual_board_fits_compact_and_wide() {
         for loc in Locale::ALL {
             aitm::locale::with_thread_locale(loc, || {
                 for (width, height) in [(820., 540.), (1280., 800.)] {
@@ -2461,7 +1811,7 @@ mod tests {
                         b.reduced = true;
                         b.status = None;
                         b.bots.active = true;
-                        b.bots.history = true;
+
                         b.bots.sources[0] = Some(projection());
                         b.bots.rebuild("", None);
                         b
@@ -2469,12 +1819,7 @@ mod tests {
                     let mut cx = VisualTestContext::from_window(window.into(), &app);
                     virtual_rows::GENERATED.with(|x| x.set(0));
                     cx.update(|w, c| w.draw(c).clear(c));
-                    for id in [
-                        "view-projects",
-                        "view-bots",
-                        "timeline-axis",
-                        "bot-event-false-0",
-                    ] {
+                    for id in ["view-projects", "view-bots", "bot-board", "bot-event-0-0"] {
                         let r = cx
                             .debug_bounds(id)
                             .unwrap_or_else(|| panic!("{loc:?} {id}"));
@@ -2494,7 +1839,7 @@ mod tests {
                             b.bots.sources[0] = Some(Index::new(Arc::new(snap)));
                             b.bots.bot = Some("scope:0".into());
                             b.bots.rebuild("", None);
-                            b.bots.select(b.bots.asks[0]);
+                            b.bots.select(b.bots.lanes[REVIEW].rows[0]);
                             c.notify();
                         })
                         .unwrap();
@@ -2600,7 +1945,13 @@ mod tests {
                             })
                             .unwrap();
                         draw(&mut cx);
-                        assert_eq!(frame(&mut cx), original, "{loc:?} {width} bots={bots}");
+                        if bots {
+                            assert!(cx.debug_bounds("timeline-axis").is_none());
+                            assert!(cx.debug_bounds("bot-board").is_some());
+                            assert_eq!(cx.debug_bounds("view-bots").unwrap(), original[1]);
+                        } else {
+                            assert_eq!(frame(&mut cx), original, "{loc:?} {width} bots={bots}");
+                        }
                         window
                             .update(&mut app, |b, w, c| {
                                 assert_eq!(b.end, pinned);
@@ -2641,7 +1992,7 @@ mod tests {
                                     assert!(
                                         b.bots.overview && !b.detail && b.bots.selection.is_none()
                                     );
-                                    b.bots.select(b.bots.rows[0]);
+                                    b.bots.select(b.bots.lanes[REVIEW].rows[0]);
                                 } else {
                                     assert!(b.detail);
                                     assert_eq!(b.chosen().unwrap().id, "qa-010");
@@ -2650,7 +2001,14 @@ mod tests {
                             })
                             .unwrap();
                         draw(&mut cx);
-                        assert_eq!(frame(&mut cx), inspector, "detail {loc:?} {width}");
+                        if bots {
+                            assert!(
+                                cx.debug_bounds("bot-board").unwrap().right()
+                                    <= inspector[6].right()
+                            );
+                        } else {
+                            assert_eq!(frame(&mut cx), inspector, "detail {loc:?} {width}");
+                        }
                     }
                     println!(
                         "detail {loc:?} {width}x{height} axis={:?} viewport={:?}",
@@ -2727,6 +2085,7 @@ mod tests {
         std::fs::write(&path, b"{").unwrap();
         assert!(Preferences::load(&dir).is_none());
         let mut prefs = Preferences {
+            kanban: true,
             by_bot: true,
             history: true,
             review: false,

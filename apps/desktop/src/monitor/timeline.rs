@@ -311,7 +311,7 @@ impl Board {
             } else {
                 self.group_filters.clear();
             }
-            self.share_project_status(c);
+            self.save_grouping();
         }
     }
 
@@ -704,9 +704,7 @@ impl Board {
                     }),
             );
         }
-        if self.bots.active {
-            list = self.bot_rows(list, tl, time, c);
-        } else {
+        {
             let mut pending = BTreeMap::new();
             for session in &groups[0] {
                 *pending.entry(project_key(session)).or_insert(0usize) += 1;
@@ -796,11 +794,7 @@ impl Board {
             c.stop_propagation();
             c.notify();
         }));
-        let context = if self.bots.active {
-            Some(self.bot_heading(c))
-        } else {
-            self.action_shortcuts(groups, c)
-        };
+        let context = self.action_shortcuts(groups, c);
         board
             .child(self.timeline_heading(tl, time, c, batch, context))
             .child(

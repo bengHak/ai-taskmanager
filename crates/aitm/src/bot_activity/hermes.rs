@@ -355,13 +355,13 @@ pub(super) fn read(root: &Path, scope: &str) -> Result<Vec<Bot>> {
     }
     for (board, file) in boards {
         if file.try_exists()? {
-            kanban(&mut bots, &board, &db(&file)?)?;
+            kanban(&mut bots, scope, &board, &db(&file)?)?;
         }
     }
     bots.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(bots)
 }
-fn kanban(bots: &mut [Bot], board: &str, c: &Connection) -> Result<()> {
+fn kanban(bots: &mut Vec<Bot>, scope: &str, board: &str, c: &Connection) -> Result<()> {
     let mut q = c.prepare(
         "SELECT id,assignee,status,created_at,started_at,completed_at,session_id,title FROM tasks",
     )?;
@@ -370,11 +370,30 @@ fn kanban(bots: &mut [Bot], board: &str, c: &Connection) -> Result<()> {
     )?;
     let mut rows = q.query([])?;
     while let Some(r) = rows.next()? {
-        let Some(owner) = r.get::<_, Option<String>>(1)? else {
-            continue;
-        };
-        let Some(bot) = bots.iter_mut().find(|b| b.id == owner) else {
-            continue;
+        let owner = r.get::<_, Option<String>>(1)?;
+        let profile = bots
+            .iter()
+            .position(|b| b.assignment == Assignment::Assigned && Some(&b.id) == owner.as_ref());
+        let bot = if let Some(i) = profile {
+            &mut bots[i]
+        } else {
+            // These are display groups, never profiles. A slash cannot occur in a
+            // validated profile name. Do not persist an unresolved assignee.
+            let (assignment, id) = if owner.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                (Assignment::Unassigned, "/unassigned")
+            } else {
+                (Assignment::Unresolved, "/unresolved")
+            };
+            let i = bots
+                .iter()
+                .position(|b| b.assignment == assignment)
+                .unwrap_or_else(|| {
+                    let mut group = Bot::new(Platform::Hermes, scope, id, "");
+                    group.assignment = assignment;
+                    bots.push(group);
+                    bots.len() - 1
+                });
+            &mut bots[i]
         };
         let id: String = r.get(0)?;
         let start = stamp(r, 4).or_else(|| stamp(r, 3)).unwrap_or_default();
@@ -389,6 +408,10 @@ fn kanban(bots: &mut [Bot], board: &str, c: &Connection) -> Result<()> {
             end,
             session: r.get(6)?,
             ..Default::default()
+        };
+        let Some(owner) = owner.filter(|_| bot.assignment == Assignment::Assigned) else {
+            bot.tasks.push(t);
+            continue;
         };
         let mut rr = runs.query([&id, &owner])?;
         while let Some(x) = rr.next()? {

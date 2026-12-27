@@ -340,3 +340,43 @@ fn scheduled_sessions_are_not_execution_evidence() -> Result<()> {
     assert!(read().is_err());
     Ok(())
 }
+
+#[test]
+fn hermes_board_keeps_missing_and_unresolved_assignments_separate() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    {
+        let db = rusqlite::Connection::open(home.path().join("kanban.db"))?;
+        db.execute_batch("
+            CREATE TABLE tasks(id TEXT,assignee TEXT,status TEXT,created_at INTEGER,started_at INTEGER,completed_at INTEGER,session_id TEXT,title TEXT);
+            CREATE TABLE task_runs(id INTEGER,status TEXT,started_at INTEGER,ended_at INTEGER,task_id TEXT,profile TEXT);
+            INSERT INTO tasks VALUES
+              ('a',NULL,'todo',1,NULL,NULL,NULL,'Private task A'),
+              ('b','removed-profile','unknown',1,NULL,NULL,NULL,'Private task B'),
+              ('c','default','done',1,2,3,NULL,'Private task C');
+            INSERT INTO task_runs VALUES (1,'running',1,NULL,'a','default'), (2,'running',1,NULL,'b','removed-profile'), (3,'done',2,3,'c','default');
+        ")?;
+    }
+    let bots = hermes::read(home.path(), "local")?;
+    assert_eq!(bots.len(), 3);
+    for (assignment, id, n) in [
+        (Assignment::Unassigned, "a", 0),
+        (Assignment::Unresolved, "b", 0),
+        (Assignment::Assigned, "c", 1),
+    ] {
+        let bot = bots.iter().find(|b| b.assignment == assignment).unwrap();
+        assert_eq!(bot.tasks.len(), 1);
+        assert_eq!(bot.tasks[0].id, format!("kanban/default/{id}"));
+        assert_eq!(bot.tasks[0].runs.len(), n);
+    }
+    let data = serde_json::to_string(&bots)?;
+    assert!(!data.contains("Private task") && !data.contains("removed-profile"));
+    let restored: Vec<Bot> = serde_json::from_str(&data)?;
+    assert_eq!(
+        restored
+            .iter()
+            .filter(|b| b.assignment == Assignment::Assigned)
+            .count(),
+        1
+    );
+    Ok(())
+}
