@@ -143,6 +143,9 @@ def main():
             if key.startswith(("bots-platform-", "bots-card-", "bots-next", "bots-clear")):
                 if "bots-platform-0" not in labels():
                     action("display")
+            if key=="display":
+                wait(lambda:"bots-filter" in labels())
+                opening="bots-platform-0" not in labels()
             def press():
                 with closing(focus.accessibility.elements(desktop.pid)) as items:
                     for ident,elem in items:
@@ -153,7 +156,13 @@ def main():
             except AssertionError:
                 print("missing",key,[i for i,_ in focus.accessibility.elements(desktop.pid) if i.startswith(("bot","view-"))])
                 raise
-            time.sleep(.4)
+            if key=="display":
+                def menu_ready():
+                    ids=labels()
+                    return "bots-filter" in ids and ("bots-platform-0" in ids)==opening
+                wait(menu_ready)
+            else:
+                time.sleep(.4)
             if key.startswith(("bots-platform-", "bots-card-", "bots-clear")) and "bots-platform-0" in labels():
                 action("display")
         def labels():
