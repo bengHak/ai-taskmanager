@@ -62,6 +62,7 @@ def exercise_running_models(cli, daemon, env):
                 ("--live-sessions", *SCOPE), ("--waiting-sessions", "--wait-age"),
                 ("--waiting-sessions", *SCOPE, "--wait-reason", "approval", "--wait-age"),
                 ("--waiting-models", *SCOPE, "--wait-reason", "approval", "--wait-age"),
+                ("--waiting-models", "--min-wait-seconds", "300"),
             ]:
                 for options in ((), ("--json",)):
                     result = run("snapshot", *report, *options, check=False)
@@ -70,7 +71,14 @@ def exercise_running_models(cli, daemon, env):
         for args in (("--help",), ("snapshot", "--help")):
             help_text = run(*args).stdout
             assert all(flag.encode() in help_text for flag in
-                       (*REPORTS, "--provider", "--model", "--wait-age", "--wait-reason"))
+                       (*REPORTS, "--provider", "--model", "--wait-age", "--wait-reason", "--min-wait-seconds"))
+        for values in [(), ("",), ("PRIVATE",), ("--json",), ("-1",), ("+1",), ("0.5",),
+                       ("9223372036854776",), ("1", "--min-wait-seconds", "2")]:
+            invalid = run("snapshot", "--waiting-models", "--min-wait-seconds", *values, check=False)
+            assert invalid.returncode and not invalid.stdout and b"--min-wait-seconds" in invalid.stderr
+        for report in [()] + [(flag,) for flag in REPORTS if flag != "--waiting-models"]:
+            invalid = run("snapshot", *report, "--min-wait-seconds", "0", check=False)
+            assert invalid.returncode and not invalid.stdout and b"requires --waiting-models" in invalid.stderr
         for flag in ("--provider", "--model"):
             for options in ((), ("",), ("  ",), ("--json",), ("-h",), ("PRIVATE", flag, "again")):
                 invalid = run("snapshot", "--live-sessions", flag, *options, check=False)
@@ -652,6 +660,7 @@ def check_snapshots(run, db):
     with db:
         db.execute("DELETE FROM sessions")
     check_model_ages(run, save, waiting, snapshot_clock_ms())
+    check_minimum_wait(run, save, waiting)
     print("Wait ages passed: missing and future timestamps, paused, stale, idle and ended exclusions.", flush=True)
 
 
@@ -827,3 +836,55 @@ def check_model_ages(run, save, waiting, now):
     assert ranked["groups"][-1]["wait_age"]["oldest_wait_ms"] is None
     print("Grouped wait swap passed with identical v0.1.136 counts and activity, one instant per report, "
           "input isolation, scope, ties, unavailable ages and private data checks.", flush=True)
+
+
+def check_minimum_wait(run, save, waiting):
+    args = ("snapshot", "--waiting-models", *SCOPE, "--min-wait-seconds")
+    approvals = ("--wait-reason", "approval")
+
+    def request(name, start, reason="approval", provider="Codex", model="fixture-mini"):
+        marks = [] if start is None else [dict(run="PRIVATE_RUN_0", phase="Waiting",
+                                               at=start, call="", evidence="PRIVATE")]
+        row = waiting(provider, name, model, reason, marks=marks, observed={"local-discovery": now})
+        row["runs"]["PRIVATE_RUN_0"]["at"] = now
+        return row
+
+    # Use a fresh clock for each process. Allow a wider margin on a slow
+    # runner if CLI startup itself crosses the one-second fixture boundary.
+    for expected in (2, 1):
+        for margin in (1000, 30_000):
+            now = snapshot_clock_ms()
+            ages = [300_000 - margin, 300_000 if expected == 2 else 300_000 - 2 * margin, 301_000]
+            save(*(request(str(i), now - age) for i, age in enumerate(ages)),
+                 request("missing", None), request("invalid", 0), request("future", now + 600_000),
+                 request("input", now - 900_000, "user_input"),
+                 request("outside-model", now - 800_000, model="other"),
+                 request("outside-provider", now - 700_000, provider="Claude Code"))
+            before = snapshot_clock_ms()
+            report = json.loads(run(*args, "300", *approvals, "--wait-age", "--json").stdout)
+            after = snapshot_clock_ms()
+            if after - now < margin:
+                break
+        assert after - now < margin, (now, before, after)
+        oldest = report["wait_filter"]["before"]["oldest_wait_ms"]
+        instant = now - max(ages) + oldest
+        assert before <= instant <= after, (before, instant, after)
+        reasons = dict(approval=expected, input=0, other=0, unreported=0)
+        coverage = dict(oldest_wait_ms=oldest, measured=3, unknown=1, invalid=2)
+        group = dict(provider="Codex", model="fixture-mini", sessions=expected, reasons=reasons,
+                     wait_age=dict(oldest_wait_ms=oldest, measured=expected, unknown=0, invalid=0))
+        assert report == dict(scope="now", waiting_sessions=expected, reasons=reasons, groups=[group],
+                              wait_filter=dict(min_wait_ms=300_000, before=coverage)), report
+        print(f"Minimum wait 300s (Codex fixture-mini approvals): seeded_ms={ages}, "
+              f"actual_ms={[age + instant - now for age in ages]}, expected={expected}, "
+              f"actual={report['waiting_sessions']}, unknown=1 invalid=2, older input excluded.", flush=True)
+
+    lines = run(*args, "300", "--wait-reason", "input").stdout.decode().splitlines()
+    assert lines[0] == "Waiting sessions now (at least 300s): 1  approval=0 input=1 other=0 unreported=0"
+    assert lines[1].startswith("Before minimum wait: oldest=") and lines[1].endswith(
+        " measured=1/1 unknown=0 invalid=0")
+    assert lines[2:] == ['  1  Codex  model="fixture-mini"  approval=0 input=1 other=0 unreported=0']
+    empty = json.loads(run(*args, "3600", *approvals, "--json").stdout)
+    assert empty["waiting_sessions"] == 0 and not empty["groups"]
+    assert empty["wait_filter"]["before"]["measured"] == 3
+    assert json.loads(run(*args, "0", "--json").stdout)["waiting_sessions"] == 4

@@ -66,6 +66,14 @@ To review only outstanding approvals for one provider and model, run `aitm snaps
 
 Use the reason filter with `--waiting-sessions` or `--waiting-models`. It matches only the displayed reason of the current wait. Older waits in the same session, other reasons and unreported reasons are excluded. Provider and model filters are optional and case-sensitive. Text and JSON count only matching sessions. If nothing matches, the count is zero. If the collector is unavailable, the command exits with an error and no count.
 
+### Count requests waiting at least five minutes
+
+Run `aitm snapshot --waiting-models --wait-reason approval --min-wait-seconds 300`. Approvals open for 299, 300 and 301 seconds give a count of two. Use `--wait-reason input` for input requests or omit the reason to count both. Narrow the report with `--provider` and `--model`.
+
+The minimum accepts whole seconds, including zero. AITM compares elapsed milliseconds at one instant. Only measured waits at or above the minimum count toward the total and model groups. **Before minimum wait** shows timing coverage for the selected provider, model and reason, even when nothing matches. For example, `measured=3/6 unknown=1 invalid=2` means three requests could be timed and three were excluded because their start times were missing or unreliable.
+
+With `--json`, read `waiting_sessions` for the count, `wait_filter.min_wait_ms` for the minimum and `wait_filter.before` for coverage. Add `--wait-age` to rank matching groups by oldest wait.
+
 ### Compare waits across models
 
 Run `aitm snapshot --waiting-models --wait-reason approval --wait-age` to put the provider and current model with the oldest measured approval first. For example, `oldest=900.000s measured=2/4 unknown=1 invalid=1` means two of four approvals have usable request times. The oldest measured approval has been open for 15 minutes. Either untimed request could be older.
