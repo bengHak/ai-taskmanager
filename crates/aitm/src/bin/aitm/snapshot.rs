@@ -12,12 +12,12 @@ use std::{
 };
 
 const HELP: &str =
-    "Usage: aitm snapshot [--live-sessions [--provider NAME] [--model NAME] [--wait-age] | --running-models | --running-sessions | --waiting-models | --waiting-sessions [--wait-age]] [--json]
+    "Usage: aitm snapshot [--live-sessions [--provider NAME] [--model NAME] [--wait-age] | --running-models | --running-sessions | --waiting-models | --waiting-sessions [--provider NAME] [--model NAME] [--wait-reason approval|input] [--wait-age]] [--json]
 Print the full collector snapshot as JSON by default.
   --live-sessions     List waiting sessions first, then running sessions, with
                       counts and wait reasons from one snapshot.
-  --provider NAME     Match the exact provider shown in --live-sessions.
-  --model NAME        Match the exact current model in --live-sessions.
+  --provider NAME     Match the exact provider in --live-sessions or --waiting-sessions.
+  --model NAME        Match the exact current model in either session list.
                       Both filters are case-sensitive and can be combined.
                       Missing models never match --model.
   --running-models    Count running sessions by provider and model.
@@ -26,6 +26,9 @@ Print the full collector snapshot as JSON by default.
   --waiting-models    Count waiting sessions by provider, model and reason.
   --waiting-sessions  List each waiting session with its provider, model, ID
                       (or private reference) and reason. Search Monitor by ID.
+  --wait-reason REASON
+                      With --waiting-sessions, count and list only approval
+                      or input requests. Input includes user_input.
   --wait-age          With --live-sessions or --waiting-sessions, show approval
                       and input waits oldest first, in seconds (wait_ms in JSON).
                       Missing evidence is unknown, bad or future times invalid.
@@ -52,6 +55,7 @@ enum Mode {
 struct SessionOptions {
     provider: Option<String>,
     model: Option<String>,
+    wait_reason: Option<&'static str>,
     wait_age: bool,
 }
 
@@ -84,17 +88,27 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                 scope.provider = Some(filter_value(&mut args)?)
             }
             "--model" if scope.model.is_none() => scope.model = Some(filter_value(&mut args)?),
+            "--wait-reason" => {
+                if scope.wait_reason.is_some() {
+                    anyhow::bail!("Specify --wait-reason only once.\n{HELP}");
+                }
+                scope.wait_reason = Some(match args.next().as_deref() {
+                    Some("approval") => "approval",
+                    Some("input") => "input",
+                    _ => anyhow::bail!("Expected --wait-reason approval or input.\n{HELP}"),
+                });
+            }
             "--wait-age" if !scope.wait_age => scope.wait_age = true,
             "--json" if !json => json = true,
             _ => anyhow::bail!("{HELP}"),
         }
     }
-    if (scope.provider.is_some() || scope.model.is_some())
-        && !matches!(mode, Some(Mode::Sessions(None)))
-    {
-        anyhow::bail!("{HELP}");
+    if scope.wait_reason.is_some() && !matches!(mode, Some(Mode::Sessions(Some(View::Waiting)))) {
+        anyhow::bail!("--wait-reason requires --waiting-sessions.\n{HELP}");
     }
-    if scope.wait_age && !matches!(mode, Some(Mode::Sessions(None | Some(View::Waiting)))) {
+    if (scope.provider.is_some() || scope.model.is_some() || scope.wait_age)
+        && !matches!(mode, Some(Mode::Sessions(None | Some(View::Waiting))))
+    {
         anyhow::bail!("{HELP}");
     }
     let reply = send(Request::Snapshot);
@@ -418,6 +432,9 @@ fn session_report<'a>(
                 return None;
             }
             let reason = (view == View::Waiting).then(|| wait_reason(session));
+            if scope.wait_reason.is_some_and(|r| Some(r) != reason) {
+                return None;
+            }
             Some(SessionRow {
                 status: filter.is_none().then_some(view),
                 wait_age: reason

@@ -29,22 +29,32 @@ def exercise_running_models(cli, daemon, env):
             return result
 
         def unavailable():
-            for report in [(flag,) for flag in REPORTS] + [("--live-sessions", *SCOPE),
-                                                            ("--waiting-sessions", "--wait-age")]:
+            for report in [(flag,) for flag in REPORTS] + [
+                ("--live-sessions", *SCOPE), ("--waiting-sessions", "--wait-age"),
+                ("--waiting-sessions", *SCOPE, "--wait-reason", "approval", "--wait-age"),
+            ]:
                 for options in ((), ("--json",)):
                     result = run("snapshot", *report, *options, check=False)
                     assert result.returncode and not result.stdout and b"unavailable" in result.stderr
 
         for args in (("--help",), ("snapshot", "--help")):
             help_text = run(*args).stdout
-            assert all(flag.encode() in help_text for flag in (*REPORTS, "--provider", "--model", "--wait-age"))
+            assert all(flag.encode() in help_text for flag in
+                       (*REPORTS, "--provider", "--model", "--wait-age", "--wait-reason"))
         for flag in ("--provider", "--model"):
             for options in ((), ("",), ("  ",), ("--json",), ("-h",), ("PRIVATE", flag, "again")):
                 invalid = run("snapshot", "--live-sessions", flag, *options, check=False)
                 assert invalid.returncode and not invalid.stdout and b"Usage:" in invalid.stderr
-            for report in [()] + [(other,) for other in REPORTS if other != "--live-sessions"]:
+            for report in [(), ("--running-sessions",), ("--running-models",), ("--waiting-models",)]:
                 invalid = run("snapshot", *report, flag, "PRIVATE", check=False)
                 assert invalid.returncode and not invalid.stdout and b"Usage:" in invalid.stderr
+        for options in [(), ("",), ("--json",), ("PRIVATE",), ("Approval",), ("user_input",),
+                        ("other",), ("unreported",), ("approval", "--wait-reason", "input")]:
+            result = run("snapshot", "--waiting-sessions", "--wait-reason", *options, check=False)
+            assert result.returncode and not result.stdout and b"--wait-reason" in result.stderr
+        for report in [()] + [(flag,) for flag in REPORTS if flag != "--waiting-sessions"]:
+            result = run("snapshot", *report, "--wait-reason", "input", "--json", check=False)
+            assert result.returncode and not result.stdout and b"requires --waiting-sessions" in result.stderr
         for report in [(), ("--running-sessions",), ("--running-models",), ("--waiting-models",),
                        ("--live-sessions", "--wait-age"), ("--waiting-sessions", "--wait-age")]:
             invalid = run("snapshot", *report, "--wait-age", check=False)
@@ -116,7 +126,7 @@ def session_line(row):
     return f'  {status}{row["provider"]}  model={model}  {label}{suffix}'
 
 
-def expect_sessions(run, *rows, running=False):
+def expect_sessions(run, *rows, running=False, options=()):
     state = "running" if running else "waiting"
     flag = f"--{state}-sessions"
     sessions = []
@@ -134,13 +144,13 @@ def expect_sessions(run, *rows, running=False):
         sessions.append(row)
     sessions.sort(key=lambda s: (s["provider"], s["model"] or "", "session_ref" in s,
                                  s.get("session_id") or s.get("session_ref")))
-    data = run("snapshot", flag, "--json").stdout
+    data = run("snapshot", flag, *options, "--json").stdout
     expected = {"scope": "now", f"{state}_sessions": len(rows), "sessions": sessions}
     assert json.loads(data) == expected, data
-    assert run("snapshot", "--json", flag).stdout == data
+    assert run("snapshot", "--json", *options, flag).stdout == data
     lines = [f"{state.title()} sessions now: {len(rows)}"]
     lines.extend(map(session_line, sessions))
-    output = run("snapshot", flag).stdout.decode().splitlines()
+    output = run("snapshot", flag, *options).stdout.decode().splitlines()
     assert output == lines, output
     return sessions
 
@@ -466,6 +476,15 @@ def check_snapshots(run, db):
     waits = expect_sessions(run, *unchanged, ("Codex", "shared", ("Codex", "PRIVATE_waiting"), "input"))
     expect_live(run, waits, running)
     shared = ("--model", "shared", "--provider", "Codex")
+    # Only the current wait counts. Exclude the older concurrent approval,
+    # other reasons and unrelated providers, preserving private references.
+    expect_sessions(run, ("Codex", "shared", "ask", "approval"),
+                    options=(*shared, "--wait-reason", "approval"))
+    expect_sessions(run, ("Codex", "shared", ("Codex", "PRIVATE_waiting"), "input"),
+                    options=(*shared, "--wait-reason", "input"))
+    expect_sessions(run, options=("--provider", "Hermes", "--wait-reason", "input"))
+    expect_sessions(run, ("Codex", "shared", "ask", "approval"),
+                    options=("--provider", "Codex", "--wait-reason", "approval"))
     shared_running = [r for r in running if r["provider"] == "Codex" and r["model"] == "shared"]
     shared_waits = [r for r in waits if r["provider"] == "Codex" and r["model"] == "shared"]
     expect_live(run, shared_waits, shared_running, options=shared)
@@ -539,6 +558,9 @@ def check_snapshots(run, db):
         "1be042002a435483f4ed82b579416bd9c571252339605e35f5ac85e7c5cfdd42",
     ]
     expect_live(run, [b], [a], options=SCOPE)
+    expect_sessions(run, options=(*SCOPE, "--wait-reason", "input"))
+    expect_sessions(run, ("Codex", "fixture-mini-plus", "sample-C", "input"),
+                    options=("--wait-reason", "input"))
     expect_live(run, [b, c], [a], options=("--provider", "Codex"))
     expect_live(run, [b], [other, a], options=("--model", "fixture-mini"))
     expect_live(run, running=[other], options=("--provider", "Claude Code"))
@@ -570,6 +592,14 @@ def check_snapshots(run, db):
     assert filtered["sessions"] == [] and filtered["waiting_sessions"] == filtered["running_sessions"] == 0
     lines = run("snapshot", "--waiting-sessions", "--wait-age").stdout.decode().splitlines()
     assert len(lines) == 3 and lines[1].endswith("wait=unknown") and lines[2].endswith("wait=invalid"), lines
+    for row in report["sessions"]:
+        args = ("--waiting-sessions", *SCOPE, "--wait-reason", row["reason"], "--wait-age")
+        expected = {k: v for k, v in row.items() if k != "status"}
+        assert json.loads(run("snapshot", *args, "--json").stdout) == dict(
+            scope="now", waiting_sessions=1, sessions=[expected])
+        assert run("snapshot", *args).stdout.decode().splitlines() == [
+            "Waiting sessions now: 1", session_line(expected) + "  wait=" + row["wait_age_status"]]
+    expect_sessions(run, options=("--model", "other", "--wait-reason", "input"))
     print("Wait ages passed: missing and future timestamps, paused, stale, idle and ended exclusions.", flush=True)
 
 
@@ -593,7 +623,7 @@ def check_wait_ages(run, save, now):
         assert row["runs"]["PRIVATE_run"]["at"] == now - 2_000
         assert row["marks"][-1]["phase"] == "Waiting"
 
-    def timed(args, expected, reason):
+    def timed(args, expected):
         for options in [("--json",), ()]:
             before = time.time_ns() // 1_000_000
             data = run("snapshot", "--wait-age", *args, *options).stdout
@@ -601,20 +631,22 @@ def check_wait_ages(run, save, now):
             if options:
                 report = json.loads(data)
                 assert report["waiting_sessions"] == len(expected), report
-                measured = [(r["session_id"], r["wait_ms"]) for r in report["sessions"]]
-                assert all(r["wait_age_status"] == "measured" and r["reason"] == reason
-                           for r in report["sessions"]), report
+                measured = [(r["session_id"], r["reason"], r["wait_ms"]) for r in report["sessions"]]
+                assert all(r["wait_age_status"] == "measured" for r in report["sessions"]), report
             else:
-                lines = data.decode().splitlines()[1:]
-                matches = [re.fullmatch(r'.*session="([^"]+)"  reason=' + reason + r'  wait=(\d+)\.(\d{3})s', line)
+                header, *lines = data.decode().splitlines()
+                if "--waiting-sessions" in args:
+                    assert header == f"Waiting sessions now: {len(expected)}", header
+                matches = [re.fullmatch(r'.*session="([^"]+)"  reason=(\w+)  wait=(\d+)\.(\d{3})s', line)
                            for line in lines]
                 assert all(matches), lines
-                measured = [(m[1], int(m[2]) * 1000 + int(m[3])) for m in matches]
-            assert [sid for sid, _ in measured] == list(expected), measured
+                measured = [(m[1], m[2], int(m[3]) * 1000 + int(m[4])) for m in matches]
+            assert [(sid, reason) for sid, reason, _ in measured] == [
+                (sid, reason) for sid, (reason, _) in expected.items()], measured
             # Every duration must reconstruct the very same report instant.
-            instant, = {now - expected[sid] + ms for sid, ms in measured}
+            instant, = {now - expected[sid][1] + ms for sid, _, ms in measured}
             assert before <= instant <= after, (before, instant, after)
-        print(f"Wait ages {args} text and JSON: {reason} {measured}, one report instant.", flush=True)
+        print(f"Wait ages {args} text and JSON: waiting={len(measured)} {measured}, one report instant.", flush=True)
 
     for oldest, newest in [(b, a), (a, b)]:
         if oldest == a:
@@ -622,7 +654,7 @@ def check_wait_ages(run, save, now):
                 row["marks"][-1]["at"] = now - (900_000 if row["id"] == oldest else 90_000)
             save(*rows)
         for args in [("--waiting-sessions",), ("--live-sessions", *SCOPE)]:
-            timed(args, {oldest: 900_000, newest: 90_000}, "approval")
+            timed(args, {oldest: ("approval", 900_000), newest: ("approval", 90_000)})
         # Original reports from the v0.1.128 ZIP were identical across this swap.
         assert [hashlib.sha256(run("snapshot", flag, *opt).stdout).hexdigest()
                 for flag in ("--live-sessions", "--waiting-sessions") for opt in ((), ("--json",))] == [
@@ -632,6 +664,20 @@ def check_wait_ages(run, save, now):
             "2ea0bccb715f9da836d418a27e51c2822598a7bc3b338df8f906d9402cf0a601",
         ]
 
+    # Hold request times fixed and swap only the reasons. The selected ID
+    # must follow the reason, even when the other request is ten times older.
+    for first_reason, second_reason in [("input", "approval"), ("approval", "input")]:
+        expected = {a: (first_reason, 900_000), b: (second_reason, 90_000)}
+        for row in rows:
+            row["runs"]["PRIVATE_run"]["waiting_reason"] = expected[row["id"]][0]
+        save(*rows)
+        args = ("--waiting-sessions", *SCOPE)
+        timed(args, expected)
+        for sid, (reason, age) in expected.items():
+            timed((*args, "--wait-reason", reason), {sid: (reason, age)})
+            expect_sessions(run, ("Codex", "fixture-mini", sid, reason),
+                            options=(*SCOPE, "--wait-reason", reason))
+
     emit(a, 5, 800, "generation.started")
     mixed = json.loads(run("snapshot", "--live-sessions", "--wait-age", "--json", *SCOPE).stdout)
     assert mixed["running_sessions"] == mixed["waiting_sessions"] == 1
@@ -640,9 +686,11 @@ def check_wait_ages(run, save, now):
     assert second == dict(session_id=a, provider="Codex", model="fixture-mini", status="running")
     emit(b, 5, 700, "run.ended", outcome="completed")
     emit(a, 6, 500, "input.required", reason="user_input")
-    timed(("--waiting-sessions",), {a: 500}, "input")
+    timed(("--waiting-sessions",), {a: ("input", 500)})
+    timed(("--waiting-sessions", "--wait-reason", "input", *SCOPE), {a: ("input", 500)})
+    expect_sessions(run, options=(*SCOPE, "--wait-reason", "approval"))
     emit(a, 7, 250, "input.required", reason="user_input")
-    timed(("--live-sessions", *SCOPE), {a: 250}, "input")
+    timed(("--live-sessions", *SCOPE), {a: ("input", 250)})
     emit(a, 8, 0, "run.ended", outcome="completed")
     assert not json.loads(run("snapshot", "--waiting-sessions", "--wait-age", "--json").stdout)["sessions"]
     print("Wait age swap, v0.1.128 compatibility, resolution, reopening and renewed input passed.", flush=True)

@@ -60,6 +60,12 @@ Start AITM normally. In the examples, replace `aitm` with the executable for you
 
 Run `aitm snapshot --live-sessions` to list running and waiting sessions. Use `aitm tool-calls --help` for command statistics and `aitm usage dashboard --help` for report filters and comparisons.
 
+### Find approvals and input requests
+
+To review only outstanding approvals for one provider and model, run `aitm snapshot --waiting-sessions --provider Codex --model MODEL_NAME --wait-reason approval --wait-age`. Replace `MODEL_NAME` with the exact model shown in the list. Use `--wait-reason input` for requests for input, including those reported as `user_input`.
+
+The reason filter requires `--waiting-sessions`. It matches only the displayed reason of the current wait. Older waits in the same session, other reasons and unreported reasons are excluded. Provider and model filters are optional and case-sensitive. Text and JSON count only matching sessions. If nothing matches, the count is zero. If the collector is unavailable, the command exits with an error and no count.
+
 ### Find the longest wait
 
 Run `aitm snapshot --waiting-sessions --wait-age` to see the oldest measured approval or input request first. For example, `reason=approval  wait=900.000s` means the request has been open for 15 minutes. To include running sessions after the waits and narrow the list, use `aitm snapshot --live-sessions --provider Codex --model MODEL_NAME --wait-age`. Provider and model names match exactly.
