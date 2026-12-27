@@ -203,7 +203,18 @@ fn main() -> Result<()> {
                         refresh,
                         report,
                         content_only,
+                        prefer_saved,
                     } => {
+                        if prefer_saved
+                            && content_only
+                            && offset == 0
+                            && !refresh
+                            && report.is_none()
+                            && let Some(page) = usage_events.saved_page(known_revision)
+                        {
+                            event_page = Some(page);
+                            return Ok(None);
+                        }
                         event_page = Some(usage_events.request(
                             offset,
                             known_revision,

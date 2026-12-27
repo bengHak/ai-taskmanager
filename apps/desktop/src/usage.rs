@@ -296,6 +296,7 @@ pub(super) struct View {
     menu: Option<toolbar::Menu>,
     hint: String,
     status: Option<Status>,
+    failure: Option<events::Failure>,
     refresh: bool,
     polled: Option<Instant>,
     scan: Option<Task<()>>,
@@ -304,6 +305,8 @@ pub(super) struct View {
     workspace_polled: Option<Instant>,
     workspace_task: Option<Task<()>>,
     index: Option<(i64, Arc<Index>)>,
+    // Only the unfiltered 2D week can use this while the full index loads.
+    saved_week: Option<(i64, chrono_tz::Tz, NaiveDate, Report)>,
     // A successful check advances the displayed collection time even if
     // the immutable index and every cached report remain valid.
     content_revision: Option<i64>,
@@ -334,6 +337,7 @@ impl View {
         self.polled = None;
         self.workspace_polled = None;
         self.status = None;
+        self.failure = None;
         self.tool_rollups_polled = None;
     }
 
@@ -392,10 +396,10 @@ impl Board {
             return;
         }
         let v = &mut self.usage;
-        let interval = if v.status == Some(Status::Scanning) {
-            1
-        } else {
-            15
+        let interval = match (v.status, v.failure) {
+            (Some(Status::Scanning), _) => 1,
+            (_, Some(events::Failure::Connection)) => 3,
+            _ => 15,
         };
         if v.scan.is_some()
             || (!v.refresh
@@ -410,6 +414,13 @@ impl Board {
             .index
             .as_ref()
             .map(|(r, i)| (v.content_revision.unwrap_or(*r), i.timezone));
+        let want_week = v.index.is_none()
+            && v.saved_week.is_none()
+            && !force
+            && v.location.screen == Screen::Overview
+            && !v.location.report_3d
+            && v.location.query == Query::default()
+            && v.detail.is_none();
         let local = v.local.clone();
         let lookup = v.workspace_lookup.clone();
         v.scan = Some(c.spawn(async move |this, c| {
@@ -419,28 +430,66 @@ impl Board {
                     let zone = dashboard::system_zone()
                         .ok_or_else(|| anyhow::anyhow!(tr(Msg::UsageErrorUnavailableTimezone)))?;
                     let known = known.filter(|(_, z)| *z == zone).map(|(r, _)| r);
-                    let (page, fallback) = events::read_snapshot(known, force, &local)?;
+                    let day = usage_now().with_timezone(&zone).date_naive();
+                    let (page, fallback, saved) = events::read_snapshot(
+                        known,
+                        force,
+                        &local,
+                        want_week.then_some((zone, day)),
+                    )?;
+                    let saved = page
+                        .revision
+                        .zip(saved)
+                        .map(|(rev, report)| (rev, zone, day, report));
                     let content = page.content_revision.or(page.revision);
                     let index = content
-                        .filter(|revision| Some(*revision) != known)
+                        .filter(|revision| saved.is_none() && Some(*revision) != known)
                         .map(|_| Arc::new(Index::with_workspaces(page.rows, zone, lookup)));
-                    Ok::<_, anyhow::Error>((page.status, fallback, page.revision, content, index))
+                    Ok::<_, anyhow::Error>((
+                        page.status,
+                        page.failure,
+                        page.cleared,
+                        fallback,
+                        page.revision,
+                        content,
+                        index,
+                        saved,
+                    ))
                 })
                 .await;
             let _ = this.update(c, |b, c| {
                 b.usage.scan = None;
                 match res {
-                    Ok((status, fallback, revision, content, new)) => {
+                    Ok((status, failure, cleared, fallback, revision, content, new, saved)) => {
+                        let old = b
+                            .usage
+                            .index
+                            .as_ref()
+                            .map(|v| v.0)
+                            .or_else(|| b.usage.saved_week.as_ref().map(|v| v.0));
+                        if revision.zip(old).is_some_and(|(rev, old)| rev < old) {
+                            return;
+                        }
                         b.usage.status = Some(status);
+                        b.usage.failure = failure;
                         b.usage.fallback = fallback;
+                        if let Some(saved) = saved {
+                            b.usage.saved_week = Some(saved);
+                            b.usage.polled = None;
+                            c.notify();
+                            return;
+                        }
+                        if cleared || status == Status::Disabled {
+                            b.usage.saved_week = None;
+                            b.usage.calculation = None;
+                            b.usage.results = None;
+                        }
                         if status == Status::Disabled {
                             b.usage.index = None;
                             b.usage.content_revision = None;
-                            b.usage.results = None;
-                        } else if let Some(rev) = revision
-                            && b.usage.index.as_ref().is_none_or(|(old, _)| rev >= *old)
-                        {
+                        } else if let Some(rev) = revision {
                             if let Some(index) = new {
+                                b.usage.saved_week = None;
                                 // Catalog changes can arrive while pages are in flight.
                                 let lookup = &b.usage.workspace_lookup;
                                 let bound = if Arc::ptr_eq(index.workspaces(), lookup) {
@@ -456,7 +505,10 @@ impl Board {
                             }
                         }
                     }
-                    Err(_) if b.status.is_none() => b.usage.status = Some(Status::Failed),
+                    Err(_) if b.status.is_none() => {
+                        b.usage.status = Some(Status::Failed);
+                        b.usage.failure = Some(events::Failure::Connection);
+                    }
                     Err(_) => {}
                 }
                 c.notify();
@@ -505,15 +557,30 @@ impl Board {
     }
 
     fn usage_query_key(&self, c: &Context<Self>) -> Option<QueryKey> {
-        let (revision, index) = self.usage.index.as_ref()?;
-        let today = usage_now().with_timezone(&index.timezone).date_naive();
         let mut query = self.usage.location.query.clone();
+        query.search = self.usage_search.read(c).value().trim().to_owned();
+        let (revision, today) = if let Some((revision, index)) = &self.usage.index {
+            (
+                revision,
+                usage_now().with_timezone(&index.timezone).date_naive(),
+            )
+        } else {
+            let (revision, zone, day, _) = self.usage.saved_week.as_ref()?;
+            if self.usage.location.screen != Screen::Overview
+                || self.usage.location.report_3d
+                || self.usage.detail.is_some()
+                || query != Query::default()
+                || *day != usage_now().with_timezone(zone).date_naive()
+            {
+                return None;
+            }
+            (revision, *day)
+        };
         if self.usage.location.screen == Screen::Activity {
             let (year_start, end) = Period::Year.dates(today)?;
             let (start, last) = query.period.dates(today).unwrap_or((year_start, end));
             query.period = Period::Custom(start.max(year_start), last.min(end));
         }
-        query.search = self.usage_search.read(c).value().trim().to_owned();
         Some(QueryKey {
             query,
             detail: self.usage.detail.clone(),
@@ -596,12 +663,18 @@ impl Board {
             })
             .cloned();
         if self.usage.calculation.is_none() {
-            let index = self.usage.index.as_ref()?.1.clone();
+            let (index, saved) = match &self.usage.index {
+                Some((_, index)) => (index.clone(), None),
+                None => {
+                    let (_, zone, _, report) = self.usage.saved_week.as_ref()?;
+                    (Arc::new(Index::new(vec![], *zone)), Some(report.clone()))
+                }
+            };
             self.usage.calculation = Some(c.spawn(async move |this, c| {
                 let results = c
                     .background_executor()
                     .spawn(async move {
-                        let main = index.report(&key.query, key.today);
+                        let main = saved.unwrap_or_else(|| index.report(&key.query, key.today));
                         let comparison = key
                             .compare
                             .then(|| comparison::State::calculate(&index, &key, &main));
@@ -1405,7 +1478,7 @@ impl Board {
     fn usage_status(&self) -> Option<(&'static str, u32)> {
         if self.status.is_some() {
             return Some((
-                if self.usage.index.is_some() {
+                if self.usage.index.is_some() || self.usage.saved_week.is_some() {
                     tr(Msg::UsageShowingLastReport)
                 } else {
                     tr(Msg::UsageNoReportYet)
@@ -1416,7 +1489,25 @@ impl Board {
         Some(match self.usage.status {
             Some(Status::Disabled) => (tr(Msg::UsageLocalDisabled), SUB),
             Some(Status::Unavailable) => (tr(Msg::UsageInstallHelper), AMBER),
-            Some(Status::Failed) => (tr(Msg::UsageCollectionFailed), AMBER),
+            Some(Status::Failed) => {
+                use events::Failure;
+                (
+                    tr(match self.usage.failure {
+                        Some(Failure::Limit) => Msg::UsageScanLimit,
+                        Some(Failure::Timeout) => Msg::UsageScanTimeout,
+                        Some(Failure::Storage) => Msg::UsageScanStorage,
+                        Some(Failure::Invalid) => Msg::UsageScanInvalid,
+                        Some(Failure::Empty) => Msg::UsageScanEmpty,
+                        Some(Failure::Connection) => Msg::UsageScanConnection,
+                        Some(Failure::Helper) | None => Msg::UsageCollectionFailed,
+                    }),
+                    AMBER,
+                )
+            }
+            _ if self.usage.saved_week.is_some() => (tr(Msg::UsageScanUpdating), SUB),
+            Some(Status::Scanning) | None if self.usage.index.is_some() => {
+                (tr(Msg::UsageScanUpdating), SUB)
+            }
             Some(Status::Scanning) | None => (tr(Msg::UsageReadingHistory), SUB),
             Some(Status::Ready) if self.usage.fallback => (tr(Msg::UsageOlderDaemonHelper), SUB),
             _ => return None,

@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 pub(super) struct Manifest {
+    #[serde(default)]
+    pub(super) stream: bool,
     known: HashMap<String, String>,
     pub(super) paused: HashSet<String>,
 }
@@ -62,7 +64,8 @@ pub(super) fn write(
             groups.entry(*key).or_default().push(m);
         }
     }
-    writeln!(out, "AITM usage events 2 / Tokscale 4.23.1")?;
+    let version = if manifest.stream { 3 } else { 2 };
+    writeln!(out, "AITM usage events {version} / Tokscale 4.23.1")?;
     let mut unchanged = 0;
     let mut buf = Vec::new();
     for (key, group) in groups {
@@ -97,6 +100,16 @@ pub(super) fn write(
         let fingerprint = format!("{:x}", hash.finalize());
         if manifest.known.get(&id) == Some(&fingerprint) {
             unchanged += 1;
+            continue;
+        }
+        if manifest.stream {
+            // Frame individual observations, even for a single very long session.
+            writeln!(out, "batch {id} {fingerprint} {}", group.len())?;
+            for m in group {
+                let r = record(m, guard);
+                serde_json::to_writer(&mut *out, &(identity(m, &r), r))?;
+                writeln!(out)?;
+            }
             continue;
         }
         let rows = group

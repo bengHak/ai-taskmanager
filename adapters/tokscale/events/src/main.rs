@@ -485,8 +485,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             &mut output,
         )?;
     }
-    output.flush()?;
     save.join().map_err(|_| "usage cache worker stopped")?;
+    if manifest.as_ref().is_some_and(|m| m.stream) {
+        writeln!(output, "complete")?;
+    }
+    output.flush()?;
     Ok(())
 }
 

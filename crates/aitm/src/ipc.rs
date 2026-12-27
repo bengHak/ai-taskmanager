@@ -42,6 +42,8 @@ pub enum Request {
         report: Option<Box<crate::usage::events::ReportRequest>>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         content_only: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        prefer_saved: bool,
     },
     WorkspaceCatalog,
     ToolCalls {

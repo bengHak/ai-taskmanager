@@ -329,13 +329,14 @@ impl Board {
                     .whitespace_normal(),
             );
         } else {
-            if let Some((revision, index)) = &v.index {
+            if let Some((revision, zone)) = v
+                .index
+                .as_ref()
+                .map(|(rev, index)| (rev, index.timezone))
+                .or_else(|| v.saved_week.as_ref().map(|(rev, zone, _, _)| (rev, *zone)))
+            {
                 header = header.child(mono(
-                    format!(
-                        "{}  ·  {}",
-                        clock(qa_clock().unwrap_or(*revision)),
-                        index.timezone
-                    ),
+                    format!("{}  ·  {}", clock(qa_clock().unwrap_or(*revision)), zone),
                     11.,
                     SUB,
                 ));

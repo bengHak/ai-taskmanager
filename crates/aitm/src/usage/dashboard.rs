@@ -204,7 +204,7 @@ pub struct Query {
     pub ascending: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Metrics {
     pub tokens: Option<i64>,
     pub input: Option<i64>,
@@ -307,7 +307,7 @@ impl Metrics {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Row {
     pub key: Key,
     #[serde(flatten)]
@@ -322,10 +322,22 @@ fn serialize_rows<S: serde::Serializer>(
     serializer.collect_seq(rows.iter().map(Arc::as_ref))
 }
 
-#[derive(Clone, Default, Serialize)]
+fn deserialize_rows<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Arc<[Arc<Row>]>, D::Error> {
+    Ok(Vec::<Row>::deserialize(deserializer)?
+        .into_iter()
+        .map(Arc::new)
+        .collect())
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Report {
     pub summary: Metrics,
-    #[serde(serialize_with = "serialize_rows")]
+    #[serde(
+        serialize_with = "serialize_rows",
+        deserialize_with = "deserialize_rows"
+    )]
     pub rows: Arc<[Arc<Row>]>,
     pub models: Vec<Row>,
     pub agents: Vec<Row>,

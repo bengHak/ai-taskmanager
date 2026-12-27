@@ -6,9 +6,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, BufWriter, Read, Seek, Write},
 };
 
+type Spans = BTreeMap<String, std::ops::Range<usize>>;
 type Rows = Vec<(String, Record)>;
 type Batch = (String, String, Rows);
 
@@ -20,7 +21,7 @@ pub(super) struct History {
 #[derive(Clone, Default)]
 pub(super) struct Snapshot {
     pub rows: Arc<[Record]>,
-    spans: Arc<BTreeMap<String, std::ops::Range<usize>>>,
+    spans: Arc<Spans>,
 }
 
 impl Snapshot {
@@ -65,13 +66,174 @@ pub(super) struct Scan {
     pub records: Option<Snapshot>,
 }
 
+impl Record {
+    fn string_bytes(&self) -> usize {
+        self.client.len()
+            + self.provider.len()
+            + self.model.len()
+            + self.price.len()
+            + self.session.as_ref().map_or(0, String::len)
+            + self
+                .project
+                .as_ref()
+                .map_or(0, |(key, label)| key.len() + label.len())
+    }
+}
+
 fn valid_hash(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn decode(reader: &mut dyn Read) -> Result<(Vec<Batch>, usize)> {
-    let mut lines = BufReader::new(reader).split(b'\n');
-    let header = lines.next().context("missing usage header")??;
+// Keep small deltas in memory. Large imports spill to a private, automatically
+// removed file, never holding a database write lock while the helper runs.
+// Write only validated fields, not arbitrary helper bytes.
+struct Staged {
+    out: BufWriter<tempfile::SpooledTempFile>,
+    count: usize,
+}
+
+impl Staged {
+    fn new(memory: usize) -> Self {
+        Self {
+            out: BufWriter::new(tempfile::spooled_tempfile(memory)),
+            count: 0,
+        }
+    }
+
+    fn push(&mut self, batch: Batch) -> Result<()> {
+        serde_json::to_writer(&mut self.out, &batch).context(Failure::Storage)?;
+        self.out.write_all(b"\n").context(Failure::Storage)?;
+        self.count += 1;
+        Ok(())
+    }
+
+    fn replay(mut self) -> Result<impl Iterator<Item = Result<Batch>>> {
+        self.out.rewind().context(Failure::Storage)?;
+        let mut input = BufReader::new(
+            self.out
+                .into_inner()
+                .map_err(|e| e.into_error())
+                .context(Failure::Storage)?,
+        );
+        let mut line = Vec::new();
+        Ok((0..self.count).map(move |_| {
+            line.clear();
+            input
+                .read_until(b'\n', &mut line)
+                .context(Failure::Storage)?;
+            ensure!(line.pop() == Some(b'\n'), Failure::Storage);
+            serde_json::from_slice(&line).context(Failure::Storage)
+        }))
+    }
+}
+
+// The v3 helper emits one bounded observation per line. The producer can fail
+// after any line (including the unchanged count), so require its final marker,
+// EOF and a successful exit before the history transaction can start.
+fn decode_stream(mut input: impl BufRead, memory: usize) -> Result<(Staged, usize)> {
+    const FRAME: u64 = 16 * 1024;
+    const MAX_ROWS: usize = 1_500_000;
+    const MAX_STRINGS: usize = 384 * 1024 * 1024;
+    let mut line = Vec::new();
+    // Bounds apply per provider batch, not to cumulative account history.
+    let mut strings_left = MAX_STRINGS;
+    let mut batches = Staged::new(memory);
+    let mut seen = HashSet::new();
+    let mut unchanged = None;
+    let mut warp = Vec::new();
+    let mut remaining = 0;
+    let mut active: Option<Batch> = None;
+    loop {
+        line.clear();
+        (&mut input).take(FRAME + 1).read_until(b'\n', &mut line)?;
+        ensure!(line.len() as u64 <= FRAME, Failure::Limit);
+        ensure!(line.pop() == Some(b'\n'), "truncated usage frame");
+        if let Some((_, _, rows)) = &mut active {
+            let (key, row): (String, Record) = serde_json::from_slice(&line)?;
+            ensure!(
+                valid_hash(&key) && !row.aggregate,
+                "invalid usage observation"
+            );
+            strings_left = strings_left
+                .checked_sub(key.len() + row.string_bytes())
+                .context(Failure::Limit)?;
+            rows.push((key, row));
+            remaining -= 1;
+            if remaining == 0 {
+                batches.push(active.take().unwrap())?;
+                strings_left = MAX_STRINGS;
+            }
+        } else if line == b"complete" {
+            ensure!(input.fill_buf()?.is_empty(), "trailing usage data");
+            break;
+        } else if unchanged.is_some() {
+            let row: Record = serde_json::from_slice(&line)?;
+            ensure!(row.aggregate && row.client == "warp", "invalid balance");
+            strings_left = strings_left
+                .checked_sub(row.string_bytes() * 2)
+                .context(Failure::Limit)?;
+            ensure!(warp.len() < MAX_ROWS, Failure::Limit);
+            warp.push((
+                row.project
+                    .as_ref()
+                    .map(|p| p.0.clone())
+                    .unwrap_or_default(),
+                row,
+            ));
+        } else if let Some(count) = line.strip_prefix(b"unchanged ") {
+            unchanged = Some(std::str::from_utf8(count)?.parse()?);
+            continue;
+        } else {
+            let mut fields = std::str::from_utf8(&line)?.split(' ');
+            ensure!(fields.next() == Some("batch"), "expected usage batch");
+            let id = fields.next().context("missing batch key")?;
+            let digest = fields.next().context("missing fingerprint")?;
+            remaining = fields.next().context("missing count")?.parse::<usize>()?;
+            ensure!(
+                valid_hash(id)
+                    && valid_hash(digest)
+                    && seen.insert(id.to_owned())
+                    && remaining > 0
+                    && fields.next().is_none(),
+                "invalid usage batch"
+            );
+            ensure!(remaining <= MAX_ROWS, Failure::Limit);
+            active = Some((id.to_owned(), digest.to_owned(), Vec::new()));
+            continue;
+        }
+    }
+    if !warp.is_empty() {
+        batches.push((
+            "warp".into(),
+            format!("{:x}", Sha256::digest(serde_json::to_vec(&warp)?)),
+            warp,
+        ))?;
+    }
+    Ok((batches, unchanged.context("incomplete usage scan")?))
+}
+
+fn decode(reader: &mut dyn Read) -> Result<(Staged, usize)> {
+    const MEMORY: usize = 8 * 1024 * 1024;
+    let mut input = BufReader::new(reader);
+    let mut header = Vec::new();
+    (&mut input).take(128).read_until(b'\n', &mut header)?;
+    ensure!(header.pop() == Some(b'\n'), "missing usage header");
+    if header == b"AITM usage events 3 / Tokscale 4.23.1" {
+        return decode_stream(input, MEMORY);
+    }
+    let (batches, unchanged) = decode_legacy(header, input)?;
+    let mut stage = Staged::new(MEMORY);
+    for batch in batches {
+        stage.push(batch)?;
+    }
+    Ok((stage, unchanged))
+}
+
+fn decode_legacy(header: Vec<u8>, input: impl BufRead) -> Result<(Vec<Batch>, usize)> {
+    // Older helpers send whole batches. Preserve their original byte bound
+    // and reject an incomplete suffix instead of treating the cap as EOF.
+    let mut legacy = input.take(super::super::OUTPUT_LIMIT + 1);
+    let lines = (&mut legacy).split(b'\n');
     if header == b"AITM usage events 1 / Tokscale 4.23.1" {
         // Legacy helpers have no stable provider IDs. Upgrade a matching
         // observation to its provider key on the first v2 scan.
@@ -93,6 +255,7 @@ fn decode(reader: &mut dyn Read) -> Result<(Vec<Batch>, usize)> {
             };
             groups.entry(group).or_default().push((String::new(), row));
         }
+        ensure!(legacy.limit() != 0, Failure::Limit);
         return Ok((
             groups
                 .into_iter()
@@ -141,6 +304,7 @@ fn decode(reader: &mut dyn Read) -> Result<(Vec<Batch>, usize)> {
             batches.push((id, digest, rows));
         }
     }
+    ensure!(legacy.limit() != 0, Failure::Limit);
     if !warp.is_empty() {
         batches.push((
             "warp".into(),
@@ -236,9 +400,13 @@ fn merge(mut old: Rows, new: Rows) -> Rows {
 }
 
 impl History {
-    pub fn open() -> Result<Self> {
+    pub fn profile() -> String {
         let root = std::env::var_os("AITM_TOKSCALE_HOME").unwrap_or_default();
-        let profile = format!("{:x}", Sha256::digest(root.as_encoded_bytes()));
+        format!("{:x}", Sha256::digest(root.as_encoded_bytes()))
+    }
+
+    pub fn open() -> Result<Self> {
+        let profile = Self::profile();
         let db = Connection::open_with_flags(
             crate::ipc::dir()?.join("events.sqlite3"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
@@ -255,6 +423,9 @@ impl History {
             CREATE TABLE IF NOT EXISTS usage_history(
                 profile TEXT NOT NULL, batch TEXT NOT NULL, fingerprint TEXT NOT NULL,
                 body BLOB NOT NULL, PRIMARY KEY(profile,batch));
+            CREATE TABLE IF NOT EXISTS usage_week_v1(
+                profile TEXT PRIMARY KEY, revision INTEGER NOT NULL, zone TEXT NOT NULL,
+                day TEXT NOT NULL, body BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS usage_generation(
                 profile TEXT PRIMARY KEY, revision INTEGER NOT NULL, cleared INTEGER NOT NULL DEFAULT 0);",
         )?;
@@ -290,6 +461,7 @@ impl History {
             .max(self.revision()?.unwrap_or_default() + 1);
         let tx = self.db.transaction()?;
         tx.execute("DELETE FROM usage_history WHERE profile=?", [&self.profile])?;
+        tx.execute("DELETE FROM usage_week_v1 WHERE profile=?", [&self.profile])?;
         tx.execute(
             "INSERT OR REPLACE INTO usage_generation VALUES(?,?,1)",
             params![self.profile, revision],
@@ -298,7 +470,76 @@ impl History {
         Ok(revision)
     }
 
+    // The default report is a disposable projection. Never let its absence,
+    // a new local day or a failed cache write invalidate committed history.
+    fn save_week(
+        &self,
+        revision: i64,
+        zone: chrono_tz::Tz,
+        day: chrono::NaiveDate,
+        snapshot: &Snapshot,
+    ) -> Result<()> {
+        let index = dashboard::Index::shared(snapshot.rows.clone(), zone, Arc::default());
+        let report = index.report(&dashboard::Query::default(), day);
+        let body = serde_json::to_vec(&report)?;
+        if body.len() <= 1024 * 1024 {
+            self.db.execute(
+                "INSERT OR REPLACE INTO usage_week_v1 SELECT profile, revision, ?3, ?4, ?5
+                 FROM usage_generation WHERE profile=?1 AND revision=?2 AND cleared=0",
+                params![self.profile, revision, zone.name(), day.to_string(), body],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn week(
+        &self,
+        revision: i64,
+        zone: chrono_tz::Tz,
+        day: chrono::NaiveDate,
+    ) -> Result<dashboard::Report> {
+        let bytes: Vec<u8> = self.db.query_row(
+            "SELECT w.body FROM usage_week_v1 w JOIN usage_generation g USING(profile, revision)
+             WHERE w.profile=? AND w.revision=? AND g.cleared=0 AND w.zone=? AND w.day=? AND length(w.body)<=1048576",
+            params![self.profile, revision, zone.name(), day.to_string()], |r| r.get(0))?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub fn reader(profile: &str) -> Result<Self> {
+        let db = Connection::open_with_flags(
+            crate::ipc::dir()?.join("events.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        Ok(Self {
+            db,
+            profile: profile.to_owned(),
+        })
+    }
+
+    pub fn read_generation(&self, revision: i64, total: usize) -> Result<Vec<Record>> {
+        let tx = self.db.unchecked_transaction()?;
+        ensure!(
+            self.revision()? == Some(revision) && !self.cleared()?,
+            "stale generation"
+        );
+        let (rows, _) = self.read_rows()?;
+        tx.commit()?;
+        ensure!(
+            (total == 0 || rows.len() == total) && self.revision()? == Some(revision),
+            "generation changed"
+        );
+        Ok(rows)
+    }
+
     pub fn records(&self) -> Result<Snapshot> {
+        let (rows, spans) = self.read_rows()?;
+        Ok(Snapshot {
+            rows: rows.into(),
+            spans: Arc::new(spans),
+        })
+    }
+
+    fn read_rows(&self) -> Result<(Vec<Record>, Spans)> {
         let mut q = self
             .db
             .prepare("SELECT body,batch FROM usage_history WHERE profile=? ORDER BY batch")?;
@@ -312,10 +553,7 @@ impl History {
             out.extend(batch.into_iter().map(|(_, r)| r));
             spans.insert(row.get(1)?, start..out.len());
         }
-        Ok(Snapshot {
-            rows: out.into(),
-            spans: Arc::new(spans),
-        })
+        Ok((out, spans))
     }
 
     fn paused(db: &Connection) -> Result<HashSet<String>> {
@@ -355,26 +593,48 @@ impl History {
             .collect::<rusqlite::Result<HashMap<_, _>>>()?;
         serde_json::to_writer(
             &mut manifest,
-            &serde_json::json!({"known":known,"paused":paused}),
+            &serde_json::json!({"known":known,"paused":paused,"stream":true}),
         )?;
         let sidecar_file = tempfile::NamedTempFile::new()?;
         let mut command = helper(path);
         command
             .env("AITM_USAGE_MANIFEST", manifest.path())
             .env("AITM_WORKSPACE_SIDECAR", sidecar_file.path());
-        let (batches, unchanged) =
-            super::super::run_projected(command, Instant::now() + super::super::TIMEOUT, decode)?;
+        let (batches, unchanged) = super::super::run_projected(
+            command,
+            Instant::now() + super::super::TIMEOUT,
+            |reader| {
+                decode(reader).map_err(|e| {
+                    if e.is::<Failure>() {
+                        e
+                    } else {
+                        e.context(Failure::Invalid)
+                    }
+                })
+            },
+        )?;
         ensure!(unchanged <= known.len(), "invalid usage checkpoint");
         ensure!(
-            known.is_empty() || unchanged > 0 || !batches.is_empty(),
-            "empty usage refresh"
+            known.is_empty() || unchanged > 0 || batches.count != 0,
+            Failure::Empty
         );
         ensure!(
             paused == Self::paused(&self.db)?,
             "observation settings changed during scan"
         );
+        let previous = base.as_ref().map(|(_, snapshot)| snapshot.clone());
+        let scan = self.commit_from(batches.replay()?, &paused, base)?;
         sidecar(sidecar_file.path());
-        self.commit_from(batches, &paused, base)
+        if let Some(zone) = dashboard::system_zone()
+            && let Some(snapshot) = scan.records.as_ref().or(previous.as_ref())
+            && !snapshot.rows.is_empty()
+        {
+            let day = chrono::Utc::now().with_timezone(&zone).date_naive();
+            if self.week(scan.revision, zone, day).is_err() {
+                let _ = self.save_week(scan.revision, zone, day, snapshot);
+            }
+        }
+        Ok(scan)
     }
 
     #[cfg(test)]
@@ -383,12 +643,12 @@ impl History {
             .revision()?
             .map(|r| Ok::<_, anyhow::Error>((r, self.records()?)))
             .transpose()?;
-        self.commit_from(batches, paused, base)
+        self.commit_from(batches.into_iter().map(Ok), paused, base)
     }
 
     fn commit_from(
         &mut self,
-        batches: Vec<Batch>,
+        batches: impl IntoIterator<Item = Result<Batch>>,
         paused: &HashSet<String>,
         base: Option<(i64, Snapshot)>,
     ) -> Result<Scan> {
@@ -412,7 +672,8 @@ impl History {
             "observation settings changed during scan"
         );
         let mut changes = BTreeMap::new();
-        for (id, fingerprint, rows) in batches {
+        for batch in batches {
+            let (id, fingerprint, rows) = batch?;
             ensure!(
                 rows.iter().all(|(_, r)| !paused.contains(&r.client)),
                 "paused usage source"
@@ -443,6 +704,14 @@ impl History {
                 params![self.profile, id, fingerprint, body],
             )?;
             changes.insert(id, rows.into_iter().map(|(_, r)| r).collect());
+        }
+        if changes.is_empty() {
+            tx.execute(
+                "UPDATE usage_week_v1 SET revision=? WHERE profile=? AND revision=?",
+                params![revision, self.profile, previous],
+            )?;
+        } else {
+            tx.execute("DELETE FROM usage_week_v1 WHERE profile=?", [&self.profile])?;
         }
         tx.execute(
             "INSERT OR REPLACE INTO usage_generation VALUES(?,?,0)",
@@ -519,7 +788,7 @@ mod tests {
         restored.commit(update(), &paused)?;
         assert!(
             restored
-                .commit_from(vec![batch("late", &[("a", 1)])], &paused, stale)
+                .commit_from([Ok(batch("late", &[("a", 1)]))], &paused, stale)
                 .is_err()
         );
         assert!(restored.commit(update(), &paused)?.records.is_none());
@@ -581,8 +850,8 @@ mod tests {
         fields.remove("unknown_requests");
         fields.insert("prompt".into(), "NEVER_STORE".into());
         let bytes = format!("AITM usage events 1 / Tokscale 4.23.1\n{json}\n");
-        let (mut batches, _) = decode(&mut bytes.as_bytes())?;
-        let (_, _, rows) = batches.pop().unwrap();
+        let (batches, _) = decode(&mut bytes.as_bytes())?;
+        let (_, _, rows) = batches.replay()?.next().unwrap()?;
         assert!(!serde_json::to_string(&rows)?.contains("NEVER_STORE"));
         let updated = merge(rows, batch("new", &[("provider-key", 42)]).2);
         assert_eq!(updated.len(), 1);
@@ -592,6 +861,240 @@ mod tests {
         assert!(
             decode(&mut b"AITM usage events 2 / Tokscale 4.23.1\n[bad\nunchanged 0\n".as_slice())
                 .is_err()
+        );
+        Ok(())
+    }
+    fn stream(count: usize) -> String {
+        let id = "1".repeat(64);
+        let row = serde_json::to_string(&(
+            id.clone(),
+            Record {
+                client: "codex".into(),
+                messages: 1,
+                input: 100,
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        format!(
+            "AITM usage events 3 / Tokscale 4.23.1\nbatch {id} {id} {count}\n{}unchanged 0\ncomplete\n",
+            format!("{row}\n").repeat(count)
+        )
+    }
+
+    #[test]
+    fn framed_scan_rejects_truncation_corruption_and_excessive_records() {
+        let good = stream(2);
+        let (batches, unchanged) = decode(&mut good.as_bytes()).unwrap();
+        assert_eq!((batches.count, unchanged), (1, 0));
+        assert_eq!(
+            batches.replay().unwrap().next().unwrap().unwrap().2.len(),
+            2
+        );
+        for corrupt in [
+            good.replace("unchanged 0\n", ""),
+            good.replace("complete\n", ""),
+            good.replace("complete\n", "complete"),
+            good.replace(" 2\n", " 3\n"),
+            good.replace(" 2\n", " 1\n"),
+            good.replace("100,", "{,"),
+            format!("{good}trailing\n"),
+        ] {
+            assert!(decode(&mut corrupt.as_bytes()).is_err());
+        }
+        for huge in [
+            good.replace("codex", &"a".repeat(16384)),
+            good.replace(" 2\n", " 1500001\n"),
+        ] {
+            let error = decode(&mut huge.as_bytes()).err().unwrap();
+            assert_eq!(Failure::classify(&error), Failure::Limit);
+            assert!(error.to_string().len() < 64);
+        }
+    }
+
+    #[test]
+    fn desktop_read_checks_profile_count_generation_and_clear() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("events.sqlite3");
+        let mut a = History::init(Connection::open(&path)?, "a".into())?;
+        let b = History::init(Connection::open(&path)?, "b".into())?;
+        let rev = a
+            .commit(vec![batch("a", &[("row", 1)])], &HashSet::new())?
+            .revision;
+        assert_eq!(a.read_generation(rev, 1)?[0].input, 1);
+        assert!(a.read_generation(rev, 2).is_err());
+        assert!(b.read_generation(rev, 1).is_err());
+        let next = a.clear()?;
+        assert!(a.read_generation(rev, 1).is_err());
+        assert!(a.read_generation(next, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn framed_stream_can_exceed_the_legacy_buffer_limit() -> Result<()> {
+        // Generate large frames lazily. Unknown fields must not enter the
+        // retained record, and the total stream must exceed 128 MiB.
+        let small = stream(1);
+        let header = small.lines().take(2).collect::<Vec<_>>().join("\n");
+        let (version, batch) = header.split_once('\n').unwrap();
+        let count = 12_000;
+        let prefix = format!("{version}\n{} {count}\n", batch.rsplit_once(' ').unwrap().0);
+        let row = small.lines().nth(2).unwrap().replace(
+            "{\"client\"",
+            &format!("{{\"extra\":\"{}\",\"client\"", "a".repeat(12_000)),
+        ) + "\n";
+        let length = count * row.len();
+        assert!(length > super::super::super::OUTPUT_LIMIT as usize);
+        struct Repeated<'a> {
+            row: &'a [u8],
+            pos: usize,
+            length: usize,
+        }
+        impl Read for Repeated<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let mut chunk = &self.row[self.pos % self.row.len()..];
+                let len = buf.len().min(self.length - self.pos);
+                let n = chunk.read(&mut buf[..len])?;
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        let mut input = prefix
+            .as_bytes()
+            .chain(Repeated {
+                row: row.as_bytes(),
+                pos: 0,
+                length,
+            })
+            .chain(b"unchanged 0\ncomplete\n".as_slice());
+        let (batches, _) = decode(&mut input)?;
+        assert_eq!(batches.replay()?.next().unwrap()?.2.len(), count);
+        Ok(())
+    }
+
+    #[test]
+    fn spilling_across_the_memory_boundary_preserves_batches_and_rolls_back_short_reads()
+    -> Result<()> {
+        let first = stream(2);
+        let group = first
+            .split_once('\n')
+            .unwrap()
+            .1
+            .split_once("unchanged")
+            .unwrap()
+            .0;
+        let second = group.replace(&"1".repeat(64), &"2".repeat(64));
+        let input = format!("{group}{second}unchanged 0\ncomplete\n");
+        let root = tempfile::tempdir()?;
+        let mut h = History::init(
+            Connection::open(root.path().join("test.db"))?,
+            "test".into(),
+        )?;
+        let paused = HashSet::new();
+        let (mut stage, _) = decode_stream(input.as_bytes(), usize::MAX)?;
+        stage.out.flush()?;
+        let size = stage.out.stream_position()? as usize;
+        for memory in [size + 1, size, size - 1, 1] {
+            let (mut stage, _) = decode_stream(input.as_bytes(), memory)?;
+            stage.out.flush()?;
+            assert_eq!(stage.out.get_ref().is_rolled(), memory < size);
+            let base = h.revision()?.map(|r| (r, h.records().unwrap()));
+            h.commit_from(stage.replay()?, &paused, base)?;
+            assert_eq!(h.records()?.rows.len(), 4);
+        }
+        let rev = h.revision()?;
+        let (mut short, _) = decode_stream(input.as_bytes(), 1)?;
+        short.count += 1;
+        assert!(
+            h.commit_from(short.replay()?, &paused, Some((rev.unwrap(), h.records()?)))
+                .is_err()
+        );
+        assert_eq!(h.revision()?, rev);
+        assert_eq!(h.records()?.rows.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn disk_full_preserves_previous_generation_and_fingerprint() -> Result<()> {
+        let mut h = History::init(Connection::open_in_memory()?, "disk".into())?;
+        let paused = HashSet::new();
+        let rev = h.commit(vec![batch("old", &[("a", 7)])], &paused)?.revision;
+        let pages: i64 = h.db.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        h.db.pragma_update(None, "max_page_count", pages)?;
+        let update = || vec![batch("new", &vec![("b", 9); 500])];
+        let err = h.commit(update(), &paused).err().unwrap();
+        assert_eq!(Failure::classify(&err), Failure::Storage);
+        assert_eq!(h.revision()?, Some(rev));
+        assert_eq!(h.records()?.rows.len(), 1);
+        assert_eq!(
+            h.db.query_row("SELECT fingerprint FROM usage_history", [], |row| row
+                .get::<_, String>(0))?,
+            "old"
+        );
+        h.db.pragma_update(None, "max_page_count", 10000)?;
+        h.commit(update(), &paused)?;
+        h.commit(update(), &paused)?;
+        assert_eq!(h.records()?.rows.len(), 501);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_must_exit_successfully_even_after_the_final_marker() {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf '%s' \"$1\"; kill -KILL $$",
+            "fixture",
+            &stream(2),
+        ]);
+        let result = super::super::super::run_projected(
+            command,
+            Instant::now() + Duration::from_secs(5),
+            decode,
+        );
+        assert!(result.is_err());
+    }
+    #[test]
+    fn saved_week_is_scoped_to_exact_generation_profile_date_and_zone() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("events.sqlite3");
+        let mut a = History::init(Connection::open(&path)?, "a".into())?;
+        let b = History::init(Connection::open(&path)?, "b".into())?;
+        let zone = chrono_tz::Asia::Seoul;
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
+        let mut first = batch("first", &[("row", 42)]);
+        first.2[0].1.at = Some(
+            day.and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp_millis(),
+        );
+        let scan = a.commit(vec![first], &HashSet::new())?;
+        let revision = scan.revision;
+        let snapshot = scan.records.unwrap();
+        a.save_week(revision, zone, day, &snapshot)?;
+        let report = a.week(revision, zone, day)?;
+        assert_eq!(report.summary.tokens, Some(42));
+        assert_eq!(report.rows[0].values.messages, Some(1));
+        assert!(a.week(revision, chrono_tz::UTC, day).is_err());
+        assert!(a.week(revision, zone, day.succ_opt().unwrap()).is_err());
+        assert!(b.week(revision, zone, day).is_err());
+        let checked = a.commit(Vec::new(), &HashSet::new())?.revision;
+        assert_eq!(a.week(checked, zone, day)?.summary.tokens, Some(42));
+        assert!(a.week(revision, zone, day).is_err());
+        let changed = a
+            .commit(vec![batch("next", &[("b", 1)])], &HashSet::new())?
+            .revision;
+        assert!(a.week(changed, zone, day).is_err());
+        a.save_week(revision, zone, day, &snapshot)?;
+        assert!(a.week(revision, zone, day).is_err());
+        a.clear()?;
+        a.save_week(changed, zone, day, &snapshot)?;
+        assert_eq!(
+            a.db.query_row("SELECT count(*) FROM usage_week_v1", [], |r| r
+                .get::<_, i64>(0))?,
+            0
         );
         Ok(())
     }

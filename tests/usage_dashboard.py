@@ -924,7 +924,21 @@ def exercise_usage_recovery(bins, root):
 
     with start() as daemon:
         try:
-            assert check(726, False, "scanning") == revision
+            # The desktop may restore a matching, fresh generation without
+            # asking the new collector to serialize or scan any observations.
+            if os.name != "nt":
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(5)
+                    client.connect(str(data / "aitm.sock"))
+                    request = dict(op="usage_events", offset=0, known_revision=None,
+                                   refresh=False, content_only=True, prefer_saved=True)
+                    client.sendall(json.dumps(dict(key=(data / "ipc.key").read_text(),
+                                                   request=request)).encode() + b"\n")
+                    page = json.loads(client.makefile("rb").readline())["usage_events"]
+                    assert page["revision"] == revision and page["status"] == "ready"
+                    assert page["rows"] == [] and not page["cleared"]
+            # A recent successful scan stays fresh across collector restarts.
+            assert check(726, False) == revision
             assert not run("usage", "dashboard", "--refresh", "--wait", "20", ok=False)
             assert check(726, False, "failed") == revision
             codex.with_suffix(".hidden").rename(codex)

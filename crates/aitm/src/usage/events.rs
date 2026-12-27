@@ -31,9 +31,47 @@ pub struct Record {
     pub unknown_requests: bool,
 }
 
+/// Only send categories to the desktop, never helper diagnostics, paths or input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Failure {
+    Limit,
+    Timeout,
+    Invalid,
+    Storage,
+    Empty,
+    Helper,
+    Connection,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "usage collection: {self:?}")
+    }
+}
+impl std::error::Error for Failure {}
+
+impl Failure {
+    fn classify(error: &anyhow::Error) -> Self {
+        if let Some(failure) = error.downcast_ref::<Self>() {
+            *failure
+        } else if error.is::<rusqlite::Error>() {
+            Self::Storage
+        } else {
+            Self::Helper
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Page {
     pub status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Failure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+    #[serde(default)]
+    pub cleared: bool,
     pub revision: Option<i64>,
     pub total: usize,
     pub rows: Vec<Record>,
@@ -54,6 +92,7 @@ struct State {
     status: Status,
     good: Option<(i64, Snapshot)>,
     content_revision: Option<i64>,
+    failure: Option<Failure>,
     refresh_pending: bool,
     cleared: bool,
 }
@@ -88,6 +127,7 @@ impl Collector {
                 good: None,
                 status: legacy.state.lock().unwrap().status,
                 content_revision: None,
+                failure: None,
                 refresh_pending: false,
                 cleared: false,
             })),
@@ -115,11 +155,52 @@ impl Collector {
         state.good = Some((revision, Snapshot::default()));
         state.content_revision = Some(revision);
         state.cleared = true;
+        state.failure = None;
         if state.status != Status::Disabled {
             state.status = Status::Ready;
         }
         *self.index.lock().unwrap() = None;
         Ok(())
+    }
+
+    /// An opt-in desktop client can restore directly from this profile. Do not
+    /// deserialize all of SQLite under the IPC deadline on a cold daemon.
+    pub fn saved_page(&self, known: Option<i64>) -> Option<Page> {
+        let state = self.state.lock().unwrap();
+        if !self.persistent
+            || state.status == Status::Disabled
+            || self.binary.is_none()
+            || state.last_attempt.is_some()
+            || state.good.is_some()
+        {
+            return None;
+        }
+        let history = History::open().ok()?;
+        let revision = history.revision().ok()??;
+        if history.cleared().ok()? {
+            return None;
+        }
+        let stale = recent_attempt(revision, chrono::Utc::now().timestamp_millis()).is_none();
+        // Once the desktop has the saved report, its next poll starts the
+        // regular background scan if due. Concurrent polls share that scan.
+        if stale && known.is_some() {
+            return None;
+        }
+        Some(Page {
+            status: if stale {
+                Status::Scanning
+            } else {
+                Status::Ready
+            },
+            revision: Some(revision),
+            content_revision: Some(revision),
+            profile: Some(History::profile()),
+            failure: None,
+            cleared: false,
+            rows: Vec::new(),
+            total: 0,
+            report: None,
+        })
     }
 
     pub fn page(&self, offset: usize, known_revision: Option<i64>, refresh: bool) -> Page {
@@ -168,7 +249,7 @@ impl Collector {
         query: Option<(chrono_tz::Tz, dashboard::Query)>,
         collect: impl FnMut(&std::path::Path) -> Result<Scan> + Send + 'static,
     ) -> Page {
-        let (status, good, content_revision) = {
+        let (status, good, content_revision, failure, cleared) = {
             let mut state = self.state.lock().unwrap();
             if self.persistent
                 && state.status != Status::Disabled
@@ -180,32 +261,57 @@ impl Collector {
                     h.revision()?.map(|rev| Ok((rev, h.records()?))).transpose()
                 }) {
                     Ok(good) => {
+                        state.failure = None;
                         state.content_revision = good.as_ref().map(|(rev, _)| *rev);
                         state.good = good;
                         if state.cleared {
                             state.status = Status::Ready;
+                        } else if let Some(rev) = state.content_revision
+                            && self.binary.is_some()
+                            && let Some(at) =
+                                recent_attempt(rev, chrono::Utc::now().timestamp_millis())
+                        {
+                            state.last_attempt = Some(at);
+                            state.status = Status::Ready;
                         }
                     }
-                    Err(_) => state.status = Status::Failed,
+                    Err(_) => {
+                        state.status = Status::Failed;
+                        state.failure = Some(Failure::Storage);
+                    }
                 }
             }
+            let restore_failed = state.good.is_none()
+                && state.failure == Some(Failure::Storage)
+                && state.last_attempt.is_none();
             if state.status == Status::Scanning {
                 state.refresh_pending |= refresh;
-            } else if let Some(binary) = &self.binary
+            } else if !restore_failed
+                && let Some(binary) = &self.binary
                 && (refresh
                     || !state.cleared && state.last_attempt.is_none_or(|t| t.elapsed() >= REFRESH))
             {
                 state.status = Status::Scanning;
+                state.failure = None;
                 state.last_attempt = Some(Instant::now());
                 let shared = self.state.clone();
                 let path = binary.clone();
                 let mut collect = collect;
                 std::thread::spawn(move || run_scans(&shared, || collect(&path)));
             }
-            (state.status, state.good.clone(), state.content_revision)
+            (
+                state.status,
+                state.good.clone(),
+                state.content_revision,
+                state.failure,
+                state.cleared,
+            )
         };
         let mut page = Page {
             status,
+            failure,
+            cleared,
+            profile: (self.persistent && content_only).then(History::profile),
             revision: None,
             total: 0,
             rows: vec![],
@@ -251,10 +357,20 @@ impl Collector {
     }
 }
 
+// Persisted successful collection time also bounds automatic checks across
+// restarts. Never defer a first scan or an explicit refresh.
+fn recent_attempt(revision: i64, now: i64) -> Option<Instant> {
+    let age = Duration::from_millis(now.checked_sub(revision)?.try_into().ok()?);
+    (age < REFRESH)
+        .then(|| Instant::now().checked_sub(age))
+        .flatten()
+}
+
 fn run_scans(shared: &Mutex<State>, mut collect: impl FnMut() -> Result<Scan>) {
     loop {
         let result = collect();
         let mut state = shared.lock().unwrap();
+        state.failure = result.as_ref().err().map(Failure::classify);
         let status = match result {
             Ok(scan) => {
                 state.cleared = false;
@@ -336,13 +452,60 @@ fn scan_until_with_sidecar(
 
 /// Download one generation on a background thread. A changed generation
 /// between pages discards the unfinished download.
-pub fn read_snapshot(known: Option<i64>, refresh: bool, local: &Collector) -> Result<(Page, bool)> {
-    collect_pages(
+pub fn read_snapshot(
+    known: Option<i64>,
+    refresh: bool,
+    local: &Collector,
+    week: Option<(chrono_tz::Tz, chrono::NaiveDate)>,
+) -> Result<(Page, bool, Option<dashboard::Report>)> {
+    let mut overview = None;
+    let (page, fallback) = collect_pages(
         known,
         refresh,
-        |offset, known, refresh| remote_page(offset, known, refresh, None, true),
+        |offset, known, refresh| {
+            let mut page = remote_page(offset, known, refresh, None, true)?;
+            if let Some(first) = &mut page
+                && let Some(profile) = &first.profile
+            {
+                ensure!(*profile == History::profile(), Failure::Connection);
+                // A matching daemon has authorized this profile and generation.
+                // Read a single SQLite snapshot instead of encoding every event
+                // twice and opening hundreds of short-lived IPC connections.
+                if offset == 0
+                    && !first.cleared
+                    && let Some(revision) = first.revision
+                    && first.content_revision != known
+                    && (first.total == 0 || first.total > first.rows.len())
+                {
+                    let history = History::reader(profile);
+                    if let Some((zone, day)) = week
+                        && let Ok(h) = &history
+                        && let Ok(report) = h.week(revision, zone, day)
+                    {
+                        overview = Some(report);
+                        first.rows.clear();
+                        first.total = 0;
+                        return Ok(page);
+                    }
+                    match history.and_then(|h| h.read_generation(revision, first.total)) {
+                        Ok(rows) => {
+                            first.total = rows.len();
+                            first.rows = rows;
+                        }
+                        // Re-read through the normal daemon path if the store
+                        // is unavailable or a newer generation won the race.
+                        Err(_) if first.total == 0 => {
+                            return remote_page(0, None, false, None, false);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            Ok(page)
+        },
         |offset, known, force| local.page(offset, known, force),
-    )
+    )?;
+    Ok((page, fallback, overview))
 }
 
 fn remote_page(
@@ -358,6 +521,7 @@ fn remote_page(
         refresh,
         report: report.map(Box::new),
         content_only,
+        prefer_saved: content_only && offset == 0 && !refresh,
     })
     .map(|reply| reply.usage_events)
 }
@@ -448,6 +612,9 @@ fn local_wait_snapshot(
         .context("local usage refresh failed")?;
     Ok(Page {
         status: Status::Ready,
+        failure: None,
+        profile: None,
+        cleared: false,
         revision: Some(chrono::Utc::now().timestamp_millis()),
         total: rows.len(),
         rows,
@@ -554,6 +721,7 @@ mod tests {
                     status: Status::Ready,
                     good: Some((1, vec![record(183)].into())),
                     content_revision: None,
+                    failure: None,
                     refresh_pending: false,
                     cleared: false,
                 })),
@@ -631,6 +799,9 @@ mod tests {
     fn page(rev: i64, total: usize) -> Page {
         Page {
             status: Status::Ready,
+            failure: None,
+            profile: None,
+            cleared: false,
             revision: Some(rev),
             total,
             rows: vec![Record::default()],
@@ -782,5 +953,13 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(error.to_string(), "usage collection is unavailable");
+    }
+
+    #[test]
+    fn restart_only_defers_a_recent_success() {
+        assert!(recent_attempt(1, 300_000).is_some());
+        assert!(recent_attempt(1, 300_001).is_none());
+        assert!(recent_attempt(3, 2).is_none());
+        assert!(recent_attempt(i64::MIN, i64::MAX).is_none());
     }
 }

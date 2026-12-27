@@ -364,7 +364,11 @@ fn run(command: Command) -> Result<Vec<u8>> {
 fn run_until(command: Command, deadline: Instant) -> Result<Vec<u8>> {
     run_projected(command, deadline, |reader| {
         let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes)?;
+        reader.take(OUTPUT_LIMIT + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= OUTPUT_LIMIT,
+            "Tokscale report exceeds the size limit"
+        );
         Ok(bytes)
     })
 }
@@ -386,12 +390,11 @@ fn run_projected<T: Send + 'static>(
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
     let mut child = command.spawn().context("cannot start Tokscale")?;
-    let stdout = child.stdout.take().expect("piped Tokscale stdout");
+    let mut stdout = child.stdout.take().expect("piped Tokscale stdout");
     let (send, output) = mpsc::channel();
     thread::spawn(move || {
-        let mut reader = stdout.take(OUTPUT_LIMIT + 1);
-        let result = project(&mut reader);
-        let _ = send.send((result, reader.limit()));
+        // Buffered reports and framed event streams enforce their own bounds.
+        let _ = send.send(project(&mut stdout));
     });
     let status = loop {
         match child.try_wait() {
@@ -407,14 +410,19 @@ fn run_projected<T: Send + 'static>(
                 let _ = child.kill();
                 let _ = child.wait();
                 result.context("cannot wait for Tokscale")?;
-                anyhow::bail!("Tokscale scan timed out");
+                anyhow::bail!(events::Failure::Timeout);
             }
         }
     };
-    let (result, remaining) = output
+    let result = output
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .context("cannot finish reading Tokscale output")?;
-    ensure!(remaining != 0, "Tokscale report exceeds the size limit");
+        .context(events::Failure::Timeout)?;
+    // A rejected frame can close the pipe before the producer finishes.
+    if let Err(e) = &result
+        && e.is::<events::Failure>()
+    {
+        return result;
+    }
     ensure!(status.success(), "Tokscale exited with {status}");
     result
 }

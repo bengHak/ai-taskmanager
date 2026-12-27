@@ -1082,3 +1082,63 @@ fn compact_return_reveals_the_seventh_row_and_preserves_keyboard_order() {
         cx.update(|w, _| assert!(focus.is_focused(w)));
     }
 }
+
+#[core::prelude::v1::test]
+fn failed_refresh_preserves_the_selected_report_and_reconnect_polls_again() {
+    let (app, mut cx, board) = fixture();
+    let saved = app.read(|c| board.read(c).usage.results.clone().unwrap());
+    cx.update(|_, c| {
+        board.update(c, |b, c| {
+            b.status = None;
+            b.usage.status = Some(Status::Failed);
+            b.usage.failure = Some(events::Failure::Storage);
+            assert_eq!(b.usage_status().unwrap().0, tr(Msg::UsageScanStorage));
+            assert!(b.can_recollect());
+            c.notify();
+        })
+    });
+    draw(&mut cx);
+    cx.update(|_, c| {
+        board.update(c, |b, c| {
+            assert!(Arc::ptr_eq(&saved, b.usage.results.as_ref().unwrap()));
+            assert_eq!(b.usage.index.as_ref().unwrap().0, 1);
+            assert!(b.usage_query_key(c).as_ref() == Some(&saved.key));
+            b.usage.on_collector_reconnected();
+            assert!(b.usage.polled.is_none() && b.usage.failure.is_none());
+            assert_eq!(b.usage_status().unwrap().0, tr(Msg::UsageScanUpdating));
+            assert!(Arc::ptr_eq(&saved, b.usage.results.as_ref().unwrap()));
+        })
+    });
+}
+
+#[core::prelude::v1::test]
+fn saved_week_only_renders_for_the_original_overview_query() {
+    let (app, mut cx, board) = fixture();
+    cx.update(|_, c| {
+        board.update(c, |b, c| {
+            let (_, index) = b.usage.index.take().unwrap();
+            let day = usage_now().with_timezone(&index.timezone).date_naive();
+            let report = b.usage.results.take().unwrap().main.clone();
+            b.usage.saved_week = Some((42, index.timezone, day, report));
+            b.usage.location = Location::default();
+            b.usage.polled = Some(Instant::now());
+            assert_eq!(b.usage_query_key(c).unwrap().revision, 42);
+            b.usage.location.query.period = Period::Today;
+            assert!(b.usage_query_key(c).is_none());
+            b.usage.location.query.period = Period::Week;
+            b.usage.location.query.clients.insert("codex".into());
+            assert!(b.usage_query_key(c).is_none());
+            b.usage.location.query.clients.clear();
+            b.usage.location.report_3d = true;
+            assert!(b.usage_query_key(c).is_none());
+            b.usage.location.report_3d = false;
+            c.notify();
+        })
+    });
+    draw(&mut cx);
+    app.read(|c| {
+        let usage = &board.read(c).usage;
+        assert!(usage.index.is_none());
+        assert!(usage.results.as_ref().unwrap().main.summary.tokens.unwrap() > 0);
+    });
+}
