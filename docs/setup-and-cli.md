@@ -122,6 +122,14 @@ With the matching collector running, use `aitm tool-calls --stats --by-command -
 
 Each timed call contributes its full duration, so overlapping calls can add up to more than the elapsed wall time. A slow call alone can’t explain the cause of a delay.
 
+### Compare Codex usage with the time left
+
+Run `aitm usage subscriptions --provider codex` twice at least 30 minutes apart, before the same reset. Each check saves a new baseline for the selected windows. Use `--window 5h` or `--window weekly` to check just one.
+
+The **even budget** divides the remaining percentage points by the hours until reset at the provider check. A rise from 45% to 60% used in one hour averages **15 percentage points per hour (pp/h)**. With 40% remaining and two hours left, that is below the **20 pp/h** budget. With four hours left, the same average is above **10 pp/h**. Check both windows before starting a long task. The budget is arithmetic only. It neither predicts task usage nor sets a provider limit.
+
+In `--json`, each window under `providers[].reported.windows[]` pairs `observed_change` with `even_budget`. The latter gives `seconds_until_reset`, `percentage_points_per_hour` and `observed_vs_budget` (`below`, `equal` or `above`) before rounding. A measured zero counts. The comparison is unavailable (`null`) without two matching, fresh provider readings at least 30 minutes apart in the same live window. Local tokens and costs never enter the calculation.
+
 ### Codex banked resets
 
 Run `aitm usage subscriptions --provider codex` to see the next expiry in local time with its UTC offset and how many banked resets expire in the next 24 hours. If three resets expire in 1, 23 and 25 hours, the count is **2**. Each credit counts once, even when several expire together. The count covers the account and stays the same with `--window 5h` or `--window weekly`.

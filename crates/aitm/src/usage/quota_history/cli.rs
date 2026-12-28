@@ -187,6 +187,7 @@ mod tests {
                 status: ReportedWindowStatus::Measured,
                 resets_at: Some(NOW + 7200),
                 observed_change: None,
+                even_budget: None,
             }],
             banked_resets: None,
             credits: None,

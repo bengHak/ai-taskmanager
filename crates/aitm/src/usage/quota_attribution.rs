@@ -125,6 +125,23 @@ pub struct ReportedWindowSummary {
     pub resets_at: Option<i64>,
     #[serde(default)]
     pub observed_change: Option<ObservedChange>,
+    #[serde(default)]
+    pub even_budget: Option<EvenBudget>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EvenBudget {
+    pub seconds_until_reset: i64,
+    pub percentage_points_per_hour: f64,
+    pub observed_vs_budget: BudgetComparison,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetComparison {
+    Below,
+    Equal,
+    Above,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -357,6 +374,7 @@ pub fn summarize_reported_window(
         status,
         resets_at: window.resets_at,
         observed_change: None,
+        even_budget: None,
     }
 }
 
@@ -1827,7 +1845,9 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
                      Codex saves the latest verified reading for each selected window locally.\n\
                      The first check sets a baseline. Check again before reset to see the change\n\
                      in percentage points (pp) since the previous matching check.\n\
-                     Checks at least {MIN_AVERAGE_MINUTES} minutes apart also show the interval average (pp/h)."
+                     Checks at least {MIN_AVERAGE_MINUTES} minutes apart compare the interval average (pp/h)\n\
+                     with an even budget: remaining percentage points divided by hours to reset\n\
+                     at the provider check. The budget is neither a provider limit nor a forecast."
                 );
                 return Ok(());
             }
@@ -1975,6 +1995,10 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
             && let Some(reported) = &mut section.reported
         {
             reported.banked_expiries = Some(banked_expiries(&reported.sample, now));
+            let sample = &mut reported.sample;
+            for window in &mut sample.windows {
+                window.even_budget = even_budget(window, sample.checked_at, now);
+            }
         }
     }
     let doc = CliSubscriptionsDocument {
@@ -2061,13 +2085,16 @@ fn format_points(pp: f64) -> String {
     }
 }
 
-fn describe_change(change: &ObservedChange) -> String {
-    let seconds = change.elapsed_seconds;
-    let interval = match (seconds / 60, seconds % 60) {
+fn format_interval(seconds: i64) -> String {
+    match (seconds / 60, seconds % 60) {
         (0, s) => format!("{s} s"),
         (m, 0) => format!("{m} min"),
         (m, s) => format!("{m} min {s} s"),
-    };
+    }
+}
+
+fn describe_change(change: &ObservedChange) -> String {
+    let interval = format_interval(change.elapsed_seconds);
     let mut points = format_points(change.percentage_points);
     if change.percentage_points >= 0.01 {
         points.insert(0, '+');
@@ -2080,6 +2107,66 @@ fn describe_change(change: &ObservedChange) -> String {
         "{points} pp over {interval} (from {}% used), interval average: {average}",
         change.previous_used_percent
     )
+}
+
+// Use the same instant as the measured balance, even if other providers took
+// time to respond. A window that has since closed can no longer be budgeted.
+fn even_budget(window: &ReportedWindowSummary, checked_at: i64, now: i64) -> Option<EvenBudget> {
+    let observed = window
+        .observed_change
+        .as_ref()?
+        .percentage_points_per_hour?;
+    let remaining = window.remaining_percent?;
+    let reset = window.resets_at?;
+    if window.status != ReportedWindowStatus::Measured
+        || !(0..=300).contains(&now.saturating_sub(checked_at))
+        || reset <= now
+    {
+        return None;
+    }
+    let seconds_until_reset = reset.checked_sub(checked_at)?;
+    let rate = remaining * 3600.0 / seconds_until_reset as f64;
+    let observed_vs_budget = match observed.partial_cmp(&rate)? {
+        std::cmp::Ordering::Less => BudgetComparison::Below,
+        std::cmp::Ordering::Equal => BudgetComparison::Equal,
+        std::cmp::Ordering::Greater => BudgetComparison::Above,
+    };
+    Some(EvenBudget {
+        seconds_until_reset,
+        percentage_points_per_hour: rate,
+        observed_vs_budget,
+    })
+}
+
+fn describe_budget(window: &ReportedWindowSummary) -> Option<String> {
+    let budget = window.even_budget.as_ref()?;
+    let remaining = format_points(window.remaining_percent?);
+    let rate = format_points(budget.percentage_points_per_hour);
+    let observed = window
+        .observed_change
+        .as_ref()?
+        .percentage_points_per_hour?;
+    let relation = match budget.observed_vs_budget {
+        BudgetComparison::Below => "below budget",
+        BudgetComparison::Equal => "equal to budget",
+        BudgetComparison::Above => "above budget",
+    };
+    let rounding = if budget.observed_vs_budget != BudgetComparison::Equal
+        && format_points(observed) == rate
+    {
+        " before rounding"
+    } else {
+        ""
+    };
+    let seconds = budget.seconds_until_reset;
+    let time = if seconds % 3600 == 0 {
+        format!("{} h", seconds / 3600)
+    } else {
+        format_interval(seconds)
+    };
+    Some(format!(
+        "{rate} pp/h ({remaining} pp over {time} to reset), observed average is {relation}{rounding}"
+    ))
 }
 
 fn credit_expiry(credit: &ReportedCreditSummary, zone: chrono_tz::Tz) -> String {
@@ -2281,6 +2368,11 @@ fn print_human_report(doc: &CliSubscriptionsDocument, now: i64) {
                 _ => println!("  quota windows: no matching windows"),
             }
         }
+        if reported.windows.iter().any(|w| w.even_budget.is_some()) {
+            println!(
+                "  The even budget is arithmetic only, neither a provider limit nor a forecast."
+            );
+        }
         let activities = section.local_window_activity.as_deref().unwrap_or(&[]);
         for (idx, rwin) in reported.windows.iter().enumerate() {
             let scope = rwin.scope.as_deref().unwrap_or("Account");
@@ -2306,6 +2398,11 @@ fn print_human_report(doc: &CliSubscriptionsDocument, now: i64) {
                 println!(
                     "    observed change: {}",
                     change.as_deref().unwrap_or("unavailable")
+                );
+                let budget = describe_budget(rwin);
+                println!(
+                    "    even budget: {}",
+                    budget.as_deref().unwrap_or("unavailable")
                 );
             }
             let reset = local_time(rwin.resets_at, zone);
@@ -2912,6 +3009,7 @@ mod tests {
                 status: ReportedWindowStatus::Measured,
                 resets_at: Some(reset),
                 observed_change: None,
+                even_budget: None,
             }],
         };
         let rows = |s: &ReportedSampleSummary| expiring_before_reset(s, &s.windows[0], now);
@@ -2988,6 +3086,55 @@ mod tests {
             second.windows[0].resets_at = reset;
             assert_eq!(rows(&second), None);
         }
+    }
+
+    #[test]
+    fn even_budget_uses_exact_seconds_at_check_and_expires_before_display() {
+        let checked = 1_800_000_000;
+        let mut window = summarize_reported_window(
+            &Window {
+                scope: None,
+                duration_minutes: Some(300),
+                used_percent: Some(60.),
+                resets_at: Some(checked + 7200),
+            },
+            checked,
+            false,
+            checked,
+        );
+        assert_eq!(even_budget(&window, checked, checked), None);
+        window.observed_change = Some(ObservedChange {
+            previous_checked_at: checked - 3600,
+            previous_used_percent: 45.,
+            elapsed_seconds: 3600,
+            percentage_points: 15.,
+            percentage_points_per_hour: Some(15.),
+        });
+        for (seconds, rate, comparison) in [
+            (7200, 20., BudgetComparison::Below),
+            (9600, 15., BudgetComparison::Equal),
+            (14400, 10., BudgetComparison::Above),
+            (1, 144000., BudgetComparison::Below),
+        ] {
+            window.resets_at = Some(checked + seconds);
+            assert_eq!(
+                even_budget(&window, checked, checked),
+                Some(EvenBudget {
+                    seconds_until_reset: seconds,
+                    percentage_points_per_hour: rate,
+                    observed_vs_budget: comparison,
+                })
+            );
+            assert_eq!(even_budget(&window, checked, checked + seconds), None);
+        }
+        window.resets_at = Some(checked + 9601);
+        window.even_budget = even_budget(&window, checked, checked + 300);
+        assert!(
+            describe_budget(&window)
+                .unwrap()
+                .contains("above budget before rounding")
+        );
+        assert_eq!(even_budget(&window, checked, checked + 301), None);
     }
 
     #[test]

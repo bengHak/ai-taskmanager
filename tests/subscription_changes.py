@@ -22,6 +22,7 @@ def exercise_subscription_changes(cli, env):
     command = [cli, "usage", "subscriptions", "--provider", "codex"]
     help_text = subprocess.check_output([*command, "--help"], env=env, timeout=10)
     assert b"first check sets a baseline" in help_text and b"30 minutes" in help_text and b"pp/h" in help_text
+    assert b"even budget" in help_text and b"provider limit" in help_text and b"forecast" in help_text
 
     def run(*args, **overrides):
         settings = dict(env, TEST_SUBSCRIPTION=json.dumps(dict(response, **overrides)), TZ="Asia/Seoul")
@@ -38,7 +39,7 @@ def exercise_subscription_changes(cli, env):
 
     def unavailable(*args, **overrides):
         windows = report(*args, **overrides)["windows"]
-        assert windows and all(w["observed_change"] is None for w in windows), windows
+        assert windows and all(w["observed_change"] is None and w["even_budget"] is None for w in windows), windows
 
     keys = []
     with closing(sqlite3.connect(Path(env["AITM_HOME"]) / "events.sqlite3", isolation_level=None)) as db:
@@ -67,22 +68,28 @@ def exercise_subscription_changes(cli, env):
             assert change == dict(previous_checked_at=at, previous_used_percent=previous,
                                   elapsed_seconds=elapsed, percentage_points=points), change
             if elapsed < 1800:
-                assert rate is None
+                assert rate is None and window["even_budget"] is None
             else:
                 assert math.isclose(rate, points * 3600 / elapsed), rate
+                left = window["resets_at"] - current["checked_at"]
+                budget = window["remaining_percent"] * 3600 / left
+                relation = "below" if rate < budget else "above" if rate > budget else "equal"
+                comparison = window["even_budget"]
+                assert comparison["seconds_until_reset"] == left and comparison["observed_vs_budget"] == relation
+                assert math.isclose(comparison["percentage_points_per_hour"], budget), comparison
             return rate
 
-        def baseline(minutes):
+        def baseline(minutes, reset_seconds):
             # Recreate the same two synthetic RPC readings for each format and interval.
             db.execute("DELETE FROM quota_snapshots WHERE account_key IN (?,?)", keys)
-            short["usedPercent"] = 45
+            short.update(usedPercent=45, resetsAt=int(time.time()) + reset_seconds)
             unavailable()
             at = age(minutes * 60)
             short["usedPercent"] = 60
             return at
 
-        for minutes in (30, 90):
-            at = baseline(minutes)
+        for minutes, hours, relation in [(30, 2, "above"), (60, 2, "below"), (60, 4, "above"), (90, 2, "below")]:
+            at = baseline(minutes, hours * 3600)
             text = run()
             assert text.count("60.0% used (40.0% remaining) (measured)") == 2
             assert "banked resets: 0" in text and "extra credits: 12.34" in text
@@ -97,16 +104,25 @@ def exercise_subscription_changes(cli, env):
                 f"observed change: +15 pp over {interval} (from 45% used), interval average: {average} pp/h",
                 f"observed change: 0 pp over {interval} (from 60% used), interval average: 0 pp/h",
             ], changes
-            print(f"Codex CLI at 60/40 each: 5h {changes[0]}, weekly {changes[1]}.", flush=True)
+            budgets = [line.strip() for line in text.splitlines() if "even budget:" in line]
+            assert text.count("neither a provider limit nor a forecast") == 1
+            left = short["resetsAt"] - (at + elapsed)
+            expected = f"{40 * 3600 / left:.2f}".rstrip("0").rstrip(".")
+            assert len(budgets) == 2 and budgets[0].startswith(f"even budget: {expected} pp/h (40 pp over ")
+            assert budgets[0].endswith(f"observed average is {relation} budget"), budgets
+            assert budgets[1].endswith("observed average is below budget"), budgets
+            print(f"Codex CLI at 60/40 each: 5h {changes[0]}, {budgets[0]}. Weekly {changes[1]}, {budgets[1]}.", flush=True)
 
-            at = baseline(minutes)
+            at = baseline(minutes, hours * 3600)
             current = report()
             five, weekly = current["windows"]
             assert all(w["remaining_percent"] == 40 for w in (five, weekly))
             rate = check_change(current, five, at, 45, 15)
             assert check_change(current, weekly, at, 60, 0) == 0
+            assert five["even_budget"]["observed_vs_budget"] == relation
             print(f"Codex CLI JSON: 45% to 60% in {current['checked_at'] - at}s, "
-                  f"5h {rate:g} pp/h, weekly 0 pp/h.", flush=True)
+                  f"5h {rate:g} pp/h {relation} {five['even_budget']['percentage_points_per_hour']:g} pp/h, "
+                  "weekly 0 pp/h.", flush=True)
 
         at = age()
         short["usedPercent"] = 65
@@ -117,6 +133,7 @@ def exercise_subscription_changes(cli, env):
         try:
             failed = run()
             assert failed.count("observed change: unavailable") == 2
+            assert failed.count("even budget: unavailable") == 2
             assert "65.0% used (35.0% remaining)" in failed and "extra credits: 12.34" in failed
         finally:
             db.execute("DROP TRIGGER refuse_baseline")
@@ -134,6 +151,7 @@ def exercise_subscription_changes(cli, env):
         age(60)
         text = run(*only_short)
         assert "0 pp over 1 min" in text and "interval average: unavailable (minimum 30 min)" in text
+        assert "even budget: unavailable" in text
         age(-60)
         unavailable(*only_short)
         age()
@@ -150,11 +168,26 @@ def exercise_subscription_changes(cli, env):
         for different in [dict(bucket, limitId="fixture-new-limit"), dict(bucket, limitId=None),
                           dict(bucket, secondary=short), dict(bucket, primary=dict(short, stale=True)),
                           dict(bucket, primary=dict(short, usedPercent=None)),
+                          dict(bucket, primary=dict(short, resetsAt=now - 1)),
                           dict(bucket, primary=dict(short, resetsAt=None)), dict(bucket, planType="plus")]:
             unavailable(*only_short, rateLimits=different)
         unavailable(*only_short, rateLimitsByLimitId={"fixture-limit": dict(bucket, primary=dict(short, usedPercent=12))})
         # A one-second drift, even inside the desktop rounding tolerance, starts a new baseline.
         unavailable(*only_short, rateLimits=dict(bucket, primary=dict(short, resetsAt=short["resetsAt"] + 1)))
+        week["usedPercent"] = 100
+        at = baseline(60, 50)
+        current = report()
+        five, weekly = current["windows"]
+        check_change(current, five, at, 45, 15)
+        assert 0 < five["even_budget"]["seconds_until_reset"] <= 50
+        check_change(current, weekly, at, 100, 0)
+        assert weekly["even_budget"]["observed_vs_budget"] == "equal"
+        assert weekly["even_budget"]["percentage_points_per_hour"] == 0
+        baseline(60, 50)
+        text = run()
+        assert "even budget: 0 pp/h (0 pp over " in text and "observed average is equal to budget" in text
+        assert re.search(r"40 pp over \d+ s to reset", text)
+        print("Codex CLI verified sub-minute reset and weekly zero observed equal to zero budget.", flush=True)
         print("Codex CLI verified JSON, window filter isolation, account, routing, workspace, plan, raw limit, "
               "short and reversed intervals, duplicate, stale, missing, failed-write and exact-reset boundaries "
               "without exposing identifiers.", flush=True)
