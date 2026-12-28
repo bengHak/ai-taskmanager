@@ -341,6 +341,7 @@ pub(super) fn parse(
     let mut windows = vec![];
     let mut keys = vec![];
     let mut extra_credits = parse_extra_credits(&v["rateLimits"]["credits"]);
+    let is_stale = |value: &Value| value["stale"] == true || value["freshness"]["stale"] == true;
     for (id, b) in buckets {
         if extra_credits.is_none() {
             extra_credits = parse_extra_credits(&b["credits"]);
@@ -363,11 +364,7 @@ pub(super) fn parse(
             }
             let key = verified
                 .filter(|_| {
-                    consistent
-                        && comparable_window(win)
-                        && [v, b, win].iter().all(|value| {
-                            value["stale"] != true && value["freshness"]["stale"] != true
-                        })
+                    consistent && comparable_window(win) && ![v, b, win].into_iter().any(is_stale)
                 })
                 .and_then(|account| {
                     super::super::quota_history::persistent_account_key(
@@ -406,7 +403,7 @@ pub(super) fn parse(
             plan,
             windows,
             checked_at: chrono::Utc::now().timestamp(),
-            stale: false,
+            stale: is_stale(v),
             banked,
             credits,
             extra_credits,

@@ -120,6 +120,72 @@ def exercise_next_banked_expiry(run):
         assert label + "unavailable" in run(response)
         report = json.loads(run(response, "--json"))["providers"][0]["reported"]
         assert report["next_banked_expiry"] == dict(status="unavailable")
+        assert report["banked_resets_expiring_next_24h"] is None
+
+
+def exercise_banked_day(cli, env):
+    """Keep the nearest expiry, balance and quota resets fixed across the 24-hour boundary."""
+    now = int(time.time())
+    hour = 3600
+    limits = dict(primary=dict(windowDurationMins=300, usedPercent=30, resetsAt=now + 2 * hour),
+                  secondary=dict(windowDurationMins=10080, usedPercent=70, resetsAt=now + 48 * hour),
+                  credits=dict(balance="12.34"))
+    bank = dict(availableCount=3, credits=[
+        dict(status="available", resetType=kind, expiresAt=now + offset * hour, id=f"fixture-{offset}")
+        for kind, offset in [("normal", -1), ("normal", 1), ("special", 23), ("normal", 25)]
+    ])
+    response = dict(rateLimits=limits, rateLimitResetCredits=bank)
+    label = "banked resets expiring in the next 24 hours: "
+    zone = timezone(timedelta(hours=9))
+    nearest = datetime.fromtimestamp(now + hour, zone)
+    stamp = f"{nearest:%Y-%m-%d %H:%M:%S} +09:00"
+
+    def run(*args):
+        isolated = dict(env, TEST_SUBSCRIPTION=json.dumps(response), TZ="Asia/Seoul")
+        result = subprocess.run([cli, "usage", "subscriptions", "--provider", "codex", *args],
+                                env=isolated, stdin=subprocess.DEVNULL, capture_output=True,
+                                check=True, timeout=25)
+        assert b"fixture-" not in result.stdout + result.stderr
+        return result.stdout.decode()
+
+    for offset, count in [(23, 2), (26, 1)]:
+        bank["credits"][2]["expiresAt"] = now + offset * hour
+        for window, hours in [("all", [2, 48]), ("5h", [2]), ("weekly", [48])]:
+            args = [] if window == "all" else ["--window", window]
+            text = run(*args)
+            assert [line.strip() for line in text.splitlines() if label in line] == [label + str(count)], text
+            assert f"next banked reset expiry: {stamp} · 1 (#2)" in text
+            assert "banked resets: 3 (provider count)" in text and "extra credits: 12.34" in text
+            assert "#3 · type: special" in text and text.count("scheduled reset:") == len(hours)
+            doc = json.loads(run(*args, "--json"))
+            section, = doc["providers"]
+            report = section["reported"]
+            assert doc["version"] == 1 and report["banked_resets_expiring_next_24h"] == count, report
+            assert report["next_banked_expiry"] == dict(status="upcoming", expires_at=now + hour,
+                                                         count=1, credit_numbers=[2])
+            assert [w["resets_at"] for w in report["windows"]] == [now + n * hour for n in hours]
+        print(f"Codex text and JSON (all, 5h, weekly): expired, +1h, +{offset}h, +25h. "
+              f"Nearest {stamp} (#2), provider count 3, {label}{count}.", flush=True)
+
+    response["freshness"] = dict(stale=True)
+    assert label + "unavailable (stale)" in run()
+    stale = json.loads(run("--json"))["providers"][0]["reported"]
+    assert stale["stale"] and stale["next_banked_expiry"] == dict(status="stale")
+    assert stale["banked_resets_expiring_next_24h"] is None
+    del response["freshness"]
+    print("Stale Codex reading: unavailable and JSON null despite complete credit dates.", flush=True)
+
+    # A different account has one future credit outside the interval. Missing
+    # its expiry must never return that same measured zero.
+    response["identity"] = dict(userId="fixture-other", account=dict(type="chatgpt", planType="plus"))
+    bank.update(availableCount=1, credits=bank["credits"][-1:])
+    for expected in [0, None]:
+        if expected is None:
+            del bank["credits"][0]["expiresAt"]
+        assert label + ("0" if expected == 0 else "unavailable") in run()
+        report = json.loads(run("--json"))["providers"][0]["reported"]
+        assert report["plan"] == "plus" and report["banked_resets_expiring_next_24h"] == expected
+    print("Second Codex account: +25h only gives 0, missing expiry gives unavailable and JSON null.", flush=True)
 
 
 def exercise_subscription_resets(cli, env):
@@ -140,6 +206,7 @@ def exercise_subscription_resets(cli, env):
         from subscription_changes import exercise_subscription_changes
         exercise_subscription_changes(cli, env)
         exercise_next_banked_expiry(run)
+        exercise_banked_day(cli, env)
 
         primary = dict(windowDurationMins=300, usedPercent=40, resetsAt=1797433500)
         weekly = dict(windowDurationMins=10080, usedPercent=65, resetsAt=1797811200)
@@ -209,6 +276,7 @@ def exercise_subscription_resets(cli, env):
         assert fresh["windows"] == [dict(first, used_percent=0, remaining_percent=100, resets_at=now + 18004), control]
         assert fresh["banked_resets"] == 0 and fresh["credits"][0]["expired"]
         assert fresh["next_banked_expiry"] == dict(status="none")
+        assert fresh["banked_resets_expiring_next_24h"] == 0
         print("Codex pro with signed-out fallback: 5h 63/37, request failed after reset (no quota), "
               "then measured 0/100. Weekly 41/59 unchanged. One normal credit expired before reset, "
               "then provider count zero. Retry time +09:00.", flush=True)
@@ -262,7 +330,7 @@ def exercise_subscription_resets(cli, env):
         assert "banked resets: 1 (provider count) (stale)" in stale and "(expired)" in stale
         assert comparison + "unavailable" in stale
         assert "7.0% used (93.0% remaining) (stale)" in stale and ": available" not in stale
-        assert "next banked reset expiry:" not in stale
+        assert "next banked reset expiry:" not in stale and "in the next 24 hours" not in stale
         assert "Codex" not in stale and "account:" not in stale and "12.34" not in stale
         print("Subscription checks passed for offsets, rollover, expired and unknown dates, zero and "
               "missing counts, stale results, account change, window filters and JSON.", flush=True)

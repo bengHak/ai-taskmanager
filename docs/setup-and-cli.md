@@ -106,6 +106,12 @@ With the matching collector running, use `aitm tool-calls --stats --by-command -
 
 Each timed call contributes its full duration, so overlapping calls can add up to more than the elapsed wall time. A slow call alone can’t explain the cause of a delay.
 
+### Codex banked resets
+
+Run `aitm usage subscriptions --provider codex` to see the next expiry in local time with its UTC offset and how many banked resets expire in the next 24 hours. If three resets expire in 1, 23 and 25 hours, the count is **2**. Each credit counts once, even when several expire together. The count covers the account and stays the same with `--window 5h` or `--window weekly`.
+
+Add `--json` to read `providers[].reported.banked_resets_expiring_next_24h`. The interval starts just after the report time and includes exactly 24 hours ahead. A zero means no credits expire in that interval. A stale reading, missing count, unknown upcoming expiry or mismatch with the reported balance gives `unavailable` (`null` in JSON). The count uses provider data only. It does not establish whether you can redeem a reset.
+
 ### Local usage history
 
 The collector saves counts, costs, timestamps, project labels and filtered identifiers in `events.sqlite3` in AITM’s data directory (`AITM_HOME` if set). **Usage → Overview → Recollect** scans for changes after you restore logs. AITM can’t recover activity lost before collection or rebuild history if both the database and source records are gone.
