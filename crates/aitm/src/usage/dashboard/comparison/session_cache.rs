@@ -113,7 +113,7 @@ impl Comparison {
             self.previous_unattributed_records, self.current_unattributed_records
         );
         println!(
-            "— = unavailable. Both periods need complete Codex input. Zero and omitted cache read counters are indistinguishable."
+            "— = unavailable. Both periods need complete Codex input. Measured zeros count. Missing or unverified cache reads leave the share unavailable."
         );
     }
 }
@@ -212,6 +212,41 @@ mod tests {
         assert!(rows[2].session_ref < rows[3].session_ref);
         assert_eq!(rows[4].current.fresh_input, Some(0));
         assert_eq!(rows[4].delta_percentage_points, Some(50.0));
+    }
+
+    #[test]
+    fn measured_zero_survives_serialization_without_upgrading_legacy_zeros() {
+        let mut measured = record("decline", 10, 1000, 0);
+        measured.measured_zero_cache_read = true;
+        let legacy = record("legacy", 10, 1000, 0);
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("measured_zero_cache_read"));
+        let mut mixed = measured.clone();
+        mixed.session = Some("mixed".into());
+        let records = vec![
+            record("decline", 9, 200, 800),
+            measured,
+            record("legacy", 9, 200, 800),
+            legacy,
+            record("mixed", 9, 200, 800),
+            mixed,
+            record("mixed", 10, 1000, 0),
+        ];
+        let result =
+            report(serde_json::from_slice(&serde_json::to_vec(&records).unwrap()).unwrap());
+        assert_eq!(result.rows.len(), 1);
+        let row = &result.rows[0];
+        assert_eq!(row.session_ref, session_reference("codex", "decline"));
+        assert_eq!(row.current.cache_read, Some(0));
+        assert_eq!(row.current.eligible_input_tokens, Some(1000));
+        assert_eq!(row.delta_percentage_points, Some(-80.0));
+        assert_eq!(result.unavailable.len(), 2);
+        assert!(
+            result
+                .unavailable
+                .iter()
+                .all(|r| r.current.cache_read_percent.is_none())
+        );
     }
 
     #[test]

@@ -70,11 +70,11 @@ aitm usage dashboard --compare-session-cache --query '{"clients":["codex"],"mode
 
 The default compares the last seven local dates through today with the preceding seven. Add `"period":{"Custom":["2026-12-10","2026-12-11"]}` to the query to compare December 10–11 with December 8–9. Both periods use the same filters. Add `--refresh --wait 30` to wait for a new snapshot.
 
-The largest drop comes first. Each share is total cache reads divided by eligible input (fresh input plus cache reads) for that session and period. At 1,000 input tokens, a fall from 800 to 200 reads is 80% to 20%, or −60 percentage points. Check the token counts alongside the change to decide which context to inspect.
+The largest drop comes first. Each share is total cache reads divided by eligible input (fresh input plus cache reads) for that session and period. With 1,000 input tokens in each period, a fall from 800 cache reads to a measured zero is 80% to 0%, or −80 percentage points. Check the token counts alongside the change to decide which context to inspect.
 
 Match `ref=` with the same private reference in `--compare-sessions`. To check a known session, add a distinctive part of its ID as the query’s `search` value and compare references. The report omits the search text, session IDs and prompts. References cannot serve as raw session IDs.
 
-With `--json`, `report.rows` contains ranked changes in `delta_percentage_points`. Each side lists `fresh_input`, `cache_read`, `eligible_input_tokens` and `cache_read_percent`. Sessions without complete Codex input and a positive denominator on both sides appear in `report.unavailable`. The collector cannot distinguish zero cache reads from an omitted counter. Either leaves the affected share and change unavailable (— or JSON `null`). Measured zero fresh input and a change of 0 pp remain numeric. Records without a reliable session are counted separately.
+With `--json`, `report.rows` contains ranked changes in `delta_percentage_points`. Each side lists `fresh_input`, `cache_read`, `eligible_input_tokens` and `cache_read_percent`. Sessions without complete Codex input and a positive denominator on both sides appear in `report.unavailable`. A zero counts when the collector can verify it against an explicit cache counter in a matching Codex JSONL `last_token_usage` event. Saved measurements survive restarts. Omitted counters, ambiguous matches and older zeros without that evidence leave the affected share and change unavailable (— or JSON `null`), even when other records have readings. Measured zero fresh input and a change of 0 pp remain numeric. Records without a reliable session are counted separately.
 
 ### Find approvals and input requests
 

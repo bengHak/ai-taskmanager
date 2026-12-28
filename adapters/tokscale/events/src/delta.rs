@@ -97,8 +97,19 @@ pub(super) fn write(
             )?;
             hash.update(&buf);
         }
-        let fingerprint = format!("{:x}", hash.finalize());
-        if manifest.known.get(&id) == Some(&fingerprint) {
+        let known = manifest.known.get(&id);
+        // Keep unchanged pre-marker batches as they were. For new batches,
+        // track source edits even when zero and omission normalize identically.
+        let mut fingerprint = format!("{:x}", hash.clone().finalize());
+        if key.0 == "codex" && known != Some(&fingerprint) {
+            for m in &group {
+                if let Some(stamp) = guard.codex.stamp(m) {
+                    serde_json::to_writer(&mut hash, &(stamp, m.duration_ms))?;
+                }
+            }
+            fingerprint = format!("{:x}", hash.finalize());
+        }
+        if known == Some(&fingerprint) {
             unchanged += 1;
             continue;
         }

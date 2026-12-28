@@ -1,4 +1,5 @@
 //! Offline, allowlisted projection of Tokscale 4.23.1's per-message parser.
+mod codex_cache;
 mod delta;
 mod warp;
 use serde::{Deserialize, Serialize};
@@ -74,6 +75,8 @@ struct Record<'a> {
     input: i64,
     output: i64,
     cache_read: i64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    measured_zero_cache_read: bool,
     cache_write: i64,
     reasoning: Option<i64>,
     messages: i64,
@@ -154,6 +157,7 @@ fn record<'a>(m: &'a UnifiedMessage, undated_guard: &UndatedFileGuard) -> Record
         input: m.tokens.input,
         output: m.tokens.output,
         cache_read: m.tokens.cache_read,
+        measured_zero_cache_read: undated_guard.codex.confirmed(m),
         cache_write: m.tokens.cache_write,
         // The normalized schema collapses a missing reasoning counter to zero.
         reasoning: (m.tokens.reasoning > 0).then_some(m.tokens.reasoning),
@@ -273,6 +277,7 @@ fn add_orca_conversations(home: &str, options: &mut LocalParseOptions) {
 struct UndatedFileGuard {
     by_mtime: HashMap<i64, Vec<(Option<String>, PathBuf)>>,
     claude_files: Vec<PathBuf>,
+    codex: codex_cache::Sources,
     has_undated_cache: RefCell<HashMap<PathBuf, bool>>,
 }
 
@@ -299,8 +304,18 @@ impl UndatedFileGuard {
         );
         let claude_files = scan.get(tokscale_core::ClientId::Claude).clone();
         let mut by_mtime: HashMap<i64, Vec<(Option<String>, PathBuf)>> = HashMap::new();
-        for file in scan.files.into_iter().flatten() {
-            let Ok(modified) = file.metadata().and_then(|m| m.modified()).and_then(|t| {
+        let mut codex = codex_cache::Sources::default();
+        for (client, file) in scan
+            .files
+            .into_iter()
+            .enumerate()
+            .flat_map(|(client, files)| files.into_iter().map(move |file| (client, file)))
+        {
+            let metadata = file.metadata();
+            if client == tokscale_core::ClientId::Codex as usize {
+                codex.register(&file, metadata.as_ref().ok());
+            }
+            let Ok(modified) = metadata.and_then(|m| m.modified()).and_then(|t| {
                 t.duration_since(std::time::UNIX_EPOCH)
                     .map_err(io::Error::other)
             }) else {
@@ -315,6 +330,7 @@ impl UndatedFileGuard {
         Self {
             by_mtime,
             claude_files,
+            codex,
             has_undated_cache: RefCell::new(HashMap::new()),
         }
     }

@@ -71,7 +71,9 @@ impl Counts {
         if v.output > 0 || (codex && v.reasoning.is_some_and(|n| n > 0)) {
             self.output.add(v.output);
         }
-        if v.cache_read > 0 {
+        if v.cache_read > 0
+            || (codex && v.cache_read == 0 && v.input > 0 && v.measured_zero_cache_read)
+        {
             self.cache_read.add(v.cache_read);
         }
         if v.cache_write > 0 {

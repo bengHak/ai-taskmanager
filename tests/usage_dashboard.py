@@ -220,6 +220,28 @@ def exercise(bins, root):
     assert len(undated) == 1 and undated[0]["at"] is None
     dated_rows = [v for v in parsed_projected if v["session"] == "dated-exact-mtime"]
     assert len(dated_rows) == 1 and dated_rows[0]["at"] == exact_sec * 1000, dated_rows
+    # Check the offline projection separately from the daemon protocol.
+    # The request starts before the token_count. Only a unique, direct
+    # last_token_usage measurement can establish an explicit cache zero.
+    evidence = profile/".codex/sessions/zero-evidence.jsonl"
+    rows = []
+    for i, cache in enumerate([0, None, -1, 0, 0, 0]):
+        start = f"2026-11-01T00:0{i}:00Z"
+        end = f"2026-11-01T00:0{i}:03Z"
+        counts = dict(input_tokens=200+i, output_tokens=10, reasoning_output_tokens=3)
+        if cache is not None:
+            counts["cached_input_tokens"] = cache
+        info = {"total_token_usage" if i == 3 else "last_token_usage": counts}
+        rows.extend([dict(type="turn_context", timestamp=start, payload=dict(model="gpt-5")),
+                     dict(type="event_msg", timestamp=end, payload=dict(type="token_count", info=info))])
+        if i == 4:
+            rows.append(dict(type="event_msg", timestamp=end, payload=dict(type="token_count", info=dict(
+                last_token_usage=dict(input_tokens=500, output_tokens=10)))))
+    put(evidence, "".join(json.dumps(row)+"\n" for row in rows))
+    projected = safe(run([*deny, helpers/("aitm-usage-events"+EXE)])).splitlines()[1:]
+    measured = [v["input"] for v in map(json.loads, projected) if v.get("measured_zero_cache_read")]
+    assert sorted(measured) == [200, 205], measured
+    evidence.unlink()
     missing.unlink()
     dated_mtime.unlink()
     warp_cache.unlink()

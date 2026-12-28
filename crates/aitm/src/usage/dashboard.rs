@@ -843,7 +843,7 @@ aitm usage dashboard --clear-history --yes clears this profile's retained Usage 
 --compare-models ranks provider/model pairs by signed token change.
 --compare-sessions ranks sessions for one pair, e.g. --query '{\"models\":[[\"openai\",\"gpt-5\"]]}'.
 --compare-session-cache ranks Codex sessions for one pair by change in cache reads / (fresh input + cache reads).
-Largest declines first. Zero and omitted read counters are indistinguishable and leave the share unavailable.
+Largest declines first. Measured zeros count. Missing or unverified cache reads leave the share unavailable.
 --compare-session-averages compares session counts, mean and median tokens, and largest session share for one pair.
 --compare-components compares fresh input and output for one pair with cache and reasoning separate.
 Shows the cache read share of input and its percentage-point change for complete Codex records.

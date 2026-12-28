@@ -21,6 +21,9 @@ pub struct Record {
     pub input: i64,
     pub output: i64,
     pub cache_read: i64,
+    /// Earlier helpers normalized both an absent counter and a measured zero to 0.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub measured_zero_cache_read: bool,
     pub cache_write: i64,
     pub reasoning: Option<i64>,
     pub messages: i64,

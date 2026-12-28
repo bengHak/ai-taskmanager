@@ -301,7 +301,7 @@ def exercise_session_cache(cli, env, codex):
                  models=[["openai", model]])
     command = [cli, "usage", "dashboard"]
     flag = "--compare-session-cache"
-    a, b, c, d, e = threads = [THREAD[:-1] + str(i) for i in range(1, 6)]
+    a, b, c, d, e, f, g = threads = [THREAD[:-1] + str(i) for i in range(1, 8)]
 
     def read(*args, mode=flag, **filters):
         raw = subprocess.check_output([*command, mode, "--query", json.dumps(dict(query, **filters)), *args],
@@ -371,29 +371,66 @@ def exercise_session_cache(cli, env, codex):
         assert result.returncode and not result.stdout and b"PRIVATE_SEARCH" not in result.stderr
 
     clear_fixture_history(cli, env)
-    for i, cached in enumerate([0, None, 1000]):
-        seed_usage(codex, threads[i], [(f"08T03:0{i}:00", model, usage(1000)),
-                                       (f"10T03:0{i}:00", model, usage(cached))])
+    seed_usage(codex, c, [("08T03:02:00", model, usage(1000)), ("10T03:02:00", model, usage(1000))])
     seed_usage(codex, d, [("10T03:03:00", model, usage(500))])
-    seed_usage(codex, e, [("08T03:04:00", model, usage(500)), ("10T03:04:00", model, usage(500)),
+    seed_usage(codex, e, [("08T03:04:00", model, usage(500)), ("10T03:04:00", model, usage(0)),
                           ("10T03:05:00", model, usage(None))])
-    seed_usage(codex, "PRIVATE SESSION", [("08T03:06:00", model, usage(500))])
-    report = compare("--refresh", "--wait", "15")["report"]
-    assert report["previous_unattributed_records"] == 1 and report["current_unattributed_records"] == 0
-    assert report["rows"] == [dict(client="codex", session_ref=reference(c), previous=expected(1000),
-                                   current=expected(1000), delta_percentage_points=0)], report
-    unavailable = {r["session_ref"]: r for r in report["unavailable"]}
-    assert set(unavailable) == {reference(t) for t in [a, b, d, e]}, report
-    for thread in [a, b, d, e]:
-        row = unavailable[reference(thread)]
-        assert row["delta_percentage_points"] is None
-        side = row["previous" if thread == d else "current"]
-        assert side["cache_read_percent"] is side["eligible_input_tokens"] is side["cache_read"] is None
-    text = " ".join(read().split())
-    assert "100.00% 100.00% +0.00 pp 0 → 0" in text and "Unavailable (unranked)" in text, text
-    assert text.count("100.00% — —") == 2 and "— 50.00% —" in text and "50.00% — —" in text, text
-    print("Session cache passed filters, privacy and boundaries. Explicit zero and omitted cache reads, "
-          "partial and one-sided data unranked, known zero fresh input and 0 pp preserved.", flush=True)
+    seed_usage(codex, f, [("08T03:06:00", model, usage(500)), ("10T03:06:00", model, usage(0, 0))])
+    seed_usage(codex, g, [("08T03:07:00", model, usage(0)), ("10T03:07:00", model, usage(0))])
+    seed_usage(codex, "PRIVATE SESSION", [("08T03:08:00", model, usage(500))])
+
+    def check(leader, missing, *flags):
+        doc = compare(*flags)
+        assert doc["status"] == "ready" and not doc["local_fallback"]
+        report = doc["report"]
+        assert report["previous_unattributed_records"] == 1 and report["current_unattributed_records"] == 0
+        assert report["rows"][0] == dict(client="codex", session_ref=reference(leader), previous=expected(800),
+                                         current=expected(0), delta_percentage_points=-80), report
+        assert report["rows"][1:] == sorted([
+            dict(client="codex", session_ref=reference(thread), previous=expected(n),
+                 current=expected(n), delta_percentage_points=0) for thread, n in [(c, 1000), (g, 0)]
+        ], key=lambda row: row["session_ref"]), report
+        unavailable = {r["session_ref"]: r for r in report["unavailable"]}
+        assert set(unavailable) == {reference(t) for t in [missing, d, e, f]}, report
+        for thread in [missing, d, e, f]:
+            row = unavailable[reference(thread)]
+            assert row["delta_percentage_points"] is None
+            side = row["previous" if thread == d else "current"]
+            assert side["cache_read_percent"] is side["eligible_input_tokens"] is side["cache_read"] is None
+        assert unavailable[reference(e)]["current"]["records"] == 2
+        text = " ".join(read().split())
+        assert f"80.00% 0.00% -80.00 pp 200 → 1000 800 → 0 1000 → 1000 ref={reference(leader)}" in text, text
+        assert "100.00% 100.00% +0.00 pp 0 → 0" in text and "0.00% 0.00% +0.00 pp 1000 → 1000" in text
+        assert f"80.00% — — 200 → 1000 800 → — 1000 → — ref={reference(missing)}" in text.split("Unavailable (unranked):")[1]
+        assert "— 50.00% —" in text and text.count("50.00% — — 500 →") == 2, text
+        for thread in [a, b]:
+            scope = [{"Session": ["codex", thread]}]
+            total = compare(mode="--compare-sessions", scope=scope)["report"]["total"]
+            assert total == dict(previous=1010, current=1010, delta=0), total
+            pooled = compare(mode="--compare-components", scope=scope)["report"]
+            assert pooled["total"] == total
+            known = thread == leader
+            assert pooled["cache_read_share"] == dict(previous_percent=80, current_percent=0 if known else None,
+                                                       delta_percentage_points=-80 if known else None)
+        return doc["collected_at_ms"]
+
+    # Change only field presence. No history reset between these two scans.
+    for leader, missing in [(a, b), (b, a)]:
+        for i, thread in enumerate([a, b]):
+            seed_usage(codex, thread, [(f"08T03:0{i}:00", model, usage(800)),
+                                       (f"10T03:0{i}:00", model, usage(0 if thread == leader else None))])
+        revision = check(leader, missing, "--refresh", "--wait", "15")
+        assert check(leader, missing, "--refresh", "--wait", "15") > revision
+        print(f"Session cache: {'A' if leader == a else 'B'} ranked 80% to 0% (-80 pp), omission unranked, "
+              "1000 input and 1010 total on each side. Repeat scan, text, JSON and privacy passed.", flush=True)
+    revision = compare()["collected_at_ms"]
+
+    def verify_restored():
+        assert check(b, a) == revision
+        print("Restored session cache without source logs at the same revision. B ranked -80 pp, measured 0 pp "
+              "preserved, omission, partial, empty input and one-sided data unranked.", flush=True)
+
+    return verify_restored
 
 
 def exercise_session_averages(cli, env, codex):
@@ -718,9 +755,18 @@ def exercise(package, bins, root):
             exercise_component_changes(cli, env, codex)
             clear_fixture_history(cli, env)
             exercise_session_averages(cli, env, codex)
-            exercise_session_cache(cli, env, codex)
+            verify_restored = exercise_session_cache(cli, env, codex)
             assert settings.read_bytes() == original
             print("Bundled helper found historical Orca Neon usage twice in the selected profile only.")
+        finally:
+            daemon.terminate()
+
+    shutil.rmtree(codex.parent)
+    with subprocess.Popen([bins / ("aitm-daemon" + EXE)], env=env, stdin=subprocess.DEVNULL) as daemon:
+        try:
+            until(lambda: subprocess.run([cli, "snapshot"], env=env, capture_output=True,
+                                         timeout=5).returncode == 0)
+            verify_restored()
         finally:
             daemon.terminate()
 

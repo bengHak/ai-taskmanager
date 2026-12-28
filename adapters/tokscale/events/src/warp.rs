@@ -66,6 +66,7 @@ pub(super) fn write(path: &Path, out: &mut impl Write) -> Result<(), Box<dyn std
             input: 0,
             output: 0,
             cache_read: 0,
+            measured_zero_cache_read: false,
             cache_write: 0,
             reasoning: None,
             messages: balance.requests_used.unwrap_or(0).max(0),
