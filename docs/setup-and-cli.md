@@ -60,6 +60,22 @@ Start AITM normally. In the examples, replace `aitm` with the executable for you
 
 Run `aitm snapshot --live-sessions` to list running and waiting sessions. Use `aitm tool-calls --help` for command statistics and `aitm usage dashboard --help` for report filters and comparisons.
 
+### Find a drop in cache reads by session
+
+When fresh input rises, compare Codex sessions for one exact provider and model. Replace `openai` and `gpt-5` with the pair shown in Usage.
+
+```sh
+aitm usage dashboard --compare-session-cache --query '{"clients":["codex"],"models":[["openai","gpt-5"]]}'
+```
+
+The default compares the last seven local dates through today with the preceding seven. Add `"period":{"Custom":["2026-12-10","2026-12-11"]}` to the query to compare December 10–11 with December 8–9. Both periods use the same filters. Add `--refresh --wait 30` to wait for a new snapshot.
+
+The largest drop comes first. Each share is total cache reads divided by eligible input (fresh input plus cache reads) for that session and period. At 1,000 input tokens, a fall from 800 to 200 reads is 80% to 20%, or −60 percentage points. Check the token counts alongside the change to decide which context to inspect.
+
+Match `ref=` with the same private reference in `--compare-sessions`. To check a known session, add a distinctive part of its ID as the query’s `search` value and compare references. The report omits the search text, session IDs and prompts. References cannot serve as raw session IDs.
+
+With `--json`, `report.rows` contains ranked changes in `delta_percentage_points`. Each side lists `fresh_input`, `cache_read`, `eligible_input_tokens` and `cache_read_percent`. Sessions without complete Codex input and a positive denominator on both sides appear in `report.unavailable`. The collector cannot distinguish zero cache reads from an omitted counter. Either leaves the affected share and change unavailable (— or JSON `null`). Measured zero fresh input and a change of 0 pp remain numeric. Records without a reliable session are counted separately.
+
 ### Find approvals and input requests
 
 To review only outstanding approvals for one provider and model, run `aitm snapshot --waiting-sessions --provider Codex --model MODEL_NAME --wait-reason approval --wait-age`. Replace `MODEL_NAME` with the exact model shown in the list. Use `--wait-reason input` for requests for input, including those reported as `user_input`.

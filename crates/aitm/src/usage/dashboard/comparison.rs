@@ -9,11 +9,13 @@ use std::collections::BTreeMap;
 
 mod components;
 mod session_averages;
+mod session_cache;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Models,
     Sessions,
+    SessionCache,
     SessionAverages,
     Components,
 }
@@ -33,6 +35,7 @@ pub(super) fn validate(q: &Query, mode: Mode) -> Result<()> {
     if mode != Mode::Models {
         let flag = match mode {
             Mode::Sessions => "--compare-sessions",
+            Mode::SessionCache => "--compare-session-cache",
             Mode::SessionAverages => "--compare-session-averages",
             _ => "--compare-components",
         };
@@ -149,6 +152,7 @@ struct Comparison {
 #[serde(untagged)]
 enum Report {
     Ranked(Comparison),
+    SessionCache(session_cache::Comparison),
     Components(components::Comparison),
     SessionAverages(Box<session_averages::Comparison>),
 }
@@ -227,6 +231,9 @@ impl Snapshot {
         let current_dates = q.period.dates(today).unwrap();
         let previous_dates = previous.dates(today).unwrap();
         let report = index.map(|index| match mode {
+            Mode::SessionCache => {
+                Report::SessionCache(session_cache::compare(index, q, today, previous))
+            }
             Mode::SessionAverages => Report::SessionAverages(Box::new(session_averages::compare(
                 index, q, today, previous,
             ))),
@@ -277,6 +284,7 @@ impl Snapshot {
                     comparison: match mode {
                         Mode::Models => None,
                         Mode::Sessions => Some("sessions"),
+                        Mode::SessionCache => Some("session_cache"),
                         Mode::SessionAverages => Some("session_averages"),
                         Mode::Components => Some("components"),
                     },
@@ -294,6 +302,7 @@ impl Snapshot {
             match mode {
                 Mode::Models => "Observed tokens by model",
                 Mode::Sessions => "Observed tokens by session",
+                Mode::SessionCache => "Cache read share by session",
                 Mode::SessionAverages => "Observed session counts and token distribution",
                 Mode::Components => "Observed tokens by component",
             },
@@ -314,6 +323,8 @@ impl Snapshot {
             q.clients, q.providers, q.models, scope
         );
         if let Some(Report::SessionAverages(report)) = report {
+            report.print();
+        } else if let Some(Report::SessionCache(report)) = report {
             report.print();
         } else if let Some(Report::Components(report)) = report {
             report.print();

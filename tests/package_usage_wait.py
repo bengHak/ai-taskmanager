@@ -95,6 +95,11 @@ def exercise_model_changes(cli, env, codex):
     print("Packaged model comparison passed local date boundaries, filters, missing counts and privacy.")
 
 
+def reference(thread):
+    pair = json.dumps(["codex", thread], separators=(",", ":")).encode()
+    return hashlib.sha256(pair).hexdigest()[:24]
+
+
 def exercise_session_changes(cli, env, codex):
     """Keep model totals and the largest session fixed while changing the fastest grower."""
     model = "gpt-5"
@@ -102,10 +107,6 @@ def exercise_session_changes(cli, env, codex):
                  models=[["openai", model]])
     command = [cli, "usage", "dashboard", "--compare-sessions"]
     other = THREAD[:-1] + "2"
-
-    def reference(thread):
-        pair = json.dumps(["codex", thread], separators=(",", ":")).encode()
-        return hashlib.sha256(pair).hexdigest()[:24]
 
     def read(*flags, **filters):
         args = [*command, "--query", json.dumps(dict(query, **filters)), *flags]
@@ -164,6 +165,20 @@ def exercise_session_changes(cli, env, codex):
     print("Packaged session comparison passed date boundaries, filters, new and missing sessions, and privacy.")
 
 
+def seed_usage(codex, thread, events):
+    rows = [dict(type="session_meta", payload=dict(id=thread, model_provider="openai",
+                                                   cwd="/private-workspace"))]
+    rows.append(dict(type="event_msg", payload=dict(type="user_message", message="PRIVATE_TEST_PROMPT")))
+    for stamp, name, usage in events:
+        t = f"2026-12-{stamp}Z"
+        rows.extend([
+            dict(type="turn_context", timestamp=t, payload=dict(model=name)),
+            dict(type="event_msg", timestamp=t, payload=dict(type="token_count", info=dict(
+                last_token_usage=usage))),
+        ])
+    put(codex.with_name(codex.name.replace(THREAD, thread)), "".join(json.dumps(r) + "\n" for r in rows))
+
+
 def exercise_component_changes(cli, env, codex):
     """Use real Codex nested counters, including both edges of each Seoul period."""
     model = "gpt-5.1"
@@ -171,18 +186,6 @@ def exercise_component_changes(cli, env, codex):
                  models=[["openai", model]])
     command = [cli, "usage", "dashboard", "--compare-components"]
     other = THREAD[:-1] + "2"
-
-    def seed(thread, events):
-        rows = [dict(type="session_meta", payload=dict(id=thread, model_provider="openai",
-                                                       cwd="/private-workspace"))]
-        for stamp, name, usage in events:
-            t = f"2026-12-{stamp}Z"
-            rows.extend([
-                dict(type="turn_context", timestamp=t, payload=dict(model=name)),
-                dict(type="event_msg", timestamp=t, payload=dict(type="token_count", info=dict(
-                    last_token_usage=usage))),
-            ])
-        put(codex.with_name(codex.name.replace(THREAD, thread)), "".join(json.dumps(r) + "\n" for r in rows))
 
     def read(*flags, **filters):
         args = [*command, "--query", json.dumps(dict(query, **filters)), *flags]
@@ -202,9 +205,9 @@ def exercise_component_changes(cli, env, codex):
         return {r["component"]: (r["previous"], r["current"], r["delta"]) for r in report["rows"]}
 
     zero = usage(0, 0, 50, 20)
-    seed(other, [("09T14:59:59", model, zero), ("11T14:59:59", model, zero)])
+    seed_usage(codex, other, [("09T14:59:59", model, zero), ("11T14:59:59", model, zero)])
     for fresh, output, leader in [(1400, 700, "fresh_input"), (1100, 1000, "output")]:
-        seed(THREAD, [
+        seed_usage(codex, THREAD, [
             ("07T14:59:59", model, usage(9000, 1)),
             ("07T15:00:00", model, usage(1000, 600)),
             ("09T15:00:00", model, usage(fresh, output)),
@@ -245,7 +248,7 @@ def exercise_component_changes(cli, env, codex):
         assert empty["total"] == dict(previous=None, current=None, delta=None), empty
         assert all(n == (None, None, None) for n in counts(empty).values())
         assert all(n is None for n in empty["cache_read_share"].values())
-    seed(other, [("09T14:59:59", model, zero), ("11T14:59:59", model, dict(output_tokens=20))])
+    seed_usage(codex, other, [("09T14:59:59", model, zero), ("11T14:59:59", model, dict(output_tokens=20))])
     partial = compare("--refresh", "--wait", "15")["report"]
     assert counts(partial)["fresh_input"] == (1000, 1100, None), partial
     assert partial["eligible_input_tokens"] == dict(previous=1300, current=None, delta=None), partial
@@ -267,11 +270,11 @@ def exercise_component_changes(cli, env, codex):
 
     # Codex includes the reads in raw input. Give the records different weights
     # so averaging per-record percentages cannot pass this check.
-    seed(other, [("09T14:59:59", model, usage(0, 10, 100, 2)),
-                 ("11T14:59:59", model, usage(0, 10, 100, 2))])
-    seed(THREAD, [("07T15:00:00", model, usage(200, 10, 700, 2)),
-                  ("09T15:00:00", model, usage(600, 10, 300, 2)),
-                  ("10T12:00:00", "gpt-5-mini", usage(9000, 1))])
+    seed_usage(codex, other, [("09T14:59:59", model, usage(0, 10, 100, 2)),
+                              ("11T14:59:59", model, usage(0, 10, 100, 2))])
+    seed_usage(codex, THREAD, [("07T15:00:00", model, usage(200, 10, 700, 2)),
+                               ("09T15:00:00", model, usage(600, 10, 300, 2)),
+                               ("10T12:00:00", "gpt-5-mini", usage(9000, 1))])
     doc = compare("--refresh", "--wait", "15")
     assert doc["status"] == "ready" and not doc["local_fallback"]
     assert doc["timezone"] == "Asia/Seoul" and doc["previous_dates"] == ["2026-12-08", "2026-12-09"]
@@ -289,6 +292,108 @@ def exercise_component_changes(cli, env, codex):
         assert value in text, text
     print(f"Cache read share: openai/{model}, Asia/Seoul Dec 8-9 -> 10-11, 1000 eligible input tokens each, "
           "fresh 200 -> 600, reads 800 -> 400, 80% -> 40% (-40 pp).", flush=True)
+
+
+def exercise_session_cache(cli, env, codex):
+    """Keep pooled shares and session totals fixed while moving the decline."""
+    model = "gpt-5.1"
+    query = dict(period={"Custom": ["2026-12-10", "2026-12-11"]}, clients=["codex"],
+                 models=[["openai", model]])
+    command = [cli, "usage", "dashboard"]
+    flag = "--compare-session-cache"
+    a, b, c, d, e = threads = [THREAD[:-1] + str(i) for i in range(1, 6)]
+
+    def read(*args, mode=flag, **filters):
+        raw = subprocess.check_output([*command, mode, "--query", json.dumps(dict(query, **filters)), *args],
+                                      env=env, timeout=20).decode()
+        assert all(s not in raw for s in [*threads, "PRIVATE SESSION", "private-workspace", "PRIVATE_SEARCH", "PRIVATE_TEST_PROMPT"])
+        return raw
+
+    def compare(*args, **filters):
+        return json.loads(read("--json", *args, **filters))
+
+    def usage(cached, total=1000):
+        counts = dict(input_tokens=total, output_tokens=10)
+        if cached is not None:
+            counts["cached_input_tokens"] = cached
+        return counts
+
+    def expected(cached):
+        return dict(records=1, fresh_input=1000-cached, cache_read=cached,
+                    eligible_input_tokens=1000, cache_read_percent=cached/10)
+
+    for first, second, leader in [(200, 800, a), (800, 200, b)]:
+        clear_fixture_history(cli, env)
+        seed_usage(codex, a, [("07T14:59:59", model, usage(1)), ("07T15:00:00", model, usage(800)),
+                              ("09T15:00:00", model, usage(first)), ("10T02:00:00", "gpt-5-mini", usage(1)),
+                              ("11T15:00:00", model, usage(1))])
+        seed_usage(codex, b, [("09T14:59:59", model, usage(800)), ("11T14:59:59", model, usage(second))])
+        doc = compare("--refresh", "--wait", "15", sort="Name", ascending=False)
+        assert doc["comparison"] == "session_cache" and doc["version"] == 1
+        assert doc["status"] == "ready" and not doc["local_fallback"] and doc["collected_at_ms"]
+        assert doc["timezone"] == "Asia/Seoul" and doc["previous_dates"] == ["2026-12-08", "2026-12-09"]
+        assert doc["current_dates"] == query["period"]["Custom"] and doc["filters"]["models"] == query["models"]
+        rows = [dict(client="codex", session_ref=reference(thread), previous=expected(800),
+                     current=expected(n), delta_percentage_points=n/10-80) for thread, n in [(a, first), (b, second)]]
+        rows.sort(key=lambda r: r["delta_percentage_points"])
+        assert doc["report"] == dict(rows=rows, unavailable=[], previous_unattributed_records=0,
+                                     current_unattributed_records=0), doc
+        assert rows[0]["session_ref"] == reference(leader)
+        text = " ".join(read().split())
+        for part in ["Asia/Seoul", "2026-12-08 to 2026-12-09", "2026-12-10 to 2026-12-11",
+                     "cache reads / eligible input (fresh input + cache reads)", "percentage points (pp)",
+                     f"80.00% 20.00% -60.00 pp 200 → 800 800 → 200 1000 → 1000 ref={reference(leader)}",
+                     "80.00% 80.00% +0.00 pp 200 → 200 800 → 800 1000 → 1000"]:
+            assert part in text, text
+        assert text.index(rows[0]["session_ref"]) < text.index(rows[1]["session_ref"])
+        pooled = compare(mode="--compare-components")["report"]
+        assert pooled["eligible_input_tokens"] == dict(previous=2000, current=2000, delta=0)
+        assert pooled["cache_read_share"] == dict(previous_percent=80, current_percent=50, delta_percentage_points=-30)
+        totals = compare(mode="--compare-sessions")["report"]["rows"]
+        assert {r["session_ref"]: r["delta"] for r in totals} == {reference(a): 0, reference(b): 0}
+        print(f"Session cache: openai/{model}, Seoul Dec 8-9 to 10-11, 1000 input each, both token deltas 0, "
+              f"pooled 80% to 50%, largest drop {'A' if leader == a else 'B'} 80% to 20% (-60 pp), "
+              "other 0 pp in text and JSON.", flush=True)
+
+    scoped = compare(search=b, providers=["openai"], scope=[{"Session": ["codex", b]}])
+    assert scoped["report"]["rows"] == [rows[0]] and scoped["filters"]["scope"] == ["Session"]
+    assert scoped["filters"]["search_applied"]
+    for filters in [dict(search="PRIVATE_SEARCH"), dict(providers=["other"]), dict(clients=["claude"]),
+                    dict(scope=[{"Agent": "other"}]), dict(models=[["other", model]])]:
+        empty = compare(**filters)["report"]
+        assert empty["rows"] == empty["unavailable"] == []
+    for filters, flags in [({}, []), (dict(query, models=[["openai", model], ["other", model]]), []),
+                           (dict(query, models=[["unknown", model]]), []), (query, ["--compare-components"]),
+                           (query, ["--all"]), (dict(query, scope=[{"Day": "2026-12-10"}]), []),
+                           (dict(query, models=[["openai", "ns/sk-PRIVATE_SEARCH"]]), [])]:
+        result = subprocess.run([*command, flag, "--query", json.dumps(filters), *flags],
+                                env=env, capture_output=True, timeout=10)
+        assert result.returncode and not result.stdout and b"PRIVATE_SEARCH" not in result.stderr
+
+    clear_fixture_history(cli, env)
+    for i, cached in enumerate([0, None, 1000]):
+        seed_usage(codex, threads[i], [(f"08T03:0{i}:00", model, usage(1000)),
+                                       (f"10T03:0{i}:00", model, usage(cached))])
+    seed_usage(codex, d, [("10T03:03:00", model, usage(500))])
+    seed_usage(codex, e, [("08T03:04:00", model, usage(500)), ("10T03:04:00", model, usage(500)),
+                          ("10T03:05:00", model, usage(None))])
+    seed_usage(codex, "PRIVATE SESSION", [("08T03:06:00", model, usage(500))])
+    report = compare("--refresh", "--wait", "15")["report"]
+    assert report["previous_unattributed_records"] == 1 and report["current_unattributed_records"] == 0
+    assert report["rows"] == [dict(client="codex", session_ref=reference(c), previous=expected(1000),
+                                   current=expected(1000), delta_percentage_points=0)], report
+    unavailable = {r["session_ref"]: r for r in report["unavailable"]}
+    assert set(unavailable) == {reference(t) for t in [a, b, d, e]}, report
+    for thread in [a, b, d, e]:
+        row = unavailable[reference(thread)]
+        assert row["delta_percentage_points"] is None
+        side = row["previous" if thread == d else "current"]
+        assert side["cache_read_percent"] is side["eligible_input_tokens"] is side["cache_read"] is None
+    text = " ".join(read().split())
+    assert "100.00% 100.00% +0.00 pp 0 → 0" in text and "Unavailable (unranked)" in text, text
+    assert text.count("100.00% — —") == 2 and "— 50.00% —" in text and "50.00% — —" in text, text
+    print("Session cache passed filters, privacy and boundaries. Explicit zero and omitted cache reads, "
+          "partial and one-sided data unranked, known zero fresh input and 0 pp preserved.", flush=True)
 
 
 def exercise_session_averages(cli, env, codex):
@@ -613,6 +718,7 @@ def exercise(package, bins, root):
             exercise_component_changes(cli, env, codex)
             clear_fixture_history(cli, env)
             exercise_session_averages(cli, env, codex)
+            exercise_session_cache(cli, env, codex)
             assert settings.read_bytes() == original
             print("Bundled helper found historical Orca Neon usage twice in the selected profile only.")
         finally:

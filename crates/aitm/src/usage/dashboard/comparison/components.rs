@@ -28,7 +28,7 @@ impl Counter {
 }
 
 #[derive(Default)]
-struct Counts {
+pub(super) struct Counts {
     records: usize,
     total: i128,
     unsupported_input: bool,
@@ -40,7 +40,7 @@ struct Counts {
 }
 
 impl Counts {
-    fn add(&mut self, v: &Record) {
+    pub(super) fn add(&mut self, v: &Record) {
         if v.aggregate {
             return;
         }
@@ -82,14 +82,35 @@ impl Counts {
         }
     }
 
-    fn eligible_input(&self) -> Option<i128> {
-        let tokens = self.fresh_input.tokens + self.cache_read.tokens;
-        (!self.unsupported_input
-            && self.fresh_input.observed == self.records
-            && self.cache_read.observed == self.records
-            && tokens > 0)
-            .then_some(tokens)
+    pub(super) fn input_summary(&self) -> InputSummary {
+        let complete = |counter: &Counter| {
+            (!self.unsupported_input && self.records > 0 && counter.observed == self.records)
+                .then_some(counter.tokens)
+        };
+        let fresh_input = complete(&self.fresh_input);
+        let cache_read = complete(&self.cache_read);
+        let eligible_input_tokens = fresh_input
+            .zip(cache_read)
+            .map(|(fresh, reads)| fresh + reads)
+            .filter(|&n| n > 0);
+        InputSummary {
+            records: self.records,
+            fresh_input,
+            cache_read,
+            eligible_input_tokens,
+            cache_read_percent: eligible_input_tokens
+                .map(|n| 100.0 * self.cache_read.tokens as f64 / n as f64),
+        }
     }
+}
+
+#[derive(Serialize)]
+pub(super) struct InputSummary {
+    pub records: usize,
+    pub fresh_input: Option<i128>,
+    pub cache_read: Option<i128>,
+    pub eligible_input_tokens: Option<i128>,
+    pub cache_read_percent: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -167,10 +188,12 @@ pub(super) fn compare(index: &Index, q: &Query, today: NaiveDate, previous: Peri
     {
         rows.swap(0, 1);
     }
-    let previous = a.eligible_input();
-    let current = b.eligible_input();
-    let previous_percent = previous.map(|n| 100.0 * a.cache_read.tokens as f64 / n as f64);
-    let current_percent = current.map(|n| 100.0 * b.cache_read.tokens as f64 / n as f64);
+    let old_input = a.input_summary();
+    let new_input = b.input_summary();
+    let previous = old_input.eligible_input_tokens;
+    let current = new_input.eligible_input_tokens;
+    let previous_percent = old_input.cache_read_percent;
+    let current_percent = new_input.cache_read_percent;
     Comparison {
         total: Change {
             previous: (a.records > 0).then_some(a.total),
