@@ -438,16 +438,12 @@ impl View {
         }
     }
     pub(super) fn change_mode(&mut self, mode: Mode, query: &str) {
+        let current = self.cursor.as_ref().and_then(|id| self.position(id));
         self.reset_pages();
         self.mode = mode;
         if let Some(lane) = mode.lane() {
             self.focused_lane = Some(lane);
-            if self
-                .cursor
-                .as_ref()
-                .and_then(|id| self.position(id))
-                .is_some_and(|(i, _)| i != lane)
-            {
+            if current.is_some_and(|(i, _)| i != lane) {
                 self.cursor = None;
             }
             if self.selection.is_some_and(|key| self.lane_for(key) != lane) {
@@ -456,8 +452,11 @@ impl View {
             }
         }
         self.rebuild(query, self.identity());
-        // A still-selected task remains a valid keyboard return target.
-        self.restore_hidden_cursor();
+        // Keep an already displayed card across layout changes. A stale cursor
+        // outside the loaded rows must not request a page in a different lane.
+        if current.is_some() {
+            self.restore_hidden_cursor();
+        }
     }
     pub(super) fn toggle_period(&mut self, query: &str) {
         if let Some((m, mode, lane)) = self.restore_period.take() {
@@ -579,13 +578,6 @@ impl Board {
             return false;
         }
         let footer = v.focused_more(w);
-        if !search
-            && footer.is_none()
-            && self.root.is_focused(w)
-            && matches!(key, "enter" | "up" | "down" | "j" | "k" | "space")
-        {
-            v.restore_hidden_cursor();
-        }
         let current = footer
             .map(|lane| (lane, v.lanes[lane].rows.len()))
             .or_else(|| v.cursor.as_ref().and_then(|id| v.position(id)))
@@ -639,16 +631,13 @@ impl Board {
             };
         }
         let l = &v.lanes[lane];
-        if key == "end" && l.has_more() {
-            // End is an explicit jump to the last task, even on a long board.
-            v.extend_lane(lane, l.shown(), l.count().next_multiple_of(PAGE_SIZE));
-        } else if i >= l.rows.len() && l.has_more() && matches!(key, "down" | "j" | "pagedown") {
+        // More is the last navigation stop. Only activating it requests a page.
+        if i >= l.rows.len() && l.has_more() && matches!(key, "end" | "down" | "j" | "pagedown") {
             if let Some(layers) = &v.layers {
                 layers.more[lane].focus(w, c);
             }
             return true;
         }
-        let l = &v.lanes[lane];
         if !l.rows.is_empty() {
             i = i.min(l.rows.len() - 1);
             v.focused_lane = Some(lane);

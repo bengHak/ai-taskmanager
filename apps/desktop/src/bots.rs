@@ -875,7 +875,16 @@ impl Board {
         // Retain the live (identity-checked) selection until the last exit frame.
         // Revealing a partially visible card here would move the board.
         self.bots.closing = self.bots.selection.is_some();
-        if self.bots.closing {
+        if let Some(key) = self.bots.selection
+            && self
+                .bots
+                .cursor
+                .as_ref()
+                .is_some_and(|(bot, task, worker)| {
+                    let (owner, item) = self.bots.get(key);
+                    *bot == owner.key && *task == item.id && *worker == self.bots.selected_worker
+                })
+        {
             self.bots.restore_hidden_cursor();
         }
         self.bots.overview = false;
@@ -1861,6 +1870,20 @@ mod tests {
             assert_eq!(cx.debug_bounds("bots-total").is_some(), width == 820.);
             assert_eq!(cx.debug_bounds("bots-history-1").is_some(), width != 820.);
             cx.simulate_keystrokes("down right");
+            draw(&mut cx);
+            cx.simulate_keystrokes("end");
+            draw(&mut cx);
+            window
+                .update(&mut app, |b, w, _| {
+                    assert!(b.bots.layers.as_ref().unwrap().more[RUNNING].is_focused(w));
+                    assert_eq!(b.bots.lanes[RUNNING].rows.len(), 10);
+                })
+                .unwrap();
+            cx.simulate_keystrokes("enter");
+            cx.simulate_event(KeyUpEvent {
+                keystroke: Keystroke::parse_with_os("enter", app.read(|c| c.platform_info().os))
+                    .unwrap(),
+            });
             draw(&mut cx);
             cx.simulate_keystrokes("end");
             draw(&mut cx);

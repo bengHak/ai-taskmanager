@@ -311,3 +311,143 @@ fn wheel_stops_at_more_and_mouse_and_keyboard_append_in_place() {
         }
     }
 }
+
+#[core::prelude::v1::test]
+fn end_and_navigation_stop_at_more_until_the_button_is_activated() {
+    for (width, height) in [(1440., 900.), (820., 540.)] {
+        let mut app = TestAppContext::single();
+        app.update(gpui::init);
+        let window = app.open_window(size(px(width), px(height)), |w, c| {
+            let feed = c.new(|_| Feed::new());
+            let updater = c.new(|_| update::Updater::new());
+            let mut b = Board::new(w, c, &feed, &updater);
+            b.page = Page::Monitor;
+            b.status = None;
+            b.reduced = true;
+            b.bots = board([23, 23, 10, 908, 11]);
+            b.bots.active = true;
+            b.bots.started = true;
+            b.bots.focused_lane = Some(CLOSED);
+            b.root.focus(w, c);
+            b
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), &app);
+        let draw = |cx: &mut VisualTestContext| cx.update(|w, c| w.draw(c).clear(c));
+        draw(&mut cx);
+        let check = |app: &mut TestAppContext, closed, unknown, footer| {
+            window
+                .update(app, |b, w, _| {
+                    let v = &b.bots;
+                    assert_eq!(
+                        v.lanes.each_ref().map(|l| l.rows.len()),
+                        [10, 10, 10, closed, unknown]
+                    );
+                    assert_eq!(v.focused_more(w), footer);
+                    assert_eq!(v.lanes[CLOSED].tops.len(), closed + 1);
+                    assert!(!b.bot_detail_open());
+                })
+                .unwrap();
+        };
+        cx.simulate_keystrokes("end");
+        draw(&mut cx);
+        check(&mut app, 10, 10, Some(CLOSED));
+        // A disappearing footer must not leave an Enter key-up armed.
+        cx.simulate_keystrokes("enter");
+        for total in [10, 908] {
+            window
+                .update(&mut app, |b, _, c| {
+                    let v = &mut b.bots;
+                    v.sources[0] = Some(Index::new(Arc::new(snapshot([23, 23, 10, total, 11]))));
+                    v.rebuild("", None);
+                    c.notify();
+                })
+                .unwrap();
+            draw(&mut cx);
+        }
+        cx.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse("enter").unwrap(),
+        });
+        check(&mut app, 10, 10, None);
+
+        // Re-sorting can hide the cursor without an inspector to return to.
+        cx.simulate_keystrokes("home");
+        window
+            .update(&mut app, |b, w, c| {
+                assert!(b.root.is_focused(w));
+                let v = &mut b.bots;
+                let mut snap = (*v.index(0).snapshot).clone();
+                let key = v.lanes[CLOSED].rows[0].key;
+                snap.bots[key.b].tasks[key.t].at = -1;
+                v.sources[0] = Some(Index::new(Arc::new(snap)));
+                v.rebuild("", None);
+                assert!(v.position(v.cursor.as_ref().unwrap()).is_none());
+                c.notify();
+            })
+            .unwrap();
+        draw(&mut cx);
+        cx.simulate_keystrokes("down end");
+        draw(&mut cx);
+        check(&mut app, 10, 10, Some(CLOSED));
+        let offset = window
+            .update(&mut app, |b, _, _| b.bots.scroll().offset())
+            .unwrap();
+        for keys in [
+            "end down pagedown",
+            "up down",
+            "home pagedown pagedown pagedown pagedown",
+        ] {
+            cx.simulate_keystrokes(keys);
+            draw(&mut cx);
+            check(&mut app, 10, 10, Some(CLOSED));
+        }
+        cx.simulate_keystrokes("left end");
+        draw(&mut cx);
+        check(&mut app, 10, 10, None);
+        window
+            .update(&mut app, |b, _, _| {
+                let v = &b.bots;
+                assert_eq!(v.position(v.cursor.as_ref().unwrap()), Some((WAITING, 9)));
+                assert_eq!(v.lanes[CLOSED].scroll.offset(), offset);
+            })
+            .unwrap();
+        cx.simulate_keystrokes("right right end");
+        draw(&mut cx);
+        check(&mut app, 10, 10, Some(UNVERIFIED));
+        let activate = |cx: &mut VisualTestContext, key: &'static str| {
+            cx.simulate_keystrokes(key);
+            cx.simulate_event(KeyUpEvent {
+                keystroke: Keystroke::parse(key).unwrap(),
+            });
+            draw(cx);
+        };
+        activate(&mut cx, "space");
+        check(&mut app, 10, 11, None);
+        cx.simulate_keystrokes("end");
+        draw(&mut cx);
+        window
+            .update(&mut app, |b, _, _| {
+                let v = &b.bots;
+                assert_eq!(
+                    v.position(v.cursor.as_ref().unwrap()),
+                    Some((UNVERIFIED, 10))
+                );
+            })
+            .unwrap();
+        cx.simulate_keystrokes("left end");
+        draw(&mut cx);
+        for shown in (10..908).step_by(10) {
+            check(&mut app, shown, 11, Some(CLOSED));
+            activate(&mut cx, if shown % 20 == 0 { "space" } else { "enter" });
+            check(&mut app, (shown + 10).min(908), 11, None);
+            cx.simulate_keystrokes("end");
+            draw(&mut cx);
+        }
+        check(&mut app, 908, 11, None);
+        window
+            .update(&mut app, |b, _, _| {
+                let v = &b.bots;
+                assert_eq!(v.position(v.cursor.as_ref().unwrap()), Some((CLOSED, 907)));
+            })
+            .unwrap();
+    }
+}
