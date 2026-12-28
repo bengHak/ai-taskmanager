@@ -67,6 +67,7 @@ pub(super) struct Layers {
     rows: [Entity<LaneRows>; 5],
     drawer: Entity<Drawer>,
     focus: FocusHandle,
+    pub(super) more: [FocusHandle; 5],
 }
 
 struct LaneRows(WeakEntity<Board>, usize);
@@ -260,6 +261,8 @@ impl Board {
                 .is_some_and(|layers| layers.focus.contains_focused(w, c))
         {
             self.root.focus(w, c);
+        } else {
+            self.sync_more_focus(w, c);
         }
     }
 
@@ -296,6 +299,7 @@ impl Board {
                     slide: Slide::default(),
                 }),
                 focus: c.focus_handle(),
+                more: std::array::from_fn(|_| c.focus_handle().tab_stop(true)),
             }
         });
         let drawer = layers.drawer.clone();

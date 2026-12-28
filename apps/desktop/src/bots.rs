@@ -268,21 +268,21 @@ impl View {
             None => (
                 Msg::CommonAll,
                 SUB,
-                self.lanes.iter().map(|l| l.count).sum::<usize>(),
+                self.lanes.iter().map(Lane::count).sum::<usize>(),
                 self.mode == Mode::All,
                 "bots-history-1",
             ),
             Some(1) => (
                 Msg::CommonRunning,
                 ACCENT,
-                self.lanes[RUNNING].count,
+                self.lanes[RUNNING].count(),
                 self.mode == Mode::Running,
                 "bots-history-0",
             ),
             Some(0) => (
                 Msg::BotsReview,
                 AMBER,
-                self.lanes[REVIEW].count,
+                self.lanes[REVIEW].count(),
                 self.mode == Mode::Review,
                 "bots-review",
             ),
@@ -318,9 +318,7 @@ impl View {
         self.selected_worker = None;
         self.cursor = None;
         self.focused_lane = None;
-        for lane in &self.lanes {
-            lane.scroll.set_offset(Point::default());
-        }
+        self.reset_pages();
         self.failed = false;
     }
     fn select(&mut self, e: Event) {
@@ -877,6 +875,9 @@ impl Board {
         // Retain the live (identity-checked) selection until the last exit frame.
         // Revealing a partially visible card here would move the board.
         self.bots.closing = self.bots.selection.is_some();
+        if self.bots.closing {
+            self.bots.restore_hidden_cursor();
+        }
         self.bots.overview = false;
     }
     pub(super) fn monitor_side_panel(&self, c: &Context<Self>) -> Div {
@@ -1520,7 +1521,7 @@ fn copy_id(key: &str, label: &'static str, id: &str, c: &Context<Board>) -> Div 
 mod tests {
     use super::*;
     fn counts(v: &View) -> [usize; 5] {
-        std::array::from_fn(|i| v.lanes[i].count)
+        std::array::from_fn(|i| v.lanes[i].count())
     }
     fn projection() -> Index {
         let bots = (0..16)

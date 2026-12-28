@@ -1,5 +1,5 @@
 //! A task belongs to one lane. A dispatch belongs to its task's disclosure,
-//! never to the lane count. Only the inspector paginates scheduled runs.
+//! never to the lane count or page size.
 use super::*;
 
 pub(super) const REVIEW: usize = 0;
@@ -7,6 +7,7 @@ pub(super) const RUNNING: usize = 1;
 const WAITING: usize = 2;
 const CLOSED: usize = 3;
 const UNVERIFIED: usize = 4;
+const PAGE_SIZE: usize = 10;
 const CARD: f32 = 96.;
 const DENSE_CARD: f32 = 68.;
 const EXTRA: f32 = 21.;
@@ -35,10 +36,26 @@ impl Mode {
 
 #[derive(Default)]
 pub(super) struct Lane {
-    pub(super) count: usize,
+    // The complete sorted projection is lightweight. Only the requested
+    // prefix gets row offsets and inline worker rows.
+    keys: Vec<Ref>,
+    limit: usize,
+    revision: u64,
     pub(super) rows: Vec<Event>,
     tops: Rc<Vec<f32>>,
     pub(super) scroll: ScrollHandle,
+}
+
+impl Lane {
+    pub(super) fn count(&self) -> usize {
+        self.keys.len()
+    }
+    fn shown(&self) -> usize {
+        self.limit.min(self.count())
+    }
+    fn has_more(&self) -> bool {
+        self.limit < self.count()
+    }
 }
 
 fn worker_total(n: usize) -> String {
@@ -141,7 +158,7 @@ impl View {
         width < 260. * self.lane_count() as f32
     }
     pub(crate) fn total_label(&self) -> Div {
-        let label = count(Msg::BotsTotal, self.lanes.iter().map(|l| l.count).sum());
+        let label = count(Msg::BotsTotal, self.lanes.iter().map(Lane::count).sum());
         row().flex_1().min_w_0().pl(px(8.)).child(
             txt(label.clone(), 12., SUB)
                 .min_w_0()
@@ -157,15 +174,23 @@ impl View {
         if self.dense { DENSE_CARD } else { CARD }
     }
     fn lane_count(&self) -> usize {
-        4 + usize::from(self.lanes[UNVERIFIED].count > 0)
+        4 + usize::from(self.lanes[UNVERIFIED].count() > 0)
     }
     pub(super) fn current_lane(&self) -> usize {
         self.mode
             .lane()
             .or(self.focused_lane.filter(|&i| i < self.lane_count()))
-            .or_else(|| self.lanes.iter().position(|l| l.count > 0))
+            .or_else(|| self.lanes.iter().position(|l| l.count() > 0))
             .unwrap_or(REVIEW)
     }
+    fn focused_more(&self, w: &Window) -> Option<usize> {
+        self.layers
+            .as_ref()?
+            .more
+            .iter()
+            .position(|f| f.is_focused(w))
+    }
+
     fn task_id(&self, key: Ref) -> Key {
         let (b, t) = self.get(key);
         (b.key.clone(), t.id.clone())
@@ -180,7 +205,10 @@ impl View {
     }
 
     pub(super) fn rebuild(&mut self, query: &str, selected: Option<Key>) {
-        self.last_query = query.into();
+        if query != self.last_query {
+            self.reset_pages();
+            self.last_query = query.into();
+        }
         self.outside = 0;
         let mut tasks: [Vec<Ref>; 5] = Default::default();
         let mut cards = vec![];
@@ -293,33 +321,12 @@ impl View {
                     .then(ba.key.cmp(&bb.key))
                     .then(ta.id.cmp(&tb.id))
             });
-            let count = keys.len();
-            let mut rows = vec![];
-            let mut tops = vec![0.];
-            let mut top = 0.;
-            for key in keys {
-                rows.push(Event::task(key));
-                top += self.card_height() + if self.extra(key).is_some() { EXTRA } else { 0. };
-                if let Some(workers) = self.children.get(&key) {
-                    top += TOGGLE;
-                    if self.expanded.contains(&self.task_id(key)) {
-                        for &i in workers {
-                            tops.push(top);
-                            rows.push(Event {
-                                key,
-                                worker: Some(i),
-                            });
-                            top += WORKER;
-                        }
-                    }
-                }
-                top += GAP;
-                tops.push(top);
-            }
             let list = &mut self.lanes[lane];
-            list.count = count;
-            list.rows = rows;
-            list.tops = Rc::new(tops);
+            list.keys = keys;
+            list.rows.clear();
+            list.tops = Rc::new(vec![0.]);
+            let limit = list.limit.max(PAGE_SIZE);
+            self.extend_lane(lane, 0, limit);
         }
         if let Some(key) = self.selection {
             self.focused_lane = Some(self.lane_for(key));
@@ -333,6 +340,72 @@ impl View {
             }
         }
     }
+    pub(super) fn reset_pages(&mut self) {
+        for lane in &mut self.lanes {
+            lane.limit = PAGE_SIZE;
+            lane.scroll.set_offset(Point::default());
+        }
+    }
+
+    fn extend_lane(&mut self, lane: usize, start: usize, limit: usize) {
+        self.lanes[lane].limit = limit;
+        self.lanes[lane].revision += 1;
+        for index in start..self.lanes[lane].shown() {
+            let key = self.lanes[lane].keys[index];
+            let height = self.card_height() + if self.extra(key).is_some() { EXTRA } else { 0. };
+            let workers = self.children.get(&key);
+            let expanded = workers.is_some() && self.expanded.contains(&self.task_id(key));
+            let list = &mut self.lanes[lane];
+            let tops = Rc::make_mut(&mut list.tops);
+            let mut top = tops[list.rows.len()] + height;
+            list.rows.push(Event::task(key));
+            if let Some(workers) = workers {
+                top += TOGGLE;
+                if expanded {
+                    for &i in workers {
+                        tops.push(top);
+                        list.rows.push(Event {
+                            key,
+                            worker: Some(i),
+                        });
+                        top += WORKER;
+                    }
+                }
+            }
+            tops.push(top + GAP);
+        }
+    }
+
+    fn show_more(&mut self, lane: usize, revision: u64) -> bool {
+        let list = &self.lanes[lane];
+        if list.revision != revision || !list.has_more() {
+            return false;
+        }
+        self.extend_lane(lane, list.shown(), list.limit + PAGE_SIZE);
+        true
+    }
+
+    // A live re-sort can move the focused task beyond the loaded prefix.
+    // Only explicit navigation or returning from detail should reveal it.
+    pub(super) fn restore_hidden_cursor(&mut self) {
+        let Some(id) = &self.cursor else { return };
+        if self.position(id).is_some() {
+            return;
+        }
+        for (lane, list) in self.lanes.iter().enumerate() {
+            if let Some(index) = list.keys.iter().position(|&key| {
+                let (bot, task) = self.get(key);
+                bot.key == id.0 && task.id == id.1
+            }) {
+                if index >= list.shown() {
+                    self.extend_lane(lane, list.shown(), (index + 1).next_multiple_of(PAGE_SIZE));
+                    self.reveal_cursor();
+                }
+                break;
+            }
+        }
+    }
+
     // Scroll handles survive layout changes. Rebase offsets on the visible
     // task when a resize or status filter switches to two-line cards.
     fn reflow(&mut self, dense: bool) {
@@ -365,6 +438,7 @@ impl View {
         }
     }
     pub(super) fn change_mode(&mut self, mode: Mode, query: &str) {
+        self.reset_pages();
         self.mode = mode;
         if let Some(lane) = mode.lane() {
             self.focused_lane = Some(lane);
@@ -382,6 +456,8 @@ impl View {
             }
         }
         self.rebuild(query, self.identity());
+        // A still-selected task remains a valid keyboard return target.
+        self.restore_hidden_cursor();
     }
     pub(super) fn toggle_period(&mut self, query: &str) {
         if let Some((m, mode, lane)) = self.restore_period.take() {
@@ -397,8 +473,8 @@ impl View {
         }
         self.cursor = None;
         self.selected_worker = None;
+        self.reset_pages();
         self.rebuild(query, None);
-        self.lanes[REVIEW].scroll.set_offset(Point::default());
     }
 
     pub(super) fn anchors(&self) -> [Anchor; 5] {
@@ -425,7 +501,12 @@ impl View {
         self.lanes.iter().enumerate().find_map(|(i, l)| {
             l.rows
                 .iter()
-                .position(|&e| self.event_id(e) == *id)
+                .position(|e| {
+                    let (bot, task) = self.get(e.key);
+                    bot.key == id.0
+                        && task.id == id.1
+                        && e.worker.map(|j| &task.runs[j].id) == id.2.as_ref()
+                })
                 .map(|j| (i, j))
         })
     }
@@ -454,6 +535,21 @@ impl View {
     }
 }
 impl Board {
+    pub(super) fn sync_more_focus(&self, w: &mut Window, c: &mut Context<Self>) {
+        let v = &self.bots;
+        if let Some(i) = v.focused_more(w) {
+            let lane = &v.lanes[i];
+            let single = v.narrow(w.viewport_size().width.into()) || v.mode != Mode::All;
+            if !lane.has_more() || (single && i != v.current_lane()) {
+                self.root.focus(w, c);
+            } else if w.last_input_was_keyboard() {
+                // Tab can reach the button even when the list is scrolled to the top.
+                lane.scroll
+                    .set_offset(point(px(0.), -lane.scroll.max_offset().y));
+            }
+        }
+    }
+
     pub(super) fn sync_bot_pause(&mut self) -> bool {
         let paused = ["Orca", "Hermes"].map(|p| self.data.is_paused(p));
         let changed = self.bots.paused != paused;
@@ -482,10 +578,17 @@ impl Board {
         if search && key != "down" {
             return false;
         }
-        let current = v
-            .cursor
-            .as_ref()
-            .and_then(|id| v.position(id))
+        let footer = v.focused_more(w);
+        if !search
+            && footer.is_none()
+            && self.root.is_focused(w)
+            && matches!(key, "enter" | "up" | "down" | "j" | "k" | "space")
+        {
+            v.restore_hidden_cursor();
+        }
+        let current = footer
+            .map(|lane| (lane, v.lanes[lane].rows.len()))
+            .or_else(|| v.cursor.as_ref().and_then(|id| v.position(id)))
             .filter(|(lane, _)| v.mode.lane().is_none_or(|i| i == *lane));
         if !search
             && self.root.is_focused(w)
@@ -519,9 +622,9 @@ impl Board {
                 return false;
             }
             let next = if key == "left" {
-                (0..lane).rev().find(|&l| v.lanes[l].count > 0)
+                (0..lane).rev().find(|&l| v.lanes[l].count() > 0)
             } else {
-                (lane + 1..v.lane_count()).find(|&l| v.lanes[l].count > 0)
+                (lane + 1..v.lane_count()).find(|&l| v.lanes[l].count() > 0)
             };
             let Some(next) = next else { return true };
             lane = next;
@@ -534,6 +637,16 @@ impl Board {
                 "pagedown" => i + page,
                 _ => i + 1,
             };
+        }
+        let l = &v.lanes[lane];
+        if key == "end" && l.has_more() {
+            // End is an explicit jump to the last task, even on a long board.
+            v.extend_lane(lane, l.shown(), l.count().next_multiple_of(PAGE_SIZE));
+        } else if i >= l.rows.len() && l.has_more() && matches!(key, "down" | "j" | "pagedown") {
+            if let Some(layers) = &v.layers {
+                layers.more[lane].focus(w, c);
+            }
+            return true;
         }
         let l = &v.lanes[lane];
         if !l.rows.is_empty() {
@@ -620,7 +733,7 @@ impl Board {
         c: &Context<Self>,
     ) -> Div {
         let (name, ink) = meta(i);
-        let n = self.bots.lanes[i].count.to_string();
+        let n = self.bots.lanes[i].count().to_string();
         let on = self.bots.current_lane() == i;
         let tight = tabs && self.bots.lane_count() > 4;
         let label = row()
@@ -683,6 +796,7 @@ impl Board {
             .min_w_0()
             .w_full()
             .h(px(33.))
+            .debug_selector(|| format!("bots-lane-{i}"))
             .tooltip(tip(format!("{name} · {n}")))
             .px(px(if tight { 5. } else { 8. }))
             .aria_selected(on)
@@ -829,7 +943,7 @@ impl Board {
                         .border_1()
                         .border_color(rgb(BORDER_SUBTLE))
                         .child(txt(tr(empty), 12., MUTED).whitespace_normal())
-                        .when(single && !loading && v.lanes[REVIEW].count > 0, |d| {
+                        .when(single && !loading && v.lanes[REVIEW].count() > 0, |d| {
                             d.child(button(
                                 "bots-empty-review",
                                 tr(Msg::BotsReview),
@@ -850,6 +964,9 @@ impl Board {
                 );
             } else {
                 list = list.child(self.painted_lane_rows(i, lane.tops[lane.rows.len()], w, c));
+                if lane.has_more() {
+                    list = list.child(self.more_button(i, c));
+                }
             }
             grid = grid.child(
                 col()
@@ -863,6 +980,43 @@ impl Board {
         }
         col().size_full().child(bar).child(pane.child(grid))
     }
+    fn more_button(&self, i: usize, c: &Context<Self>) -> Control {
+        let v = &self.bots;
+        let lane = &v.lanes[i];
+        let revision = lane.revision;
+        let more = tr(Msg::BotsMore);
+        let progress = format!("{} / {}", lane.shown(), lane.count());
+        control(
+            format!("bots-load-more-{i}"),
+            format!("{} · {more} · {progress}", meta(i).0),
+            false,
+            c,
+            move |b, w, c| {
+                let v = &mut b.bots;
+                let first = v.lanes[i].rows.len();
+                if !v.show_more(i, revision) {
+                    return;
+                }
+                v.action_revision += 1;
+                if w.last_input_was_keyboard() {
+                    v.focused_lane = Some(i);
+                    v.cursor = Some(v.event_id(v.lanes[i].rows[first]));
+                    v.reveal(i, first);
+                }
+                b.root.focus(w, c);
+            },
+        )
+        .track_focus(&v.layers.as_ref().unwrap().more[i])
+        .debug_selector(|| format!("bots-load-more-{i}"))
+        .h(px(32.))
+        .w_full()
+        .justify_center()
+        .gap(px(6.))
+        .child(glyph("chevron-down", SUB, 13.))
+        .child(more)
+        .child(txt(progress, 11.5, SUB))
+    }
+
     pub(super) fn lane_rows(&self, i: usize, c: &Context<Self>) -> AnyElement {
         let lane = &self.bots.lanes[i];
         let tops = lane.tops.clone();
@@ -1142,3 +1296,6 @@ impl Board {
         )
     }
 }
+
+#[cfg(all(test, debug_assertions))]
+mod paging_tests;
