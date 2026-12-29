@@ -1,6 +1,6 @@
 """Verify Codex CLI baselines using the same provider and store as the running collector."""
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 import math
 from pathlib import Path
@@ -24,6 +24,8 @@ def exercise_subscription_changes(cli, env):
     assert b"first check sets a baseline" in help_text and b"30 minutes" in help_text and b"pp/h" in help_text
     assert b"even budget" in help_text and b"provider limit" in help_text and b"forecast" in help_text
 
+    assert b"limit outlook" in help_text and b"observed pace" in help_text
+
     def run(*args, **overrides):
         settings = dict(env, TEST_SUBSCRIPTION=json.dumps(dict(response, **overrides)), TZ="Asia/Seoul")
         result = subprocess.run([*command, *args], env=settings, capture_output=True, check=True, timeout=20)
@@ -38,7 +40,10 @@ def exercise_subscription_changes(cli, env):
         return section["reported"]
 
     def unavailable(*args, **overrides):
-        windows = report(*args, **overrides)["windows"]
+        current = report(*args, **overrides)
+        windows = current["windows"]
+        if not any(w["used_percent"] == 100 for w in windows):
+            assert current["limit_outlook"]["status"] == "unavailable", current
         assert windows and all(w["observed_change"] is None and w["even_budget"] is None for w in windows), windows
 
     keys = []
@@ -183,6 +188,7 @@ def exercise_subscription_changes(cli, env):
         check_change(current, weekly, at, 100, 0)
         assert weekly["even_budget"]["observed_vs_budget"] == "equal"
         assert weekly["even_budget"]["percentage_points_per_hour"] == 0
+        assert current["limit_outlook"]["status"] == "reached"
         baseline(60, 50)
         text = run()
         assert "even budget: 0 pp/h (0 pp over " in text and "observed average is equal to budget" in text
@@ -191,3 +197,99 @@ def exercise_subscription_changes(cli, env):
         print("Codex CLI verified JSON, window filter isolation, account, routing, workspace, plan, raw limit, "
               "short and reversed intervals, duplicate, stale, missing, failed-write and exact-reset boundaries "
               "without exposing identifiers.", flush=True)
+
+        def seed_pair(a, b, *, seconds=1800, short_left=15600):
+            db.execute("DELETE FROM quota_snapshots WHERE account_key IN (?,?)", keys)
+            stamp = int(time.time())
+            short.update(usedPercent=a, resetsAt=stamp + short_left)
+            week.update(usedPercent=b, resetsAt=stamp + 86400)
+            first = report()["limit_outlook"]
+            assert first["status"] == "unavailable" and first["assessed_windows"] == 0, first
+            short["usedPercent"] = week["usedPercent"] = 60
+            return age(seconds)
+
+        def local(at):
+            stamp = datetime.fromtimestamp(at, timezone(timedelta(hours=9)))
+            return f"{stamp:%Y-%m-%d %H:%M:%S} +09:00"
+
+        for a, b, expected in [(50, 55, [300]), (55, 50, [10080]), (50, 50, [300, 10080])]:
+            at = seed_pair(a, b)
+            current = report()
+            checked = current["checked_at"]
+            estimate = checked + 4 * (checked - at)
+            assert 7200 <= estimate - checked < 7280
+            outlook = current["limit_outlook"]
+            assert outlook["status"] == "estimated" and outlook["timezone"] == "Asia/Seoul", outlook
+            assert outlook["basis"] == "observed_pace"
+            assert outlook["assessed_windows"] == outlook["selected_windows"] == 2
+            assert outlook["checked_at_local"] == local(checked)
+            assert outlook["estimated_at"] == estimate and outlook["estimated_at_local"] == local(estimate)
+            assert outlook["seconds_from_check"] == estimate - checked
+            assert [w["duration_minutes"] for w in outlook["windows"]] == expected, outlook
+            for w in outlook["windows"]:
+                reset = (short if w["duration_minutes"] == 300 else week)["resetsAt"]
+                assert w["resets_at"] == reset and w["resets_at_local"] == local(reset)
+                assert w["window_key"] == f'Shared:{w["duration_minutes"]}'
+            print(f"Codex outlook JSON: {a}/{b} to 60/60, {outlook}", flush=True)
+
+            at = seed_pair(a, b)
+            text = run()
+            checked = int(datetime.strptime(re.search(r"provider last checked: (.*? \+09:00)", text)[1],
+                                            "%Y-%m-%d %H:%M:%S %z").timestamp())
+            header = text[text.index("limit outlook:"):text.index("extra credits:")].strip()
+            assert f"earliest estimate if the observed pace continues: 100% at {local(checked + 4*(checked-at))}" in header
+            assert "from provider check" in header and "2 of 2 selected windows assessed" in header
+            assert header.count("] resets ") == len(expected)
+            for duration in expected:
+                win, label = (short, "5h") if duration == 300 else (week, "weekly")
+                assert f'[Shared · {label}] resets {local(win["resetsAt"])}' in header
+            print(f"Codex outlook text: {a}/{b} to 60/60, {header}", flush=True)
+
+        seed_pair(50, 55)
+        partial = report(rateLimits=dict(bucket, secondary=dict(week, usedPercent=None)))["limit_outlook"]
+        assert partial["status"] == "estimated" and partial["assessed_windows"] == 1
+        assert partial["selected_windows"] == 2 and partial["windows"][0]["duration_minutes"] == 300
+        seed_pair(50, 55)
+        text = run(rateLimits=dict(bucket, secondary=dict(week, stale=True)))
+        assert "1 of 2 selected windows assessed" in text and "[Shared · 5h] resets" in text
+        seed_pair(50, 55)
+        filtered = report("--window", "weekly")["limit_outlook"]
+        assert filtered["status"] == "estimated" and filtered["selected_windows"] == 1
+        assert filtered["windows"][0]["duration_minutes"] == 10080 and 14400 <= filtered["seconds_from_check"] < 14560
+
+        for a, b in [(60, 60), (59, 60)]:
+            seed_pair(a, b, short_left=3600)
+            outlook = report()["limit_outlook"]
+            assert outlook["status"] == "no_crossing_before_reset" and outlook["windows"] == [], outlook
+        seed_pair(0, 0)
+        week["usedPercent"] = 0
+        current = report()
+        assert current["windows"][1]["observed_change"]["percentage_points_per_hour"] == 0
+        assert current["limit_outlook"]["status"] == "estimated"
+        assert current["limit_outlook"]["windows"][0]["duration_minutes"] == 300
+        for changed in [dict(identity, userId="fixture-switched"),
+                        dict(identity, account=dict(identity["account"], planType="team"))]:
+            seed_pair(50, 55)
+            assert report(identity=changed)["limit_outlook"]["status"] == "unavailable"
+        seed_pair(50, 55)
+        assert report(*only_short, rateLimits=dict(bucket, primary=dict(short, resetsAt=short["resetsAt"] + 1)))[
+            "limit_outlook"]["status"] == "unavailable"
+        seed_pair(50, 55, seconds=60)
+        assert report()["limit_outlook"]["status"] == "unavailable"
+        seed_pair(50, 55)
+        week["usedPercent"] = 100
+        reached = report()["limit_outlook"]
+        assert reached["status"] == "reached" and "estimated_at" not in reached
+        assert [w["duration_minutes"] for w in reached["windows"]] == [10080]
+        short["usedPercent"] = 100
+        db.execute("DELETE FROM quota_snapshots WHERE account_key IN (?,?)", keys)
+        text = run()
+        assert "already at 100% when checked" in text and text.count("] resets ") == 2
+        assert "if the observed pace continues" not in text
+        for invalid in [dict(short, stale=True), dict(short, resetsAt=int(time.time()) - 1),
+                        dict(short, resetsAt=None), dict(short, resetsAt=int(time.time()) + 18060)]:
+            assert report(*only_short, rateLimits=dict(bucket, primary=invalid))["limit_outlook"]["status"] == "unavailable"
+        assert report(*only_short, identity=dict(identity, userId=None))["limit_outlook"]["status"] == "unavailable"
+        assert report(*only_short, rateLimits=dict(bucket, secondary=short))["limit_outlook"]["status"] == "unavailable"
+        print("Codex outlook passed ties, filters, partial coverage, flat and zero readings, reset bounds, "
+              "missing and stale readings, duplicate windows and reached limits.", flush=True)

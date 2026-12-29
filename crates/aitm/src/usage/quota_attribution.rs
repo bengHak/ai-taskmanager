@@ -13,6 +13,8 @@
 //!
 //! Subscription quota consumption is NEVER derived from or multiplied by token counts
 //! or estimated costs (`direct_quota_attribution: false`).
+mod outlook;
+
 use super::{
     events::{self, Record},
     quota_history::cli::MIN_AVERAGE_MINUTES,
@@ -1652,6 +1654,10 @@ struct CliReported {
     sample: ReportedSampleSummary,
     #[serde(flatten)]
     banked_expiries: Option<BankedExpiries>,
+    #[serde(skip)]
+    verified_windows: Vec<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit_outlook: Option<outlook::LimitOutlook>,
 }
 
 #[derive(Serialize)]
@@ -1847,7 +1853,10 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
                      in percentage points (pp) since the previous matching check.\n\
                      Checks at least {MIN_AVERAGE_MINUTES} minutes apart compare the interval average (pp/h)\n\
                      with an even budget: remaining percentage points divided by hours to reset\n\
-                     at the provider check. The budget is neither a provider limit nor a forecast."
+                     at the provider check. The budget is neither a provider limit nor a forecast.\n\
+                     The limit outlook shows verified limits already reached, or the earliest\n\
+                     estimated time to 100% before reset if the observed pace continues.\n\
+                     Only assessed windows are compared. Tied estimates are listed together."
                 );
                 return Ok(());
             }
@@ -1948,6 +1957,7 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
                 basis,
                 now_sec,
             );
+            let mut verified_windows = vec![];
             if provider == Provider::Codex && keys.len() == sample.windows.len() {
                 let selected: Vec<_> = sample
                     .windows
@@ -1957,7 +1967,7 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
                     .map(|(_, key)| key)
                     .collect();
                 if selected.iter().any(Option::is_some) {
-                    let _ = super::quota_history::cli::observe(
+                    verified_windows = super::quota_history::cli::observe(
                         &mut report.reported,
                         &selected,
                         now_sec,
@@ -1972,6 +1982,8 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
             let reported = CliReported {
                 sample: report.reported,
                 banked_expiries: None,
+                verified_windows,
+                limit_outlook: None,
             };
             (Some(reported), Some(activity))
         } else {
@@ -1990,11 +2002,18 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
     // Other providers may have taken time to respond. Compare all expiry
     // dates at the same instant, just before rendering either output format.
     let now = chrono::Utc::now().timestamp();
+    let zone = super::dashboard::system_zone().unwrap_or(chrono_tz::UTC);
     for section in &mut sections {
         if section.provider == "codex"
             && let Some(reported) = &mut section.reported
         {
             reported.banked_expiries = Some(banked_expiries(&reported.sample, now));
+            reported.limit_outlook = Some(outlook::LimitOutlook::new(
+                &reported.sample,
+                &reported.verified_windows,
+                now,
+                zone,
+            ));
             let sample = &mut reported.sample;
             for window in &mut sample.windows {
                 window.even_budget = even_budget(window, sample.checked_at, now);
@@ -2015,7 +2034,7 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
     if json_output {
         println!("{}", serde_json::to_string_pretty(&doc)?);
     } else {
-        print_human_report(&doc, now);
+        print_human_report(&doc, now, zone);
     }
     Ok(())
 }
@@ -2266,8 +2285,7 @@ fn describe_credit_rows(rows: &[usize]) -> String {
     format!("{} ({})", rows.len(), refs.join(", "))
 }
 
-fn print_human_report(doc: &CliSubscriptionsDocument, now: i64) {
-    let zone = super::dashboard::system_zone().unwrap_or(chrono_tz::UTC);
+fn print_human_report(doc: &CliSubscriptionsDocument, now: i64, zone: chrono_tz::Tz) {
     for section in &doc.providers {
         println!("== {} ==", section.label);
         if let Some(fail) = &section.failure {
@@ -2292,6 +2310,9 @@ fn print_human_report(doc: &CliSubscriptionsDocument, now: i64) {
             "  provider last checked: {}{stale}",
             checked.as_deref().unwrap_or("unavailable")
         );
+        if let Some(outlook) = &summary.limit_outlook {
+            outlook.print();
+        }
         if let Some(ec) = &reported.extra_credits {
             if ec.unlimited {
                 println!("  extra credits: unlimited{stale}");
@@ -2377,6 +2398,11 @@ fn print_human_report(doc: &CliSubscriptionsDocument, now: i64) {
         for (idx, rwin) in reported.windows.iter().enumerate() {
             let scope = rwin.scope.as_deref().unwrap_or("Account");
             let used_str = match (rwin.used_percent, rwin.remaining_percent) {
+                (Some(u), Some(_))
+                    if section.provider == "codex" && (99.95..100.0).contains(&u) =>
+                {
+                    format!("{u}% used (<0.1% remaining)")
+                }
                 (Some(u), Some(rem)) => format!("{u:.1}% used ({rem:.1}% remaining)"),
                 _ => "unavailable".into(),
             };

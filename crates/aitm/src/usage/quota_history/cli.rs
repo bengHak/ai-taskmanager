@@ -3,7 +3,7 @@
 //! drift. It must never establish a CLI baseline.
 use super::{RETENTION_SECONDS, cycle_resets_bucket};
 use crate::usage::quota_attribution::{
-    ObservedChange, ReportedSampleSummary, ReportedWindowStatus, ReportedWindowSummary,
+    ObservedChange, ReportedSampleSummary, ReportedWindowStatus,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::{collections::HashMap, time::Duration};
@@ -12,36 +12,95 @@ const SCOPE: &str = "cli:codex:v1";
 // With whole-percent readings, a one-point step contributes at most 2 pp/h.
 pub(in crate::usage) const MIN_AVERAGE_MINUTES: i64 = 30;
 
-pub(in crate::usage) fn observe(
-    report: &mut ReportedSampleSummary,
-    keys: &[Option<String>],
-    now: i64,
-) -> anyhow::Result<()> {
-    let path = crate::ipc::dir()?.join("events.sqlite3");
-    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    db.busy_timeout(Duration::from_millis(250))?;
-    update(&mut db, report, keys, now)?;
-    Ok(())
+#[derive(Clone, Copy)]
+struct Reading<'a> {
+    index: usize,
+    key: &'a str,
+    duration: i64,
+    start: i64,
+    reset: i64,
+    used: f64,
 }
 
-fn update(
-    db: &mut Connection,
-    report: &mut ReportedSampleSummary,
-    keys: &[Option<String>],
+/// Validate current readings independently of storage. A verified 100% is
+/// meaningful even on the first check or when the baseline cannot be saved.
+fn verified_windows<'a>(
+    report: &ReportedSampleSummary,
+    keys: &'a [Option<String>],
     now: i64,
-) -> rusqlite::Result<()> {
+) -> Vec<Reading<'a>> {
     let checked = report.checked_at;
     if report.stale
         || checked <= 0
         || !(0..=300).contains(&now.saturating_sub(checked))
         || keys.len() != report.windows.len()
     {
-        return Ok(());
+        return vec![];
     }
     let mut counts = HashMap::new();
     for w in &report.windows {
         *counts.entry(&w.window_key).or_insert(0) += 1;
     }
+    report
+        .windows
+        .iter()
+        .zip(keys)
+        .enumerate()
+        .filter_map(|(index, (window, key))| {
+            let key = key.as_deref().filter(|k| !k.is_empty())?;
+            let used = window.used_percent?;
+            let duration = window.duration_minutes?;
+            let reset = window.resets_at?;
+            let start = reset.checked_sub(duration.checked_mul(60)?)?;
+            (counts[&window.window_key] == 1
+                && window.status == ReportedWindowStatus::Measured
+                && (0.0..=100.0).contains(&used)
+                && duration > 0
+                && checked >= start
+                && now < reset)
+                .then_some(Reading {
+                    index,
+                    key,
+                    duration,
+                    start,
+                    reset,
+                    used,
+                })
+        })
+        .collect()
+}
+
+pub(in crate::usage) fn observe(
+    report: &mut ReportedSampleSummary,
+    keys: &[Option<String>],
+    now: i64,
+) -> Vec<usize> {
+    let readings = verified_windows(report, keys, now);
+    if !readings.is_empty() {
+        // Keep the direct readings if SQLite is missing, busy or read-only.
+        let _ = save(report, &readings, now);
+    }
+    readings.iter().map(|r| r.index).collect()
+}
+
+fn save(
+    report: &mut ReportedSampleSummary,
+    readings: &[Reading<'_>],
+    now: i64,
+) -> anyhow::Result<()> {
+    let path = crate::ipc::dir()?.join("events.sqlite3");
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(Duration::from_millis(250))?;
+    store(&mut db, report, readings, now)?;
+    Ok(())
+}
+
+fn store(
+    db: &mut Connection,
+    report: &mut ReportedSampleSummary,
+    readings: &[Reading<'_>],
+    now: i64,
+) -> rusqlite::Result<()> {
     // Serialize concurrent CLI checks. Publish changes only after a successful
     // commit, so read-only or busy stores never produce a misleading delta.
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -50,12 +109,9 @@ fn update(
         params![SCOPE, now - RETENTION_SECONDS],
     )?;
     let mut changes = Vec::new();
-    for (index, (window, key)) in report.windows.iter().zip(keys).enumerate() {
-        if counts[&window.window_key] == 1
-            && let Some(key) = key.as_deref().filter(|k| !k.is_empty())
-            && let Some(change) = advance(&tx, key, window, checked, now)?
-        {
-            changes.push((index, change));
+    for &reading in readings {
+        if let Some(change) = advance(&tx, reading, report.checked_at)? {
+            changes.push((reading.index, change));
         }
     }
     tx.commit()?;
@@ -67,32 +123,17 @@ fn update(
 
 fn advance(
     db: &Connection,
-    key: &str,
-    window: &ReportedWindowSummary,
+    reading: Reading<'_>,
     checked: i64,
-    now: i64,
 ) -> rusqlite::Result<Option<ObservedChange>> {
-    let (Some(duration), Some(reset), Some(used)) = (
-        window.duration_minutes,
-        window.resets_at,
-        window.used_percent,
-    ) else {
-        return Ok(None);
-    };
-    let Some(start) = duration
-        .checked_mul(60)
-        .and_then(|seconds| reset.checked_sub(seconds))
-    else {
-        return Ok(None);
-    };
-    if window.status != ReportedWindowStatus::Measured
-        || !(0.0..=100.0).contains(&used)
-        || duration <= 0
-        || checked < start
-        || now >= reset
-    {
-        return Ok(None);
-    }
+    let Reading {
+        key,
+        duration,
+        start,
+        reset,
+        used,
+        ..
+    } = reading;
     let prior = db
         .query_row(
             "SELECT observed_at_sec, used_percent, stale, provenance, resets_at_sec
@@ -169,6 +210,17 @@ fn advance(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::usage::quota_attribution::ReportedWindowSummary;
+
+    fn update(
+        db: &mut Connection,
+        report: &mut ReportedSampleSummary,
+        keys: &[Option<String>],
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        let verified = verified_windows(report, keys, now);
+        store(db, report, &verified, now)
+    }
 
     const NOW: i64 = 1_800_000_000;
 

@@ -604,6 +604,22 @@ fn compute_projection(
     )
 }
 
+/// Project a provider reading at a constant rate, to the nearest second.
+/// Whether that instant is still ahead and precedes reset depends on the caller.
+pub(super) fn exhaustion_time(checked: i64, used: f64, pct_per_sec: f64) -> Option<i64> {
+    if used >= 100.0 {
+        return Some(checked);
+    }
+    if !pct_per_sec.is_finite() || pct_per_sec <= 1e-9 {
+        return None;
+    }
+    let seconds = (100.0 - used) / pct_per_sec;
+    if !seconds.is_finite() || seconds > 365.0 * 86_400.0 {
+        return None;
+    }
+    checked.checked_add(seconds.round() as i64)
+}
+
 fn finish_projection(
     kind: ProjectionKind,
     latest: &QuotaTrajectoryPoint,
@@ -614,18 +630,8 @@ fn finish_projection(
     let remaining_sec = (window_end_sec - latest.observed_at_sec).max(0) as f64;
     let projected_end =
         (latest.used_percent + pct_per_sec * remaining_sec).max(latest.used_percent);
-    let projected_exhaustion_sec = if latest.used_percent >= 100.0 {
-        Some(latest.observed_at_sec)
-    } else if pct_per_sec > 1e-9 {
-        let secs_to_100 = (100.0 - latest.used_percent) / pct_per_sec;
-        if secs_to_100.is_finite() && secs_to_100 <= 365.0 * 86_400.0 {
-            Some(latest.observed_at_sec + secs_to_100.round() as i64)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let projected_exhaustion_sec =
+        exhaustion_time(latest.observed_at_sec, latest.used_percent, pct_per_sec);
 
     QuotaProjection {
         kind,

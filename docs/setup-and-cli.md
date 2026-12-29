@@ -126,6 +126,14 @@ Each timed call contributes its full duration, so overlapping calls can add up t
 
 Run `aitm usage subscriptions --provider codex` twice at least 30 minutes apart, before the same reset. Each check saves a new baseline for the selected windows. Use `--window 5h` or `--window weekly` to check just one.
 
+Before starting a long task, check the **limit outlook**. A verified window already at 100% is shown as reached, even on the first check. Otherwise, the CLI shows the earliest estimated time to 100% **if the observed pace continues**. It lists every window tied at that second, each with its own reset. Times are local with a UTC offset.
+
+For example, both windows are 60% used with at least 4 hours 15 minutes left until each resets. Over the last 30 minutes, the 5h window rose by 10 percentage points and the weekly window by 5. At those rates, the **5h** window could reach 100% in **2 hours** and the weekly window in 4. Swap the increases and **weekly** comes first in **2 hours**. A different workload could change the outcome.
+
+Check how many selected windows were assessed. Missing or stale data, an ambiguous account or limit, a changed plan or reset, or too short an interval can leave a window out. The estimate compares only assessed windows. A flat rate or a crossing at or after reset produces no forecast. The CLI reports no crossing before reset only when it can assess every selected window.
+
+In `--json`, `providers[].reported.limit_outlook` gives `status` (`reached`, `estimated`, `no_crossing_before_reset` or `unavailable`), `assessed_windows`, `selected_windows`, `timezone` and `checked_at_local`. Only estimates include `basis` (`observed_pace`), `estimated_at` (Unix seconds), `estimated_at_local` and `seconds_from_check` relative to the provider’s `checked_at`. The `windows` list links each reached or earliest estimated limit to its `window_key` and reset time. A reached limit was already at 100% when checked. Its exact crossing time is unknown.
+
 The **even budget** divides the remaining percentage points by the hours until reset at the provider check. A rise from 45% to 60% used in one hour averages **15 percentage points per hour (pp/h)**. With 40% remaining and two hours left, that is below the **20 pp/h** budget. With four hours left, the same average is above **10 pp/h**. Check both windows before starting a long task. The budget is arithmetic only. It neither predicts task usage nor sets a provider limit.
 
 In `--json`, each window under `providers[].reported.windows[]` pairs `observed_change` with `even_budget`. The latter gives `seconds_until_reset`, `percentage_points_per_hour` and `observed_vs_budget` (`below`, `equal` or `above`) before rounding. A measured zero counts. The comparison is unavailable (`null`) without two matching, fresh provider readings at least 30 minutes apart in the same live window. Local tokens and costs never enter the calculation.
