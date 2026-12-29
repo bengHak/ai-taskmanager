@@ -838,10 +838,11 @@ pub use series::{CategoryGrid, CategorySeries, Interval, SeriesCell};
 pub fn print_report(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     use anyhow::{Context, bail, ensure};
     use comparison::Mode;
-    const HELP: &str = "usage: aitm usage dashboard [--query JSON] [--all] [--refresh [--wait SECONDS]] [--compare-models | --compare-sessions | --compare-session-cache | --compare-session-averages | --compare-components] [--json]
+    const HELP: &str = "usage: aitm usage dashboard [--query JSON] [--all] [--refresh [--wait SECONDS]] [--compare-models | --compare-sessions | --compare-session-components | --compare-session-cache | --compare-session-averages | --compare-components] [--json]
 aitm usage dashboard --clear-history --yes clears this profile's retained Usage dashboard data.
 --compare-models ranks provider/model pairs by signed token change.
 --compare-sessions ranks sessions for one pair, e.g. --query '{\"models\":[[\"openai\",\"gpt-5\"]]}'.
+--compare-session-components ranks fresh input and output token increases separately by session for one pair.
 --compare-session-cache ranks Codex sessions for one pair by change in cache reads / (fresh input + cache reads).
 Largest declines first. Measured zeros count. Missing or unverified cache reads leave the share unavailable.
 --compare-session-averages compares session counts, mean and median tokens, and largest session share for one pair.
@@ -877,6 +878,7 @@ Week) without a date scope. Filters apply to both periods. Add --json for compar
             }
             "--compare-models"
             | "--compare-sessions"
+            | "--compare-session-components"
             | "--compare-session-cache"
             | "--compare-session-averages"
             | "--compare-components" => {
@@ -884,6 +886,7 @@ Week) without a date scope. Filters apply to both periods. Add --json for compar
                 compare = Some(match arg.as_str() {
                     "--compare-models" => Mode::Models,
                     "--compare-sessions" => Mode::Sessions,
+                    "--compare-session-components" => Mode::SessionComponents,
                     "--compare-session-cache" => Mode::SessionCache,
                     "--compare-session-averages" => Mode::SessionAverages,
                     _ => Mode::Components,
@@ -915,11 +918,14 @@ Week) without a date scope. Filters apply to both periods. Add --json for compar
     }
     ensure!(
         !json || compare.is_some(),
-        "--json requires --compare-models, --compare-sessions, --compare-session-cache, --compare-session-averages or --compare-components (ordinary dashboard output is already JSON)"
+        "--json requires --compare-models, --compare-sessions, --compare-session-components, --compare-session-cache, --compare-session-averages or --compare-components (ordinary dashboard output is already JSON)"
     );
     if let Some(mode) = compare {
         query.group = match mode {
-            Mode::Sessions | Mode::SessionCache | Mode::SessionAverages => Group::Session,
+            Mode::Sessions
+            | Mode::SessionComponents
+            | Mode::SessionCache
+            | Mode::SessionAverages => Group::Session,
             Mode::Models | Mode::Components => Group::Model,
         };
         ensure!(!all, "comparison requires a finite period");

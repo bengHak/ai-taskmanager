@@ -18,6 +18,10 @@ impl Counter {
         (self.observed > 0).then_some(self.tokens)
     }
 
+    fn complete(&self, records: usize) -> Option<i128> {
+        (records > 0 && self.observed == records).then_some(self.tokens)
+    }
+
     fn coverage(&self, records: usize) -> &'static str {
         match self.observed {
             0 => "missing",
@@ -29,9 +33,11 @@ impl Counter {
 
 #[derive(Default)]
 pub(super) struct Counts {
-    records: usize,
+    pub(super) records: usize,
     total: i128,
     unsupported_input: bool,
+    invalid_input: bool,
+    invalid_output: bool,
     fresh_input: Counter,
     output: Counter,
     cache_read: Counter,
@@ -62,8 +68,9 @@ impl Counts {
         // each nested counter to its parent, so a positive nested count also
         // establishes the parent and can prove a zero remainder.
         let codex = v.client == "codex";
+        self.invalid_input |= v.input < 0 || v.cache_read < 0 || v.cache_write < 0;
+        self.invalid_output |= v.output < 0 || v.reasoning.is_some_and(|n| n < 0);
         // Only the Codex split has a verified two-part input denominator.
-        // Never silently narrow a period to the subset with usable counters.
         self.unsupported_input |= !codex || v.cache_write != 0 || v.input < 0;
         if has_cache_split(v) && (v.input > 0 || (codex && v.cache_read > 0)) {
             self.fresh_input.add(v.input);
@@ -84,10 +91,27 @@ impl Counts {
         }
     }
 
+    pub(super) fn session_components(&self, client: &str) -> [Option<i128>; 2] {
+        // A Codex input count can include cache reads when the source omits
+        // the split. A confirmed zero is sufficient, an assumed zero is not.
+        let input = self.fresh_input.complete(self.records).filter(|_| {
+            !self.invalid_input
+                && (client != "codex"
+                    || (!self.unsupported_input
+                        && self.cache_read.complete(self.records).is_some()))
+        });
+        let output = self
+            .output
+            .complete(self.records)
+            .filter(|_| !self.invalid_output);
+        [input, output]
+    }
+
     pub(super) fn input_summary(&self) -> InputSummary {
         let complete = |counter: &Counter| {
-            (!self.unsupported_input && self.records > 0 && counter.observed == self.records)
-                .then_some(counter.tokens)
+            counter
+                .complete(self.records)
+                .filter(|_| !self.unsupported_input)
         };
         let fresh_input = complete(&self.fresh_input);
         let cache_read = complete(&self.cache_read);

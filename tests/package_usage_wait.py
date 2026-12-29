@@ -294,6 +294,119 @@ def exercise_component_changes(cli, env, codex):
           "fresh 200 -> 600, reads 800 -> 400, 80% -> 40% (-40 pp).", flush=True)
 
 
+def exercise_session_components(cli, env, codex):
+    """Swap the two component leaders without changing session or model totals."""
+    model = "gpt-5.1"
+    query = dict(period={"Custom": ["2026-12-10", "2026-12-11"]}, clients=["codex"],
+                 models=[["openai", model]])
+    flag = "--compare-session-components"
+    command = [cli, "usage", "dashboard"]
+    a, b, c, d, e, f = threads = [THREAD[:-1] + str(i) for i in range(1, 7)]
+
+    def read(*args, mode=flag, **filters):
+        raw = subprocess.check_output([*command, mode, "--query", json.dumps(dict(query, **filters)), *args],
+                                      env=env, timeout=20).decode()
+        for secret in [*threads, "PRIVATE SESSION", "private-workspace", "PRIVATE_SEARCH", "PRIVATE_TEST_PROMPT"]:
+            assert secret not in raw
+        return raw
+
+    def compare(*args, **filters):
+        return json.loads(read("--json", *args, **filters))
+
+    def usage(fresh, output, cached=250, reasoning=80):
+        return dict(input_tokens=fresh+cached, cached_input_tokens=cached,
+                    output_tokens=output+reasoning, reasoning_output_tokens=reasoning,
+                    total_tokens=fresh+cached+output+reasoning)
+
+    def row(thread, previous, current, largest=False):
+        delta = current-previous if None not in (previous, current) else None
+        return dict(client="codex", session_ref=reference(thread), previous=previous, current=current,
+                    delta=delta, largest_increase=largest)
+
+    refresh = ["--refresh", "--wait", "15"]
+    for first, second in [(400, 100), (100, 400)]:
+        clear_fixture_history(cli, env)
+        base = usage(1000, 600)
+        seed_usage(codex, a, [("07T14:59:59", model, usage(9000, 1)), ("07T15:00:00", model, base),
+                              ("09T15:00:00", model, usage(1000+first, 600+second)),
+                              ("10T02:00:00", "gpt-5-mini", usage(9000, 1)),
+                              ("11T15:00:00", model, usage(1, 9000))])
+        seed_usage(codex, b, [("09T14:59:59", model, base), ("11T14:59:59", model, usage(1000+second, 600+first))])
+        doc = compare(*refresh, sort="Name", ascending=True)
+        assert doc["version"] == 1 and doc["comparison"] == "session_components"
+        assert doc["status"] == "ready" and not doc["local_fallback"] and doc["collected_at_ms"]
+        assert doc["timezone"] == "Asia/Seoul" and doc["previous_dates"] == ["2026-12-08", "2026-12-09"]
+        assert doc["current_dates"] == query["period"]["Custom"] and doc["filters"]["models"] == query["models"]
+        report = doc["report"]
+        assert report["unit"] == "tokens" and report["previous_unattributed_records"] == report["current_unattributed_records"] == 0
+        fresh, output = (a, b) if first == 400 else (b, a)
+        text = " ".join(read().split())
+        for value in ["Asia/Seoul", "2026-12-08 to 2026-12-09", "2026-12-10 to 2026-12-11", "codex", "openai", model]:
+            assert value in text, text
+        for name, label, prior, leader, other in [("fresh_input", "Fresh input", 1000, fresh, output),
+                                                  ("output", "Output", 600, output, fresh)]:
+            assert report[name] == dict(rows=[row(leader, prior, prior+400, True), row(other, prior, prior+100)],
+                                        unavailable=[]), report
+            line = f"{label} tokens Previous Current Change Session / client "
+            line += f"{prior} {prior+400} +400 ref={reference(leader)} / codex Largest increase "
+            line += f"{prior} {prior+100} +100 ref={reference(other)} / codex"
+            assert line in text, text
+        assert text.count("Largest increase") == 2
+        totals = compare(mode="--compare-sessions")["report"]["rows"]
+        assert {r["session_ref"]: r["delta"] for r in totals} == {reference(a): 500, reference(b): 500}
+        pooled = compare(mode="--compare-components")["report"]
+        assert pooled["total"] == dict(previous=3860, current=4860, delta=1000)
+        assert {r["component"]: r["delta"] for r in pooled["rows"]} == dict(
+            fresh_input=500, output=500, cache_read=0, reasoning=0, cache_write=None)
+        print(f"Session components: openai/{model}, Seoul Dec 8-9 to 10-11, A and B each +500, model 3860 to 4860. "
+              f"Fresh input {'A' if fresh == a else 'B'} 1000 to 1400 (+400), "
+              f"output {'A' if output == a else 'B'} 600 to 1000 (+400), other +100 each in text and JSON.", flush=True)
+
+    scoped = compare(search=a, providers=["openai"], scope=[{"Session": ["codex", a]}])
+    assert scoped["filters"]["search_applied"] and scoped["filters"]["scope"] == ["Session"]
+    assert scoped["report"]["fresh_input"]["rows"] == [row(a, 1000, 1100, True)]
+    for filters in [dict(search="PRIVATE_SEARCH"), dict(providers=["other"]), dict(clients=["claude"]),
+                    dict(scope=[{"Agent": "other"}]), dict(models=[["other", model]])]:
+        empty = compare(**filters)["report"]
+        assert empty["fresh_input"] == empty["output"] == dict(rows=[], unavailable=[])
+    assert read(search="PRIVATE_SEARCH").count("No comparable sessions.") == 2
+    for filters, flags in [({}, []), (dict(query, models=[["openai", model], ["other", model]]), []),
+                           (dict(query, models=[["unknown", model]]), []), (query, ["--compare-session-cache"]),
+                           (query, ["--all"]), (dict(query, scope=[{"Day": "2026-12-10"}]), []),
+                           (dict(query, models=[["openai", "ns/sk-PRIVATE_SEARCH"]]), [])]:
+        result = subprocess.run([*command, flag, "--query", json.dumps(filters), *flags],
+                                env=env, capture_output=True, timeout=10)
+        assert result.returncode and not result.stdout and b"PRIVATE_SEARCH" not in result.stderr
+
+    clear_fixture_history(cli, env)
+    for i, thread in enumerate([a, b]):
+        seed_usage(codex, thread, [(f"08T03:0{i}:00", model, usage(0, i)), (f"10T03:0{i}:00", model, usage(50, 0, 0))])
+    seed_usage(codex, c, [("08T03:02:00", model, usage(10, 10)), ("10T03:02:00", model, usage(9000, 1)),
+                          ("10T03:02:01", model, dict(input_tokens=5000, output_tokens=1))])
+    seed_usage(codex, d, [("08T03:03:00", model, usage(10, 9000)), ("10T03:03:00", model, usage(5, 9000)),
+                          ("10T03:03:01", model, dict(input_tokens=6, cached_input_tokens=1))])
+    seed_usage(codex, e, [("10T03:04:00", model, usage(9000, 9000))])
+    seed_usage(codex, f, [("08T03:05:00", model, usage(9000, 9000))])
+    seed_usage(codex, "PRIVATE SESSION", [("10T03:06:00", model, usage(9000, 9000))])
+    report = compare(*refresh)["report"]
+    assert report["previous_unattributed_records"] == 0 and report["current_unattributed_records"] == 1, report
+
+    def ordered(rows):
+        return sorted(rows, key=lambda r: r["session_ref"])
+
+    assert report["fresh_input"]["rows"] == ordered([row(a, 0, 50, True), row(b, 0, 50, True)]) + [row(d, 10, 10)], report
+    assert report["output"]["rows"] == [row(a, 0, 0), row(b, 1, 0), row(c, 10, 2)], report
+    unmatched = [row(e, None, 9000), row(f, 9000, None)]
+    assert report["fresh_input"]["unavailable"] == ordered([row(c, 10, None), *unmatched]), report
+    assert report["output"]["unavailable"] == ordered([row(d, 9000, None), *unmatched]), report
+    text = " ".join(read().split())
+    assert text.count("Largest increase") == 2 and text.count("No increase among comparable sessions.") == 1
+    assert f"10 — — ref={reference(c)}" in text and f"9000 — — ref={reference(d)}" in text
+    assert f"0 0 +0 ref={reference(a)}" in text and f"1 0 -1 ref={reference(b)}" in text
+    print("Session components passed ties, no increase, measured zeros, ambiguous cache, partial output, "
+          "one-sided and unattributed records, local boundaries, filters and privacy.", flush=True)
+
+
 def exercise_session_cache(cli, env, codex):
     """Keep pooled shares and session totals fixed while moving the decline."""
     model = "gpt-5.1"
@@ -767,6 +880,7 @@ def exercise(package, bins, root):
             until(lambda: subprocess.run([cli, "snapshot"], env=env, capture_output=True,
                                          timeout=5).returncode == 0)
             verify_restored()
+            exercise_session_components(cli, env, codex)
         finally:
             daemon.terminate()
 

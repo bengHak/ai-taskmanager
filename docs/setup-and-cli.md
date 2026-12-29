@@ -60,6 +60,20 @@ Start AITM normally. In the examples, replace `aitm` with the executable for you
 
 Run `aitm snapshot --live-sessions` to list running and waiting sessions. Use `aitm tool-calls --help` for command statistics and `aitm usage dashboard --help` for report filters and comparisons.
 
+### Find which sessions added the most fresh input or output
+
+When two sessions each grow by 500 tokens, one might add 400 fresh input tokens and 100 output tokens while the other adds 100 fresh input and 400 output. To see which context or responses to review first, compare one provider and model from Usage.
+
+```sh
+aitm usage dashboard --compare-session-components --query '{"clients":["codex"],"models":[["openai","gpt-5.1"]],"period":{"Custom":["2026-12-10","2026-12-11"]}}'
+```
+
+This compares December 10–11 with December 8–9 in the displayed time zone. Omit `period` for seven local dates through today and the seven before them. Both periods use the same filters and snapshot. Add `--refresh --wait 30` to collect first.
+
+Each table shows previous and current token counts and their signed change, largest first. Fresh input excludes cache reads and writes. Output excludes separately counted reasoning. Every session tied for the largest positive change is marked. If all comparable changes are zero or negative, none is marked. Match `ref=` with `--compare-sessions` to check total growth. These changes alone cannot establish a cause.
+
+Add `--json` for `report.fresh_input` and `report.output`. Each has ranked `rows` with a `largest_increase` flag and an `unavailable` list. A component needs complete measurements in both periods. An incomplete or missing side and its change appear as — or JSON `null`, even if the other component can be ranked. Verified zeros count, including when all Codex input was cached or all output was reasoning. Codex fresh input requires a measured cache split, including a verified zero when there were no reads. Records without reliable session attribution are counted separately.
+
 ### Find a drop in cache reads by session
 
 When fresh input rises, compare Codex sessions for one exact provider and model. Replace `openai` and `gpt-5` with the pair shown in Usage.

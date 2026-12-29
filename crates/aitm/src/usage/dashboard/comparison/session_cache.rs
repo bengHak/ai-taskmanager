@@ -1,9 +1,5 @@
 //! Keep per-record coverage until each session's two input totals are known.
-use super::{
-    BTreeMap, Index, Key, NaiveDate, Period, Query, Serialize, attributed_session,
-    components::{Counts, InputSummary},
-    session_reference,
-};
+use super::{Index, NaiveDate, Period, Query, Serialize, components::InputSummary, session_counts};
 
 #[derive(Serialize)]
 struct Row {
@@ -23,58 +19,36 @@ pub(super) struct Comparison {
 }
 
 pub(super) fn compare(index: &Index, q: &Query, today: NaiveDate, previous: Period) -> Comparison {
-    let prior = Query {
-        period: previous,
-        ..q.clone()
-    };
-    // Match on the full, client-scoped identity. Public references are for display only.
-    let mut sessions = BTreeMap::<(&str, Option<&str>), [Counts; 2]>::new();
-    for (side, query) in [&prior, q].into_iter().enumerate() {
-        for (v, _) in index.matching(query, today) {
-            if !v.aggregate {
-                sessions
-                    .entry((&v.client, v.session.as_deref()))
-                    .or_default()[side]
-                    .add(v);
-            }
-        }
-    }
-
-    let needle = q.search.trim().to_lowercase();
     let mut report = Comparison::default();
-    for ((client, id), [old, new]) in sessions {
-        if !needle.is_empty()
-            && !Key::Session(client.into(), id.map(String::from))
-                .label()
-                .to_lowercase()
-                .contains(&needle)
-        {
-            continue;
-        }
-        let previous = old.input_summary();
-        let current = new.input_summary();
-        let Some(id) = id.filter(|id| attributed_session(client, id)) else {
-            report.previous_unattributed_records += previous.records;
-            report.current_unattributed_records += current.records;
-            continue;
-        };
-        let delta_percentage_points = previous
-            .cache_read_percent
-            .zip(current.cache_read_percent)
-            .map(|(a, b)| b - a);
-        let row = Row {
-            client: client.into(),
-            session_ref: session_reference(client, id),
-            previous,
-            current,
-            delta_percentage_points,
-        };
-        if delta_percentage_points.is_some() {
-            report.rows.push(row);
-        } else {
-            report.unavailable.push(row);
-        }
-    }
+    [
+        report.previous_unattributed_records,
+        report.current_unattributed_records,
+    ] = session_counts(
+        index,
+        q,
+        today,
+        previous,
+        |client, session_ref, [old, new]| {
+            let previous = old.input_summary();
+            let current = new.input_summary();
+            let delta_percentage_points = previous
+                .cache_read_percent
+                .zip(current.cache_read_percent)
+                .map(|(a, b)| b - a);
+            let row = Row {
+                client: client.into(),
+                session_ref,
+                previous,
+                current,
+                delta_percentage_points,
+            };
+            if delta_percentage_points.is_some() {
+                report.rows.push(row);
+            } else {
+                report.unavailable.push(row);
+            }
+        },
+    );
     report.rows.sort_unstable_by(|a, b| {
         a.delta_percentage_points
             .unwrap()
@@ -148,6 +122,7 @@ impl Row {
 
 #[cfg(test)]
 mod tests {
+    use super::super::session_reference;
     use super::*;
     use crate::usage::{dashboard::Group, events::Record};
 

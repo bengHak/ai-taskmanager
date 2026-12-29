@@ -10,12 +10,14 @@ use std::collections::BTreeMap;
 mod components;
 mod session_averages;
 mod session_cache;
+mod session_components;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Models,
     Sessions,
     SessionCache,
+    SessionComponents,
     SessionAverages,
     Components,
 }
@@ -36,6 +38,7 @@ pub(super) fn validate(q: &Query, mode: Mode) -> Result<()> {
         let flag = match mode {
             Mode::Sessions => "--compare-sessions",
             Mode::SessionCache => "--compare-session-cache",
+            Mode::SessionComponents => "--compare-session-components",
             Mode::SessionAverages => "--compare-session-averages",
             _ => "--compare-components",
         };
@@ -153,12 +156,59 @@ struct Comparison {
 enum Report {
     Ranked(Comparison),
     SessionCache(session_cache::Comparison),
+    SessionComponents(session_components::Comparison),
     Components(components::Comparison),
     SessionAverages(Box<session_averages::Comparison>),
 }
 
 fn attributed_session(client: &str, id: &str) -> bool {
     known(client) && safe_label(client) && known(id)
+}
+
+// Keep the session ID private and match on the full client-scoped identity
+// before computing a display reference. Return excluded record counts by period.
+fn session_counts(
+    index: &Index,
+    q: &Query,
+    today: NaiveDate,
+    previous: Period,
+    mut visit: impl FnMut(&str, String, [components::Counts; 2]),
+) -> [usize; 2] {
+    let prior = Query {
+        period: previous,
+        ..q.clone()
+    };
+    let mut sessions = BTreeMap::<(&str, Option<&str>), [components::Counts; 2]>::new();
+    for (side, query) in [&prior, q].into_iter().enumerate() {
+        for (v, _) in index.matching(query, today) {
+            if !v.aggregate {
+                sessions
+                    .entry((&v.client, v.session.as_deref()))
+                    .or_default()[side]
+                    .add(v);
+            }
+        }
+    }
+
+    let needle = q.search.trim().to_lowercase();
+    let mut excluded = [0, 0];
+    for ((client, id), [old, new]) in sessions {
+        if !needle.is_empty()
+            && !Key::Session(client.into(), id.map(String::from))
+                .label()
+                .to_lowercase()
+                .contains(&needle)
+        {
+            continue;
+        }
+        if let Some(id) = id.filter(|id| attributed_session(client, id)) {
+            visit(client, session_reference(client, id), [old, new]);
+        } else {
+            excluded[0] += old.records;
+            excluded[1] += new.records;
+        }
+    }
+    excluded
 }
 
 fn compare(index: &Index, q: &Query, today: NaiveDate, previous: Period) -> Comparison {
@@ -231,6 +281,9 @@ impl Snapshot {
         let current_dates = q.period.dates(today).unwrap();
         let previous_dates = previous.dates(today).unwrap();
         let report = index.map(|index| match mode {
+            Mode::SessionComponents => {
+                Report::SessionComponents(session_components::compare(index, q, today, previous))
+            }
             Mode::SessionCache => {
                 Report::SessionCache(session_cache::compare(index, q, today, previous))
             }
@@ -284,6 +337,7 @@ impl Snapshot {
                     comparison: match mode {
                         Mode::Models => None,
                         Mode::Sessions => Some("sessions"),
+                        Mode::SessionComponents => Some("session_components"),
                         Mode::SessionCache => Some("session_cache"),
                         Mode::SessionAverages => Some("session_averages"),
                         Mode::Components => Some("components"),
@@ -302,6 +356,7 @@ impl Snapshot {
             match mode {
                 Mode::Models => "Observed tokens by model",
                 Mode::Sessions => "Observed tokens by session",
+                Mode::SessionComponents => "Fresh input and output tokens by session",
                 Mode::SessionCache => "Cache read share by session",
                 Mode::SessionAverages => "Observed session counts and token distribution",
                 Mode::Components => "Observed tokens by component",
@@ -323,6 +378,8 @@ impl Snapshot {
             q.clients, q.providers, q.models, scope
         );
         if let Some(Report::SessionAverages(report)) = report {
+            report.print();
+        } else if let Some(Report::SessionComponents(report)) = report {
             report.print();
         } else if let Some(Report::SessionCache(report)) = report {
             report.print();
