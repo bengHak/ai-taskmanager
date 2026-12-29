@@ -60,6 +60,20 @@ Start AITM normally. In the examples, replace `aitm` with the executable for you
 
 Run `aitm snapshot --live-sessions` to list running and waiting sessions. Use `aitm tool-calls --help` for command statistics and `aitm usage dashboard --help` for report filters and comparisons.
 
+### See which models are running or waiting for you
+
+Run `aitm snapshot --live-models` to compare providers and current models in one collector snapshot. For example, both requests below are on model B. Run `aitm snapshot --waiting-sessions --provider Codex --model B` to find the sessions that need a response.
+
+```text
+Live sessions now: 4  running=2  waiting=2  approval=1 input=1 other=0 unreported=0
+  Codex  model="A"  running=2  waiting=0  approval=0 input=0 other=0 unreported=0
+  Codex  model="B"  running=0  waiting=2  approval=1 input=1 other=0 unreported=0
+```
+
+Each live, unpaused session counts once, even with overlapping runs. A current wait takes priority over running work. Quiet time alone never indicates a wait. The waiting count includes approvals, input requests (including `user_input`), other reasons and unreported reasons such as a blocked agent with no current request.
+
+Add `--json` for `running_sessions`, `waiting_sessions` and `reasons` both overall and in each entry of `groups`. Missing or hidden models appear as `unreported` (JSON `null`). An empty snapshot gives zeros and no groups. If the snapshot is unavailable, the command exits with an error and prints no counts.
+
 ### Find which sessions added the most fresh input or output
 
 When two sessions each grow by 500 tokens, one might add 400 fresh input tokens and 100 output tokens while the other adds 100 fresh input and 400 output. To see which context or responses to review first, compare one provider and model from Usage.

@@ -12,12 +12,14 @@ use std::{
 };
 
 const HELP: &str =
-    "Usage: aitm snapshot [--live-sessions [--provider NAME] [--model NAME] [--wait-age] | --running-models | --running-sessions | (--waiting-models [--min-wait-seconds N] | --waiting-sessions) [--provider NAME] [--model NAME] [--wait-reason approval|input] [--wait-age]] [--json]
+    "Usage: aitm snapshot [--live-models | --live-sessions [--provider NAME] [--model NAME] [--wait-age] | --running-models | --running-sessions | (--waiting-models [--min-wait-seconds N] | --waiting-sessions) [--provider NAME] [--model NAME] [--wait-reason approval|input] [--wait-age]] [--json]
 Print the full collector snapshot as JSON by default.
+  --live-models       Count running sessions, approvals and input requests
+                      together by provider and current model in one snapshot.
   --live-sessions     List waiting sessions first, then running sessions, with
                       counts and wait reasons from one snapshot.
-  --provider NAME     Match the exact provider in live or waiting reports.
-  --model NAME        Match the exact current model in live or waiting reports.
+  --provider NAME     Match the exact provider in --live-sessions or waiting reports.
+  --model NAME        Match the exact model in --live-sessions or waiting reports.
                       Both filters are case-sensitive and can be combined.
                       Missing models never match --model.
   --running-models    Count running sessions by provider and model.
@@ -53,6 +55,7 @@ enum View {
 }
 
 enum Mode {
+    LiveModels,
     Models(View),
     Sessions(Option<View>),
 }
@@ -82,6 +85,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                 println!("{HELP}");
                 return Ok(());
             }
+            "--live-models" if mode.is_none() => mode = Some(Mode::LiveModels),
             "--live-sessions" if mode.is_none() => mode = Some(Mode::Sessions(None)),
             "--running-models" if mode.is_none() => mode = Some(Mode::Models(View::Running)),
             "--running-sessions" if mode.is_none() => {
@@ -157,12 +161,13 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             Mode::Models(View::Waiting) | Mode::Sessions(Some(View::Waiting)) => {
                 "Waiting sessions unavailable. Check the collector with aitm doctor."
             }
-            Mode::Sessions(None) => {
+            Mode::Sessions(None) | Mode::LiveModels => {
                 "Live sessions unavailable. Check the collector with aitm doctor."
             }
         })?;
     let now = chrono::Utc::now().timestamp_millis();
     let report = match mode {
+        Mode::LiveModels => return live_models(&snapshot, now).print(json),
         Mode::Sessions(filter) => {
             return session_report(&snapshot, now, filter, &scope).print(json);
         }
@@ -476,11 +481,100 @@ enum SessionCount {
     RunningSessions(usize),
     WaitingSessions(usize),
     #[serde(untagged)]
-    Live {
-        running_sessions: usize,
-        waiting_sessions: usize,
-        reasons: Reasons,
-    },
+    Live(LiveCounts),
+}
+
+#[derive(Default, Serialize)]
+struct LiveCounts {
+    running_sessions: usize,
+    waiting_sessions: usize,
+    reasons: Reasons,
+}
+
+impl LiveCounts {
+    fn print_summary(&self) {
+        println!(
+            "Live sessions now: {}  {self}",
+            self.running_sessions + self.waiting_sessions
+        );
+    }
+
+    fn record(&mut self, reason: Option<&str>) {
+        if let Some(reason) = reason {
+            self.waiting_sessions += 1;
+            self.reasons.record(reason);
+        } else {
+            self.running_sessions += 1;
+        }
+    }
+}
+
+impl fmt::Display for LiveCounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "running={}  waiting={}  {}",
+            self.running_sessions, self.waiting_sessions, self.reasons
+        )
+    }
+}
+
+#[derive(Serialize)]
+struct LiveModels<'a> {
+    scope: &'static str,
+    #[serde(flatten)]
+    totals: LiveCounts,
+    groups: Vec<LiveGroup<'a>>,
+}
+
+#[derive(Serialize)]
+struct LiveGroup<'a> {
+    provider: &'a str,
+    model: Option<&'a str>,
+    #[serde(flatten)]
+    counts: LiveCounts,
+}
+
+fn live_models(snapshot: &Snapshot, now: i64) -> LiveModels<'_> {
+    let mut totals = LiveCounts::default();
+    let mut groups = BTreeMap::new();
+    // Use the same public labels as --live-sessions, even without filters.
+    let scope = SessionOptions::default();
+    for row in live_sessions(snapshot, now, None, Some(&scope)) {
+        totals.record(row.reason);
+        let group = groups
+            .entry((row.provider, row.model))
+            .or_insert_with(|| LiveGroup {
+                provider: row.provider,
+                model: row.model,
+                counts: LiveCounts::default(),
+            });
+        group.counts.record(row.reason);
+    }
+    LiveModels {
+        scope: "now",
+        totals,
+        groups: groups.into_values().collect(),
+    }
+}
+
+impl LiveModels<'_> {
+    fn print(&self, json: bool) -> Result<()> {
+        if json {
+            println!("{}", serde_json::to_string_pretty(self)?);
+        } else {
+            self.totals.print_summary();
+            for group in &self.groups {
+                println!(
+                    "  {}  model={}  {}",
+                    group.provider,
+                    model_label(group.model),
+                    group.counts
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 // Derived row order puts timed waits first, with the existing public labels
@@ -583,17 +677,11 @@ fn session_report<'a>(
             Some(View::Running) => SessionCount::RunningSessions(sessions.len()),
             Some(View::Waiting) => SessionCount::WaitingSessions(sessions.len()),
             None => {
-                let mut reasons = Reasons::default();
-                let mut waiting_sessions = 0;
-                for reason in sessions.iter().filter_map(|row| row.reason) {
-                    reasons.record(reason);
-                    waiting_sessions += 1;
+                let mut counts = LiveCounts::default();
+                for row in &sessions {
+                    counts.record(row.reason);
                 }
-                SessionCount::Live {
-                    running_sessions: sessions.len() - waiting_sessions,
-                    waiting_sessions,
-                    reasons,
-                }
+                SessionCount::Live(counts)
             }
         },
         sessions,
@@ -608,14 +696,7 @@ impl SessionReport<'_> {
             match &self.count {
                 SessionCount::RunningSessions(n) => println!("Running sessions now: {n}"),
                 SessionCount::WaitingSessions(n) => println!("Waiting sessions now: {n}"),
-                SessionCount::Live {
-                    running_sessions,
-                    waiting_sessions,
-                    reasons,
-                } => println!(
-                    "Live sessions now: {}  running={running_sessions}  waiting={waiting_sessions}  {reasons}",
-                    self.sessions.len()
-                ),
+                SessionCount::Live(counts) => counts.print_summary(),
             }
             for row in &self.sessions {
                 let id = &row.identifier;
@@ -839,6 +920,14 @@ mod tests {
             );
             let combined = session_report(&snapshot, 45_001, None, &all);
             assert_eq!(combined.sessions.len(), 1);
+            let models = serde_json::to_value(live_models(&snapshot, 45_001)).unwrap();
+            assert_eq!(models[field], 1);
+            assert_eq!(models["groups"][0][field], 1);
+            assert_eq!(
+                models["groups"][0]["reasons"]["unreported"],
+                usize::from(view == View::Waiting)
+            );
+            assert!(live_models(&snapshot, 45_002).groups.is_empty());
             assert_eq!(
                 session_report(&snapshot, 45_001, None, &codex)
                     .sessions

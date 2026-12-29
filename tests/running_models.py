@@ -12,7 +12,7 @@ import tempfile
 import time
 
 REPORTS = ("--running-models", "--waiting-models", "--waiting-sessions", "--running-sessions",
-           "--live-sessions")
+           "--live-sessions", "--live-models")
 SCOPE = ("--provider", "Codex", "--model", "fixture-mini")
 
 
@@ -83,7 +83,7 @@ def exercise_running_models(cli, daemon, env):
             for options in ((), ("",), ("  ",), ("--json",), ("-h",), ("PRIVATE", flag, "again")):
                 invalid = run("snapshot", "--live-sessions", flag, *options, check=False)
                 assert invalid.returncode and not invalid.stdout and b"Usage:" in invalid.stderr
-            for report in [(), ("--running-sessions",), ("--running-models",)]:
+            for report in [(), ("--running-sessions",), ("--running-models",), ("--live-models",)]:
                 invalid = run("snapshot", *report, flag, "PRIVATE", check=False)
                 assert invalid.returncode and not invalid.stdout and b"Usage:" in invalid.stderr
         for options in [(), ("",), ("--json",), ("PRIVATE",), ("Approval",), ("user_input",),
@@ -93,7 +93,8 @@ def exercise_running_models(cli, daemon, env):
         for report in [()] + [(flag,) for flag in REPORTS if flag not in ("--waiting-sessions", "--waiting-models")]:
             result = run("snapshot", *report, "--wait-reason", "input", "--json", check=False)
             assert result.returncode and not result.stdout and b"requires --waiting-sessions" in result.stderr
-        for report in [(), ("--running-sessions",), ("--running-models",), ("--waiting-models", "--wait-age"),
+        for report in [(), ("--running-sessions",), ("--running-models",), ("--live-models",),
+                       ("--waiting-models", "--wait-age"),
                        ("--live-sessions", "--wait-age"), ("--waiting-sessions", "--wait-age")]:
             invalid = run("snapshot", *report, "--wait-age", check=False)
             assert invalid.returncode and not invalid.stdout and b"Usage:" in invalid.stderr
@@ -120,6 +121,9 @@ def exercise_running_models(cli, daemon, env):
                 collector.wait(timeout=10)
     print("Live sessions passed: one row per session, waiting first, normalized reasons, model changes, "
           "private references, inactive and paused exclusions, empty and unavailable collectors.", flush=True)
+    print("Live models passed: same model across providers, model switches, overlapping runs, other and "
+          "unreported waits, private labels, inactive and paused exclusions, empty and unavailable collectors.",
+          flush=True)
     print("Running and waiting controls passed: provider/model grouping, concurrent runs, missing model, "
           "unknown and absent reasons, observer freshness, paused and idle states, private data, "
           "offline and error handling, incompatible flags and full snapshot compatibility.", flush=True)
@@ -210,7 +214,35 @@ def expect_live(run, waiting=(), running=(), *, options=()):
     lines.extend(map(session_line, sessions))
     text = run("snapshot", "--live-sessions", *options).stdout
     assert text.decode().splitlines() == lines, (options, text)
+    if not options:
+        expect_live_models(run, expected, lines[0])
     return text, data
+
+
+def expect_live_models(run, expected, header):
+    # Derive group counts from the fixture's expected sessions, never a second CLI snapshot.
+    groups = {}
+    for row in expected["sessions"]:
+        key = row["provider"], row["model"]
+        group = groups.setdefault(key, dict(provider=key[0], model=key[1], running_sessions=0,
+                                            waiting_sessions=0, reasons=dict.fromkeys(expected["reasons"], 0)))
+        group[row["status"] + "_sessions"] += 1
+        if "reason" in row:
+            group["reasons"][row["reason"]] += 1
+    ordered = sorted(groups.values(), key=lambda g: (g["provider"], g["model"] or ""))
+    report = {k: v for k, v in expected.items() if k != "sessions"}
+    report["groups"] = ordered
+    data = run("snapshot", "--live-models", "--json").stdout
+    assert json.loads(data) == report, (report, data)
+    assert run("snapshot", "--json", "--live-models").stdout == data
+    lines = [header]
+    for group in ordered:
+        model = json.dumps(group["model"]) if group["model"] is not None else "unreported"
+        reasons = " ".join(f"{key}={value}" for key, value in group["reasons"].items())
+        lines.append(f'  {group["provider"]}  model={model}  running={group["running_sessions"]}  '
+                     f'waiting={group["waiting_sessions"]}  {reasons}')
+    output = run("snapshot", "--live-models").stdout.decode().splitlines()
+    assert output == lines, (lines, output)
 
 
 def replay_event(run, provider, session_id, seq, kind, *, at_ms=None, **payload):
@@ -356,6 +388,23 @@ def check_snapshots(run, db):
     expect_sessions(run)
     expect_live(run)
     expect_live(run, options=SCOPE)
+    # Swap the current models of four sessions without changing any global count.
+    for active, pending in (("A", "B"), ("B", "A")):
+        rows = [session("Codex", sid, active, "Generating", "Tool", id=sid)
+                for sid in ("sample-0", "sample-1")]
+        for sid, reason in (("sample-2", "approval"), ("sample-3", "user_input")):
+            row = session("Codex", sid, pending, "Waiting", id=sid)
+            row["runs"]["PRIVATE_RUN_0"]["waiting_reason"] = reason
+            rows.append(row)
+        save(*rows)
+        running = [dict(provider="Codex", model=active, session_id=s["id"]) for s in rows[:2]]
+        waits = [dict(provider="Codex", model=pending, session_id=s["id"], reason=r)
+                 for s, r in zip(rows[2:], ("approval", "input"), strict=True)]
+        expect_live(run, waits, running)
+        print(f"Live models (text and JSON, running/approval/input): Codex {active}=2/0/0 "
+              f"Codex {pending}=0/1/1 total=2/1/1", flush=True)
+    with db:
+        db.execute("DELETE FROM sessions")
     # Captured from the v0.1.99 package. All three older reports are identical
     # across this swap, even though the session to inspect changes.
     legacy = {
