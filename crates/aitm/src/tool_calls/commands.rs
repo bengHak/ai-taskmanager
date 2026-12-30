@@ -411,6 +411,8 @@ pub struct CommandMetrics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latency: Option<CommandLatency>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<LatencyThreshold>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub outcomes: Option<Box<CommandOutcomes>>,
 }
 
@@ -444,6 +446,13 @@ impl CommandOutcomes {
             bucket.total_elapsed_ms = Some(bucket.total_elapsed_ms.unwrap_or(0).saturating_add(ms));
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatencyThreshold {
+    pub at_least_ms: i64,
+    // None until a duration is measured. A measured miss counts as zero.
+    pub calls: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -585,13 +594,18 @@ pub(crate) struct Observation {
     outcomes: Option<Box<CommandOutcomes>>,
     // Only latency reports retain individual elapsed times.
     samples: Option<Vec<i64>>,
+    threshold: Option<LatencyThreshold>,
 }
 
 impl Observation {
-    pub(crate) fn new(outcomes: bool, latency: bool) -> Self {
+    pub(crate) fn new(outcomes: bool, latency: bool, at_least_ms: Option<i64>) -> Self {
         Self {
             outcomes: outcomes.then(Box::default),
             samples: latency.then(Vec::new),
+            threshold: at_least_ms.map(|at_least_ms| LatencyThreshold {
+                at_least_ms,
+                calls: None,
+            }),
             ..Self::default()
         }
     }
@@ -603,6 +617,9 @@ impl Observation {
             self.elapsed_ms += i128::from(elapsed);
             if let Some(samples) = &mut self.samples {
                 samples.push(elapsed);
+            }
+            if let Some(threshold) = &mut self.threshold {
+                *threshold.calls.get_or_insert(0) += u64::from(elapsed >= threshold.at_least_ms);
             }
         }
         if let Some(failed) = failed {
@@ -628,6 +645,7 @@ impl Observation {
             latency: self
                 .samples
                 .map(|mut samples| CommandLatency::from_samples(&mut samples)),
+            threshold: self.threshold,
             outcomes: self.outcomes,
         }
     }
@@ -713,7 +731,7 @@ mod tests {
 
     #[test]
     fn outcome_timing_keeps_unknown_terminal_spans_only_in_the_ordinary_total() {
-        let mut observed = Observation::new(true, false);
+        let mut observed = Observation::new(true, false, None);
         observed.observe(Some(350), None);
         observed.observe(None, Some(true));
         observed.observe(Some(0), Some(false));

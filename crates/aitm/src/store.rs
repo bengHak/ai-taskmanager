@@ -2473,6 +2473,7 @@ impl Store {
         crate::ipc::CommandOptions {
             failure_streaks,
             latency,
+            at_least_ms,
             outcomes,
             by_model,
             by_session,
@@ -2502,7 +2503,8 @@ impl Store {
             filters.push(&selected);
             binds.extend(values);
         }
-        let mut summary = Observation::new(outcomes, false);
+        let group = || Observation::new(outcomes, latency, at_least_ms);
+        let mut summary = Observation::new(outcomes, false, at_least_ms);
         let mut groups = BTreeMap::new();
         self.scan_commands(
             &filters,
@@ -2519,13 +2521,13 @@ impl Store {
                 summary.observe(elapsed, failed);
                 let (observed, breakdown) = groups
                     .entry(command)
-                    .or_insert_with(|| (Observation::new(outcomes, latency), BTreeMap::new()));
+                    .or_insert_with(|| (group(), BTreeMap::new()));
                 observed.observe(elapsed, failed);
                 if by_model || by_session {
                     let key = key.filter(|s| !s.trim().is_empty()).map(str::to_owned);
                     breakdown
                         .entry((source.to_owned(), key))
-                        .or_insert_with(|| Observation::new(outcomes, latency))
+                        .or_insert_with(group)
                         .observe(elapsed, failed);
                 }
             },

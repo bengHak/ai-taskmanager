@@ -145,6 +145,14 @@ def command_checks(cli, env):
                 f"mean={value('mean_elapsed_ms', 'ms')}")
             if "--latency" in args and ("command" in row or "provider" in row):
                 expected_line += f" p50={value('p50_elapsed_ms', 'ms')} p95={value('p95_elapsed_ms', 'ms')}"
+            assert ("threshold" in row) == ("--at-least-ms" in args)
+            if "threshold" in row:
+                ms = int(args[args.index("--at-least-ms") + 1])
+                assert row["threshold"]["at_least_ms"] == ms
+                count = row["threshold"]["calls"]
+                assert (count is None) == (row["timed"] == 0)
+                ratio = "unavailable" if count is None else f"{count}/{row['timed']}"
+                expected_line += f" slow(>={ms}ms)={ratio}"
             if streaks:
                 s = row["failure_streaks"]
                 total = "unavailable" if s["total_elapsed_ms"] is None else f"{s['total_elapsed_ms']}ms"
@@ -248,6 +256,14 @@ def exercise_model_breakdown(cli, env):
         bad = run("--by-model", *args, "--json", check=False)
         assert bad.returncode and not bad.stdout and b"--" in bad.stderr
 
+    assert b"--at-least-ms" in run("--help").stdout
+    flag = "--at-least-ms"
+    for args in [(flag, "1000"), ("--latency", flag), ("--latency", flag, "-1"),
+                 ("--latency", flag, "1.5"), ("--latency", flag, "9223372036854775808"),
+                 ("--latency", flag, "1", flag, "2")]:
+        bad = run(*mode, *args, check=False)
+        assert bad.returncode and not bad.stdout and b"--at-least-ms" in bad.stderr
+
     exercise_model_latency(database, report, metrics)
 
     def expected(calls, split):
@@ -306,6 +322,15 @@ def exercise_model_breakdown(cli, env):
                 row[0], row[8], row[4], row[7])
             groups.setdefault((row[10], call["source"], call.get("model") or None), []).append(call)
 
+        slow = report(*scope, "--by-model", "--latency", "--at-least-ms", "400")
+        assert (slow["summary"]["threshold"]["calls"], slow["summary"]["timed"]) == (4, 206)
+        for command in slow["by_command"]:
+            assert command["threshold"]["calls"] == 2
+            for group in command["by_model"]:
+                items = groups[command["command"], group["provider"], group["model"]]
+                durations = [c["duration_ms"] for c in items if c.get("duration_ms") is not None]
+                assert group["timed"] == len(durations)
+                assert group["threshold"]["calls"] == (sum(ms >= 400 for ms in durations) if durations else None)
         raw = [run(*mode, *scope, *opts, *fmt).stdout for opts in ((), ("--outcomes",)) for fmt in ((), ("--json",))]
         assert ordinary is None or ordinary == raw
         ordinary = raw
@@ -350,8 +375,8 @@ def exercise_model_latency(database, report, metrics):
     """Swap the slow calls without changing either mean or the aggregate percentiles."""
     now = int(time.time() * 1000)
     args = ("--by-model", "--latency", "--since", "1h")
-    for steady, variable in [("A", "B"), ("B", "A")]:
-        samples = [(steady, 100)] * 100 + [(variable, 50)] * 90 + [(variable, 550)] * 10
+
+    def seed_samples(samples):
         with closing(sqlite3.connect(database)) as db, db:
             db.executemany("""INSERT OR REPLACE INTO tool_calls
                 (source,session_id,call_uid,tool_name,canonical_name,category,target_summary,status,
@@ -361,6 +386,8 @@ def exercise_model_latency(database, report, metrics):
                 [(f"PRIVATE_{i}", now-60000+i, now-60000+i+ms, ms, model, now)
                  for i, (model, ms) in enumerate(samples)])
 
+    for steady, variable in [("A", "B"), ("B", "A")]:
+        seed_samples([(steady, 100)] * 100 + [(variable, 50)] * 90 + [(variable, 550)] * 10)
         data = report(*args)
         assert data["summary"] == metrics(200, 200, 0, 200, 20000, 100)
         command, = data["by_command"]
@@ -376,6 +403,26 @@ def exercise_model_latency(database, report, metrics):
         assert report(*args, "--model", "a")["by_command"] == []
         print(f"Command model latency text + JSON, cargo test 1h, 200 timed, mean/P50/P95 100/100/100 ms. "
               f"100 timed per model, {steady} 100/100/100 ms, {variable} 100/50/550 ms.", flush=True)
+
+        # Same mean and percentiles for both models. Only the frequency distinguishes them.
+        seed_samples([(steady, 100)] * 98 + [(steady, 1100)] * 2 + [(variable, 100)] * 99 + [(variable, 2100)])
+        plain = report(*args)
+        options = (*args, "--at-least-ms", "1000")
+        data = report(*options)
+        command, = data["by_command"]
+        assert data["summary"].pop("threshold") == command.pop("threshold") == dict(at_least_ms=1000, calls=3)
+        assert data["summary"] == metrics(200, 200, 0, 200, 24000, 120)
+        assert [g["model"] for g in command["by_model"]] == ["A", "B"]
+        for group in command["by_model"]:
+            assert group.pop("threshold") == dict(at_least_ms=1000, calls=2 if group["model"] == steady else 1)
+            assert (group["timed"], group["mean_elapsed_ms"], group["p95_elapsed_ms"]) == (100, 120, 100)
+        assert data == plain
+        selected = report(*options, "--source", "Codex", "--session", "PRIVATE_TAIL",
+                          "--model", steady, "--search", "PRIVATE_ARG")
+        assert selected["summary"]["threshold"]["calls"] == 2 and selected["summary"]["timed"] == 100
+        assert report(*options, "--model", "absent")["summary"]["threshold"]["calls"] is None
+        print(f"Command threshold text + JSON, Codex cargo test 1h, mean 120 ms, P95 100 ms, "
+              f">=1000ms: {steady} 2/100, {variable} 1/100, combined 3/200.", flush=True)
     with closing(sqlite3.connect(database)) as db, db:
         db.execute("DELETE FROM tool_calls WHERE session_id='PRIVATE_TAIL'")
 
@@ -653,6 +700,11 @@ def exercise_latency(profile, run, report, metrics):
     assert values(*SCOPE, "--search", "PRIVATE_NO_MATCH") == []
     assert values("--session", "edges") == [("rg", 6, 2, 100, 200), ("Unclassified", 2, 2, 0, 50)]
     assert values("--session", "many") == [("cargo check", 211, 211, 105, 200)]
+    zero = latency(*SCOPE, "--at-least-ms", "0")
+    assert [row["threshold"]["calls"] for row in zero["by_command"]] == [2, 1, None]
+    assert zero["summary"]["threshold"]["calls"] == zero["summary"]["timed"] == 3
+    session = latency("--session", "many", "--by-session", "--at-least-ms", "200")
+    assert session["by_command"][0]["by_session"][0]["threshold"]["calls"] == 11
     print("Passed command latency filters, zero, missing, empty, single, ties, fractional ranks, "
           "unclassified and excluded calls, privacy and incompatible options.", flush=True)
 

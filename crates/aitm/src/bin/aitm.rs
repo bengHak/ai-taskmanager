@@ -27,7 +27,7 @@ const TOOL_CALLS_HELP: &str = "Usage:
   aitm tool-calls [--source S] [--session ID] [--model NAME]
                   [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
                   [--tool NAME] [--canonical] [--status ST] [--limit N] [--offset N] [--oldest]
-  aitm tool-calls --stats [--canonical | --by-command [--failure-streaks | [--by-model | --by-session] [--latency | --outcomes]]]
+  aitm tool-calls --stats [--canonical | --by-command [--failure-streaks | [--by-model | --by-session] [--latency [--at-least-ms N] | --outcomes]]]
                   [--source S] [--session ID] [--model NAME]
                   [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
 --model matches the exact, case-sensitive model recorded on each call before paging
@@ -50,6 +50,9 @@ and summed elapsed milliseconds per label and overall. Unknown outcomes are coun
 separately. Totals sum measured spans, including overlaps, and can exceed wall time.
 Add --latency to --stats --by-command for P50 and P95 elapsed milliseconds per label.
 Combine with --by-model or --by-session for percentiles and timed counts per group.
+Add --at-least-ms N to --latency to count calls lasting at least N milliseconds
+out of timed calls per group, per command and overall. N is a nonnegative integer.
+No timed calls means unavailable (null in JSON). Requires the matching collector.
 These timings describe observed calls and do not establish the cause of a delay.
 Use all n timed calls after filters and before pagination, including zero. Each percentile
 is the value at rank ceil(p*n/100) in ascending order, starting at rank 1.
@@ -1210,6 +1213,8 @@ struct CommandStatsLine {
     #[serde(flatten)]
     latency: Option<tool_calls::commands::CommandLatency>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    threshold: Option<tool_calls::commands::LatencyThreshold>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     outcomes: Option<Box<tool_calls::commands::CommandOutcomes>>,
 }
 
@@ -1224,6 +1229,7 @@ impl CommandStatsLine {
             mean_elapsed_ms: metrics.mean_elapsed_ms,
             failure_streaks: metrics.failure_streaks,
             latency: metrics.latency,
+            threshold: metrics.threshold,
             outcomes: metrics.outcomes,
         }
     }
@@ -1247,6 +1253,13 @@ impl CommandStatsLine {
                 ms(latency.p50_elapsed_ms),
                 ms(latency.p95_elapsed_ms)
             );
+        }
+        if let Some(threshold) = &self.threshold {
+            let count = threshold.calls.map_or_else(
+                || "unavailable".into(),
+                |calls| format!("{calls}/{}", self.timed),
+            );
+            print!("  slow(>={}ms)={count}", threshold.at_least_ms);
         }
         if let Some(streaks) = self.failure_streaks {
             print!(
@@ -1295,6 +1308,7 @@ fn print_command_stats(
     let CommandOptions {
         failure_streaks,
         latency,
+        at_least_ms,
         outcomes,
         by_model,
         by_session,
@@ -1353,6 +1367,29 @@ fn print_command_stats(
         !by_session || report.by_session.is_some(),
         "--by-session requires the collector from the matching AITM package"
     );
+    if let Some(ms) = at_least_ms {
+        // Older collectors ignore unknown options. Check the summary even with no rows.
+        let complete = |row: &tool_calls::commands::CommandMetrics| {
+            row.threshold
+                .as_ref()
+                .is_some_and(|t| t.at_least_ms == ms && t.calls.is_some() == (row.timed > 0))
+        };
+        ensure!(
+            complete(&report.summary)
+                && report.by_command.iter().all(|(_, row)| complete(row))
+                && report
+                    .by_model
+                    .iter()
+                    .flat_map(|m| m.values().flatten())
+                    .all(|g| complete(&g.metrics))
+                && report
+                    .by_session
+                    .iter()
+                    .flat_map(|m| m.values().flatten())
+                    .all(|g| complete(&g.metrics)),
+            "--at-least-ms requires the collector from the matching AITM package"
+        );
+    }
     let summary = CommandStatsLine::new(report.summary);
     let rows: Vec<_> = report
         .by_command
@@ -1482,6 +1519,7 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut by_session = false;
     let mut failure_streaks = false;
     let mut latency = false;
+    let mut at_least_ms = None;
     let mut outcomes = false;
     let mut json_out = false;
     let mut ingest = false;
@@ -1538,6 +1576,17 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--by-session" => by_session = true,
             "--failure-streaks" => failure_streaks = true,
             "--latency" => latency = true,
+            "--at-least-ms" => {
+                ensure!(at_least_ms.is_none(), "specify --at-least-ms only once");
+                let value = args.next().context("missing --at-least-ms value")?;
+                at_least_ms = Some(
+                    value
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|n| i64::try_from(n).ok())
+                        .context("expected a nonnegative integer for --at-least-ms")?,
+                );
+            }
             "--outcomes" => outcomes = true,
             "--json" => json_out = true,
             "--ingest" => ingest = true,
@@ -1572,6 +1621,10 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
     ensure!(
         !outcomes || !(latency || failure_streaks),
         "--outcomes cannot be combined with --latency or --failure-streaks"
+    );
+    ensure!(
+        at_least_ms.is_none() || latency,
+        "--at-least-ms requires --stats --by-command --latency"
     );
     ensure!(
         !latency || (stats && by_command),
@@ -1701,6 +1754,7 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
                 CommandOptions {
                     failure_streaks,
                     latency,
+                    at_least_ms,
                     outcomes,
                     by_model,
                     by_session,

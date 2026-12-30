@@ -18,6 +18,8 @@ pub struct CommandOptions {
     pub failure_streaks: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub latency: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at_least_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub outcomes: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
