@@ -1,5 +1,7 @@
 //! Compare only the selected, verified Codex RPC windows for this account and plan.
-use super::{ReportedSampleSummary, format_interval, format_window_name, local_time};
+use super::{
+    ReportedSampleSummary, format_interval, format_window_name, local_time, upcoming_credits,
+};
 use crate::usage::quota_history::exhaustion_time;
 use chrono_tz::Tz;
 use serde::Serialize;
@@ -12,6 +14,7 @@ pub(super) struct LimitOutlook {
     selected_windows: usize,
     timezone: &'static str,
     checked_at_local: Option<String>,
+    banked_resets_expiring_by_estimate: Option<usize>,
     windows: Vec<LimitWindow>,
 }
 
@@ -52,6 +55,7 @@ impl LimitOutlook {
             selected_windows: sample.windows.len(),
             timezone: zone.name(),
             checked_at_local: local_time(Some(checked), zone),
+            banked_resets_expiring_by_estimate: None,
             windows: vec![],
         };
         // Other providers may have delayed rendering since verification.
@@ -128,6 +132,17 @@ impl LimitOutlook {
             }
             None => Status::Unavailable,
         };
+        // Compare once per account, even for tied windows. Use the same
+        // absolute second as the outlook, independent of display rounding.
+        if let Status::Estimated { estimated_at, .. } = result.status {
+            result.banked_resets_expiring_by_estimate =
+                upcoming_credits(sample, now).map(|credits| {
+                    credits
+                        .iter()
+                        .filter(|(_, expiry)| *expiry <= estimated_at)
+                        .count()
+                });
+        }
         result
     }
 
@@ -156,6 +171,12 @@ impl LimitOutlook {
             }
         };
         println!("    {description}");
+        if matches!(self.status, Status::Estimated { .. }) {
+            let count = self
+                .banked_resets_expiring_by_estimate
+                .map_or_else(|| "unavailable".into(), |n| n.to_string());
+            println!("    banked resets expiring by that estimate: {count}");
+        }
         for w in &self.windows {
             let scope = w.scope.as_deref().unwrap_or("Account");
             let name = format_window_name(Some(w.duration_minutes));
@@ -237,6 +258,46 @@ mod tests {
         let reached = sample(100., 0., 120);
         assert!(matches!(status(&reached, 119), Status::Reached));
         assert!(matches!(status(&reached, 120), Status::Unavailable));
+    }
+
+    #[test]
+    fn count_only_live_credits_through_the_first_estimated_second() {
+        use super::super::ReportedCreditSummary;
+        let mut current = sample(60., 10., 15600);
+        let credit = |offset| ReportedCreditSummary {
+            kind: None,
+            expires_at: Some(CHECKED + offset),
+            expired: false,
+        };
+        current.banked_resets = Some(4);
+        current.credits = Some(vec![
+            credit(-1),
+            credit(1),
+            credit(2),
+            credit(7199),
+            credit(7200),
+            credit(7201),
+            ReportedCreditSummary {
+                expired: true,
+                ..credit(7200)
+            },
+        ]);
+        let count = |s: &ReportedSampleSummary, delay| {
+            LimitOutlook::new(s, &[0], CHECKED + delay, chrono_tz::UTC)
+                .banked_resets_expiring_by_estimate
+        };
+        // Rendering one second after the check excludes the credit expiring now.
+        assert_eq!(count(&current, 1), Some(3));
+        assert_eq!(count(&current, 2), None); // balance no longer matches
+        assert_eq!(count(&current, 301), None);
+        current.windows[0]
+            .observed_change
+            .as_mut()
+            .unwrap()
+            .percentage_points_per_hour = Some(20.004);
+        assert_eq!(count(&current, 1), Some(2)); // +7199s despite the similar displayed pace
+        current.stale = true;
+        assert_eq!(count(&current, 1), None);
     }
 
     #[test]

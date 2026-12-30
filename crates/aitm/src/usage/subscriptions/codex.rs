@@ -393,7 +393,16 @@ pub(super) fn parse(
     {
         return Err(Failure::Unsupported);
     }
-    let (banked, credits) = parse_reset_credits(bank);
+    // The reset inventory can be stale independently of the quota windows.
+    let (banked, credits) = if is_stale(bank)
+        || bank["credits"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(is_stale))
+    {
+        (None, None)
+    } else {
+        parse_reset_credits(bank)
+    };
     let plan = plan.or_else(|| label(v.pointer("/rateLimits/planType")));
     Ok(CodexRead {
         keys,

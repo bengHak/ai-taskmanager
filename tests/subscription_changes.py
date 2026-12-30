@@ -33,10 +33,16 @@ def exercise_subscription_changes(cli, env):
         assert all(secret not in raw for secret in ["fixture-", "account_key", env["AITM_HOME"], *keys])
         return result.stdout.decode()
 
+    count_key = "banked_resets_expiring_by_estimate"
+    count_label = "banked resets expiring by that estimate: "
+
     def report(*args, **overrides):
         doc = json.loads(run("--json", *args, **overrides))
         section, = doc["providers"]
         assert doc["version"] == 1 and section["provider"] == "codex" and not section["failure"]
+        outlook = section["reported"]["limit_outlook"]
+        if outlook["status"] != "estimated":
+            assert outlook[count_key] is None, outlook
         return section["reported"]
 
     def unavailable(*args, **overrides):
@@ -212,6 +218,53 @@ def exercise_subscription_changes(cli, env):
             stamp = datetime.fromtimestamp(at, timezone(timedelta(hours=9)))
             return f"{stamp:%Y-%m-%d %H:%M:%S} +09:00"
 
+        # Hold the provider balance, nearest expiry, daily count and both
+        # scheduled comparisons fixed while crossing the first estimate.
+        start = int(time.time())
+
+        def credit(minutes):
+            return dict(status="available", resetType="normal", id=f"fixture-{minutes}",
+                        expiresAt=start + minutes * 60 if minutes is not None else None)
+
+        def check_expiries(minutes, expected, *, window=None, tied=False, stale=False):
+            bank = dict(availableCount=2, credits=[credit(-1), *(credit(m) for m in minutes)])
+            if stale:
+                bank["freshness"] = dict(stale=True)
+            args = ["--window", window] if window else []
+            prior = 50 if tied else 55
+            seed_pair(50, prior)
+            text = run(*args, rateLimitResetCredits=bank)
+            value = str(expected) if expected is not None else "unavailable"
+            line = count_label + value
+            assert [row.strip() for row in text.splitlines() if count_label in row] == [line], text
+            assert "if the observed pace continues" in text
+            assert text.count("] resets ") == (2 if tied else 1)
+            seed_pair(50, prior)
+            current = report(*args, rateLimitResetCredits=bank)
+            outlook = current["limit_outlook"]
+            assert outlook["status"] == "estimated" and outlook[count_key] == expected, outlook
+            seconds = 14400 if window == "weekly" else 7200
+            assert seconds <= outlook["seconds_from_check"] < seconds + 160, outlook
+            assert len(outlook["windows"]) == (2 if tied else 1)
+            if expected is not None:
+                assert current["banked_resets"] == current["banked_resets_expiring_next_24h"] == 2
+                assert current["next_banked_expiry"]["expires_at"] == start + minutes[0] * 60
+                assert f"next banked reset expiry: {local(start + minutes[0]*60)} · 1 (#2)" in text
+                assert "banked resets expiring in the next 24 hours: 2" in text
+                assert text.count("banked resets expiring before reset: 2 (#2, #3)") == (1 if window else 2)
+            print(f"Codex {window or 'all'} {minutes} min, tied={tied}, stale={stale}, "
+                  f"estimate +{outlook['seconds_from_check']}s, text {line}, "
+                  f"JSON {json.dumps({count_key: outlook[count_key]})}", flush=True)
+
+        check_expiries((60, 180), 1)
+        check_expiries((60, 90), 2)
+        check_expiries((60, 180), 1, tied=True)
+        check_expiries((60, 180), 1, window="5h")
+        check_expiries((60, 180), 2, window="weekly")
+        check_expiries((180, 240), 0)
+        check_expiries((60, None), None)
+        check_expiries((60, 180), None, stale=True)
+
         for a, b, expected in [(50, 55, [300]), (55, 50, [10080]), (50, 50, [300, 10080])]:
             at = seed_pair(a, b)
             current = report()
@@ -220,7 +273,7 @@ def exercise_subscription_changes(cli, env):
             assert 7200 <= estimate - checked < 7280
             outlook = current["limit_outlook"]
             assert outlook["status"] == "estimated" and outlook["timezone"] == "Asia/Seoul", outlook
-            assert outlook["basis"] == "observed_pace"
+            assert outlook["basis"] == "observed_pace" and outlook[count_key] == 0
             assert outlook["assessed_windows"] == outlook["selected_windows"] == 2
             assert outlook["checked_at_local"] == local(checked)
             assert outlook["estimated_at"] == estimate and outlook["estimated_at_local"] == local(estimate)
@@ -285,7 +338,7 @@ def exercise_subscription_changes(cli, env):
         db.execute("DELETE FROM quota_snapshots WHERE account_key IN (?,?)", keys)
         text = run()
         assert "already at 100% when checked" in text and text.count("] resets ") == 2
-        assert "if the observed pace continues" not in text
+        assert "if the observed pace continues" not in text and count_label not in text
         for invalid in [dict(short, stale=True), dict(short, resetsAt=int(time.time()) - 1),
                         dict(short, resetsAt=None), dict(short, resetsAt=int(time.time()) + 18060)]:
             assert report(*only_short, rateLimits=dict(bucket, primary=invalid))["limit_outlook"]["status"] == "unavailable"

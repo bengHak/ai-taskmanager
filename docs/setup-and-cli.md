@@ -158,6 +158,10 @@ Before starting a long task, check the **limit outlook**. A verified window alre
 
 For example, both windows are 60% used with at least 4 hours 15 minutes left until each resets. Over the last 30 minutes, the 5h window rose by 10 percentage points and the weekly window by 5. At those rates, the **5h** window could reach 100% in **2 hours** and the weekly window in 4. Swap the increases and **weekly** comes first in **2 hours**. A different workload could change the outcome.
 
+The outlook counts banked resets expiring after the report time through that earliest estimate, inclusive. With a 2-hour estimate, expiries in 1 and 3 hours give **1**. Move the second expiry to 90 minutes and the count becomes **2**. Each credit counts once across tied windows. Changing `--window` can change the estimate and count. Scheduled resets stay separate.
+
+In `--json`, `providers[].reported.limit_outlook.banked_resets_expiring_by_estimate` is `0` when no credit expires in that interval and `null` without an estimate or a complete, fresh credit inventory. Only the provider can confirm whether you can redeem a reset.
+
 Check how many selected windows were assessed. Missing or stale data, an ambiguous account or limit, a changed plan or reset, or too short an interval can leave a window out. The estimate compares only assessed windows. A flat rate or a crossing at or after reset produces no forecast. The CLI reports no crossing before reset only when it can assess every selected window.
 
 In `--json`, `providers[].reported.limit_outlook` gives `status` (`reached`, `estimated`, `no_crossing_before_reset` or `unavailable`), `assessed_windows`, `selected_windows`, `timezone` and `checked_at_local`. Only estimates include `basis` (`observed_pace`), `estimated_at` (Unix seconds), `estimated_at_local` and `seconds_from_check` relative to the provider’s `checked_at`. The `windows` list links each reached or earliest estimated limit to its `window_key` and reset time. A reached limit was already at 100% when checked. Its exact crossing time is unknown.

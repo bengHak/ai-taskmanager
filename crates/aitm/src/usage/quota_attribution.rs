@@ -1856,7 +1856,8 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
                      at the provider check. The budget is neither a provider limit nor a forecast.\n\
                      The limit outlook shows verified limits already reached, or the earliest\n\
                      estimated time to 100% before reset if the observed pace continues.\n\
-                     Only assessed windows are compared. Tied estimates are listed together."
+                     Only assessed windows are compared. Tied estimates are listed together.\n\
+                     Banked resets expiring by that estimate count once, including exact ties."
                 );
                 return Ok(());
             }
