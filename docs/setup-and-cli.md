@@ -74,6 +74,20 @@ Each live, unpaused session counts once, even with overlapping runs. A current w
 
 Add `--json` for `running_sessions`, `waiting_sessions` and `reasons` both overall and in each entry of `groups`. Missing or hidden models appear as `unreported` (JSON `null`). An empty snapshot gives zeros and no groups. If the snapshot is unavailable, the command exits with an error and prints no counts.
 
+### Find approvals that have waited five minutes
+
+Run `aitm snapshot --live-models --min-wait-seconds 300`. Both models below have an approval open and another session running. Only A has an approval at least five minutes old. To find it, run `aitm snapshot --waiting-sessions --provider Codex --model A --wait-reason approval --wait-age`.
+
+```text
+Live sessions now: 4  running=2  waiting=2  approval=2 input=0 other=0 unreported=0  at least 300s: approval=1 input=0
+  Codex  model="A"  running=1  waiting=1  approval=1 input=0 other=0 unreported=0  at least 300s: approval=1 input=0
+  Codex  model="B"  running=1  waiting=1  approval=1 input=0 other=0 unreported=0  at least 300s: approval=0 input=0
+```
+
+The live totals and threshold counts use one snapshot and one clock reading. The minimum includes the exact boundary. Missing timing evidence (`unknown`) and inconsistent or future timestamps (`invalid`) appear beside the affected count and never qualify, even at zero seconds. Only approvals and input requests have wait timing.
+
+With `--json`, the report and each group include `wait_threshold` with `min_wait_ms` and separate `approval` and `input` counts. Each has `at_least`, `unknown` and `invalid` fields.
+
 ### Find which sessions added the most fresh input or output
 
 When two sessions each grow by 500 tokens, one might add 400 fresh input tokens and 100 output tokens while the other adds 100 fresh input and 400 output. To see which context or responses to review first, compare one provider and model from Usage.

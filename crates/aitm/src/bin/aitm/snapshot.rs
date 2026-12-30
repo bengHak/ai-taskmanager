@@ -12,7 +12,7 @@ use std::{
 };
 
 const HELP: &str =
-    "Usage: aitm snapshot [--live-models | --live-sessions [--provider NAME] [--model NAME] [--wait-age] | --running-models | --running-sessions | (--waiting-models [--min-wait-seconds N] | --waiting-sessions) [--provider NAME] [--model NAME] [--wait-reason approval|input] [--wait-age]] [--json]
+    "Usage: aitm snapshot [--live-models [--min-wait-seconds N] | --live-sessions [--provider NAME] [--model NAME] [--wait-age] | --running-models | --running-sessions | (--waiting-models [--min-wait-seconds N] | --waiting-sessions) [--provider NAME] [--model NAME] [--wait-reason approval|input] [--wait-age]] [--json]
 Print the full collector snapshot as JSON by default.
   --live-models       Count running sessions, approvals and input requests
                       together by provider and current model in one snapshot.
@@ -27,9 +27,11 @@ Print the full collector snapshot as JSON by default.
                       (or private reference). Search Monitor by ID.
   --waiting-models    Count waiting sessions by provider, model and reason.
   --min-wait-seconds N
-                      With --waiting-models, count measured waits of at least N
-                      whole seconds. Use 0 to include all measured waits.
-                      Show timing coverage before applying the minimum.
+                      With --live-models, keep all counts and show approvals and
+                      input requests waiting at least N seconds in each group.
+                      With --waiting-models, filter to waits of at least N seconds
+                      and show timing coverage before applying the minimum.
+                      Only measured waits qualify, even at 0 seconds.
   --waiting-sessions  List each waiting session with its provider, model, ID
                       (or private reference) and reason. Search Monitor by ID.
   --wait-reason REASON
@@ -135,8 +137,10 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     if scope.wait_reason.is_some() && !waiting {
         anyhow::bail!("--wait-reason requires --waiting-sessions or --waiting-models.\n{HELP}");
     }
-    if scope.min_wait_ms.is_some() && !matches!(mode, Some(Mode::Models(View::Waiting))) {
-        anyhow::bail!("--min-wait-seconds requires --waiting-models.\n{HELP}");
+    if scope.min_wait_ms.is_some()
+        && !matches!(mode, Some(Mode::Models(View::Waiting) | Mode::LiveModels))
+    {
+        anyhow::bail!("--min-wait-seconds requires --waiting-models or --live-models.\n{HELP}");
     }
     if (scope.provider.is_some() || scope.model.is_some() || scope.wait_age)
         && !waiting
@@ -167,7 +171,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         })?;
     let now = chrono::Utc::now().timestamp_millis();
     let report = match mode {
-        Mode::LiveModels => return live_models(&snapshot, now).print(json),
+        Mode::LiveModels => return live_models(&snapshot, now, scope.min_wait_ms).print(json),
         Mode::Sessions(filter) => {
             return session_report(&snapshot, now, filter, &scope).print(json);
         }
@@ -425,7 +429,7 @@ fn summarize<'a>(
             .map(|reason| WaitAge::for_session(row.session, reason, now));
         if let (Some(filter), Some(age)) = (&mut wait_filter, age) {
             filter.before.record(age);
-            if !matches!(age, WaitAge::Measured(Reverse(ms)) if ms >= filter.min_wait_ms) {
+            if !age.reaches(filter.min_wait_ms) {
                 continue;
             }
         }
@@ -489,6 +493,47 @@ struct LiveCounts {
     running_sessions: usize,
     waiting_sessions: usize,
     reasons: Reasons,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wait_threshold: Option<WaitThreshold>,
+}
+
+#[derive(Default, Serialize)]
+struct WaitThreshold {
+    min_wait_ms: i64,
+    approval: TimedRequests,
+    input: TimedRequests,
+}
+
+#[derive(Default, Serialize)]
+struct TimedRequests {
+    at_least: usize,
+    unknown: usize,
+    invalid: usize,
+}
+
+impl WaitThreshold {
+    fn record(&mut self, reason: &str, age: WaitAge) {
+        let counts = match reason {
+            "approval" => &mut self.approval,
+            "input" => &mut self.input,
+            _ => return,
+        };
+        match age {
+            WaitAge::Measured(_) => counts.at_least += usize::from(age.reaches(self.min_wait_ms)),
+            WaitAge::Unknown => counts.unknown += 1,
+            WaitAge::Invalid => counts.invalid += 1,
+        }
+    }
+}
+
+impl fmt::Display for TimedRequests {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.at_least)?;
+        if self.unknown + self.invalid > 0 {
+            write!(f, " (unknown={} invalid={})", self.unknown, self.invalid)?;
+        }
+        Ok(())
+    }
 }
 
 impl LiveCounts {
@@ -515,7 +560,17 @@ impl fmt::Display for LiveCounts {
             f,
             "running={}  waiting={}  {}",
             self.running_sessions, self.waiting_sessions, self.reasons
-        )
+        )?;
+        if let Some(t) = &self.wait_threshold {
+            write!(
+                f,
+                "  at least {}s: approval={} input={}",
+                t.min_wait_ms / 1000,
+                t.approval,
+                t.input
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -535,21 +590,36 @@ struct LiveGroup<'a> {
     counts: LiveCounts,
 }
 
-fn live_models(snapshot: &Snapshot, now: i64) -> LiveModels<'_> {
-    let mut totals = LiveCounts::default();
+fn live_models(snapshot: &Snapshot, now: i64, min_wait_ms: Option<i64>) -> LiveModels<'_> {
+    let counts = || LiveCounts {
+        wait_threshold: min_wait_ms.map(|min_wait_ms| WaitThreshold {
+            min_wait_ms,
+            ..WaitThreshold::default()
+        }),
+        ..LiveCounts::default()
+    };
+    let mut totals = counts();
     let mut groups = BTreeMap::new();
     // Use the same public labels as --live-sessions, even without filters.
     let scope = SessionOptions::default();
     for row in live_sessions(snapshot, now, None, Some(&scope)) {
-        totals.record(row.reason);
         let group = groups
             .entry((row.provider, row.model))
             .or_insert_with(|| LiveGroup {
                 provider: row.provider,
                 model: row.model,
-                counts: LiveCounts::default(),
+                counts: counts(),
             });
-        group.counts.record(row.reason);
+        let timed = row
+            .reason
+            .filter(|_| min_wait_ms.is_some())
+            .map(|reason| (reason, WaitAge::for_session(row.session, reason, now)));
+        for counts in [&mut totals, &mut group.counts] {
+            counts.record(row.reason);
+            if let (Some(threshold), Some((reason, age))) = (&mut counts.wait_threshold, timed) {
+                threshold.record(reason, age);
+            }
+        }
     }
     LiveModels {
         scope: "now",
@@ -588,6 +658,10 @@ enum WaitAge {
 }
 
 impl WaitAge {
+    fn reaches(self, minimum_ms: i64) -> bool {
+        matches!(self, Self::Measured(Reverse(ms)) if ms >= minimum_ms)
+    }
+
     fn for_session(session: &Session, reason: &str, now: i64) -> Self {
         let Some((id, run)) = session.current_run() else {
             return Self::Unknown;
@@ -779,6 +853,15 @@ mod tests {
             assert_eq!(report["waiting_sessions"], matches);
             assert_eq!(report["reasons"]["approval"], matches);
             assert_eq!(report["groups"][0]["sessions"], matches);
+            let live = serde_json::to_value(live_models(&snapshot, now, Some(300_000))).unwrap();
+            assert_eq!(live["waiting_sessions"], 7);
+            let threshold = serde_json::json!({
+                "min_wait_ms": 300_000,
+                "approval": {"at_least": matches, "unknown": 1, "invalid": 2},
+                "input": {"at_least": 1, "unknown": 0, "invalid": 0}
+            });
+            assert_eq!(live["wait_threshold"], threshold);
+            assert_eq!(live["groups"][0]["wait_threshold"], threshold);
             assert_eq!(
                 report["wait_filter"],
                 serde_json::json!({
@@ -798,6 +881,12 @@ mod tests {
             .sessions
             .push(request("new", "approval", Some(now)));
         assert_eq!(count(&snapshot, 0)["waiting_sessions"], 1);
+        let live = live_models(&snapshot, now, Some(0));
+        let approval = &live.totals.wait_threshold.as_ref().unwrap().approval;
+        assert_eq!(
+            (approval.at_least, approval.unknown, approval.invalid),
+            (1, 1, 2)
+        );
         let below = count(&snapshot, 1000);
         assert_eq!(below["waiting_sessions"], 0);
         assert_eq!(below["wait_filter"]["before"]["oldest_wait_ms"], 0);
@@ -920,14 +1009,14 @@ mod tests {
             );
             let combined = session_report(&snapshot, 45_001, None, &all);
             assert_eq!(combined.sessions.len(), 1);
-            let models = serde_json::to_value(live_models(&snapshot, 45_001)).unwrap();
+            let models = serde_json::to_value(live_models(&snapshot, 45_001, None)).unwrap();
             assert_eq!(models[field], 1);
             assert_eq!(models["groups"][0][field], 1);
             assert_eq!(
                 models["groups"][0]["reasons"]["unreported"],
                 usize::from(view == View::Waiting)
             );
-            assert!(live_models(&snapshot, 45_002).groups.is_empty());
+            assert!(live_models(&snapshot, 45_002, None).groups.is_empty());
             assert_eq!(
                 session_report(&snapshot, 45_001, None, &codex)
                     .sessions

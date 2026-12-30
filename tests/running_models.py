@@ -63,6 +63,7 @@ def exercise_running_models(cli, daemon, env):
                 ("--waiting-sessions", *SCOPE, "--wait-reason", "approval", "--wait-age"),
                 ("--waiting-models", *SCOPE, "--wait-reason", "approval", "--wait-age"),
                 ("--waiting-models", "--min-wait-seconds", "300"),
+                ("--live-models", "--min-wait-seconds", "300"),
             ]:
                 for options in ((), ("--json",)):
                     result = run("snapshot", *report, *options, check=False)
@@ -74,9 +75,10 @@ def exercise_running_models(cli, daemon, env):
                        (*REPORTS, "--provider", "--model", "--wait-age", "--wait-reason", "--min-wait-seconds"))
         for values in [(), ("",), ("PRIVATE",), ("--json",), ("-1",), ("+1",), ("0.5",),
                        ("9223372036854776",), ("1", "--min-wait-seconds", "2")]:
-            invalid = run("snapshot", "--waiting-models", "--min-wait-seconds", *values, check=False)
-            assert invalid.returncode and not invalid.stdout and b"--min-wait-seconds" in invalid.stderr
-        for report in [()] + [(flag,) for flag in REPORTS if flag != "--waiting-models"]:
+            for flag in ("--waiting-models", "--live-models"):
+                invalid = run("snapshot", flag, "--min-wait-seconds", *values, check=False)
+                assert invalid.returncode and not invalid.stdout and b"--min-wait-seconds" in invalid.stderr
+        for report in [()] + [(flag,) for flag in REPORTS if flag not in ("--waiting-models", "--live-models")]:
             invalid = run("snapshot", *report, "--min-wait-seconds", "0", check=False)
             assert invalid.returncode and not invalid.stdout and b"requires --waiting-models" in invalid.stderr
         for flag in ("--provider", "--model"):
@@ -706,11 +708,82 @@ def check_snapshots(run, db):
     assert untimed["waiting_sessions"] == 2 and len(untimed["groups"]) == 1, untimed
     assert untimed["groups"][0]["wait_age"] == dict(oldest_wait_ms=None, measured=0, unknown=1, invalid=1)
     assert run(*grouped).stdout.rstrip().endswith(b"oldest=unavailable measured=0/2 unknown=1 invalid=1")
+    # Even a zero minimum requires evidence. Neither of these waits is measured.
+    args = ("snapshot", "--live-models", "--min-wait-seconds", "0")
+    live = json.loads(run(*args, "--json").stdout)
+    group, = live["groups"]
+    assert live["running_sessions"] == 0 and live["waiting_sessions"] == 2
+    assert group["wait_threshold"] == live["wait_threshold"] == dict(
+        min_wait_ms=0, approval=dict(at_least=0, unknown=0, invalid=1),
+        input=dict(at_least=0, unknown=1, invalid=0))
+    lines = run(*args).stdout.decode().splitlines()
+    assert len(lines) == 2 and all(line.endswith(
+        "at least 0s: approval=0 (unknown=0 invalid=1) input=0 (unknown=1 invalid=0)") for line in lines)
+    with db:
+        db.execute("DELETE FROM sessions")
+    now = snapshot_clock_ms()
+    check_live_threshold(run, save, session, waiting, now)
     with db:
         db.execute("DELETE FROM sessions")
     check_model_ages(run, save, waiting, snapshot_clock_ms())
     check_minimum_wait(run, save, waiting)
     print("Wait ages passed: missing and future timestamps, paused, stale, idle and ended exclusions.", flush=True)
+
+
+def check_live_threshold(run, save, session, waiting, now):
+    args = ("snapshot", "--live-models", "--min-wait-seconds", "300")
+
+    def threshold(approval, inputs):
+        return dict(min_wait_ms=300_000, approval=dict(at_least=approval, unknown=0, invalid=0),
+                    input=dict(at_least=inputs, unknown=0, invalid=0))
+
+    def request(provider, model, reason, seconds):
+        mark = dict(run="PRIVATE_RUN_0", phase="Waiting", at=now - seconds * 1000, call="", evidence="PRIVATE")
+        return waiting(provider, model + reason, model, reason, marks=[mark])
+
+    empty = json.loads(run(*args, "--json").stdout)
+    assert not empty["groups"] and empty["wait_threshold"] == threshold(0, 0)
+    save(*(session("Codex", model, model, "Generating", "Tool") for model in ("A", "B")),
+         session("Codex", "done", "PRIVATE", "Completed"),
+         session("Codex", "idle", "PRIVATE", "Inactive"),
+         request("Hermes", "PRIVATE", "approval", 600),
+         session("Codex", "unobserved", "PRIVATE", "Generating", observers={}))
+    for ages, matches in [((600, 60), (1, 0)), ((60, 600), (0, 1))]:
+        save(*(request("Codex", model, "approval", age) for model, age in zip("AB", ages, strict=True)))
+        # v0.1.149 has identical live counts on both sides of this swap.
+        for flags, digest in [((), "c02f60d8901d54c368ac9daea9fad1c96b93de9a728ae20d5e4ccd9dffc9ba66"),
+                              (("--json",), "361fe3d7d63bb19d97bc85429732b6e74071c25042c1dd8a5fea87d73972b9df")]:
+            raw = run("snapshot", "--live-models", *flags).stdout
+            assert hashlib.sha256(raw).hexdigest() == digest
+            result = run(*args, *flags).stdout
+            if flags:
+                expected = json.loads(raw)
+                expected["wait_threshold"] = threshold(1, 0)
+                for group, count in zip(expected["groups"], matches, strict=True):
+                    group["wait_threshold"] = threshold(count, 0)
+                assert json.loads(result) == expected, result
+            else:
+                assert result.decode().splitlines() == [
+                    f"{line}  at least 300s: approval={count} input=0"
+                    for line, count in zip(raw.decode().splitlines(), (1, *matches), strict=True)]
+        print(f"Live models text and JSON: A/B running=1 each, approval=1 each, ages={ages}s, "
+              f"approvals at least 300s={matches}, v0.1.149 default digests matched.", flush=True)
+
+    row = request("Codex", "A", "user_input", 600)
+    for model in ("A", "B"):
+        row["local"]["model"] = model
+        save(row, request("Claude Code", "A", "input", 60))
+        report = json.loads(run(*args, "--json").stdout)
+        assert report["wait_threshold"] == threshold(1, 1)
+        assert report["running_sessions"] == 2 and report["waiting_sessions"] == 4
+        assert [(g["provider"], g["model"], g["reasons"]["input"], g["wait_threshold"])
+                for g in report["groups"]] == [
+                    ("Claude Code", "A", 1, threshold(0, 0)),
+                    ("Codex", "A", int(model == "A"), threshold(0, int(model == "A"))),
+                    ("Codex", "B", int(model == "B"), threshold(1, int(model == "B")))]
+        assert run(*args).stdout.decode().splitlines()[0].endswith("at least 300s: approval=1 input=1")
+    print("Live model threshold passed for inputs, model changes, separate providers, unknown and invalid "
+          "ages, overlapping runs, paused, idle, finished and unobserved sessions.", flush=True)
 
 
 def check_wait_ages(run, save, now):
