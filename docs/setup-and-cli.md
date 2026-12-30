@@ -76,7 +76,7 @@ Add `--json` for `running_sessions`, `waiting_sessions` and `reasons` both overa
 
 ### Find approvals that have waited five minutes
 
-Run `aitm snapshot --live-models --min-wait-seconds 300`. Both models below have an approval open and another session running. Only A has an approval at least five minutes old. To find it, run `aitm snapshot --waiting-sessions --provider Codex --model A --wait-reason approval --wait-age`.
+Run `aitm snapshot --live-models --min-wait-seconds 300`. Both models below have an approval open and another session running. Only A has an approval at least five minutes old. To list only qualifying approvals, run `aitm snapshot --waiting-sessions --provider Codex --model A --wait-reason approval --min-wait-seconds 300 --wait-age`.
 
 ```text
 Live sessions now: 4  running=2  waiting=2  approval=2 input=0 other=0 unreported=0  at least 300s: approval=1 input=0
@@ -124,11 +124,19 @@ To review only outstanding approvals for one provider and model, run `aitm snaps
 
 Use the reason filter with `--waiting-sessions` or `--waiting-models`. It matches only the displayed reason of the current wait. Older waits in the same session, other reasons and unreported reasons are excluded. Provider and model filters are optional and case-sensitive. Text and JSON count only matching sessions. If nothing matches, the count is zero. If the collector is unavailable, the command exits with an error and no count.
 
-### Count requests waiting at least five minutes
+### Count and list requests waiting at least five minutes
 
 Run `aitm snapshot --waiting-models --wait-reason approval --min-wait-seconds 300`. Approvals open for 299, 300 and 301 seconds give a count of two. Use `--wait-reason input` for input requests or omit the reason to count both. Narrow the report with `--provider` and `--model`.
 
-The minimum accepts whole seconds, including zero. AITM compares elapsed milliseconds at one instant. Only measured waits at or above the minimum count toward the total and model groups. **Before minimum wait** shows timing coverage for the selected provider, model and reason, even when nothing matches. For example, `measured=3/6 unknown=1 invalid=2` means three requests could be timed and three were excluded because their start times were missing or unreliable.
+To find the individual sessions, keep the same filters and switch to `--waiting-sessions`. For example, this command lists the 301-second and 300-second approvals, oldest first, and leaves out the 299-second approval.
+
+```sh
+aitm snapshot --waiting-sessions --wait-reason approval --min-wait-seconds 300 --wait-age
+```
+
+Omit `--wait-age` to keep the usual session order and hide individual durations. Each command takes a fresh snapshot, so requests can change or cross the threshold between calls.
+
+The minimum accepts whole seconds, including zero. AITM compares elapsed milliseconds at one instant. Only measured waits at or above the minimum appear in the total, model groups or session list. **Before minimum wait** shows timing coverage for the selected provider, model and reason, even when nothing matches. For example, `measured=3/6 unknown=1 invalid=2` means three requests could be timed and three were excluded because their start times were missing or unreliable.
 
 With `--json`, read `waiting_sessions` for the count, `wait_filter.min_wait_ms` for the minimum and `wait_filter.before` for coverage. Add `--wait-age` to rank matching groups by oldest wait.
 

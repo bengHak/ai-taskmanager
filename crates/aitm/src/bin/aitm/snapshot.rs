@@ -12,7 +12,7 @@ use std::{
 };
 
 const HELP: &str =
-    "Usage: aitm snapshot [--live-models [--min-wait-seconds N] | --live-sessions [--provider NAME] [--model NAME] [--wait-age] | --running-models | --running-sessions | (--waiting-models [--min-wait-seconds N] | --waiting-sessions) [--provider NAME] [--model NAME] [--wait-reason approval|input] [--wait-age]] [--json]
+    "Usage: aitm snapshot [--live-models [--min-wait-seconds N] | --live-sessions [--provider NAME] [--model NAME] [--wait-age] | --running-models | --running-sessions | (--waiting-models | --waiting-sessions) [--min-wait-seconds N] [--provider NAME] [--model NAME] [--wait-reason approval|input] [--wait-age]] [--json]
 Print the full collector snapshot as JSON by default.
   --live-models       Count running sessions, approvals and input requests
                       together by provider and current model in one snapshot.
@@ -29,8 +29,8 @@ Print the full collector snapshot as JSON by default.
   --min-wait-seconds N
                       With --live-models, keep all counts and show approvals and
                       input requests waiting at least N seconds in each group.
-                      With --waiting-models, filter to waits of at least N seconds
-                      and show timing coverage before applying the minimum.
+                      With --waiting-models or --waiting-sessions, show only waits
+                      of at least N seconds and timing coverage before filtering.
                       Only measured waits qualify, even at 0 seconds.
   --waiting-sessions  List each waiting session with its provider, model, ID
                       (or private reference) and reason. Search Monitor by ID.
@@ -137,10 +137,10 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     if scope.wait_reason.is_some() && !waiting {
         anyhow::bail!("--wait-reason requires --waiting-sessions or --waiting-models.\n{HELP}");
     }
-    if scope.min_wait_ms.is_some()
-        && !matches!(mode, Some(Mode::Models(View::Waiting) | Mode::LiveModels))
-    {
-        anyhow::bail!("--min-wait-seconds requires --waiting-models or --live-models.\n{HELP}");
+    if scope.min_wait_ms.is_some() && !waiting && !matches!(mode, Some(Mode::LiveModels)) {
+        anyhow::bail!(
+            "--min-wait-seconds requires --waiting-models, --waiting-sessions or --live-models.\n{HELP}"
+        );
     }
     if (scope.provider.is_some() || scope.model.is_some() || scope.wait_age)
         && !waiting
@@ -187,17 +187,11 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             Totals::Waiting {
                 waiting_sessions,
                 reasons,
-            } => {
-                if let Some(filter) = report.wait_filter {
-                    println!(
-                        "Waiting sessions now (at least {}s): {waiting_sessions}  {reasons}",
-                        filter.min_wait_ms / 1000
-                    );
-                    println!("Before minimum wait: {}", filter.before);
-                } else {
-                    println!("Waiting sessions now: {waiting_sessions}  {reasons}");
-                }
-            }
+            } => print_waiting(
+                waiting_sessions,
+                Some(&reasons),
+                report.wait_filter.as_ref(),
+            ),
         }
         for group in report.groups {
             let model = model_label(group.model);
@@ -230,6 +224,28 @@ struct Report<'a> {
 struct WaitFilter {
     min_wait_ms: i64,
     before: GroupAge,
+}
+
+impl WaitFilter {
+    fn new(min_wait_ms: i64) -> Self {
+        Self {
+            min_wait_ms,
+            before: GroupAge::default(),
+        }
+    }
+}
+
+fn print_waiting(count: usize, reasons: Option<&Reasons>, filter: Option<&WaitFilter>) {
+    let suffix = reasons.map_or_else(String::new, |r| format!("  {r}"));
+    if let Some(filter) = filter {
+        println!(
+            "Waiting sessions now (at least {}s): {count}{suffix}",
+            filter.min_wait_ms / 1000
+        );
+        println!("Before minimum wait: {}", filter.before);
+    } else {
+        println!("Waiting sessions now: {count}{suffix}");
+    }
 }
 
 #[derive(Serialize)]
@@ -405,6 +421,30 @@ fn live_sessions<'a>(
     })
 }
 
+// Both reports measure each scoped wait once. Filtering alone must not
+// expose ages or change the default order of the remaining session rows.
+fn filter_waits<'a>(
+    rows: impl Iterator<Item = LiveSession<'a>>,
+    now: i64,
+    show_age: bool,
+    wait_filter: &mut Option<WaitFilter>,
+) -> impl Iterator<Item = (LiveSession<'a>, Option<WaitAge>)> {
+    rows.filter_map(move |row| {
+        let age = row
+            .reason
+            .filter(|_| show_age || wait_filter.is_some())
+            .map(|reason| WaitAge::for_session(row.session, reason, now));
+        if let Some(filter) = wait_filter {
+            let age = age?;
+            filter.before.record(age);
+            if !age.reaches(filter.min_wait_ms) {
+                return None;
+            }
+        }
+        Some((row, age.filter(|_| show_age)))
+    })
+}
+
 fn summarize<'a>(
     snapshot: &'a Snapshot,
     now: i64,
@@ -414,25 +454,13 @@ fn summarize<'a>(
     let mut counts = BTreeMap::new();
     let mut reasons = Reasons::default();
     let mut total = 0;
-    let mut wait_filter = options.min_wait_ms.map(|min_wait_ms| WaitFilter {
-        min_wait_ms,
-        before: GroupAge::default(),
-    });
+    let mut wait_filter = options.min_wait_ms.map(WaitFilter::new);
     let scope = (*options != SessionOptions::default()).then_some(options);
-    for row in live_sessions(snapshot, now, Some(view), scope) {
+    let rows = live_sessions(snapshot, now, Some(view), scope);
+    for (row, age) in filter_waits(rows, now, options.wait_age, &mut wait_filter) {
         let LiveSession {
             provider, model, ..
         } = row;
-        let age = row
-            .reason
-            .filter(|_| options.wait_age || wait_filter.is_some())
-            .map(|reason| WaitAge::for_session(row.session, reason, now));
-        if let (Some(filter), Some(age)) = (&mut wait_filter, age) {
-            filter.before.record(age);
-            if !age.reaches(filter.min_wait_ms) {
-                continue;
-            }
-        }
         total += 1;
         let group = counts.entry((provider, model)).or_insert_with(|| Group {
             provider,
@@ -476,6 +504,8 @@ struct SessionReport<'a> {
     scope: &'static str,
     #[serde(flatten)]
     count: SessionCount,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wait_filter: Option<WaitFilter>,
     sessions: Vec<SessionRow<'a>>,
 }
 
@@ -727,13 +757,12 @@ fn session_report<'a>(
     filter: Option<View>,
     scope: &SessionOptions,
 ) -> SessionReport<'a> {
-    let mut sessions: Vec<_> = live_sessions(snapshot, now, filter, Some(scope))
-        .map(|row| SessionRow {
+    let mut wait_filter = scope.min_wait_ms.map(WaitFilter::new);
+    let rows = live_sessions(snapshot, now, filter, Some(scope));
+    let mut sessions: Vec<_> = filter_waits(rows, now, scope.wait_age, &mut wait_filter)
+        .map(|(row, wait_age)| SessionRow {
             status: filter.is_none().then_some(row.view),
-            wait_age: row
-                .reason
-                .filter(|_| scope.wait_age)
-                .map(|r| WaitAge::for_session(row.session, r, now)),
+            wait_age,
             provider: row.provider,
             model: row.model,
             identifier: session_identifier(
@@ -758,6 +787,7 @@ fn session_report<'a>(
                 SessionCount::Live(counts)
             }
         },
+        wait_filter,
         sessions,
     }
 }
@@ -769,7 +799,9 @@ impl SessionReport<'_> {
         } else {
             match &self.count {
                 SessionCount::RunningSessions(n) => println!("Running sessions now: {n}"),
-                SessionCount::WaitingSessions(n) => println!("Waiting sessions now: {n}"),
+                SessionCount::WaitingSessions(n) => {
+                    print_waiting(*n, None, self.wait_filter.as_ref())
+                }
                 SessionCount::Live(counts) => counts.print_summary(),
             }
             for row in &self.sessions {
@@ -845,7 +877,15 @@ mod tests {
                 min_wait_ms: Some(min_wait_ms),
                 ..SessionOptions::default()
             };
-            serde_json::to_value(summarize(snapshot, now, View::Waiting, &scope)).unwrap()
+            let groups =
+                serde_json::to_value(summarize(snapshot, now, View::Waiting, &scope)).unwrap();
+            let rows = session_report(snapshot, now, Some(View::Waiting), &scope);
+            assert_eq!(groups["waiting_sessions"], rows.sessions.len());
+            assert_eq!(
+                groups["wait_filter"],
+                serde_json::to_value(rows.wait_filter).unwrap()
+            );
+            groups
         };
         for (age, matches) in [(300_000, 2), (298_000, 1), (299_999, 1), (300_001, 2)] {
             snapshot.sessions[1].marks[0].at = now - age;
@@ -869,6 +909,35 @@ mod tests {
                     "before": {"oldest_wait_ms":301_000, "measured":3, "unknown":1, "invalid":2}
                 })
             );
+        }
+        // The count stays the same when the qualifying approval changes.
+        for (a, b, id) in [(299_000, 301_000, "B"), (301_000, 299_000, "A")] {
+            let mut inactive = request("inactive", "approval", Some(now - 800_000));
+            let second = request("B", "approval", Some(now - b));
+            inactive.observers.clear();
+            let swapped = Snapshot {
+                sessions: vec![
+                    inactive,
+                    request("A", "approval", Some(now - a)),
+                    second.clone(),
+                    second,
+                    request("input", "user_input", Some(now - 900_000)),
+                ],
+                ..Snapshot::default()
+            };
+            let scope = SessionOptions {
+                wait_reason: Some("approval"),
+                wait_age: true,
+                min_wait_ms: Some(300_000),
+                ..SessionOptions::default()
+            };
+            let rows =
+                serde_json::to_value(session_report(&swapped, now, Some(View::Waiting), &scope))
+                    .unwrap();
+            assert_eq!(rows["waiting_sessions"], 1);
+            assert_eq!(rows["wait_filter"]["before"]["measured"], 2);
+            assert_eq!(rows["sessions"][0]["session_id"], id);
+            assert_eq!(rows["sessions"][0]["wait_ms"], 301_000);
         }
         snapshot.sessions.drain(0..4);
         let untimed = count(&snapshot, 0);
