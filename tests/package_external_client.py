@@ -15,7 +15,7 @@ import zipfile
 
 from command_sessions import exercise_command_sessions
 from command_stats import (exercise_command_stats, exercise_model_breakdown, exercise_model_filter,
-                           exercise_outcome_pages)
+                           exercise_outcome_pages, exercise_slow_outcomes)
 from running_models import exercise_running_models
 from subscription_resets import exercise_subscription_resets
 
@@ -88,7 +88,8 @@ def check(package, root, version, command, system_install=False, compare_cli=Non
             if compare_cli is not None:
                 assert version == "0.1.98"
                 exercise_command_sessions(cli, env, baseline=True)
-                for opts in (("--by-session",), ("--by-session", "--latency"), ("--latency", "--at-least-ms", "0")):
+                for opts in (("--by-session",), ("--by-session", "--latency"), ("--latency", "--at-least-ms", "0"),
+                             ("--latency", "--at-least-ms", "0", "--outcomes")):
                     mixed = subprocess.run([compare_cli, "tool-calls", "--stats", "--by-command",
                                             *opts, "--json"], env=env, capture_output=True, timeout=15)
                     assert mixed.returncode and not mixed.stdout and b"matching AITM package" in mixed.stderr
@@ -111,6 +112,7 @@ def check(package, root, version, command, system_install=False, compare_cli=Non
                     print(f"Packaged {binary.name} SHA-256 {digest}", flush=True)
                 exercise_command_sessions(cli, env)
                 exercise_model_breakdown(cli, env)
+                exercise_slow_outcomes(cli, env)
                 exercise_model_filter(cli, env)
                 exercise_outcome_pages(cli, env)
                 exercise_command_stats(cli, env)

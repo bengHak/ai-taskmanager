@@ -2488,7 +2488,8 @@ impl Store {
         filters.push("(t.started_at IS NULL OR t.started_at<=?)");
         binds.push(now_ms.into());
         anyhow::ensure!(
-            !(by_session && (by_model || failure_streaks || (latency && outcomes))),
+            !(by_session
+                && (by_model || failure_streaks || (latency && outcomes && at_least_ms.is_none()))),
             "incompatible session breakdown options"
         );
         let mut tracker = failure_streaks.then(StreakTracker::default);

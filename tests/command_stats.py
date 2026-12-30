@@ -153,6 +153,14 @@ def command_checks(cli, env):
                 assert (count is None) == (row["timed"] == 0)
                 ratio = "unavailable" if count is None else f"{count}/{row['timed']}"
                 expected_line += f" slow(>={ms}ms)={ratio}"
+                assert ("outcomes" in row["threshold"]) == outcomes
+                if outcomes:
+                    slow = row["threshold"]["outcomes"]
+                    known, failed, unknown = slow["known_outcomes"], slow["failed"], slow["unknown_calls"]
+                    assert known + unknown == (count or 0)
+                    assert (failed is None) == (known == 0)
+                    ratio = "unavailable" if failed is None else f"{failed}/{known}"
+                    expected_line += f" slow_failed={ratio} slow_unknown={unknown}"
             if streaks:
                 s = row["failure_streaks"]
                 total = "unavailable" if s["total_elapsed_ms"] is None else f"{s['total_elapsed_ms']}ms"
@@ -240,6 +248,65 @@ def outcomes(succeeded=(0, 0, None), failed=(0, 0, None), unknown=0):
         return dict(calls=calls, timed=timed, total_elapsed_ms=total)
 
     return dict(succeeded=bucket(*succeeded), failed=bucket(*failed), unknown_calls=unknown)
+
+
+def exercise_slow_outcomes(cli, env):
+    """Keep even the elapsed totals by result fixed while moving failures across the threshold."""
+    run, report, metrics = command_checks(cli, env)
+    database = Path(env["AITM_HOME"]) / "events.sqlite3"
+    session = "PRIVATE_SESSION_A"
+    period = ("--since", "1h")
+    slow = ("--latency", "--at-least-ms", "1000")
+    modes = ((), ("--by-model",), ("--by-session",))
+    now = int(time.time() * 1000)
+    for failures, expected in [((3, 13), 2), ((23, 33), 1)]:
+        rows = []
+        for i in range(200):
+            ms = {3: 1100, 13: 1100, 23: 2100}.get(i, 100)
+            start = now - 3000000 + i * 10000
+            rows.append((session, f"PRIVATE_CALL_{i}", i, "failed" if i in failures else "completed",
+                         start, start + ms, ms, now, i in failures))
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executemany("""INSERT INTO tool_calls
+                (source,session_id,call_uid,seq,tool_name,canonical_name,category,target_summary,status,
+                 started_at,ended_at,duration_ms,model,origin,updated_at,command_label,command_failed)
+                VALUES ('Codex',?,?,?,'exec_command','shell','shell','PRIVATE_ARG',
+                        ?,?,?,?,'gpt-5.3-codex','transcript',?,'cargo test',?)""", rows)
+        calls = json.loads(run(*period, "--oldest", "--limit", "200", "--json").stdout)["items"]
+        assert [(r["seq"], r["status"], r["duration_ms"]) for r in calls] == [(r[2], r[3], r[6]) for r in rows]
+        assert sum(r["status"] == "failed" and r["duration_ms"] >= 1000 for r in calls) == expected
+
+        # Public v0.1.148 Mac CLI + collector. Normalize Windows newlines only.
+        raw = [run("--stats", "--by-command", *mode, *options, *period, *fmt).stdout.replace(b"\r\n", b"\n")
+               for mode in modes for options in ((), ("--latency",), slow, ("--outcomes",))
+               for fmt in ((), ("--json",))]
+        assert hashlib.sha256(b"".join(raw)).hexdigest() == "4e18de092cb8c455c1ef0ae25c795e572bf1839fb76ce492a11067b4643a1c0d"
+        summary = dict(**metrics(200, 200, 2, 200, 24000, 120),
+                       outcomes=outcomes((198, 198, 21800), (2, 2, 2200)),
+                       threshold=dict(at_least_ms=1000, calls=3,
+                                      outcomes=dict(known_outcomes=3, failed=expected, unknown_calls=0)))
+        for mode in modes:
+            data = report(*mode, *slow, "--outcomes", *period)
+            assert data["summary"] == summary
+            command, = data["by_command"]
+            if mode:
+                group, = command.pop("by_model" if mode == ("--by-model",) else "by_session")
+                assert group.pop("provider") == "Codex"
+                if mode == ("--by-model",):
+                    assert group.pop("model") == "gpt-5.3-codex"
+                else:
+                    assert group.pop("session_ref")
+                assert group == dict(**summary, p50_elapsed_ms=100, p95_elapsed_ms=100)
+            assert command == dict(command="cargo test", **summary, p50_elapsed_ms=100, p95_elapsed_ms=100)
+        filtered = report(*period, "--outcomes", "--by-session", *slow, "--source", "Codex",
+                          "--session", session, "--model", "gpt-5.3-codex", "--search", "PRIVATE_ARG")
+        assert filtered["summary"] == summary
+        assert not report(*period, *slow, "--outcomes", "--model", "absent")["by_command"]
+        print(f"Slow outcomes text + JSON, command/model/session, Codex cargo test 1h: "
+              f"slow_failed={expected}/3 slow_unknown=0, slow=3/200, failed=2/200 (2200 ms), "
+              "mean 120 ms, P95 100 ms. Matched 24 v0.1.148 outputs.", flush=True)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("DELETE FROM tool_calls WHERE session_id=?", (session,))
 
 
 def exercise_model_breakdown(cli, env):
@@ -705,6 +772,20 @@ def exercise_latency(profile, run, report, metrics):
     assert zero["summary"]["threshold"]["calls"] == zero["summary"]["timed"] == 3
     session = latency("--session", "many", "--by-session", "--at-least-ms", "200")
     assert session["by_command"][0]["by_session"][0]["threshold"]["calls"] == 11
+
+    def slow_outcomes(ms, *args):
+        return latency("--outcomes", "--at-least-ms", str(ms), *args)["summary"]["threshold"]
+
+    assert slow_outcomes(200, "--session", "many", "--by-session") == dict(
+        at_least_ms=200, calls=11, outcomes=dict(known_outcomes=11, failed=1, unknown_calls=0))
+    assert slow_outcomes(0, *SCOPE, "--search", "PRIVATE_ZERO")["outcomes"] == dict(
+        known_outcomes=1, failed=0, unknown_calls=0)
+    assert slow_outcomes(1, *SCOPE, "--search", "PRIVATE_ZERO")["calls"] == 0
+    assert slow_outcomes(0, *SCOPE, "--search", "PRIVATE_OTHER")["calls"] is None
+    assert slow_outcomes(350, "--session", "PRIVATE_LEGACY")["outcomes"] == dict(
+        known_outcomes=1, failed=1, unknown_calls=1)
+    assert slow_outcomes(350, "--session", "PRIVATE_LEGACY", "--source", "Codex")["outcomes"] == dict(
+        known_outcomes=0, failed=None, unknown_calls=1)
     print("Passed command latency filters, zero, missing, empty, single, ties, fractional ranks, "
           "unclassified and excluded calls, privacy and incompatible options.", flush=True)
 

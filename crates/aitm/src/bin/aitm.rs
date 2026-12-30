@@ -27,7 +27,7 @@ const TOOL_CALLS_HELP: &str = "Usage:
   aitm tool-calls [--source S] [--session ID] [--model NAME]
                   [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
                   [--tool NAME] [--canonical] [--status ST] [--limit N] [--offset N] [--oldest]
-  aitm tool-calls --stats [--canonical | --by-command [--failure-streaks | [--by-model | --by-session] [--latency [--at-least-ms N] | --outcomes]]]
+  aitm tool-calls --stats [--canonical | --by-command [--failure-streaks | [--by-model | --by-session] [--latency [--at-least-ms N [--outcomes]] | --outcomes]]]
                   [--source S] [--session ID] [--model NAME]
                   [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
 --model matches the exact, case-sensitive model recorded on each call before paging
@@ -53,6 +53,9 @@ Combine with --by-model or --by-session for percentiles and timed counts per gro
 Add --at-least-ms N to --latency to count calls lasting at least N milliseconds
 out of timed calls per group, per command and overall. N is a nonnegative integer.
 No timed calls means unavailable (null in JSON). Requires the matching collector.
+Add --outcomes to --latency --at-least-ms N to see failures among slow calls with
+known results. Slow calls with unknown results are counted separately. With no
+known slow results, slow_failed is unavailable (threshold.outcomes.failed is null).
 These timings describe observed calls and do not establish the cause of a delay.
 Use all n timed calls after filters and before pagination, including zero. Each percentile
 is the value at rank ceil(p*n/100) in ascending order, starting at rank 1.
@@ -1260,6 +1263,16 @@ impl CommandStatsLine {
                 |calls| format!("{calls}/{}", self.timed),
             );
             print!("  slow(>={}ms)={count}", threshold.at_least_ms);
+            if let Some(outcomes) = &threshold.outcomes {
+                let failed = outcomes.failed.map_or_else(
+                    || "unavailable".into(),
+                    |n| format!("{n}/{}", outcomes.known_outcomes),
+                );
+                print!(
+                    "  slow_failed={failed}  slow_unknown={}",
+                    outcomes.unknown_calls
+                );
+            }
         }
         if let Some(streaks) = self.failure_streaks {
             print!(
@@ -1370,9 +1383,11 @@ fn print_command_stats(
     if let Some(ms) = at_least_ms {
         // Older collectors ignore unknown options. Check the summary even with no rows.
         let complete = |row: &tool_calls::commands::CommandMetrics| {
-            row.threshold
-                .as_ref()
-                .is_some_and(|t| t.at_least_ms == ms && t.calls.is_some() == (row.timed > 0))
+            row.threshold.as_ref().is_some_and(|t| {
+                t.at_least_ms == ms
+                    && t.calls.is_some() == (row.timed > 0)
+                    && (!outcomes || t.outcomes.is_some())
+            })
         };
         ensure!(
             complete(&report.summary)
@@ -1619,8 +1634,12 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
         "--outcomes requires --stats --by-command"
     );
     ensure!(
-        !outcomes || !(latency || failure_streaks),
-        "--outcomes cannot be combined with --latency or --failure-streaks"
+        !outcomes || !failure_streaks,
+        "--outcomes cannot be combined with --failure-streaks"
+    );
+    ensure!(
+        !outcomes || !latency || at_least_ms.is_some(),
+        "combining --outcomes and --latency requires --at-least-ms"
     );
     ensure!(
         at_least_ms.is_none() || latency,

@@ -453,6 +453,33 @@ pub struct LatencyThreshold {
     pub at_least_ms: i64,
     // None until a duration is measured. A measured miss counts as zero.
     pub calls: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcomes: Option<ThresholdOutcomes>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThresholdOutcomes {
+    pub known_outcomes: u64,
+    pub failed: Option<u64>,
+    pub unknown_calls: u64,
+}
+
+impl LatencyThreshold {
+    fn observe(&mut self, elapsed: i64, failed: Option<bool>) {
+        let calls = self.calls.get_or_insert(0);
+        if elapsed < self.at_least_ms {
+            return;
+        }
+        *calls += 1;
+        if let Some(outcomes) = &mut self.outcomes {
+            if let Some(failed) = failed {
+                outcomes.known_outcomes += 1;
+                *outcomes.failed.get_or_insert(0) += u64::from(failed);
+            } else {
+                outcomes.unknown_calls += 1;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -605,6 +632,7 @@ impl Observation {
             threshold: at_least_ms.map(|at_least_ms| LatencyThreshold {
                 at_least_ms,
                 calls: None,
+                outcomes: outcomes.then(ThresholdOutcomes::default),
             }),
             ..Self::default()
         }
@@ -619,7 +647,7 @@ impl Observation {
                 samples.push(elapsed);
             }
             if let Some(threshold) = &mut self.threshold {
-                *threshold.calls.get_or_insert(0) += u64::from(elapsed >= threshold.at_least_ms);
+                threshold.observe(elapsed, failed);
             }
         }
         if let Some(failed) = failed {
@@ -728,6 +756,28 @@ impl CommandAggregation {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn threshold_outcomes_require_both_a_qualifying_duration_and_a_known_result_for_failures() {
+        let mut observed = Observation::new(true, true, Some(1000));
+        observed.observe(None, Some(true));
+        observed.observe(Some(999), Some(true));
+        observed.observe(Some(1000), None);
+        observed.observe(Some(1000), Some(false));
+        observed.observe(Some(1001), Some(true));
+        let metrics = observed.metrics();
+        assert_eq!(metrics.failed, 3);
+        let threshold = metrics.threshold.unwrap();
+        assert_eq!(threshold.calls, Some(3));
+        assert_eq!(
+            threshold.outcomes.unwrap(),
+            ThresholdOutcomes {
+                known_outcomes: 2,
+                failed: Some(1),
+                unknown_calls: 1,
+            }
+        );
+    }
 
     #[test]
     fn outcome_timing_keeps_unknown_terminal_spans_only_in_the_ordinary_total() {
