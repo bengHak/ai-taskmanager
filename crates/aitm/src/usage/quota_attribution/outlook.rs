@@ -1,10 +1,11 @@
 //! Compare only the selected, verified Codex RPC windows for this account and plan.
 use super::{
-    ReportedSampleSummary, format_interval, format_window_name, local_time, upcoming_credits,
+    ReportedSampleSummary, ReportedWindowSummary, format_interval, format_window_name, local_time,
+    upcoming_credits,
 };
 use crate::usage::quota_history::exhaustion_time;
 use chrono_tz::Tz;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Serialize)]
 pub(super) struct LimitOutlook {
@@ -18,18 +19,103 @@ pub(super) struct LimitOutlook {
     windows: Vec<LimitWindow>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum Status {
     Unavailable,
     NoCrossingBeforeReset,
     Reached,
     Estimated {
-        basis: &'static str,
+        basis: String,
         estimated_at: i64,
         estimated_at_local: String,
         seconds_from_check: i64,
     },
+}
+
+/// Project each verified window independently, including windows that do
+/// not set the account's earliest estimate. A reached limit has no known
+/// crossing time, so it cannot supply a duration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetGap {
+    #[serde(flatten)]
+    status: Status,
+    seconds: Option<i64>,
+    resets_at_local: Option<String>,
+}
+
+impl ResetGap {
+    fn new(status: Status, reset: Option<i64>, zone: Tz) -> Self {
+        let seconds = match status {
+            Status::Estimated { estimated_at, .. } => reset.map(|end| end - estimated_at),
+            Status::NoCrossingBeforeReset => Some(0),
+            Status::Reached | Status::Unavailable => None,
+        };
+        Self {
+            status,
+            seconds,
+            resets_at_local: local_time(reset, zone),
+        }
+    }
+
+    pub(super) fn describe(&self) -> String {
+        match &self.status {
+            Status::Unavailable => "unavailable".into(),
+            Status::Reached => "unknown (already at 100% when checked)".into(),
+            Status::NoCrossingBeforeReset => "none at the observed pace".into(),
+            Status::Estimated {
+                estimated_at_local, ..
+            } => format!(
+                "{} if the observed pace continues (100% at {estimated_at_local})",
+                gap_duration(self.seconds.expect("estimated gap")),
+            ),
+        }
+    }
+}
+
+fn gap_duration(seconds: i64) -> String {
+    match (seconds / 3600, seconds % 3600) {
+        (0, _) => format_interval(seconds),
+        (h, 0) => format!("{h} h"),
+        (h, rest) => format!("{h} h {}", format_interval(rest)),
+    }
+}
+
+fn assess_window(window: &ReportedWindowSummary, checked: i64, now: i64, zone: Tz) -> Status {
+    let (Some(reset), Some(used)) = (window.resets_at, window.used_percent) else {
+        return Status::Unavailable;
+    };
+    if reset <= now {
+        return Status::Unavailable;
+    }
+    if used == 100.0 {
+        return Status::Reached;
+    }
+    let Some(rate) = window
+        .observed_change
+        .as_ref()
+        .and_then(|c| c.percentage_points_per_hour)
+    else {
+        return Status::Unavailable;
+    };
+    if rate == 0.0 {
+        return Status::NoCrossingBeforeReset;
+    }
+    let Some(at) = exhaustion_time(checked, used, rate / 3600.0) else {
+        return Status::Unavailable;
+    };
+    if at <= now {
+        return Status::Unavailable;
+    }
+    if at >= reset {
+        return Status::NoCrossingBeforeReset;
+    }
+    Status::Estimated {
+        basis: "observed_pace".into(),
+        estimated_at: at,
+        estimated_at_local: local_time(Some(at), zone).expect("between check and reset"),
+        seconds_from_check: at - checked,
+    }
 }
 
 #[derive(Serialize)]
@@ -42,8 +128,8 @@ struct LimitWindow {
 }
 
 impl LimitOutlook {
-    pub(super) fn new(
-        sample: &ReportedSampleSummary,
+    pub(super) fn assess(
+        sample: &mut ReportedSampleSummary,
         verified: &[usize],
         now: i64,
         zone: Tz,
@@ -59,79 +145,49 @@ impl LimitOutlook {
             windows: vec![],
         };
         // Other providers may have delayed rendering since verification.
-        if sample.stale || !(0..=300).contains(&now.saturating_sub(checked)) {
-            return result;
-        }
+        let fresh = !sample.stale && (0..=300).contains(&now.saturating_sub(checked));
         let mut earliest = None;
-        for &index in verified {
-            let window = &sample.windows[index];
-            let (Some(duration_minutes), Some(reset), Some(used)) = (
-                window.duration_minutes,
-                window.resets_at,
-                window.used_percent,
-            ) else {
-                continue;
-            };
-            if reset <= now {
-                continue;
-            }
-            // A reached limit is a fact at check time, not a reconstructed crossing.
-            let at = if used == 100.0 {
-                checked
+        for (index, window) in sample.windows.iter_mut().enumerate() {
+            let status = if fresh && verified.contains(&index) {
+                assess_window(window, checked, now, zone)
             } else {
-                let Some(rate) = window
-                    .observed_change
-                    .as_ref()
-                    .and_then(|c| c.percentage_points_per_hour)
-                else {
-                    continue;
-                };
-                if !rate.is_finite() || rate < 0.0 {
-                    continue;
-                }
-                let Some(at) = exhaustion_time(checked, used, rate / 3600.0) else {
-                    // A measured flat interval has no crossing at this pace.
-                    if rate == 0.0 {
-                        result.assessed_windows += 1;
-                    }
-                    continue;
-                };
-                if at <= now {
+                Status::Unavailable
+            };
+            let gap = window
+                .reset_gap
+                .insert(ResetGap::new(status, window.resets_at, zone));
+            let at = match gap.status {
+                Status::Unavailable => continue,
+                Status::NoCrossingBeforeReset => {
+                    result.assessed_windows += 1;
                     continue;
                 }
-                at
+                Status::Reached => checked,
+                Status::Estimated { estimated_at, .. } => estimated_at,
             };
             result.assessed_windows += 1;
-            if at >= reset || earliest.is_some_and(|first| at > first) {
+            if earliest.is_some_and(|first| at > first) {
                 continue;
             }
             if earliest != Some(at) {
                 result.windows.clear();
                 earliest = Some(at);
+                result.status = gap.status.clone();
             }
             result.windows.push(LimitWindow {
                 window_key: window.window_key.clone(),
                 scope: window.scope.clone(),
-                duration_minutes,
-                resets_at: reset,
-                resets_at_local: local_time(Some(reset), zone).expect("verified reset"),
+                duration_minutes: window.duration_minutes.expect("verified duration"),
+                resets_at: window.resets_at.expect("verified reset"),
+                resets_at_local: gap.resets_at_local.clone().expect("verified reset"),
             });
         }
-        result.status = match earliest {
-            Some(at) if at == checked => Status::Reached,
-            Some(at) => Status::Estimated {
-                basis: "observed_pace",
-                estimated_at: at,
-                estimated_at_local: local_time(Some(at), zone).expect("between check and reset"),
-                seconds_from_check: at - checked,
-            },
-            None if result.assessed_windows > 0
-                && result.assessed_windows == result.selected_windows =>
-            {
-                Status::NoCrossingBeforeReset
-            }
-            None => Status::Unavailable,
-        };
+        if earliest.is_none()
+            && result.assessed_windows > 0
+            && result.assessed_windows == result.selected_windows
+        {
+            result.status = Status::NoCrossingBeforeReset;
+        }
         // Compare once per account, even for tied windows. Use the same
         // absolute second as the outlook, independent of display rounding.
         if let Status::Estimated { estimated_at, .. } = result.status {
@@ -216,6 +272,7 @@ mod tests {
                     percentage_points_per_hour: Some(points * 2.),
                 }),
                 even_budget: None,
+                reset_gap: None,
             }],
             banked_resets: None,
             credits: None,
@@ -226,7 +283,7 @@ mod tests {
     #[test]
     fn crossing_must_be_strictly_future_and_before_reset_at_display() {
         let status = |s: &ReportedSampleSummary, delay| {
-            LimitOutlook::new(s, &[0], CHECKED + delay, chrono_tz::UTC).status
+            LimitOutlook::assess(&mut s.clone(), &[0], CHECKED + delay, chrono_tz::UTC).status
         };
         for left in [7199, 7200] {
             assert!(matches!(
@@ -261,6 +318,46 @@ mod tests {
     }
 
     #[test]
+    fn reset_gap_uses_the_crossing_second_and_keeps_unknown_distinct_from_zero() {
+        let gap = |mut s: ReportedSampleSummary, delay: i64| {
+            LimitOutlook::assess(&mut s, &[0], CHECKED + delay, chrono_tz::UTC);
+            s.windows.remove(0).reset_gap.unwrap()
+        };
+        for left in [7199, 7200] {
+            assert_eq!(gap(sample(60., 10., left), 0).seconds, Some(0));
+        }
+        let one = gap(sample(60., 10., 7201), 300);
+        assert_eq!(one.seconds, Some(1));
+        assert!(one.describe().starts_with("1 s if"));
+        assert_eq!(gap_duration(90061), "25 h 1 min 1 s");
+        assert_eq!(gap(sample(60., 0., 9000), 0).seconds, Some(0));
+        assert_eq!(gap(sample(60., 10., 9000), 301).seconds, None);
+        assert_eq!(gap(sample(99.99, 0.18, 120), 100).seconds, None);
+        let reached = gap(sample(100., 0., 120), 119);
+        assert_eq!(reached.seconds, None);
+        assert_eq!(reached.status, Status::Reached);
+    }
+
+    #[test]
+    fn gap_spans_a_clock_change_in_elapsed_seconds() {
+        let mut s = sample(60., 10., 10800);
+        // New York repeats the 01:00 hour when daylight saving ends.
+        let checked = chrono::DateTime::parse_from_rfc3339("2026-11-01T03:30:00Z")
+            .unwrap()
+            .timestamp();
+        s.checked_at = checked;
+        s.windows[0].resets_at = Some(checked + 10800);
+        LimitOutlook::assess(&mut s, &[0], checked, chrono_tz::America::New_York);
+        let gap = s.windows[0].reset_gap.as_ref().unwrap();
+        assert_eq!(gap.seconds, Some(3600));
+        assert!(gap.describe().contains("2026-11-01 01:30:00 -04:00"));
+        assert_eq!(
+            gap.resets_at_local.as_deref(),
+            Some("2026-11-01 01:30:00 -05:00")
+        );
+    }
+
+    #[test]
     fn count_only_live_credits_through_the_first_estimated_second() {
         use super::super::ReportedCreditSummary;
         let mut current = sample(60., 10., 15600);
@@ -283,7 +380,7 @@ mod tests {
             },
         ]);
         let count = |s: &ReportedSampleSummary, delay| {
-            LimitOutlook::new(s, &[0], CHECKED + delay, chrono_tz::UTC)
+            LimitOutlook::assess(&mut s.clone(), &[0], CHECKED + delay, chrono_tz::UTC)
                 .banked_resets_expiring_by_estimate
         };
         // Rendering one second after the check excludes the credit expiring now.
@@ -308,7 +405,7 @@ mod tests {
         other.window_key = "codex:10080".into();
         current.windows.push(other);
         let assess = |s: &ReportedSampleSummary, verified: &[usize]| {
-            LimitOutlook::new(s, verified, CHECKED, chrono_tz::UTC)
+            LimitOutlook::assess(&mut s.clone(), verified, CHECKED, chrono_tz::UTC)
         };
         let result = assess(&current, &[0, 1]);
         assert_eq!(result.windows.len(), 1);

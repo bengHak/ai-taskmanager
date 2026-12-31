@@ -14,6 +14,7 @@
 //! Subscription quota consumption is NEVER derived from or multiplied by token counts
 //! or estimated costs (`direct_quota_attribution: false`).
 mod outlook;
+pub use outlook::ResetGap;
 
 use super::{
     events::{self, Record},
@@ -129,6 +130,8 @@ pub struct ReportedWindowSummary {
     pub observed_change: Option<ObservedChange>,
     #[serde(default)]
     pub even_budget: Option<EvenBudget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_gap: Option<ResetGap>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -377,6 +380,7 @@ pub fn summarize_reported_window(
         resets_at: window.resets_at,
         observed_change: None,
         even_budget: None,
+        reset_gap: None,
     }
 }
 
@@ -1856,6 +1860,7 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
                      at the provider check. The budget is neither a provider limit nor a forecast.\n\
                      The limit outlook shows verified limits already reached, or the earliest\n\
                      estimated time to 100% before reset if the observed pace continues.\n\
+                     Each window shows its own estimated gap from 100% to scheduled reset.\n\
                      Only assessed windows are compared. Tied estimates are listed together.\n\
                      Banked resets expiring by that estimate count once, including exact ties."
                 );
@@ -2009,8 +2014,8 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
             && let Some(reported) = &mut section.reported
         {
             reported.banked_expiries = Some(banked_expiries(&reported.sample, now));
-            reported.limit_outlook = Some(outlook::LimitOutlook::new(
-                &reported.sample,
+            reported.limit_outlook = Some(outlook::LimitOutlook::assess(
+                &mut reported.sample,
                 &reported.verified_windows,
                 now,
                 zone,
@@ -2431,6 +2436,9 @@ fn print_human_report(doc: &CliSubscriptionsDocument, now: i64, zone: chrono_tz:
                     "    even budget: {}",
                     budget.as_deref().unwrap_or("unavailable")
                 );
+            }
+            if let Some(gap) = &rwin.reset_gap {
+                println!("    estimated gap from 100% to reset: {}", gap.describe());
             }
             let reset = local_time(rwin.resets_at, zone);
             println!(
@@ -3037,6 +3045,7 @@ mod tests {
                 resets_at: Some(reset),
                 observed_change: None,
                 even_budget: None,
+                reset_gap: None,
             }],
         };
         let rows = |s: &ReportedSampleSummary| expiring_before_reset(s, &s.windows[0], now);

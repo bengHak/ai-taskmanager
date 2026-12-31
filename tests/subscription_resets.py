@@ -273,7 +273,11 @@ def exercise_subscription_resets(cli, env):
         assert recovered["failure"] is None and "request_failed_at" not in recovered
         fresh = recovered["reported"]
         assert not fresh["stale"] and fresh["checked_at"] >= failed["request_failed_at"]
-        assert fresh["windows"] == [dict(first, used_percent=0, remaining_percent=100, resets_at=now + 18004), control]
+        reset = datetime.fromtimestamp(now + 18004, timezone(timedelta(hours=9)))
+        gap = dict(status="unavailable", seconds=None, resets_at_local=f"{reset:%Y-%m-%d %H:%M:%S} +09:00")
+        assert fresh["windows"] == [
+            dict(first, used_percent=0, remaining_percent=100, resets_at=now + 18004, reset_gap=gap), control
+        ]
         assert fresh["banked_resets"] == 0 and fresh["credits"][0]["expired"]
         assert fresh["next_banked_expiry"] == dict(status="none")
         assert fresh["banked_resets_expiring_next_24h"] == 0
@@ -331,6 +335,7 @@ def exercise_subscription_resets(cli, env):
         assert comparison + "unavailable" in stale
         assert "7.0% used (93.0% remaining) (stale)" in stale and ": available" not in stale
         assert "next banked reset expiry:" not in stale and "in the next 24 hours" not in stale
+        assert "estimated gap" not in stale
         assert "Codex" not in stale and "account:" not in stale and "12.34" not in stale
         print("Subscription checks passed for offsets, rollover, expired and unknown dates, zero and "
               "missing counts, stale results, account change, window filters and JSON.", flush=True)

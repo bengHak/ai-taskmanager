@@ -25,6 +25,8 @@ def exercise_subscription_changes(cli, env):
     assert b"even budget" in help_text and b"provider limit" in help_text and b"forecast" in help_text
 
     assert b"limit outlook" in help_text and b"observed pace" in help_text
+    assert b"estimated gap from 100% to scheduled reset" in help_text
+    gap_label = "estimated gap from 100% to reset: "
 
     def run(*args, **overrides):
         settings = dict(env, TEST_SUBSCRIPTION=json.dumps(dict(response, **overrides)), TZ="Asia/Seoul")
@@ -43,6 +45,13 @@ def exercise_subscription_changes(cli, env):
         outlook = section["reported"]["limit_outlook"]
         if outlook["status"] != "estimated":
             assert outlook[count_key] is None, outlook
+        for w in section["reported"]["windows"]:
+            gap = w["reset_gap"]
+            if gap["status"] == "estimated":
+                assert gap["seconds"] == w["resets_at"] - gap["estimated_at"] > 0
+            else:
+                assert "estimated_at" not in gap
+                assert gap["seconds"] == (0 if gap["status"] == "no_crossing_before_reset" else None)
         return section["reported"]
 
     def unavailable(*args, **overrides):
@@ -50,6 +59,10 @@ def exercise_subscription_changes(cli, env):
         windows = current["windows"]
         if not any(w["used_percent"] == 100 for w in windows):
             assert current["limit_outlook"]["status"] == "unavailable", current
+        for w in windows:
+            gap = w["reset_gap"]
+            assert gap["seconds"] is None and "estimated_at" not in gap
+            assert gap["status"] == ("reached" if w["used_percent"] == 100 else "unavailable"), gap
         assert windows and all(w["observed_change"] is None and w["even_budget"] is None for w in windows), windows
 
     keys = []
@@ -145,6 +158,7 @@ def exercise_subscription_changes(cli, env):
             failed = run()
             assert failed.count("observed change: unavailable") == 2
             assert failed.count("even budget: unavailable") == 2
+            assert failed.count(gap_label + "unavailable") == 2
             assert "65.0% used (35.0% remaining)" in failed and "extra credits: 12.34" in failed
         finally:
             db.execute("DROP TRIGGER refuse_baseline")
@@ -204,11 +218,11 @@ def exercise_subscription_changes(cli, env):
               "short and reversed intervals, duplicate, stale, missing, failed-write and exact-reset boundaries "
               "without exposing identifiers.", flush=True)
 
-        def seed_pair(a, b, *, seconds=1800, short_left=15600):
+        def seed_pair(a, b, *, seconds=1800, short_left=15600, week_left=86400):
             db.execute("DELETE FROM quota_snapshots WHERE account_key IN (?,?)", keys)
             stamp = int(time.time())
             short.update(usedPercent=a, resetsAt=stamp + short_left)
-            week.update(usedPercent=b, resetsAt=stamp + 86400)
+            week.update(usedPercent=b, resetsAt=stamp + week_left)
             first = report()["limit_outlook"]
             assert first["status"] == "unavailable" and first["assessed_windows"] == 0, first
             short["usedPercent"] = week["usedPercent"] = 60
@@ -217,6 +231,47 @@ def exercise_subscription_changes(cli, env):
         def local(at):
             stamp = datetime.fromtimestamp(at, timezone(timedelta(hours=9)))
             return f"{stamp:%Y-%m-%d %H:%M:%S} +09:00"
+
+        # The packaged CLI uses a real clock. Prefer exact whole hours, but
+        # validate elapsed seconds even if a slow runner crosses a second.
+        for hours in [(3, 4), (4, 3)]:
+            for mode in ("text", "JSON"):
+                for _ in range(3):
+                    at = seed_pair(50, 50, short_left=hours[0]*3600, week_left=hours[1]*3600)
+                    if mode == "text":
+                        text = run()
+                        stamp = re.search(r"provider last checked: (.*? [+]09:00)", text)[1]
+                        checked = int(datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S %z").timestamp())
+                    else:
+                        current = report()
+                        checked = current["checked_at"]
+                    if checked == at + 1800 == short["resetsAt"] - hours[0]*3600:
+                        break
+                estimate = checked + 4*(checked-at)
+                gaps = [w["resetsAt"] - estimate for w in (short, week)]
+                assert 7200 <= estimate - checked < 7280
+                assert all(0 <= (h-2)*3600 - gap < 120 for h, gap in zip(hours, gaps))
+                if mode == "text":
+                    assert text.count("40.0% remaining") == 2
+                    for label, gap, w in zip(("5h", "weekly"), gaps, (short, week)):
+                        block = text.split(f"[Shared · {label}] reported: ")[1].split("    local collection:")[0]
+                        h, rest = divmod(gap, 3600)
+                        mins, secs = divmod(rest, 60)
+                        length = " ".join(f"{n} {unit}" for n, unit in [(h, "h"), (mins, "min"), (secs, "s")] if n)
+                        assert gap_label + f"{length} if the observed pace continues (100% at {local(estimate)})" in block, block
+                        assert f"scheduled reset: {local(w['resetsAt'])}" in block
+                else:
+                    outlook = current["limit_outlook"]
+                    assert len(outlook["windows"]) == 2 and outlook["estimated_at"] == estimate
+                    assert outlook["timezone"] == "Asia/Seoul" and outlook[count_key] == 0
+                    for w, minutes, gap in zip(current["windows"], (300, 10080), gaps):
+                        assert w["duration_minutes"] == minutes and w["remaining_percent"] == 40
+                        check_change(current, w, at, 50, 10)
+                        assert w["reset_gap"] == dict(status="estimated", basis="observed_pace",
+                            estimated_at=estimate, estimated_at_local=local(estimate), seconds_from_check=estimate-checked,
+                            seconds=gap, resets_at_local=local(w["resets_at"])), w
+                print(f"Codex reset gaps {mode}, 5h/weekly, 40% remaining, {36000/(checked-at):g} pp/h, "
+                      f"resets +{hours[0]}h/+{hours[1]}h, both estimates +{estimate-checked}s, gaps {gaps} s.", flush=True)
 
         # Hold the provider balance, nearest expiry, daily count and both
         # scheduled comparisons fixed while crossing the first estimate.
@@ -283,6 +338,10 @@ def exercise_subscription_changes(cli, env):
                 reset = (short if w["duration_minutes"] == 300 else week)["resetsAt"]
                 assert w["resets_at"] == reset and w["resets_at_local"] == local(reset)
                 assert w["window_key"] == f'Shared:{w["duration_minutes"]}'
+            for w, prior in zip(current["windows"], (a, b)):
+                gap = w["reset_gap"]
+                crossing = checked + (checked-at) * (40 // (60-prior))
+                assert gap["estimated_at"] == crossing and gap["seconds"] == w["resets_at"] - crossing
             print(f"Codex outlook JSON: {a}/{b} to 60/60, {outlook}", flush=True)
 
             at = seed_pair(a, b)
@@ -304,6 +363,7 @@ def exercise_subscription_changes(cli, env):
         assert partial["selected_windows"] == 2 and partial["windows"][0]["duration_minutes"] == 300
         seed_pair(50, 55)
         text = run(rateLimits=dict(bucket, secondary=dict(week, stale=True)))
+        assert text.count(gap_label + "unavailable") == 1
         assert "1 of 2 selected windows assessed" in text and "[Shared · 5h] resets" in text
         seed_pair(50, 55)
         filtered = report("--window", "weekly")["limit_outlook"]
@@ -312,7 +372,12 @@ def exercise_subscription_changes(cli, env):
 
         for a, b in [(60, 60), (59, 60)]:
             seed_pair(a, b, short_left=3600)
-            outlook = report()["limit_outlook"]
+            current = report()
+            outlook = current["limit_outlook"]
+            for w in current["windows"]:
+                assert w["reset_gap"]["status"] == "no_crossing_before_reset" and w["reset_gap"]["seconds"] == 0
+            seed_pair(a, b, short_left=3600)
+            assert run().count(gap_label + "none at the observed pace") == 2
             assert outlook["status"] == "no_crossing_before_reset" and outlook["windows"] == [], outlook
         seed_pair(0, 0)
         week["usedPercent"] = 0
@@ -331,13 +396,18 @@ def exercise_subscription_changes(cli, env):
         assert report()["limit_outlook"]["status"] == "unavailable"
         seed_pair(50, 55)
         week["usedPercent"] = 100
-        reached = report()["limit_outlook"]
+        current = report()
+        reached = current["limit_outlook"]
+        five, weekly = [w["reset_gap"] for w in current["windows"]]
+        assert five["status"] == "estimated" and five["seconds"] > 0
+        assert weekly["status"] == "reached" and weekly["seconds"] is None and "estimated_at" not in weekly
         assert reached["status"] == "reached" and "estimated_at" not in reached
         assert [w["duration_minutes"] for w in reached["windows"]] == [10080]
         short["usedPercent"] = 100
         db.execute("DELETE FROM quota_snapshots WHERE account_key IN (?,?)", keys)
         text = run()
         assert "already at 100% when checked" in text and text.count("] resets ") == 2
+        assert text.count(gap_label + "unknown (already at 100% when checked)") == 2
         assert "if the observed pace continues" not in text and count_label not in text
         for invalid in [dict(short, stale=True), dict(short, resetsAt=int(time.time()) - 1),
                         dict(short, resetsAt=None), dict(short, resetsAt=int(time.time()) + 18060)]:

@@ -182,6 +182,10 @@ Before starting a long task, check the **limit outlook**. A verified window alre
 
 For example, both windows are 60% used with at least 4 hours 15 minutes left until each resets. Over the last 30 minutes, the 5h window rose by 10 percentage points and the weekly window by 5. At those rates, the **5h** window could reach 100% in **2 hours** and the weekly window in 4. Swap the increases and **weekly** comes first in **2 hours**. A different workload could change the outcome.
 
+Each window also shows the **estimated gap from 100% to reset** at its own observed pace, even when another window reaches its limit first. With 40% remaining and a pace of 20 pp/h, both windows would reach 100% in two hours. If the 5h window resets in three hours and the weekly window in four, their gaps are **one hour** and **two hours**. Consider deferring a long job until the later reset. Actual access depends on the provider and your workload. The estimate assumes no credit redemption.
+
+In `--json`, read `providers[].reported.windows[].reset_gap`. For `estimated`, `seconds` is the difference between the window’s scheduled reset (`resets_at`) and its estimated crossing (`estimated_at`). Both timestamps use Unix seconds. Compare `estimated_at_local` and `resets_at_local` in the outlook’s time zone. A flat pace or a crossing at or after reset gives `no_crossing_before_reset` and zero seconds. A limit already `reached` has no known crossing time. Both `reached` and `unavailable` give `null` seconds.
+
 The outlook counts banked resets expiring after the report time through that earliest estimate, inclusive. With a 2-hour estimate, expiries in 1 and 3 hours give **1**. Move the second expiry to 90 minutes and the count becomes **2**. Each credit counts once across tied windows. Changing `--window` can change the estimate and count. Scheduled resets stay separate.
 
 In `--json`, `providers[].reported.limit_outlook.banked_resets_expiring_by_estimate` is `0` when no credit expires in that interval and `null` without an estimate or a complete, fresh credit inventory. Only the provider can confirm whether you can redeem a reset.

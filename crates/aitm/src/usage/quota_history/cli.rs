@@ -240,6 +240,7 @@ mod tests {
                 resets_at: Some(NOW + 7200),
                 observed_change: None,
                 even_budget: None,
+                reset_gap: None,
             }],
             banked_resets: None,
             credits: None,
