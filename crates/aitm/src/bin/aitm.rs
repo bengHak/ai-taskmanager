@@ -52,6 +52,8 @@ Add --latency to --stats --by-command for P50 and P95 elapsed milliseconds per l
 Combine with --by-model or --by-session for percentiles and timed counts per group.
 Add --at-least-ms N to --latency to count calls lasting at least N milliseconds
 out of timed calls per group, per command and overall. N is a nonnegative integer.
+slow_total sums the full durations of those calls (threshold.total_elapsed_ms in JSON).
+Overlapping calls each count. With timed calls but no matches the sum is 0ms.
 No timed calls means unavailable (null in JSON). Requires the matching collector.
 Add --outcomes to --latency --at-least-ms N to see failures among slow calls with
 known results. Slow calls with unknown results are counted separately. With no
@@ -1262,7 +1264,11 @@ impl CommandStatsLine {
                 || "unavailable".into(),
                 |calls| format!("{calls}/{}", self.timed),
             );
-            print!("  slow(>={}ms)={count}", threshold.at_least_ms);
+            print!(
+                "  slow(>={}ms)={count}  slow_total={}",
+                threshold.at_least_ms,
+                ms(threshold.total_elapsed_ms)
+            );
             if let Some(outcomes) = &threshold.outcomes {
                 let failed = outcomes.failed.map_or_else(
                     || "unavailable".into(),
@@ -1386,6 +1392,7 @@ fn print_command_stats(
             row.threshold.as_ref().is_some_and(|t| {
                 t.at_least_ms == ms
                     && t.calls.is_some() == (row.timed > 0)
+                    && t.total_elapsed_ms.is_some() == (row.timed > 0)
                     && (!outcomes || t.outcomes.is_some())
             })
         };

@@ -453,6 +453,9 @@ pub struct LatencyThreshold {
     pub at_least_ms: i64,
     // None until a duration is measured. A measured miss counts as zero.
     pub calls: Option<u64>,
+    // Require the key even when null so an older collector cannot mimic an untimed report.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub total_elapsed_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcomes: Option<ThresholdOutcomes>,
 }
@@ -467,10 +470,12 @@ pub struct ThresholdOutcomes {
 impl LatencyThreshold {
     fn observe(&mut self, elapsed: i64, failed: Option<bool>) {
         let calls = self.calls.get_or_insert(0);
+        let total = self.total_elapsed_ms.get_or_insert(0);
         if elapsed < self.at_least_ms {
             return;
         }
         *calls += 1;
+        *total = total.saturating_add(elapsed);
         if let Some(outcomes) = &mut self.outcomes {
             if let Some(failed) = failed {
                 outcomes.known_outcomes += 1;
@@ -632,6 +637,7 @@ impl Observation {
             threshold: at_least_ms.map(|at_least_ms| LatencyThreshold {
                 at_least_ms,
                 calls: None,
+                total_elapsed_ms: None,
                 outcomes: outcomes.then(ThresholdOutcomes::default),
             }),
             ..Self::default()
@@ -758,6 +764,31 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn threshold_totals_require_measurements_and_a_matching_collector() {
+        for (minimum, sample, calls, total) in [
+            (0, None, None, None),
+            (0, Some(0), Some(1), Some(0)),
+            (1000, Some(999), Some(0), Some(0)),
+            (1000, Some(1000), Some(1), Some(1000)),
+        ] {
+            let mut observed = Observation::new(false, true, Some(minimum));
+            observed.observe(sample, None);
+            let threshold = observed.metrics().threshold.unwrap();
+            assert_eq!(
+                (threshold.calls, threshold.total_elapsed_ms),
+                (calls, total)
+            );
+            let mut wire = serde_json::to_value(&threshold).unwrap();
+            assert_eq!(
+                serde_json::from_value::<LatencyThreshold>(wire.clone()).unwrap(),
+                threshold
+            );
+            wire.as_object_mut().unwrap().remove("total_elapsed_ms");
+            assert!(serde_json::from_value::<LatencyThreshold>(wire).is_err());
+        }
+    }
+
+    #[test]
     fn threshold_outcomes_require_both_a_qualifying_duration_and_a_known_result_for_failures() {
         let mut observed = Observation::new(true, true, Some(1000));
         observed.observe(None, Some(true));
@@ -769,6 +800,7 @@ mod tests {
         assert_eq!(metrics.failed, 3);
         let threshold = metrics.threshold.unwrap();
         assert_eq!(threshold.calls, Some(3));
+        assert_eq!(threshold.total_elapsed_ms, Some(3001));
         assert_eq!(
             threshold.outcomes.unwrap(),
             ThresholdOutcomes {
