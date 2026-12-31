@@ -12,7 +12,7 @@ use std::{
 };
 
 const HELP: &str =
-    "Usage: aitm snapshot [--live-models [--min-wait-seconds N] | --live-sessions [--provider NAME] [--model NAME] [--wait-age] | --running-models | --running-sessions | (--waiting-models | --waiting-sessions) [--min-wait-seconds N] [--provider NAME] [--model NAME] [--wait-reason approval|input] [--wait-age]] [--json]
+    "Usage: aitm snapshot [--live-models [--min-wait-seconds N] | --live-sessions [--provider NAME] [--model NAME] [--wait-age] | --running-models | --running-sessions | (--waiting-models [--min-wait-seconds N] | --waiting-sessions [--min-wait-seconds N | --unmeasured-wait-only]) [--provider NAME] [--model NAME] [--wait-reason approval|input] [--wait-age]] [--json]
 Print the full collector snapshot as JSON by default.
   --live-models       Count running sessions, approvals and input requests
                       together by provider and current model in one snapshot.
@@ -34,6 +34,10 @@ Print the full collector snapshot as JSON by default.
                       Only measured waits qualify, even at 0 seconds.
   --waiting-sessions  List each waiting session with its provider, model, ID
                       (or private reference) and reason. Search Monitor by ID.
+  --unmeasured-wait-only
+                      With --waiting-sessions, list only waits with unknown or
+                      invalid start times and show which applies to each row.
+                      Cannot be combined with --min-wait-seconds.
   --wait-reason REASON
                       With --waiting-models or --waiting-sessions, select approval
                       or input requests. Input includes user_input.
@@ -68,6 +72,7 @@ struct SessionOptions {
     model: Option<String>,
     wait_reason: Option<&'static str>,
     wait_age: bool,
+    unmeasured_wait_only: bool,
     min_wait_ms: Option<i64>,
 }
 
@@ -112,6 +117,9 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                 });
             }
             "--wait-age" if !scope.wait_age => scope.wait_age = true,
+            "--unmeasured-wait-only" if !scope.unmeasured_wait_only => {
+                scope.unmeasured_wait_only = true;
+            }
             "--min-wait-seconds" if scope.min_wait_ms.is_none() => {
                 let ms = args
                     .next()
@@ -134,6 +142,16 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         mode,
         Some(Mode::Sessions(Some(View::Waiting)) | Mode::Models(View::Waiting))
     );
+    if scope.unmeasured_wait_only {
+        if !matches!(mode, Some(Mode::Sessions(Some(View::Waiting)))) {
+            anyhow::bail!("--unmeasured-wait-only requires --waiting-sessions.\n{HELP}");
+        }
+        if scope.min_wait_ms.is_some() {
+            anyhow::bail!(
+                "--unmeasured-wait-only cannot be combined with --min-wait-seconds.\n{HELP}"
+            );
+        }
+    }
     if scope.wait_reason.is_some() && !waiting {
         anyhow::bail!("--wait-reason requires --waiting-sessions or --waiting-models.\n{HELP}");
     }
@@ -421,19 +439,24 @@ fn live_sessions<'a>(
     })
 }
 
-// Both reports measure each scoped wait once. Filtering alone must not
-// expose ages or change the default order of the remaining session rows.
+// Measure each scoped wait once. The unmeasured list always distinguishes
+// unknown from invalid. A minimum alone keeps the usual row fields and order.
 fn filter_waits<'a>(
     rows: impl Iterator<Item = LiveSession<'a>>,
     now: i64,
-    show_age: bool,
+    options: &SessionOptions,
     wait_filter: &mut Option<WaitFilter>,
 ) -> impl Iterator<Item = (LiveSession<'a>, Option<WaitAge>)> {
+    let show_age = options.wait_age || options.unmeasured_wait_only;
     rows.filter_map(move |row| {
         let age = row
             .reason
             .filter(|_| show_age || wait_filter.is_some())
             .map(|reason| WaitAge::for_session(row.session, reason, now));
+        if options.unmeasured_wait_only && !matches!(age, Some(WaitAge::Unknown | WaitAge::Invalid))
+        {
+            return None;
+        }
         if let Some(filter) = wait_filter {
             let age = age?;
             filter.before.record(age);
@@ -457,7 +480,7 @@ fn summarize<'a>(
     let mut wait_filter = options.min_wait_ms.map(WaitFilter::new);
     let scope = (*options != SessionOptions::default()).then_some(options);
     let rows = live_sessions(snapshot, now, Some(view), scope);
-    for (row, age) in filter_waits(rows, now, options.wait_age, &mut wait_filter) {
+    for (row, age) in filter_waits(rows, now, options, &mut wait_filter) {
         let LiveSession {
             provider, model, ..
         } = row;
@@ -759,7 +782,7 @@ fn session_report<'a>(
 ) -> SessionReport<'a> {
     let mut wait_filter = scope.min_wait_ms.map(WaitFilter::new);
     let rows = live_sessions(snapshot, now, filter, Some(scope));
-    let mut sessions: Vec<_> = filter_waits(rows, now, scope.wait_age, &mut wait_filter)
+    let mut sessions: Vec<_> = filter_waits(rows, now, scope, &mut wait_filter)
         .map(|(row, wait_age)| SessionRow {
             status: filter.is_none().then_some(row.view),
             wait_age,
@@ -959,6 +982,22 @@ mod tests {
         let below = count(&snapshot, 1000);
         assert_eq!(below["waiting_sessions"], 0);
         assert_eq!(below["wait_filter"]["before"]["oldest_wait_ms"], 0);
+
+        // A request starting exactly now is measured, even before a millisecond passes.
+        let scope = SessionOptions {
+            unmeasured_wait_only: true,
+            ..SessionOptions::default()
+        };
+        let rows = session_report(&snapshot, now, Some(View::Waiting), &scope);
+        let statuses: Vec<_> = rows.sessions.iter().map(|r| r.wait_age).collect();
+        assert!(matches!(
+            statuses.as_slice(),
+            [
+                Some(WaitAge::Unknown),
+                Some(WaitAge::Invalid),
+                Some(WaitAge::Invalid)
+            ]
+        ));
     }
 
     #[test]

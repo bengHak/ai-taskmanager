@@ -64,6 +64,7 @@ def exercise_running_models(cli, daemon, env):
                 ("--waiting-models", *SCOPE, "--wait-reason", "approval", "--wait-age"),
                 ("--waiting-models", "--min-wait-seconds", "300"),
                 ("--waiting-sessions", "--wait-reason", "approval", "--min-wait-seconds", "300"),
+                ("--waiting-sessions", "--unmeasured-wait-only"),
                 ("--live-models", "--min-wait-seconds", "300"),
             ]:
                 for options in ((), ("--json",)):
@@ -73,7 +74,17 @@ def exercise_running_models(cli, daemon, env):
         for args in (("--help",), ("snapshot", "--help")):
             help_text = run(*args).stdout
             assert all(flag.encode() in help_text for flag in
-                       (*REPORTS, "--provider", "--model", "--wait-age", "--wait-reason", "--min-wait-seconds"))
+                       (*REPORTS, "--provider", "--model", "--wait-age", "--wait-reason", "--min-wait-seconds",
+                        "--unmeasured-wait-only"))
+        only = "--unmeasured-wait-only"
+        for report in [()] + [(flag,) for flag in REPORTS if flag != "--waiting-sessions"]:
+            invalid = run("snapshot", *report, only, "--json", check=False)
+            assert invalid.returncode and not invalid.stdout and b"requires --waiting-sessions" in invalid.stderr
+        for flags in [(only, "--min-wait-seconds", "0"), ("--min-wait-seconds", "300", only), (only, only)]:
+            invalid = run("snapshot", "--waiting-sessions", *flags, check=False)
+            assert invalid.returncode and not invalid.stdout and only.encode() in invalid.stderr
+            if "--min-wait-seconds" in flags:
+                assert b"cannot be combined with --min-wait-seconds" in invalid.stderr
         minimum_reports = ("--waiting-models", "--waiting-sessions", "--live-models")
         for values in [(), ("",), ("PRIVATE",), ("--json",), ("-1",), ("+1",), ("0.5",),
                        ("9223372036854776",), ("1", "--min-wait-seconds", "2")]:
@@ -1059,3 +1070,60 @@ def check_minimum_wait(run, save, waiting, db):
         print(f"Waiting sessions text and JSON: approvals {newest}={300_000 - margin}ms, {oldest}=301000ms, "
               f"at least 300s: model count=1, only {oldest}. Older input and idle excluded, "
               "v0.1.150 defaults matched.", flush=True)
+
+    with db:
+        db.execute("DELETE FROM sessions")
+    now = snapshot_clock_ms()
+    check_unmeasured_waits(run, save, request, now)
+
+
+def check_unmeasured_waits(run, save, request, now):
+    args = ("snapshot", "--waiting-sessions")
+    approvals = ("--wait-reason", "approval")
+
+    def expect(*rows, options=()):
+        selected = (*args, "--unmeasured-wait-only", *options)
+        expected = [dict(provider="Codex", model="fixture-mini", session_id=sid,
+                         reason=reason, wait_age_status=status) for sid, reason, status in rows]
+        report = json.loads(run(*selected, "--json").stdout)
+        assert report == dict(scope="now", waiting_sessions=len(expected), sessions=expected), report
+        lines = run(*selected).stdout.decode().splitlines()
+        assert lines == [f"Waiting sessions now: {len(expected)}",
+                         *(session_line(row) + "  wait=" + row["wait_age_status"] for row in expected)], lines
+
+    expect()
+    for missing, timed in [("A", "B"), ("B", "A")]:
+        save(request(missing, None), request(timed, now - 60_000))
+        # v0.1.153 lists both approvals regardless of which one lacks a start.
+        for flags, digest in [((), "b93ebf503352502e646d440abf1bca483a11b599230e27460a93769d3251ef1d"),
+                              (("--json",), "fc9fe6eb2e2a7dfd7149f02b72295292b8328e9f1925ecfda578920a304ca5b1")]:
+            assert hashlib.sha256(run(*args, *approvals, *flags).stdout).hexdigest() == digest
+        measured = json.loads(run(*args, *approvals, "--min-wait-seconds", "0", "--json").stdout)
+        assert measured["wait_filter"]["before"]["unknown"] == 1
+        assert [row["session_id"] for row in measured["sessions"]] == [timed]
+        expect((missing, "approval", "unknown"), options=approvals)
+        print(f"Unmeasured waits text and JSON: Codex fixture-mini approvals unknown=1, only {missing}, "
+              f"{timed}=60s excluded, v0.1.153 defaults matched.", flush=True)
+
+    stale = request("stale", None)
+    stale["observed"]["local-discovery"] = now - 90_000
+    inactive = []
+    for phase in ("Inactive", "Completed", "Generating", "Discovered"):
+        row = request(phase, None)
+        row["runs"]["PRIVATE_RUN_0"]["phase"] = phase
+        inactive.append(row)
+    save(stale, *inactive, request("paused", None, provider="Hermes"),
+         request("long", now - 900_000), request("missing-input", None, "user_input"),
+         request("invalid-start", 0), request("future", now + 600_000, "input"))
+    approval = ("B", "approval", "unknown"), ("invalid-start", "approval", "invalid")
+    inputs = ("missing-input", "input", "unknown"), ("future", "input", "invalid")
+    expect(approval[0], inputs[0], inputs[1], approval[1])
+    save(request("other", None, "custom"), request("unreported", None, None))
+    expect(approval[0], inputs[0], ("other", "other", "unknown"), ("unreported", "unreported", "unknown"),
+           inputs[1], approval[1])
+    save(request("other-model", None, model="other"), request("other-provider", None, provider="Claude Code"))
+    expect(*approval, options=(*SCOPE, *approvals, "--wait-age"))
+    expect(*inputs, options=("--wait-age", "--wait-reason", "input", *SCOPE))
+    expect(options=("--provider", "Codex", "--model", "absent"))
+    print("Unmeasured waits passed: missing and invalid starts, input and approval, exact provider/model, "
+          "long, inactive, ended, running, stale and paused exclusions, and empty results.", flush=True)

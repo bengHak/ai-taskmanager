@@ -140,6 +140,18 @@ The minimum accepts whole seconds, including zero. AITM compares elapsed millise
 
 With `--json`, read `waiting_sessions` for the count, `wait_filter.min_wait_ms` for the minimum and `wait_filter.before` for coverage. Add `--wait-age` to rank matching groups by oldest wait.
 
+### Find requests with missing or invalid wait times
+
+If a model shows `unknown=1` or `invalid=1`, use `--unmeasured-wait-only` to find the session to inspect. For example, to check approvals on Codex model A, run
+
+```sh
+aitm snapshot --waiting-sessions --provider Codex --model A --wait-reason approval --unmeasured-wait-only
+```
+
+Each row shows `wait=unknown` for missing or ambiguous evidence or `wait=invalid` for an inconsistent, nonpositive or future timestamp. Search Monitor by session ID. Use `--wait-reason input` for input requests. Omitting the reason also includes other and unreported waits, which have unknown ages.
+
+The filter excludes every measured wait, including zero. Use it only with `--waiting-sessions` and omit `--min-wait-seconds`. The status appears with or without `--wait-age`. JSON rows contain `wait_age_status` and omit `wait_ms`.
+
 ### Compare waits across models
 
 Run `aitm snapshot --waiting-models --wait-reason approval --wait-age` to put the provider and current model with the oldest measured approval first. For example, `oldest=900.000s measured=2/4 unknown=1 invalid=1` means two of four approvals have usable request times. The oldest measured approval has been open for 15 minutes. Either untimed request could be older.
