@@ -150,7 +150,9 @@ With `--json`, read `waiting_sessions` for the count, `wait_filter.min_wait_ms` 
 
 ### Find requests with missing or invalid wait times
 
-If a model shows `unknown=1` or `invalid=1`, use `--unmeasured-wait-only` to find the session to inspect. For example, to check approvals on Codex model A, run
+Run `aitm snapshot --waiting-models --unmeasured-wait-only` to see only providers and models with requests that cannot be timed. Add `--wait-reason approval` to check approvals alone. If model A has one approval with a missing start and one measured approval, and model B has only measured approvals, the report shows just A with one approval and `unknown=1 invalid=0`. JSON groups give the same counts in `wait_age.unknown` and `wait_age.invalid`.
+
+To find the affected approvals on Codex model A, run
 
 ```sh
 aitm snapshot --waiting-sessions --provider Codex --model A --wait-reason approval --unmeasured-wait-only
@@ -158,7 +160,7 @@ aitm snapshot --waiting-sessions --provider Codex --model A --wait-reason approv
 
 Each row shows `wait=unknown` for missing or ambiguous evidence or `wait=invalid` for an inconsistent, nonpositive or future timestamp. Search Monitor by session ID. Use `--wait-reason input` for input requests. Omitting the reason also includes other and unreported waits, which have unknown ages.
 
-The filter excludes every measured wait, including zero. Use it only with `--waiting-sessions` and omit `--min-wait-seconds`. The status appears with or without `--wait-age`. JSON rows contain `wait_age_status` and omit `wait_ms`.
+The filter excludes every measured wait, including zero. Omit `--min-wait-seconds`. Both reports show timing status with or without `--wait-age`. JSON session rows contain `wait_age_status` and omit `wait_ms`.
 
 ### Compare waits across models
 

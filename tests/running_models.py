@@ -65,6 +65,7 @@ def exercise_running_models(cli, daemon, env):
                 ("--waiting-models", "--min-wait-seconds", "300"),
                 ("--waiting-sessions", "--wait-reason", "approval", "--min-wait-seconds", "300"),
                 ("--waiting-sessions", "--unmeasured-wait-only"),
+                ("--waiting-models", "--unmeasured-wait-only"),
                 ("--live-models", "--min-wait-seconds", "300"),
             ]:
                 for options in ((), ("--json",)):
@@ -77,15 +78,17 @@ def exercise_running_models(cli, daemon, env):
                        (*REPORTS, "--provider", "--model", "--wait-age", "--wait-reason", "--min-wait-seconds",
                         "--unmeasured-wait-only"))
         only = "--unmeasured-wait-only"
-        for report in [()] + [(flag,) for flag in REPORTS if flag != "--waiting-sessions"]:
+        waiting_reports = ("--waiting-models", "--waiting-sessions")
+        for report in [()] + [(flag,) for flag in REPORTS if flag not in waiting_reports]:
             invalid = run("snapshot", *report, only, "--json", check=False)
             assert invalid.returncode and not invalid.stdout and b"requires --waiting-sessions" in invalid.stderr
-        for flags in [(only, "--min-wait-seconds", "0"), ("--min-wait-seconds", "300", only), (only, only)]:
-            invalid = run("snapshot", "--waiting-sessions", *flags, check=False)
-            assert invalid.returncode and not invalid.stdout and only.encode() in invalid.stderr
-            if "--min-wait-seconds" in flags:
-                assert b"cannot be combined with --min-wait-seconds" in invalid.stderr
-        minimum_reports = ("--waiting-models", "--waiting-sessions", "--live-models")
+        for flag in waiting_reports:
+            for flags in [(only, "--min-wait-seconds", "0"), ("--min-wait-seconds", "300", only), (only, only)]:
+                invalid = run("snapshot", flag, *flags, check=False)
+                assert invalid.returncode and not invalid.stdout and only.encode() in invalid.stderr
+                if "--min-wait-seconds" in flags:
+                    assert b"cannot be combined with --min-wait-seconds" in invalid.stderr
+        minimum_reports = (*waiting_reports, "--live-models")
         for values in [(), ("",), ("PRIVATE",), ("--json",), ("-1",), ("+1",), ("0.5",),
                        ("9223372036854776",), ("1", "--min-wait-seconds", "2")]:
             for flag in minimum_reports:
@@ -1074,7 +1077,44 @@ def check_minimum_wait(run, save, waiting, db):
     with db:
         db.execute("DELETE FROM sessions")
     now = snapshot_clock_ms()
+    check_unmeasured_models(run, save, request, now)
+    with db:
+        db.execute("DELETE FROM sessions")
+    now = snapshot_clock_ms()
     check_unmeasured_waits(run, save, request, now)
+
+
+def expect_unmeasured_model(run, model=None, *, approval=0, inputs=0, unknown=0, invalid=0, options=()):
+    args = ("snapshot", "--waiting-models", "--unmeasured-wait-only", *options)
+    count = approval + inputs
+    reasons = dict(approval=approval, input=inputs, other=0, unreported=0)
+    labels = " ".join(f"{k}={v}" for k, v in reasons.items())
+    groups = []
+    lines = [f"Waiting sessions now: {count}  {labels}"]
+    if model:
+        age = dict(oldest_wait_ms=None, measured=0, unknown=unknown, invalid=invalid)
+        groups.append(dict(provider="Codex", model=model, sessions=count, reasons=reasons, wait_age=age))
+        lines.append(f'  {count}  Codex  model="{model}"  {labels}  oldest=unavailable '
+                     f'measured=0/{count} unknown={unknown} invalid={invalid}')
+    report = json.loads(run(*args, "--json").stdout)
+    assert report == dict(scope="now", waiting_sessions=count, reasons=reasons, groups=groups), report
+    actual = run(*args).stdout.decode().splitlines()
+    assert actual == lines, actual
+
+
+def check_unmeasured_models(run, save, request, now):
+    expect_unmeasured_model(run)
+    for reason, start in [("approval", None), ("user_input", now + 600_000)]:
+        for affected, timed in [("A", "B"), ("B", "A")]:
+            save(request(affected, start, reason, model=affected),
+                 request(timed, now - 60_000, reason, model=timed))
+            if reason == "approval":
+                expect_unmeasured_model(run, affected, approval=1, unknown=1)
+            else:
+                expect_unmeasured_model(run, affected, inputs=1, invalid=1)
+            print(f"Unmeasured models text and JSON: {reason} only {affected}, {timed}=60s excluded.", flush=True)
+    save(request("B", now, "user_input", model="B"))
+    expect_unmeasured_model(run)
 
 
 def check_unmeasured_waits(run, save, request, now):
@@ -1118,10 +1158,18 @@ def check_unmeasured_waits(run, save, request, now):
     approval = ("B", "approval", "unknown"), ("invalid-start", "approval", "invalid")
     inputs = ("missing-input", "input", "unknown"), ("future", "input", "invalid")
     expect(approval[0], inputs[0], inputs[1], approval[1])
+    expect_unmeasured_model(run, "fixture-mini", approval=2, inputs=2, unknown=2, invalid=2)
     save(request("other", None, "custom"), request("unreported", None, None))
     expect(approval[0], inputs[0], ("other", "other", "unknown"), ("unreported", "unreported", "unknown"),
            inputs[1], approval[1])
     save(request("other-model", None, model="other"), request("other-provider", None, provider="Claude Code"))
+    expect_unmeasured_model(run, "fixture-mini", approval=2, unknown=1, invalid=1,
+                            options=(*SCOPE, *approvals, "--wait-age"))
+    expect_unmeasured_model(run, "fixture-mini", inputs=2, unknown=1, invalid=1,
+                            options=("--wait-reason", "input", *SCOPE))
+    expect_unmeasured_model(run, options=("--model", "absent"))
+    print("Unmeasured models passed: mixed starts, provider/model/reason scope, inactive and stale "
+          "exclusions, measured-only and empty groups.", flush=True)
     expect(*approval, options=(*SCOPE, *approvals, "--wait-age"))
     expect(*inputs, options=("--wait-age", "--wait-reason", "input", *SCOPE))
     expect(options=("--provider", "Codex", "--model", "absent"))

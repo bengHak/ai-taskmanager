@@ -12,7 +12,7 @@ use std::{
 };
 
 const HELP: &str =
-    "Usage: aitm snapshot [--live-models [--min-wait-seconds N] | --live-sessions [--provider NAME] [--model NAME] [--wait-age] | --running-models | --running-sessions | (--waiting-models [--min-wait-seconds N] | --waiting-sessions [--min-wait-seconds N | --unmeasured-wait-only]) [--provider NAME] [--model NAME] [--wait-reason approval|input] [--wait-age]] [--json]
+    "Usage: aitm snapshot [--live-models [--min-wait-seconds N] | --live-sessions [--provider NAME] [--model NAME] [--wait-age] | --running-models | --running-sessions | (--waiting-models | --waiting-sessions) [--min-wait-seconds N | --unmeasured-wait-only] [--provider NAME] [--model NAME] [--wait-reason approval|input] [--wait-age]] [--json]
 Print the full collector snapshot as JSON by default.
   --live-models       Count running sessions, approvals and input requests
                       together by provider and current model in one snapshot.
@@ -35,8 +35,9 @@ Print the full collector snapshot as JSON by default.
   --waiting-sessions  List each waiting session with its provider, model, ID
                       (or private reference) and reason. Search Monitor by ID.
   --unmeasured-wait-only
-                      With --waiting-sessions, list only waits with unknown or
-                      invalid start times and show which applies to each row.
+                      With --waiting-models or --waiting-sessions, include only
+                      waits with unknown or invalid starts. Show counts by model
+                      or the status of each request.
                       Cannot be combined with --min-wait-seconds.
   --wait-reason REASON
                       With --waiting-models or --waiting-sessions, select approval
@@ -143,8 +144,10 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         Some(Mode::Sessions(Some(View::Waiting)) | Mode::Models(View::Waiting))
     );
     if scope.unmeasured_wait_only {
-        if !matches!(mode, Some(Mode::Sessions(Some(View::Waiting)))) {
-            anyhow::bail!("--unmeasured-wait-only requires --waiting-sessions.\n{HELP}");
+        if !waiting {
+            anyhow::bail!(
+                "--unmeasured-wait-only requires --waiting-sessions or --waiting-models.\n{HELP}"
+            );
         }
         if scope.min_wait_ms.is_some() {
             anyhow::bail!(
@@ -490,7 +493,7 @@ fn summarize<'a>(
             model,
             sessions: 0,
             reasons: (view == View::Waiting).then(Reasons::default),
-            wait_age: options.wait_age.then(GroupAge::default),
+            wait_age: age.map(|_| GroupAge::default()),
         });
         group.sessions += 1;
         if let (Some(group_reasons), Some(reason)) = (&mut group.reasons, row.reason) {
@@ -989,6 +992,13 @@ mod tests {
             ..SessionOptions::default()
         };
         let rows = session_report(&snapshot, now, Some(View::Waiting), &scope);
+        let grouped = summarize(&snapshot, now, View::Waiting, &scope);
+        assert_eq!(grouped.groups.len(), 1);
+        let group = &grouped.groups[0];
+        assert_eq!(group.sessions, 3);
+        let age = group.wait_age.as_ref().unwrap();
+        assert_eq!((age.measured, age.unknown, age.invalid), (0, 1, 2));
+        assert_eq!(age.oldest_wait_ms, None);
         let statuses: Vec<_> = rows.sessions.iter().map(|r| r.wait_age).collect();
         assert!(matches!(
             statuses.as_slice(),
