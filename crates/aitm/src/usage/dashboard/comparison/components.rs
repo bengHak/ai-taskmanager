@@ -68,7 +68,11 @@ impl Counts {
         // each nested counter to its parent, so a positive nested count also
         // establishes the parent and can prove a zero remainder.
         let codex = v.client == "codex";
-        self.invalid_input |= v.input < 0 || v.cache_read < 0 || v.cache_write < 0;
+        self.invalid_input |= v.input < 0
+            || v.cache_read < 0
+            || v.cache_write < 0
+            || (codex
+                && (v.cache_write != 0 || (v.cache_read == 0 && !v.measured_zero_cache_read)));
         self.invalid_output |= v.output < 0 || v.reasoning.is_some_and(|n| n < 0);
         // Only the Codex split has a verified two-part input denominator.
         self.unsupported_input |= !codex || v.cache_write != 0 || v.input < 0;
@@ -91,15 +95,11 @@ impl Counts {
         }
     }
 
-    pub(super) fn session_components(&self, client: &str) -> [Option<i128>; 2] {
-        // A Codex input count can include cache reads when the source omits
-        // the split. A confirmed zero is sufficient, an assumed zero is not.
-        let input = self.fresh_input.complete(self.records).filter(|_| {
-            !self.invalid_input
-                && (client != "codex"
-                    || (!self.unsupported_input
-                        && self.cache_read.complete(self.records).is_some()))
-        });
+    pub(super) fn complete_components(&self) -> [Option<i128>; 2] {
+        let input = self
+            .fresh_input
+            .complete(self.records)
+            .filter(|_| !self.invalid_input);
         let output = self
             .output
             .complete(self.records)

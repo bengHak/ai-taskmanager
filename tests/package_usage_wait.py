@@ -362,6 +362,94 @@ def exercise_component_changes(cli, env, codex):
           "fresh 200 -> 600, reads 800 -> 400, 80% -> 40% (-40 pp).", flush=True)
 
 
+def exercise_model_components(cli, env, codex):
+    """Check two independent rankings against the packaged collector and events helper."""
+    command = [cli, "usage", "dashboard"]
+    flag = "--compare-model-components"
+    query = dict(period={"Custom": ["2026-12-10", "2026-12-11"]}, clients=["codex"])
+    a, b = "gpt-5", "gpt-5-mini"
+    refresh = ["--refresh", "--wait", "15"]
+
+    def read(*args, mode=flag, **filters):
+        raw = subprocess.check_output([*command, mode, "--query", json.dumps(dict(query, **filters)), *args],
+                                      env=env, timeout=20).decode()
+        assert all(s not in raw for s in [THREAD, "private-workspace", "PRIVATE_SEARCH", "PRIVATE_TEST_PROMPT"])
+        return raw
+
+    def report(*args, **filters):
+        return json.loads(read("--json", *args, **filters))["report"]
+
+    def usage(fresh, output, cached=250, reasoning=80):
+        return dict(input_tokens=fresh+cached, cached_input_tokens=cached, output_tokens=output+reasoning,
+                    reasoning_output_tokens=reasoning, total_tokens=fresh+cached+output+reasoning)
+
+    def row(model, previous, current, largest=False):
+        return dict(provider="openai", model=model, previous=previous, current=current,
+                    delta=None if None in (previous, current) else current-previous, largest_increase=largest)
+
+    for first, second, fresh, output in [(900, 100, a, b), (100, 900, b, a)]:
+        clear_fixture_history(cli, env)
+        seed_usage(codex, THREAD, [
+            ("07T14:59:59", a, usage(9000, 1)), ("07T15:00:00", a, usage(1000, 600)),
+            ("09T14:59:59", b, usage(1000, 600)), ("09T15:00:00", a, usage(1000+first, 600+second)),
+            ("11T14:59:59", b, usage(1000+second, 600+first)), ("11T15:00:00", b, usage(1, 9000)),
+        ])
+        doc = json.loads(read("--json", *refresh, ascending=True, sort="Name"))
+        assert doc["version"] == 1 and doc["comparison"] == "model_components"
+        assert doc["status"] == "ready" and not doc["local_fallback"] and doc["collected_at_ms"]
+        assert doc["timezone"] == "Asia/Seoul" and doc["previous_dates"] == ["2026-12-08", "2026-12-09"]
+        assert doc["current_dates"] == query["period"]["Custom"] and doc["filters"]["clients"] == ["codex"]
+        assert doc["report"]["unit"] == "tokens"
+        totals = report(mode="--compare-models")["rows"]
+        assert {r["model"]: (r["previous"], r["current"], r["delta"]) for r in totals} == {
+            a: (1930, 2930, 1000), b: (1930, 2930, 1000)}, totals
+        text = " ".join(read().split())
+        for value in ["Asia/Seoul", "2026-12-08 to 2026-12-09", "2026-12-10 to 2026-12-11", "codex"]:
+            assert value in text, text
+        for key, label, prior, leader, other in [("fresh_input", "Fresh input", 1000, fresh, output),
+                                                 ("output", "Output", 600, output, fresh)]:
+            assert doc["report"][key] == dict(rows=[row(leader, prior, prior+900, True),
+                                                     row(other, prior, prior+100)], unavailable=[]), doc
+            line = f"{label} tokens Previous Current Change Model / provider "
+            line += f'{prior} {prior+900} +900 "{leader}" / "openai" Largest increase '
+            line += f'{prior} {prior+100} +100 "{other}" / "openai"'
+            assert line in text, text
+        assert text.count("Largest increase") == 2
+        print(f"Model components Seoul Dec 8-9 to 10-11: both 1930 to 2930 (+1000). Fresh input {fresh} "
+              f"1000 to 1900 (+900), output {output} 600 to 1500 (+900), other +100 each in text and JSON.", flush=True)
+
+    for filters in [dict(search="MINI"), dict(models=[["openai", b]]), dict(scope=[{"Model": ["openai", b]}])]:
+        assert report(**filters)["output"]["rows"] == [row(b, 600, 700, True)]
+    for filters in [dict(search="PRIVATE_SEARCH"), dict(providers=["other"]), dict(clients=["claude"]),
+                    dict(scope=[{"Agent": "other"}]), dict(models=[["other", a]])]:
+        empty = report(**filters)
+        assert empty["fresh_input"] == empty["output"] == dict(rows=[], unavailable=[])
+    for filters, flags in [(query, ["--compare-model-cache"]), (query, ["--all"]),
+                           (dict(scope=[{"Day": "2026-12-10"}]), []), (dict(clients=["sk-PRIVATE_SEARCH"]), [])]:
+        result = subprocess.run([*command, flag, "--query", json.dumps(filters), *flags],
+                                env=env, capture_output=True, timeout=10)
+        assert result.returncode and not result.stdout and b"PRIVATE_SEARCH" not in result.stderr
+
+    clear_fixture_history(cli, env)
+    c, d = "gpt-5.1", "gpt-5.2"
+    seed_usage(codex, THREAD, [
+        ("08T01:00:00", a, usage(0, 0)), ("08T02:00:00", b, usage(10, 10)),
+        ("08T03:00:00", c, usage(10, 9000)), ("10T01:00:00", a, usage(50, 0, 0)),
+        ("10T02:00:00", b, usage(9000, 1)), ("10T02:00:01", b, dict(input_tokens=5000, output_tokens=1)),
+        ("10T03:00:00", c, dict(input_tokens=61, cached_input_tokens=1)),
+        ("10T04:00:00", d, usage(9000, 9000)),
+    ])
+    result = report(*refresh)
+    assert result["fresh_input"] == dict(rows=[row(a, 0, 50, True), row(c, 10, 60, True)],
+                                        unavailable=[row(b, 10, None), row(d, None, 9000)]), result
+    assert result["output"] == dict(rows=[row(a, 0, 0), row(b, 10, 2)],
+                                   unavailable=[row(c, 9000, None), row(d, None, 9000)]), result
+    text = " ".join(read().split())
+    assert text.count("Largest increase") == 2 and text.count("No increase among comparable models.") == 1
+    assert f'10 — — "{b}"' in text and f'9000 — — "{c}"' in text and f'0 0 +0 "{a}"' in text
+    print("Model components passed ties, zeros, incomplete coverage, missing periods, filters and privacy.", flush=True)
+
+
 def exercise_session_components(cli, env, codex):
     """Swap the two component leaders without changing session or model totals."""
     model = "gpt-5.1"
@@ -950,6 +1038,8 @@ def exercise(package, bins, root):
                                          timeout=5).returncode == 0)
             verify_restored()
             exercise_session_components(cli, env, codex)
+            shutil.rmtree(codex.parent)
+            exercise_model_components(cli, env, codex)
         finally:
             daemon.terminate()
 

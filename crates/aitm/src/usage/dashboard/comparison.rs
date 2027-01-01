@@ -8,14 +8,15 @@ use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 
 mod cache;
+mod component_rankings;
 mod components;
 mod session_averages;
-mod session_components;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Models,
     ModelCache,
+    ModelComponents,
     Sessions,
     SessionCache,
     SessionComponents,
@@ -35,9 +36,9 @@ pub(super) fn validate(q: &Query, mode: Mode) -> Result<()> {
         )),
         "remove date-specific scope filters before comparing periods"
     );
-    if mode == Mode::ModelCache {
+    if matches!(mode, Mode::ModelCache | Mode::ModelComponents) {
         ensure!(
-            q.providers.iter().all(|p| safe_label(p))
+            q.providers.iter().chain(&q.clients).all(|p| safe_label(p))
                 && q.models.iter().all(|(p, m)| safe_label(p)
                     && !m.contains(":/")
                     && m.split('/').all(safe_label)),
@@ -137,7 +138,7 @@ impl Change {
     }
 }
 
-#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(untagged)]
 enum Identity {
     Model { provider: String, model: String },
@@ -165,7 +166,7 @@ struct Comparison {
 enum Report {
     Ranked(Comparison),
     Cache(cache::Comparison),
-    SessionComponents(session_components::Comparison),
+    ComponentRankings(component_rankings::Comparison),
     Components(components::Comparison),
     SessionAverages(Box<session_averages::Comparison>),
 }
@@ -212,6 +213,53 @@ fn session_counts(
         }
         if let Some(id) = id.filter(|id| attributed_session(client, id)) {
             visit(client, session_reference(client, id), [old, new]);
+        } else {
+            excluded[0] += old.records;
+            excluded[1] += new.records;
+        }
+    }
+    excluded
+}
+
+fn model_counts(
+    index: &Index,
+    q: &Query,
+    today: NaiveDate,
+    previous: Period,
+    codex_only: bool,
+    mut visit: impl FnMut(Identity, [components::Counts; 2]),
+) -> [usize; 2] {
+    let prior = Query {
+        period: previous,
+        ..q.clone()
+    };
+    let mut pairs = BTreeMap::<(&str, &str), [components::Counts; 2]>::new();
+    for (side, query) in [&prior, q].into_iter().enumerate() {
+        for (v, _) in index.matching(query, today) {
+            if (!codex_only || v.client == "codex") && !v.aggregate {
+                pairs.entry((&v.provider, &v.model)).or_default()[side].add(v);
+            }
+        }
+    }
+    let needle = q.search.trim().to_lowercase();
+    let mut excluded = [0, 0];
+    for ((provider, model), [old, new]) in pairs {
+        if !needle.is_empty()
+            && !Key::Model(provider.into(), model.into())
+                .label()
+                .to_lowercase()
+                .contains(&needle)
+        {
+            continue;
+        }
+        if known(provider) && known(model) {
+            visit(
+                Identity::Model {
+                    provider: provider.into(),
+                    model: model.into(),
+                },
+                [old, new],
+            );
         } else {
             excluded[0] += old.records;
             excluded[1] += new.records;
@@ -290,8 +338,14 @@ impl Snapshot {
         let current_dates = q.period.dates(today).unwrap();
         let previous_dates = previous.dates(today).unwrap();
         let report = index.map(|index| match mode {
-            Mode::SessionComponents => {
-                Report::SessionComponents(session_components::compare(index, q, today, previous))
+            Mode::SessionComponents | Mode::ModelComponents => {
+                Report::ComponentRankings(component_rankings::compare(
+                    index,
+                    q,
+                    today,
+                    previous,
+                    mode == Mode::ModelComponents,
+                ))
             }
             Mode::ModelCache => Report::Cache(cache::models(index, q, today, previous)),
             Mode::SessionCache => Report::Cache(cache::compare(index, q, today, previous)),
@@ -344,6 +398,7 @@ impl Snapshot {
                     version: 1,
                     comparison: match mode {
                         Mode::Models => None,
+                        Mode::ModelComponents => Some("model_components"),
                         Mode::ModelCache => Some("model_cache"),
                         Mode::Sessions => Some("sessions"),
                         Mode::SessionComponents => Some("session_components"),
@@ -364,6 +419,7 @@ impl Snapshot {
             "{} ({}, {:?}{})",
             match mode {
                 Mode::Models => "Observed tokens by model",
+                Mode::ModelComponents => "Fresh input and output tokens by model",
                 Mode::ModelCache => "Codex cache read share by model",
                 Mode::Sessions => "Observed tokens by session",
                 Mode::SessionComponents => "Fresh input and output tokens by session",
@@ -389,8 +445,8 @@ impl Snapshot {
         );
         if let Some(Report::SessionAverages(report)) = report {
             report.print();
-        } else if let Some(Report::SessionComponents(report)) = report {
-            report.print();
+        } else if let Some(Report::ComponentRankings(report)) = report {
+            report.print(mode == Mode::ModelComponents);
         } else if let Some(Report::Cache(report)) = report {
             report.print(mode == Mode::ModelCache);
         } else if let Some(Report::Components(report)) = report {

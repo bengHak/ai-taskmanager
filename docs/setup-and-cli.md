@@ -88,6 +88,16 @@ The live totals and threshold counts use one snapshot and one clock reading. The
 
 With `--json`, the report and each group include `wait_threshold` with `min_wait_ms` and separate `approval` and `input` counts. Each has `at_least`, `unknown` and `invalid` fields.
 
+### Find which models added the most fresh input or output
+
+Run `aitm usage dashboard --compare-model-components` to decide whether to review context size or answer length first. Two models can each add 1,000 tokens while one adds 900 fresh input tokens and the other adds 900 output tokens. The two tables rank provider/model pairs independently by signed token change. Follow the leading pair into the session comparison below.
+
+```sh
+aitm usage dashboard --compare-model-components --query '{"clients":["codex"],"period":{"Custom":["2026-12-10","2026-12-11"]}}' --json
+```
+
+This compares December 10–11 with December 8–9 in the displayed time zone. Both periods use the same snapshot, client, provider, model and scope filters, and model search. Omit `--json` for text. Fresh input excludes cache reads and writes. Output excludes separately counted reasoning. Each of `report.fresh_input` and `report.output` marks all ties for the largest positive change in `rows`. Verified zeros count. Missing or incomplete measurements on either side leave that component unranked in `unavailable` with a null change. Records without a known pair are counted separately.
+
 ### Find which sessions added the most fresh input or output
 
 When two sessions each grow by 500 tokens, one might add 400 fresh input tokens and 100 output tokens while the other adds 100 fresh input and 400 output. To see which context or responses to review first, compare one provider and model from Usage.

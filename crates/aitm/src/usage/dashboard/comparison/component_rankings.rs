@@ -1,10 +1,12 @@
 //! Compare each component independently so a gap in one cannot hide the other.
-use super::{Change, Index, NaiveDate, Period, Query, Serialize, session_counts};
+use super::{
+    Change, Identity, Index, NaiveDate, Period, Query, Serialize, model_counts, session_counts,
+};
 
 #[derive(Serialize)]
 struct Row {
-    client: String,
-    session_ref: String,
+    #[serde(flatten)]
+    identity: Identity,
     #[serde(flatten)]
     tokens: Change,
     largest_increase: bool,
@@ -17,17 +19,10 @@ struct Ranking {
 }
 
 impl Ranking {
-    fn add(
-        &mut self,
-        client: &str,
-        session_ref: &str,
-        previous: Option<i128>,
-        current: Option<i128>,
-    ) {
+    fn add(&mut self, identity: Identity, previous: Option<i128>, current: Option<i128>) {
         let delta = previous.zip(current).map(|(a, b)| b - a);
         let row = Row {
-            client: client.into(),
-            session_ref: session_ref.into(),
+            identity,
             tokens: Change {
                 previous,
                 current,
@@ -47,10 +42,10 @@ impl Ranking {
             b.tokens
                 .delta
                 .cmp(&a.tokens.delta)
-                .then_with(|| a.session_ref.cmp(&b.session_ref))
+                .then_with(|| a.key().cmp(&b.key()))
         });
         self.unavailable
-            .sort_unstable_by(|a, b| a.session_ref.cmp(&b.session_ref));
+            .sort_unstable_by(|a, b| a.key().cmp(&b.key()));
         if let Some(max) = self
             .rows
             .first()
@@ -67,19 +62,27 @@ impl Ranking {
         }
     }
 
-    fn print(&self, label: &str) {
+    fn print(&self, label: &str, models: bool) {
+        let groups = if models { "models" } else { "sessions" };
         println!("\n{label} tokens");
         if self.rows.is_empty() {
-            println!("No comparable sessions.");
+            println!("No comparable {groups}.");
         } else if !self.rows[0].largest_increase {
-            println!("No increase among comparable sessions.");
+            println!("No increase among comparable {groups}.");
         }
         if self.rows.is_empty() && self.unavailable.is_empty() {
             return;
         }
         println!(
-            "{:>12} {:>12} {:>12}  Session / client",
-            "Previous", "Current", "Change"
+            "{:>12} {:>12} {:>12}  {}",
+            "Previous",
+            "Current",
+            "Change",
+            if models {
+                "Model / provider"
+            } else {
+                "Session / client"
+            }
         );
         for row in &self.rows {
             row.print();
@@ -94,18 +97,30 @@ impl Ranking {
 }
 
 impl Row {
+    fn key(&self) -> (&str, &str) {
+        match &self.identity {
+            Identity::Model { provider, model } => (provider, model),
+            Identity::Session {
+                client,
+                session_ref,
+            } => (session_ref, client),
+        }
+    }
+
     fn print(&self) {
         let marker = if self.largest_increase {
             "  Largest increase"
         } else {
             ""
         };
-        println!(
-            "{}  ref={} / {}{marker}",
-            self.tokens.columns(),
-            self.session_ref,
-            self.client
-        );
+        let label = match &self.identity {
+            Identity::Model { provider, model } => format!("{model:?} / {provider:?}"),
+            Identity::Session {
+                client,
+                session_ref,
+            } => format!("ref={session_ref} / {client}"),
+        };
+        println!("{}  {label}{marker}", self.tokens.columns());
     }
 }
 
@@ -118,21 +133,34 @@ pub(super) struct Comparison {
     current_unattributed_records: usize,
 }
 
-pub(super) fn compare(index: &Index, q: &Query, today: NaiveDate, previous: Period) -> Comparison {
+pub(super) fn compare(
+    index: &Index,
+    q: &Query,
+    today: NaiveDate,
+    previous: Period,
+    models: bool,
+) -> Comparison {
     let mut fresh_input = Ranking::default();
     let mut output = Ranking::default();
-    let [previous_unattributed_records, current_unattributed_records] = session_counts(
-        index,
-        q,
-        today,
-        previous,
-        |client, session_ref, [old, new]| {
-            let [old_input, old_output] = old.session_components(client);
-            let [new_input, new_output] = new.session_components(client);
-            fresh_input.add(client, &session_ref, old_input, new_input);
-            output.add(client, &session_ref, old_output, new_output);
-        },
-    );
+    let mut add = |identity: Identity, [old, new]: [super::components::Counts; 2]| {
+        let [old_input, old_output] = old.complete_components();
+        let [new_input, new_output] = new.complete_components();
+        fresh_input.add(identity.clone(), old_input, new_input);
+        output.add(identity, old_output, new_output);
+    };
+    let [previous_unattributed_records, current_unattributed_records] = if models {
+        model_counts(index, q, today, previous, false, add)
+    } else {
+        session_counts(index, q, today, previous, |client, session_ref, counts| {
+            add(
+                Identity::Session {
+                    client: client.into(),
+                    session_ref,
+                },
+                counts,
+            )
+        })
+    };
     fresh_input.rank();
     output.rank();
     Comparison {
@@ -145,12 +173,12 @@ pub(super) fn compare(index: &Index, q: &Query, today: NaiveDate, previous: Peri
 }
 
 impl Comparison {
-    pub(super) fn print(&self) {
+    pub(super) fn print(&self, models: bool) {
         println!(
             "Fresh input excludes cache reads and writes. Output excludes separately counted reasoning."
         );
-        self.fresh_input.print("Fresh input");
-        self.output.print("Output");
+        self.fresh_input.print("Fresh input", models);
+        self.output.print("Output", models);
         println!(
             "Unattributed records excluded (previous → current): {} → {}",
             self.previous_unattributed_records, self.current_unattributed_records
@@ -165,6 +193,58 @@ impl Comparison {
 mod tests {
     use super::*;
     use crate::usage::{dashboard::Group, events::Record};
+
+    #[test]
+    fn model_totals_merge_clients_but_keep_providers_and_coverage_separate() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let q = Query {
+            group: Group::Model,
+            period: Period::Today,
+            ..Default::default()
+        };
+        let mut records = Vec::new();
+        for day in [today.pred_opt().unwrap(), today] {
+            let record = |provider: &str, client: &str| Record {
+                provider: provider.into(),
+                model: "shared".into(),
+                client: client.into(),
+                input: 10,
+                output: if day == today { 30 } else { 20 },
+                at: Some(
+                    day.and_hms_opt(0, 0, 0)
+                        .unwrap()
+                        .and_utc()
+                        .timestamp_millis(),
+                ),
+                ..Default::default()
+            };
+            records.extend([
+                record("one", "claude"),
+                record("one", "codex"),
+                record("two", "claude"),
+                record("unknown", "claude"),
+                Record {
+                    aggregate: true,
+                    ..record("two", "claude")
+                },
+            ]);
+        }
+        let result = compare(
+            &Index::new(records, chrono_tz::UTC),
+            &q,
+            today,
+            q.period.preceding(today).unwrap(),
+            true,
+        );
+        assert_eq!(result.current_unattributed_records, 1);
+        assert_eq!(result.fresh_input.rows.len(), 1);
+        assert_eq!(result.fresh_input.rows[0].key(), ("two", "shared"));
+        assert_eq!(result.fresh_input.rows[0].tokens.current, Some(10));
+        assert_eq!(result.fresh_input.unavailable[0].key(), ("one", "shared"));
+        assert_eq!(result.output.rows.len(), 2);
+        assert_eq!(result.output.rows[0].tokens.delta, Some(20));
+        assert_eq!(result.output.rows[1].tokens.delta, Some(10));
+    }
 
     #[test]
     fn client_scoped_totals_require_independent_coverage_on_both_sides() {
@@ -213,11 +293,14 @@ mod tests {
             &q,
             today,
             q.period.preceding(today).unwrap(),
+            false,
         );
         assert_eq!(result.current_unattributed_records, 1);
         let fresh = &result.fresh_input;
         assert_eq!(fresh.rows.len(), 1);
-        assert_eq!(fresh.rows[0].client, "claude");
+        assert!(
+            matches!(&fresh.rows[0].identity, Identity::Session {client,..} if client=="claude")
+        );
         assert_eq!(
             fresh.rows[0].tokens.delta,
             Some(2 * i128::from(i64::MAX) - 10)
@@ -232,8 +315,8 @@ mod tests {
                 .iter()
                 .all(|r| r.largest_increase && r.tokens.delta == Some(5))
         );
-        assert!(output.rows[0].session_ref < output.rows[1].session_ref);
-        assert_eq!(output.unavailable[0].session_ref, fresh.rows[0].session_ref);
+        assert!(output.rows[0].key() < output.rows[1].key());
+        assert!(output.unavailable[0].identity == fresh.rows[0].identity);
         assert_eq!(output.unavailable[0].tokens.current, None);
         assert!(
             !serde_json::to_string(&result)

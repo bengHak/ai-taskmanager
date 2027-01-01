@@ -1,6 +1,6 @@
 //! Keep per-record coverage until each group's two input totals are known.
 use super::{
-    Identity, Index, Key, NaiveDate, Period, Query, Serialize, components::Counts,
+    Identity, Index, NaiveDate, Period, Query, Serialize, components::Counts,
     components::InputSummary, session_counts,
 };
 
@@ -45,42 +45,13 @@ pub(super) fn compare(index: &Index, q: &Query, today: NaiveDate, previous: Peri
 }
 
 pub(super) fn models(index: &Index, q: &Query, today: NaiveDate, previous: Period) -> Comparison {
-    let prior = Query {
-        period: previous,
-        ..q.clone()
-    };
-    let mut pairs = std::collections::BTreeMap::<(&str, &str), [Counts; 2]>::new();
-    for (side, query) in [&prior, q].into_iter().enumerate() {
-        for (v, _) in index.matching(query, today) {
-            if v.client == "codex" && !v.aggregate {
-                pairs.entry((&v.provider, &v.model)).or_default()[side].add(v);
-            }
-        }
-    }
-    let needle = q.search.trim().to_lowercase();
     let mut report = Comparison::default();
-    for ((provider, model), [old, new]) in pairs {
-        if !needle.is_empty()
-            && !Key::Model(provider.into(), model.into())
-                .label()
-                .to_lowercase()
-                .contains(&needle)
-        {
-            continue;
-        }
-        if super::known(provider) && super::known(model) {
-            report.add(
-                Identity::Model {
-                    provider: provider.into(),
-                    model: model.into(),
-                },
-                [old, new],
-            );
-        } else {
-            report.previous_unattributed_records += old.records;
-            report.current_unattributed_records += new.records;
-        }
-    }
+    [
+        report.previous_unattributed_records,
+        report.current_unattributed_records,
+    ] = super::model_counts(index, q, today, previous, true, |identity, counts| {
+        report.add(identity, counts)
+    });
     report.ranked()
 }
 
