@@ -102,6 +102,14 @@ Each table shows previous and current token counts and their signed change, larg
 
 Add `--json` for `report.fresh_input` and `report.output`. Each has ranked `rows` with a `largest_increase` flag and an `unavailable` list. A component needs complete measurements in both periods. An incomplete or missing side and its change appear as — or JSON `null`, even if the other component can be ranked. Verified zeros count, including when all Codex input was cached or all output was reasoning. Codex fresh input requires a measured cache split, including a verified zero when there were no reads. Records without reliable session attribution are counted separately.
 
+### Find a drop in cache reads by model
+
+Run `aitm usage dashboard --compare-model-cache` to see which Codex provider and model to inspect first. The largest percentage-point drop comes first. Follow up with the session comparison below for that pair.
+
+Each period’s share is the sum of cache reads divided by the sum of fresh input and cache reads. If two models each process 1,000 input tokens and both start at 80%, a pooled share of 50% can hide one model dropping to 20% (−60 percentage points) while the other stays at 80%.
+
+The default compares seven local dates through today with the previous seven. Use `--query` to filter both periods by provider, model pairs, session scope or model label search. Only Codex records count. With `--json`, `report.rows` includes both token breakdowns and `delta_percentage_points`. A measured zero counts. Missing or incomplete cache measurements, absent periods and zero denominators put a pair in `report.unavailable` with a null change. Records without a known pair are counted separately.
+
 ### Find a drop in cache reads by session
 
 When fresh input rises, compare Codex sessions for one exact provider and model. Replace `openai` and `gpt-5` with the pair shown in Usage.

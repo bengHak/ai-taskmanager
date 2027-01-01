@@ -95,6 +95,74 @@ def exercise_model_changes(cli, env, codex):
     print("Packaged model comparison passed local date boundaries, filters, missing counts and privacy.")
 
 
+def exercise_model_cache(cli, env, codex):
+    """Keep input and pooled shares constant while swapping the affected model."""
+    command = [cli, "usage", "dashboard"]
+    flag = "--compare-model-cache"
+    query = dict(period={"Custom": ["2026-12-10", "2026-12-11"]})
+    a, b = "gpt-5", "gpt-5-mini"
+
+    def read(*args, **filters):
+        raw = subprocess.check_output([*command, flag, "--query", json.dumps(dict(query, **filters)), *args],
+                                      env=env, timeout=20).decode()
+        assert all(s not in raw for s in [THREAD, "PRIVATE_TEST_PROMPT", "private-workspace", "PRIVATE_SEARCH"])
+        return raw
+
+    def usage(cached, total=1000):
+        counts = dict(input_tokens=total, output_tokens=10)
+        if cached is not None:
+            counts["cached_input_tokens"] = cached
+        return counts
+
+    for first, second, leader in [(200, 800, a), (800, 200, b)]:
+        clear_fixture_history(cli, env)
+        seed_usage(codex, THREAD, [
+            ("07T14:59:59", a, usage(1)), ("07T15:00:00", a, usage(800)),
+            ("09T14:59:59", b, usage(800)), ("09T15:00:00", a, usage(first)),
+            ("11T14:59:59", b, usage(second)), ("11T15:00:00", b, usage(1)),
+        ])
+        doc = json.loads(read("--refresh", "--wait", "15", "--json"))
+        assert doc["comparison"] == "model_cache" and doc["filters"]["clients"] == ["codex"], doc
+        assert doc["status"] == "ready" and not doc["local_fallback"] and doc["timezone"] == "Asia/Seoul"
+        assert doc["previous_dates"] == ["2026-12-08", "2026-12-09"] and doc["current_dates"] == query["period"]["Custom"]
+        rows = doc["report"]["rows"]
+        assert [r["model"] for r in rows] == [leader, b if leader == a else a], doc
+        assert [r["delta_percentage_points"] for r in rows] == [-60, 0] and not doc["report"]["unavailable"]
+        assert all(r["provider"] == "openai" and r["previous"]["cache_read_percent"] == 80 for r in rows)
+        assert all(r[side]["eligible_input_tokens"] == 1000 for r in rows for side in ("previous", "current"))
+        assert [r["current"]["cache_read"] for r in rows] == [200, 800]
+        text = read()
+        assert text.index(f'"{leader}"') < text.index(f'"{rows[1]["model"]}"'), text
+        assert all(s in text for s in ["80.00%", "20.00%", "-60.00 pp", "+0.00 pp", "Model / provider"])
+        baseline = json.loads(subprocess.check_output([*command, "--compare-models", "--json", "--query",
+                                                       json.dumps(dict(query, clients=["codex"]))], env=env, timeout=10))
+        assert "comparison" not in baseline and [r["delta"] for r in baseline["report"]["rows"]] == [0, 0]
+        print(f"Model cache: {leader} first in text and JSON, 80% to 20% (-60 pp), other unchanged, "
+              "1000 input each, pooled 50%, token changes 0.", flush=True)
+
+    filtered = json.loads(read("--json", scope=[{"Session": ["codex", THREAD]}], search="MINI",
+                               providers=["openai"], models=[["openai", a], ["openai", b]]))
+    assert filtered["report"]["rows"] == rows[:1], filtered
+    assert not json.loads(read("--json", search="PRIVATE_SEARCH"))["report"]["rows"]
+    for filters in [dict(period="All"), dict(scope=[{"Day": "2026-12-10"}]), dict(clients=["claude"])]:
+        result = subprocess.run([*command, flag, "--query", json.dumps(filters)], env=env, capture_output=True, timeout=10)
+        assert result.returncode and not result.stdout
+
+    clear_fixture_history(cli, env)
+    seed_usage(codex, THREAD, [
+        ("08T01:00:00", a, usage(50, 50)), ("08T02:00:00", a, usage(750, 950)),
+        ("08T03:00:00", b, usage(800)), ("10T01:00:00", a, usage(0)),
+        ("10T02:00:00", b, usage(200)), ("10T03:00:00", b, usage(None)),
+    ])
+    report = json.loads(read("--refresh", "--wait", "15", "--json"))["report"]
+    ranked, = report["rows"]
+    partial, = report["unavailable"]
+    assert ranked["model"] == a and ranked["current"]["cache_read"] == 0 and ranked["delta_percentage_points"] == -80
+    assert partial["model"] == b and partial["current"]["records"] == 2
+    assert partial["current"]["cache_read_percent"] is partial["delta_percentage_points"] is None
+    print("Model cache passed weighted sums, measured zero, partial coverage, scope and privacy.", flush=True)
+
+
 def reference(thread):
     pair = json.dumps(["codex", thread], separators=(",", ":")).encode()
     return hashlib.sha256(pair).hexdigest()[:24]
@@ -862,6 +930,7 @@ def exercise(package, bins, root):
                 assert row["key"] == {"Model": ["google", "gemini-4-neon"]}, row
                 assert (row["tokens"], row["sessions"], row["messages"]) == (112, 1, 1), row
             exercise_model_changes(cli, env, codex)
+            exercise_model_cache(cli, env, codex)
             clear_fixture_history(cli, env)
             exercise_session_changes(cli, env, codex)
             clear_fixture_history(cli, env)

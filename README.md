@@ -64,7 +64,7 @@ For ChatGPT, Gemini, Grok or Claude (experimental), keep the matching ZIP’s `e
 - **Needs Response** shows where you need to answer or approve a request. **Unread Results** lists replies you haven’t reviewed.
 - <a name="macos-top-bar-and-needs-attention"></a>On macOS, [Top Bar](docs/macos-top-bar.md) shows the running count. Jumping to Terminal may require Automation permission.
 - <a name="explore-the-report"></a>In **Usage → Overview**, select a day to explore hourly activity. Switch to **3D** and drag to rotate the chart.
-- If fresh input grows while total input stays flat, [compare cache read shares by Codex session](docs/setup-and-cli.md#find-a-drop-in-cache-reads-by-session).
+- If fresh input grows while total input stays flat, compare Codex cache read shares [by model](docs/setup-and-cli.md#find-a-drop-in-cache-reads-by-model) and then [by session](docs/setup-and-cli.md#find-a-drop-in-cache-reads-by-session).
 - <a name="subscription-limits"></a>In **Usage → Subscriptions**, [check limits and reset times](docs/live-permissions-and-limits.md#find-a-limit-and-inspect-local-activity) with your provider. Local token counts alone can’t tell you how much quota remains.
 
 <a name="local-usage-history"></a>
