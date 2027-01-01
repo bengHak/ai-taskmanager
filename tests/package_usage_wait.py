@@ -420,10 +420,16 @@ def exercise_model_components(cli, env, codex):
 
     for filters in [dict(search="MINI"), dict(models=[["openai", b]]), dict(scope=[{"Model": ["openai", b]}])]:
         assert report(**filters)["output"]["rows"] == [row(b, 600, 700, True)]
-    for filters in [dict(search="PRIVATE_SEARCH"), dict(providers=["other"]), dict(clients=["claude"]),
+    # The session distribution fixture also left a current-only Claude record.
+    claude = report(clients=["claude"])
+    for component in ("fresh_input", "output"):
+        assert not claude[component]["rows"], claude
+        missing, = claude[component]["unavailable"]
+        assert (missing["provider"], missing["model"], missing["delta"]) == ("anthropic", "claude-sonnet-4-6", None)
+    for filters in [dict(search="PRIVATE_SEARCH"), dict(providers=["other"]), dict(clients=["other"]),
                     dict(scope=[{"Agent": "other"}]), dict(models=[["other", a]])]:
         empty = report(**filters)
-        assert empty["fresh_input"] == empty["output"] == dict(rows=[], unavailable=[])
+        assert empty["fresh_input"] == empty["output"] == dict(rows=[], unavailable=[]), (filters, empty)
     for filters, flags in [(query, ["--compare-model-cache"]), (query, ["--all"]),
                            (dict(scope=[{"Day": "2026-12-10"}]), []), (dict(clients=["sk-PRIVATE_SEARCH"]), [])]:
         result = subprocess.run([*command, flag, "--query", json.dumps(filters), *flags],
