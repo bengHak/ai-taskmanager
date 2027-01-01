@@ -163,7 +163,10 @@ def command_checks(cli, env):
                     assert known + unknown == (count or 0)
                     assert (failed is None) == (known == 0)
                     ratio = "unavailable" if failed is None else f"{failed}/{known}"
-                    expected_line += f" slow_failed={ratio} slow_unknown={unknown}"
+                    elapsed = slow["failed_elapsed_ms"]
+                    assert (elapsed is None) == (known == 0)
+                    display = "unavailable" if elapsed is None else f"{elapsed}ms"
+                    expected_line += f" slow_failed={ratio} slow_unknown={unknown} slow_failed_total={display}"
             if streaks:
                 s = row["failure_streaks"]
                 total = "unavailable" if s["total_elapsed_ms"] is None else f"{s['total_elapsed_ms']}ms"
@@ -287,7 +290,7 @@ def exercise_slow_outcomes(cli, env):
         summary = dict(**metrics(200, 200, 2, 200, 24000, 120),
                        outcomes=outcomes((198, 198, 21800), (2, 2, 2200)),
                        threshold=dict(at_least_ms=1000, calls=3, total_elapsed_ms=4300,
-                                      outcomes=dict(known_outcomes=3, failed=expected, unknown_calls=0)))
+                                      outcomes=dict(known_outcomes=3, failed=expected, unknown_calls=0, failed_elapsed_ms=2200 if expected == 2 else 2100)))
         for mode in modes:
             data = report(*mode, *slow, "--outcomes", *period)
             assert data["summary"] == summary
@@ -308,6 +311,38 @@ def exercise_slow_outcomes(cli, env):
         print(f"Slow outcomes text + JSON, command/model/session, Codex cargo test 1h: "
               f"slow_failed={expected}/3 slow_unknown=0, slow=3/200, failed=2/200 (2200 ms), "
               "mean 120 ms, P95 100 ms. Matched 18 v0.1.152 outputs without a threshold.", flush=True)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("DELETE FROM tool_calls WHERE session_id=?", (session,))
+
+    # Faster failures offset the slow failure so even all-failure totals stay fixed.
+    for first, second in [("A", "B"), ("B", "A")]:
+        rows = []
+        for model in (first, second):
+            for i, ms in enumerate([1000, 5000] + [900] * 5 + [100] * 5):
+                failed = ms in ((1000, 900) if model == first else (5000, 100))
+                start = now - 60000 + i
+                rows.append((session, f"PRIVATE_{model}_{i}", "failed" if failed else "completed",
+                             start, start + ms, ms, model, now, failed))
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executemany("""INSERT INTO tool_calls
+                (source,session_id,call_uid,tool_name,canonical_name,category,target_summary,status,
+                 started_at,ended_at,duration_ms,model,origin,updated_at,command_label,command_failed)
+                VALUES ('Codex',?,?,'exec_command','shell','shell','PRIVATE_ARG',
+                        ?,?,?,?,?, 'transcript',?,'cargo test',?)""", rows)
+        data = report(*period, *slow, "--outcomes", "--by-model")
+        command, = data["by_command"]
+        assert command["threshold"] == data["summary"]["threshold"]
+        assert command["threshold"]["outcomes"]["failed_elapsed_ms"] == 6000
+        totals = {}
+        for group in command["by_model"]:
+            assert group["outcomes"]["failed"]["total_elapsed_ms"] == 5500
+            threshold = group["threshold"]
+            assert threshold["calls"] == 2 and threshold["total_elapsed_ms"] == 6000
+            assert threshold["outcomes"]["failed"] == 1
+            totals[group["model"]] = threshold["outcomes"]["failed_elapsed_ms"]
+        assert totals == {first: 1000, second: 5000}
+        print(f"Slow failures text + JSON, Codex cargo test 1h: {totals} ms at >=1000ms. "
+              "Each model: 1/2 slow failures, 6000ms slow, 5500ms all failures.", flush=True)
         with closing(sqlite3.connect(database)) as db, db:
             db.execute("DELETE FROM tool_calls WHERE session_id=?", (session,))
 
@@ -811,18 +846,18 @@ def exercise_latency(profile, run, report, metrics):
         return latency("--outcomes", "--at-least-ms", str(ms), *args)["summary"]["threshold"]
 
     assert slow_outcomes(200, "--session", "many", "--by-session") == dict(
-        at_least_ms=200, calls=11, total_elapsed_ms=2255, outcomes=dict(known_outcomes=11, failed=1, unknown_calls=0))
+        at_least_ms=200, calls=11, total_elapsed_ms=2255, outcomes=dict(known_outcomes=11, failed=1, unknown_calls=0, failed_elapsed_ms=210))
     measured = slow_outcomes(0, *SCOPE, "--search", "PRIVATE_ZERO")
     assert measured == dict(at_least_ms=0, calls=1, total_elapsed_ms=0,
-                            outcomes=dict(known_outcomes=1, failed=0, unknown_calls=0))
+                            outcomes=dict(known_outcomes=1, failed=0, unknown_calls=0, failed_elapsed_ms=0))
     below = slow_outcomes(1, *SCOPE, "--search", "PRIVATE_ZERO")
     assert below["calls"] == below["total_elapsed_ms"] == 0
     missing = slow_outcomes(0, *SCOPE, "--search", "PRIVATE_OTHER")
     assert missing["calls"] is None and missing["total_elapsed_ms"] is None
     assert slow_outcomes(350, "--session", "PRIVATE_LEGACY")["outcomes"] == dict(
-        known_outcomes=1, failed=1, unknown_calls=1)
+        known_outcomes=1, failed=1, unknown_calls=1, failed_elapsed_ms=450)
     assert slow_outcomes(350, "--session", "PRIVATE_LEGACY", "--source", "Codex")["outcomes"] == dict(
-        known_outcomes=0, failed=None, unknown_calls=1)
+        known_outcomes=0, failed=None, unknown_calls=1, failed_elapsed_ms=None)
     print("Passed command latency filters, zero, missing, empty, single, ties, fractional ranks, "
           "unclassified and excluded calls, privacy and incompatible options.", flush=True)
 

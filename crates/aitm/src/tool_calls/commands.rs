@@ -464,6 +464,9 @@ pub struct LatencyThreshold {
 pub struct ThresholdOutcomes {
     pub known_outcomes: u64,
     pub failed: Option<u64>,
+    // Require a matching collector even when no qualifying outcome is known.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub failed_elapsed_ms: Option<i64>,
     pub unknown_calls: u64,
 }
 
@@ -480,6 +483,10 @@ impl LatencyThreshold {
             if let Some(failed) = failed {
                 outcomes.known_outcomes += 1;
                 *outcomes.failed.get_or_insert(0) += u64::from(failed);
+                let failed_total = outcomes.failed_elapsed_ms.get_or_insert(0);
+                if failed {
+                    *failed_total = failed_total.saturating_add(elapsed);
+                }
             } else {
                 outcomes.unknown_calls += 1;
             }
@@ -806,6 +813,7 @@ mod tests {
             ThresholdOutcomes {
                 known_outcomes: 2,
                 failed: Some(1),
+                failed_elapsed_ms: Some(1001),
                 unknown_calls: 1,
             }
         );

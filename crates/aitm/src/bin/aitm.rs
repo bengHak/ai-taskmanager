@@ -56,8 +56,10 @@ slow_total sums the full durations of those calls (threshold.total_elapsed_ms in
 Overlapping calls each count. With timed calls but no matches the sum is 0ms.
 No timed calls means unavailable (null in JSON). Requires the matching collector.
 Add --outcomes to --latency --at-least-ms N to see failures among slow calls with
-known results. Slow calls with unknown results are counted separately. With no
-known slow results, slow_failed is unavailable (threshold.outcomes.failed is null).
+known results. slow_failed_total sums their failed durations in milliseconds
+(threshold.outcomes.failed_elapsed_ms in JSON). Unknown results count separately.
+With no known slow results, both failure metrics are unavailable (null in JSON).
+Known slow results with no failures give 0ms.
 These timings describe observed calls and do not establish the cause of a delay.
 Use all n timed calls after filters and before pagination, including zero. Each percentile
 is the value at rank ceil(p*n/100) in ascending order, starting at rank 1.
@@ -1275,8 +1277,9 @@ impl CommandStatsLine {
                     |n| format!("{n}/{}", outcomes.known_outcomes),
                 );
                 print!(
-                    "  slow_failed={failed}  slow_unknown={}",
-                    outcomes.unknown_calls
+                    "  slow_failed={failed}  slow_unknown={}  slow_failed_total={}",
+                    outcomes.unknown_calls,
+                    ms(outcomes.failed_elapsed_ms)
                 );
             }
         }
