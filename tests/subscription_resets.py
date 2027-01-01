@@ -274,7 +274,8 @@ def exercise_subscription_resets(cli, env):
         fresh = recovered["reported"]
         assert not fresh["stale"] and fresh["checked_at"] >= failed["request_failed_at"]
         reset = datetime.fromtimestamp(now + 18004, timezone(timedelta(hours=9)))
-        gap = dict(status="unavailable", seconds=None, resets_at_local=f"{reset:%Y-%m-%d %H:%M:%S} +09:00")
+        gap = dict(status="unavailable", seconds=None, banked_resets_expiring_by_estimate=None,
+                   resets_at_local=f"{reset:%Y-%m-%d %H:%M:%S} +09:00")
         assert fresh["windows"] == [
             dict(first, used_percent=0, remaining_percent=100, resets_at=now + 18004, reset_gap=gap), control
         ]

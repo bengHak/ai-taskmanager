@@ -41,6 +41,7 @@ pub struct ResetGap {
     #[serde(flatten)]
     status: Status,
     seconds: Option<i64>,
+    banked_resets_expiring_by_estimate: Option<usize>,
     resets_at_local: Option<String>,
 }
 
@@ -54,6 +55,7 @@ impl ResetGap {
         Self {
             status,
             seconds,
+            banked_resets_expiring_by_estimate: None,
             resets_at_local: local_time(reset, zone),
         }
     }
@@ -66,8 +68,10 @@ impl ResetGap {
             Status::Estimated {
                 estimated_at_local, ..
             } => format!(
-                "{} if the observed pace continues (100% at {estimated_at_local})",
+                "{} if the observed pace continues (100% at {estimated_at_local})\n    banked resets expiring by estimated 100%: {}",
                 gap_duration(self.seconds.expect("estimated gap")),
+                self.banked_resets_expiring_by_estimate
+                    .map_or_else(|| "unavailable".into(), |n| n.to_string()),
             ),
         }
     }
@@ -146,6 +150,7 @@ impl LimitOutlook {
         };
         // Other providers may have delayed rendering since verification.
         let fresh = !sample.stale && (0..=300).contains(&now.saturating_sub(checked));
+        let credits = upcoming_credits(sample, now);
         let mut earliest = None;
         for (index, window) in sample.windows.iter_mut().enumerate() {
             let status = if fresh && verified.contains(&index) {
@@ -163,7 +168,16 @@ impl LimitOutlook {
                     continue;
                 }
                 Status::Reached => checked,
-                Status::Estimated { estimated_at, .. } => estimated_at,
+                Status::Estimated { estimated_at, .. } => {
+                    // Each window uses its own inclusive crossing second. Counts can overlap.
+                    gap.banked_resets_expiring_by_estimate = credits.as_ref().map(|credits| {
+                        credits
+                            .iter()
+                            .filter(|(_, expiry)| *expiry <= estimated_at)
+                            .count()
+                    });
+                    estimated_at
+                }
             };
             result.assessed_windows += 1;
             if earliest.is_some_and(|first| at > first) {
@@ -173,6 +187,7 @@ impl LimitOutlook {
                 result.windows.clear();
                 earliest = Some(at);
                 result.status = gap.status.clone();
+                result.banked_resets_expiring_by_estimate = gap.banked_resets_expiring_by_estimate;
             }
             result.windows.push(LimitWindow {
                 window_key: window.window_key.clone(),
@@ -187,17 +202,6 @@ impl LimitOutlook {
             && result.assessed_windows == result.selected_windows
         {
             result.status = Status::NoCrossingBeforeReset;
-        }
-        // Compare once per account, even for tied windows. Use the same
-        // absolute second as the outlook, independent of display rounding.
-        if let Status::Estimated { estimated_at, .. } = result.status {
-            result.banked_resets_expiring_by_estimate =
-                upcoming_credits(sample, now).map(|credits| {
-                    credits
-                        .iter()
-                        .filter(|(_, expiry)| *expiry <= estimated_at)
-                        .count()
-                });
         }
         result
     }
@@ -380,8 +384,14 @@ mod tests {
             },
         ]);
         let count = |s: &ReportedSampleSummary, delay| {
-            LimitOutlook::assess(&mut s.clone(), &[0], CHECKED + delay, chrono_tz::UTC)
-                .banked_resets_expiring_by_estimate
+            let mut report = s.clone();
+            let outlook = LimitOutlook::assess(&mut report, &[0], CHECKED + delay, chrono_tz::UTC);
+            let gap = report.windows[0].reset_gap.as_ref().unwrap();
+            assert_eq!(
+                gap.banked_resets_expiring_by_estimate,
+                outlook.banked_resets_expiring_by_estimate
+            );
+            gap.banked_resets_expiring_by_estimate
         };
         // Rendering one second after the check excludes the credit expiring now.
         assert_eq!(count(&current, 1), Some(3));

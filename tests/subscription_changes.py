@@ -36,6 +36,7 @@ def exercise_subscription_changes(cli, env):
         return result.stdout.decode()
 
     count_key = "banked_resets_expiring_by_estimate"
+    window_label = "banked resets expiring by estimated 100%: "
     count_label = "banked resets expiring by that estimate: "
 
     def report(*args, **overrides):
@@ -50,6 +51,7 @@ def exercise_subscription_changes(cli, env):
             if gap["status"] == "estimated":
                 assert gap["seconds"] == w["resets_at"] - gap["estimated_at"] > 0
             else:
+                assert gap[count_key] is None, gap
                 assert "estimated_at" not in gap
                 assert gap["seconds"] == (0 if gap["status"] == "no_crossing_before_reset" else None)
         return section["reported"]
@@ -268,7 +270,8 @@ def exercise_subscription_changes(cli, env):
                         assert w["duration_minutes"] == minutes and w["remaining_percent"] == 40
                         check_change(current, w, at, 50, 10)
                         assert w["reset_gap"] == dict(status="estimated", basis="observed_pace",
-                            estimated_at=estimate, estimated_at_local=local(estimate), seconds_from_check=estimate-checked,
+                            banked_resets_expiring_by_estimate=0, estimated_at=estimate,
+                            estimated_at_local=local(estimate), seconds_from_check=estimate-checked,
                             seconds=gap, resets_at_local=local(w["resets_at"])), w
                 print(f"Codex reset gaps {mode}, 5h/weekly, 40% remaining, {36000/(checked-at):g} pp/h, "
                       f"resets +{hours[0]}h/+{hours[1]}h, both estimates +{estimate-checked}s, gaps {gaps} s.", flush=True)
@@ -281,10 +284,12 @@ def exercise_subscription_changes(cli, env):
             return dict(status="available", resetType="normal", id=f"fixture-{minutes}",
                         expiresAt=start + minutes * 60 if minutes is not None else None)
 
-        def check_expiries(minutes, expected, *, window=None, tied=False, stale=False):
+        def check_expiries(minutes, expected, counts, *, window=None, tied=False, stale=False, missing=False):
             bank = dict(availableCount=2, credits=[credit(-1), *(credit(m) for m in minutes)])
             if stale:
                 bank["freshness"] = dict(stale=True)
+            if missing:
+                bank = None
             args = ["--window", window] if window else []
             prior = 50 if tied else 55
             seed_pair(50, prior)
@@ -298,6 +303,14 @@ def exercise_subscription_changes(cli, env):
             current = report(*args, rateLimitResetCredits=bank)
             outlook = current["limit_outlook"]
             assert outlook["status"] == "estimated" and outlook[count_key] == expected, outlook
+            assert [w["reset_gap"][count_key] for w in current["windows"]] == counts, current
+            for w, count in zip(current["windows"], counts):
+                label = "5h" if w["duration_minutes"] == 300 else "weekly"
+                block = text.split(f"[Shared · {label}] reported: ")[1].split("    local collection:")[0]
+                value = str(count) if count is not None else "unavailable"
+                assert [row.strip() for row in block.splitlines() if window_label in row] == [window_label + value], block
+                horizon = 7200 if tied or label == "5h" else 14400
+                assert horizon <= w["reset_gap"]["seconds_from_check"] < horizon + 160
             seconds = 14400 if window == "weekly" else 7200
             assert seconds <= outlook["seconds_from_check"] < seconds + 160, outlook
             assert len(outlook["windows"]) == (2 if tied else 1)
@@ -306,19 +319,25 @@ def exercise_subscription_changes(cli, env):
                 assert current["next_banked_expiry"]["expires_at"] == start + minutes[0] * 60
                 assert f"next banked reset expiry: {local(start + minutes[0]*60)} · 1 (#2)" in text
                 assert "banked resets expiring in the next 24 hours: 2" in text
-                assert text.count("banked resets expiring before reset: 2 (#2, #3)") == (1 if window else 2)
+                if minutes == (60, 300):
+                    assert "banked resets expiring before reset: 1 (#2)" in text
+                    assert "banked resets expiring before reset: 2 (#2, #3)" in text
+                else:
+                    assert text.count("banked resets expiring before reset: 2 (#2, #3)") == (1 if window else 2)
             print(f"Codex {window or 'all'} {minutes} min, tied={tied}, stale={stale}, "
                   f"estimate +{outlook['seconds_from_check']}s, text {line}, "
-                  f"JSON {json.dumps({count_key: outlook[count_key]})}", flush=True)
+                  f"JSON {json.dumps({count_key: outlook[count_key]})}, window counts (text and JSON) {counts}", flush=True)
 
-        check_expiries((60, 180), 1)
-        check_expiries((60, 90), 2)
-        check_expiries((60, 180), 1, tied=True)
-        check_expiries((60, 180), 1, window="5h")
-        check_expiries((60, 180), 2, window="weekly")
-        check_expiries((180, 240), 0)
-        check_expiries((60, None), None)
-        check_expiries((60, 180), None, stale=True)
+        check_expiries((60, 180), 1, [1, 2])
+        check_expiries((60, 300), 1, [1, 1])
+        check_expiries((60, 90), 2, [2, 2])
+        check_expiries((60, 180), 1, [1, 1], tied=True)
+        check_expiries((60, 180), 1, [1], window="5h")
+        check_expiries((60, 180), 2, [2], window="weekly")
+        check_expiries((180, 240), 0, [0, 2])
+        check_expiries((60, None), None, [None, None])
+        check_expiries((60, 180), None, [None, None], stale=True)
+        check_expiries((60, 180), None, [None, None], missing=True)
 
         for a, b, expected in [(50, 55, [300]), (55, 50, [10080]), (50, 50, [300, 10080])]:
             at = seed_pair(a, b)

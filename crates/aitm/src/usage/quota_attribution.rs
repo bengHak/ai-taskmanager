@@ -1862,7 +1862,7 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
                      estimated time to 100% before reset if the observed pace continues.\n\
                      Each window shows its own estimated gap from 100% to scheduled reset.\n\
                      Only assessed windows are compared. Tied estimates are listed together.\n\
-                     Banked resets expiring by that estimate count once, including exact ties."
+                     Banked resets expiring by each estimate include exact ties. Counts can overlap."
                 );
                 return Ok(());
             }

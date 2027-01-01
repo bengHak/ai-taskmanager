@@ -209,7 +209,9 @@ In `--json`, read `providers[].reported.windows[].reset_gap`. For `estimated`, `
 
 The outlook counts banked resets expiring after the report time through that earliest estimate, inclusive. With a 2-hour estimate, expiries in 1 and 3 hours give **1**. Move the second expiry to 90 minutes and the count becomes **2**. Each credit counts once across tied windows. Changing `--window` can change the estimate and count. Scheduled resets stay separate.
 
-In `--json`, `providers[].reported.limit_outlook.banked_resets_expiring_by_estimate` is `0` when no credit expires in that interval and `null` without an estimate or a complete, fresh credit inventory. Only the provider can confirm whether you can redeem a reset.
+Each window also counts banked resets expiring by **its own estimated time to 100%**. With 5h and weekly limits projected in 2 and 4 hours, credits expiring in 1 and 3 hours give counts of **1 and 2**. Move the second expiry to 5 hours and the counts become **1 and 1**. The earliest outlook still shows **1**. The same credit can appear in both windows, so do not add the counts.
+
+In `--json`, read `providers[].reported.windows[].reset_gap.banked_resets_expiring_by_estimate` for each window and `providers[].reported.limit_outlook.banked_resets_expiring_by_estimate` for the earliest estimate. Each count is `0` when no credit expires in that interval and `null` without an estimate or a complete, fresh credit inventory. Only the provider can confirm whether you can redeem a reset.
 
 Check how many selected windows were assessed. Missing or stale data, an ambiguous account or limit, a changed plan or reset, or too short an interval can leave a window out. The estimate compares only assessed windows. A flat rate or a crossing at or after reset produces no forecast. The CLI reports no crossing before reset only when it can assess every selected window.
 
