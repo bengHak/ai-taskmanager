@@ -242,6 +242,10 @@ Run `aitm usage subscriptions --provider codex` to see the next expiry in local 
 
 Add `--json` to read `providers[].reported.banked_resets_expiring_next_24h`. The interval starts just after the report time and includes exactly 24 hours ahead. A zero means no credits expire in that interval. A stale reading, missing count, unknown upcoming expiry or mismatch with the reported balance gives `unavailable` (`null` in JSON). The count uses provider data only. It does not establish whether you can redeem a reset.
 
+Each window lists the credit numbers that expire **before its scheduled reset** and flags any that expire **exactly at reset**, even on the first check. For resets in 2 and 4 hours, credits expiring in 1 and 2 hours give one early expiry and one tie for the first window. Both expire early for the second window. The same credit can appear in multiple windows.
+
+In `--json`, `providers[].reported.windows[].scheduled_reset_expiries` contains `before_reset` and `at_reset` arrays. Each number refers to a row in the same report’s `credits` list, starting at 1. An empty array means zero matches. The whole comparison is `null` for a stale reading, incomplete inventory, unmeasured window or missing or elapsed reset. These times come from the provider and are independent of the estimated time to 100%.
+
 ### Local usage history
 
 The collector saves counts, costs, timestamps, project labels and filtered identifiers in `events.sqlite3` in AITM’s data directory (`AITM_HOME` if set). **Usage → Overview → Recollect** scans for changes after you restore logs. AITM can’t recover activity lost before collection or rebuild history if both the database and source records are gone.

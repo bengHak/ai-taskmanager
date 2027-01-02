@@ -276,8 +276,11 @@ def exercise_subscription_resets(cli, env):
         reset = datetime.fromtimestamp(now + 18004, timezone(timedelta(hours=9)))
         gap = dict(status="unavailable", seconds=None, banked_resets_expiring_by_estimate=None,
                    resets_at_local=f"{reset:%Y-%m-%d %H:%M:%S} +09:00")
+        empty = dict(before_reset=[], at_reset=[])
+        assert first["scheduled_reset_expiries"] == control["scheduled_reset_expiries"] == dict(before_reset=[1], at_reset=[])
         assert fresh["windows"] == [
-            dict(first, used_percent=0, remaining_percent=100, resets_at=now + 18004, reset_gap=gap), control
+            dict(first, used_percent=0, remaining_percent=100, resets_at=now + 18004, reset_gap=gap, scheduled_reset_expiries=empty),
+            dict(control, scheduled_reset_expiries=empty)
         ]
         assert fresh["banked_resets"] == 0 and fresh["credits"][0]["expired"]
         assert fresh["next_banked_expiry"] == dict(status="none")

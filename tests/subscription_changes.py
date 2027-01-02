@@ -435,3 +435,33 @@ def exercise_subscription_changes(cli, env):
         assert report(*only_short, rateLimits=dict(bucket, secondary=short))["limit_outlook"]["status"] == "unavailable"
         print("Codex outlook passed ties, filters, partial coverage, flat and zero readings, reset bounds, "
               "missing and stale readings, duplicate windows and reached limits.", flush=True)
+
+        # A scheduled reset is known even when there is no pace estimate.
+        stamp = int(time.time())
+        short.update(usedPercent=40, resetsAt=stamp + 7200)
+        week.update(usedPercent=60, resetsAt=stamp + 14400)
+        bank = dict(availableCount=2, credits=[
+            dict(status="available", resetType="normal", expiresAt=stamp + 3600),
+            dict(status="available", resetType="special"),
+        ])
+        field = "scheduled_reset_expiries"
+        for hours, weekly_rows, ties in [(3, [1, 2], []), (5, [1], []), (2, [1, 2], [2])]:
+            bank["credits"][1]["expiresAt"] = stamp + hours * 3600
+            current = report(rateLimitResetCredits=bank)
+            assert current["limit_outlook"]["status"] == "unavailable"
+            five, weekly = current["windows"]
+            assert five[field] == dict(before_reset=[1], at_reset=ties)
+            assert weekly[field] == dict(before_reset=weekly_rows, at_reset=[])
+            assert five["reset_gap"]["resets_at_local"] == local(stamp + 7200)
+            text = run(rateLimitResetCredits=bank)
+            label = "banked resets expiring before reset: "
+            assert [line.strip() for line in text.splitlines() if label in line] == [
+                label + "1 (#1)", label + ("1 (#1)" if hours == 5 else "2 (#1, #2)")]
+            assert ("banked resets expiring exactly at reset: 1 (#2)" in text) == bool(ties)
+            print(f"Scheduled resets 2h/4h, expiries 1h/{hours}h: before 1/{len(weekly_rows)}, "
+                  f"at reset {ties}/[], text and JSON without a forecast.", flush=True)
+        assert report(*only_short, rateLimitResetCredits=bank)["windows"][0][field] == five[field]
+        for partial in [None, dict(bank, availableCount=3), dict(availableCount=1, credits=[dict(status="available")])]:
+            assert all(w[field] is None for w in report(rateLimitResetCredits=partial)["windows"])
+        assert all(w[field] == dict(before_reset=[], at_reset=[]) for w in
+                   report(rateLimitResetCredits=dict(availableCount=0, credits=[]))["windows"])

@@ -241,6 +241,7 @@ mod tests {
                 observed_change: None,
                 even_budget: None,
                 reset_gap: None,
+                scheduled_reset_expiries: None,
             }],
             banked_resets: None,
             credits: None,

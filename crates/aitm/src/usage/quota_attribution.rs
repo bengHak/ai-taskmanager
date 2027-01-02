@@ -132,6 +132,15 @@ pub struct ReportedWindowSummary {
     pub even_budget: Option<EvenBudget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_gap: Option<ResetGap>,
+    #[serde(default)]
+    pub scheduled_reset_expiries: Option<ScheduledResetExpiries>,
+}
+
+/// One-based references into this sample's original credit list.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledResetExpiries {
+    before_reset: Vec<usize>,
+    at_reset: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -381,6 +390,7 @@ pub fn summarize_reported_window(
         observed_change: None,
         even_budget: None,
         reset_gap: None,
+        scheduled_reset_expiries: None,
     }
 }
 
@@ -1852,6 +1862,7 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
                     "Usage: aitm usage subscriptions [--provider codex|claude|antigravity|agy|grok|copilot|all] [--window 5h|weekly|all] [--by repo|worktree|folder] [--basis cost|tokens] [--refresh [--wait SECONDS]] [--json]\n\n\
                      Codex shows the next banked reset expiry and how many expire in the next 24 hours.\n\
                      Both apply to the account across all window filters.\n\
+                     Each window lists credits expiring before or exactly at its scheduled reset.\n\
                      Codex saves the latest verified reading for each selected window locally.\n\
                      The first check sets a baseline. Check again before reset to see the change\n\
                      in percentage points (pp) since the previous matching check.\n\
@@ -2010,9 +2021,15 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
     let now = chrono::Utc::now().timestamp();
     let zone = super::dashboard::system_zone().unwrap_or(chrono_tz::UTC);
     for section in &mut sections {
-        if section.provider == "codex"
-            && let Some(reported) = &mut section.reported
-        {
+        let Some(reported) = &mut section.reported else {
+            continue;
+        };
+        let sample = &mut reported.sample;
+        for index in 0..sample.windows.len() {
+            sample.windows[index].scheduled_reset_expiries =
+                scheduled_reset_expiries(sample, &sample.windows[index], now);
+        }
+        if section.provider == "codex" {
             reported.banked_expiries = Some(banked_expiries(&reported.sample, now));
             reported.limit_outlook = Some(outlook::LimitOutlook::assess(
                 &mut reported.sample,
@@ -2040,7 +2057,7 @@ pub fn print_subscriptions_report(mut args: impl Iterator<Item = String>) -> any
     if json_output {
         println!("{}", serde_json::to_string_pretty(&doc)?);
     } else {
-        print_human_report(&doc, now, zone);
+        print_human_report(&doc, zone);
     }
     Ok(())
 }
@@ -2262,25 +2279,28 @@ fn banked_expiries(reported: &ReportedSampleSummary, now: i64) -> BankedExpiries
     }
 }
 
-fn expiring_before_reset(
+fn scheduled_reset_expiries(
     reported: &ReportedSampleSummary,
     window: &ReportedWindowSummary,
     now: i64,
-) -> Option<Vec<usize>> {
+) -> Option<ScheduledResetExpiries> {
     let reset = window.resets_at?;
     if reported.stale
-        || now.saturating_sub(reported.checked_at) > 300
+        || !(0..=300).contains(&now.saturating_sub(reported.checked_at))
         || window.status != ReportedWindowStatus::Measured
         || reset <= now
     {
         return None;
     }
-    Some(
-        upcoming_credits(reported, now)?
-            .into_iter()
-            .filter_map(|(row, expiry)| (expiry < reset).then_some(row))
-            .collect(),
-    )
+    let mut rows = ScheduledResetExpiries::default();
+    for (row, expiry) in upcoming_credits(reported, now)? {
+        match expiry.cmp(&reset) {
+            std::cmp::Ordering::Less => rows.before_reset.push(row),
+            std::cmp::Ordering::Equal => rows.at_reset.push(row),
+            std::cmp::Ordering::Greater => {}
+        }
+    }
+    Some(rows)
 }
 
 fn describe_credit_rows(rows: &[usize]) -> String {
@@ -2291,7 +2311,7 @@ fn describe_credit_rows(rows: &[usize]) -> String {
     format!("{} ({})", rows.len(), refs.join(", "))
 }
 
-fn print_human_report(doc: &CliSubscriptionsDocument, now: i64, zone: chrono_tz::Tz) {
+fn print_human_report(doc: &CliSubscriptionsDocument, zone: chrono_tz::Tz) {
     for section in &doc.providers {
         println!("== {} ==", section.label);
         if let Some(fail) = &section.failure {
@@ -2446,11 +2466,20 @@ fn print_human_report(doc: &CliSubscriptionsDocument, now: i64, zone: chrono_tz:
                 reset.as_deref().unwrap_or("unavailable")
             );
             if reported.banked_resets.is_some() || !credits.is_empty() {
-                let comparison = match expiring_before_reset(reported, rwin, now) {
-                    Some(rows) => describe_credit_rows(&rows),
-                    None => "unavailable".into(),
-                };
-                println!("    banked resets expiring before reset: {comparison}");
+                if let Some(rows) = &rwin.scheduled_reset_expiries {
+                    println!(
+                        "    banked resets expiring before reset: {}",
+                        describe_credit_rows(&rows.before_reset)
+                    );
+                    if !rows.at_reset.is_empty() {
+                        println!(
+                            "    banked resets expiring exactly at reset: {}",
+                            describe_credit_rows(&rows.at_reset)
+                        );
+                    }
+                } else {
+                    println!("    banked resets expiring before reset: unavailable");
+                }
             }
             let Some(act) = activities.get(idx) else {
                 continue;
@@ -2913,7 +2942,9 @@ mod tests {
         let expiry_text =
             |s: &ReportedSampleSummary| credit_expiry(&s.credits.as_ref().unwrap()[0], zone);
         let before = read(&sample, sample.checked_at);
-        let compare = |s: &ReportedSampleSummary, now| expiring_before_reset(s, &s.windows[0], now);
+        let compare = |s: &ReportedSampleSummary, now| {
+            scheduled_reset_expiries(s, &s.windows[0], now).map(|r| r.before_reset)
+        };
         assert_eq!(compare(&before, sample.checked_at), Some(vec![1]));
         assert_eq!(compare(&before, expiry), None);
         assert_eq!(
@@ -3046,9 +3077,12 @@ mod tests {
                 observed_change: None,
                 even_budget: None,
                 reset_gap: None,
+                scheduled_reset_expiries: None,
             }],
         };
-        let rows = |s: &ReportedSampleSummary| expiring_before_reset(s, &s.windows[0], now);
+        let rows = |s: &ReportedSampleSummary| {
+            scheduled_reset_expiries(s, &s.windows[0], now).map(|r| r.before_reset)
+        };
         let mut second = ReportedSampleSummary {
             account_short: Some("def456".into()),
             plan: Some("plus".into()),
@@ -3063,6 +3097,12 @@ mod tests {
         assert_eq!(
             banked_expiries(&first, now + 301).banked_resets_expiring_next_24h,
             None
+        );
+        assert_eq!(
+            scheduled_reset_expiries(&second, &second.windows[0], now)
+                .unwrap()
+                .at_reset,
+            vec![1]
         );
         assert_eq!(rows(&second), Some(vec![]));
         assert_eq!(rows(&first), Some(vec![2]));
