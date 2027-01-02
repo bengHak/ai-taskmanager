@@ -115,6 +115,10 @@ def command_checks(cli, env):
             assert "2+ consecutive known failures" in data["streak_definition"]
             assert data["order"] == "Streak calls descending, then calls descending, then command name"
             assert lines.pop(1) == f"{data['streak_definition']}. {data['order']}."
+        if "--rank-failed-time" in args:
+            order = "Failed slow time descending, unavailable last, then calls descending, then command name"
+            assert data["order"] == order
+            assert lines.pop(1) == f"{order}. Showing {len(data['by_command'])} of {data['command_count']} commands."
         expected = [data["summary"]]
         for command in data["by_command"]:
             assert ("by_model" in command) == ("--by-model" in args)
@@ -347,6 +351,59 @@ def exercise_slow_outcomes(cli, env):
             db.execute("DELETE FROM tool_calls WHERE session_id=?", (session,))
 
     exercise_slow_session_order(report, database, now)
+    exercise_slow_command_order(run, report, database, now)
+
+
+def exercise_slow_command_order(run, report, database, now):
+    scope = ("--source", "Codex", "--session", "rank", "--model", "orbit", "--since", "1h")
+    slow = ("--latency", "--at-least-ms", "1000", "--outcomes")
+    rank = "--rank-failed-time"
+    for args in [(rank,), (*slow, "--limit", "1"), (*slow, rank, "--limit", "0"),
+                 (*slow, rank, "--offset", "1"), (*slow[:-1], rank)]:
+        bad = run("--stats", "--by-command", *args, "--json", check=False)
+        assert bad.returncode and not bad.stdout and b"--" in bad.stderr
+
+    for first, second in [("git status", "cargo test"), ("cargo test", "git status")]:
+        rows = []
+
+        def add(label, ms, failed, model="orbit"):
+            start = now - 60000
+            rows.append((f"command-rank-{len(rows)}", "failed" if failed else "completed",
+                         start, None if ms is None else start + ms, ms, model, now, label, failed))
+
+        for label in (first, second):
+            add(label, 1000, label == second)
+            add(label, 5000, label == first)
+        add("git diff", 1000, False)
+        add("npm test", 1000, False)
+        add("rg", 1000, False)
+        add("rg", 999, True)
+        add("git log", None, True)
+        add("git log", 20000, True, model="other")
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executemany("""INSERT INTO tool_calls
+                (source,session_id,call_uid,tool_name,canonical_name,category,target_summary,status,
+                 started_at,ended_at,duration_ms,model,origin,updated_at,command_label,command_failed)
+                VALUES ('Codex','rank',?,'exec_command','shell','shell','PRIVATE_ARG',
+                        ?,?,?,?,?, 'transcript',?,?,?)""", rows)
+        default = report(*scope, *slow)
+        assert "order" not in default and default["by_command"][0]["command"] == "cargo test"
+        full = report(*scope, *slow, rank)
+        ranked = full["by_command"]
+        totals = [(r["command"], r["threshold"]["outcomes"]["failed_elapsed_ms"]) for r in ranked]
+        assert totals == [(first, 5000), (second, 1000), ("rg", 0), ("git diff", 0),
+                          ("npm test", 0), ("git log", None)], totals
+        assert all(r["threshold"]["total_elapsed_ms"] == 6000 and
+                   r["threshold"]["outcomes"]["failed"] == 1 for r in ranked[:2])
+        top = report(*scope, *slow, rank, "--limit", "1")
+        assert top["by_command"] == ranked[:1] and top["command_count"] == len(ranked)
+        assert top["summary"] == full["summary"] == default["summary"]
+        assert top["summary"]["threshold"]["outcomes"]["failed_elapsed_ms"] == 6000
+        assert not report(*scope, *slow, rank, "--search", "absent")["by_command"]
+        print(f"Failed slow command order text + JSON, Codex orbit 1h >=1000ms: {totals}. "
+              f"Limit 1: {first}, 1/2 failures and 6000ms each, 6000ms failed overall.", flush=True)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("DELETE FROM tool_calls WHERE session_id='rank'")
 
 
 def exercise_slow_session_order(report, database, now):

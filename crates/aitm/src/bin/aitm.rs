@@ -27,7 +27,7 @@ const TOOL_CALLS_HELP: &str = "Usage:
   aitm tool-calls [--source S] [--session ID] [--model NAME]
                   [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
                   [--tool NAME] [--canonical] [--status ST] [--limit N] [--offset N] [--oldest]
-  aitm tool-calls --stats [--canonical | --by-command [--failure-streaks | [--by-model | --by-session] [--latency [--at-least-ms N [--outcomes]] | --outcomes]]]
+  aitm tool-calls --stats [--canonical | --by-command [--failure-streaks | [--by-model | --by-session] [--latency [--at-least-ms N [--outcomes [--rank-failed-time [--limit N]]]] | --outcomes]]]
                   [--source S] [--session ID] [--model NAME]
                   [--since 1h|24h|7d|30d|all] [--search TEXT] [--json]
 --model matches the exact, case-sensitive model recorded on each call before paging
@@ -60,6 +60,10 @@ known results. slow_failed_total sums their failed durations in milliseconds
 (threshold.outcomes.failed_elapsed_ms in JSON). Unknown results count separately.
 With no known slow results, both failure metrics are unavailable (null in JSON).
 Known slow results with no failures give 0ms.
+Add --rank-failed-time to this combination to sort commands by slow_failed_total
+descending, unavailable last. Ties use call count descending, then command name.
+With this ranking, --limit N shows the first N commands (N > 0). The summary
+still includes all matching calls.
 With --by-session, this combination ranks sessions within each command by
 slow_failed_total descending, unavailable last. Ties keep the usual session order.
 These timings describe observed calls and do not establish the cause of a delay.
@@ -1179,6 +1183,8 @@ fn run_update(args: impl Iterator<Item = String>) -> Result<()> {
 }
 
 const STREAK_DEFINITION: &str = "Maximal runs of 2+ consecutive known failures of one label per source and session, in start order";
+const FAILED_TIME_ORDER: &str =
+    "Failed slow time descending, unavailable last, then calls descending, then command name";
 const STREAK_ORDER: &str = "Streak calls descending, then calls descending, then command name";
 
 #[derive(serde::Serialize)]
@@ -1323,10 +1329,24 @@ fn checked_tool_reply(reply: Reply, model_requested: bool) -> Result<Reply> {
     Ok(reply)
 }
 
+fn failed_time_rank(
+    metrics: &tool_calls::commands::CommandMetrics,
+) -> std::cmp::Reverse<Option<i64>> {
+    std::cmp::Reverse(
+        metrics
+            .threshold
+            .as_ref()
+            .and_then(|t| t.outcomes.as_ref())
+            .and_then(|o| o.failed_elapsed_ms),
+    )
+}
+
 fn print_command_stats(
     query: tool_calls::StatsQuery,
     json_out: bool,
     options: CommandOptions,
+    rank_failed_time: bool,
+    limit: Option<usize>,
 ) -> Result<()> {
     use tool_calls::TimeWindow;
     let CommandOptions {
@@ -1417,6 +1437,16 @@ fn print_command_stats(
             "--at-least-ms requires the collector from the matching AITM package"
         );
     }
+    let command_count = report.by_command.len();
+    if rank_failed_time {
+        // Stable sort retains the collector's call count and name tie breaks.
+        report
+            .by_command
+            .sort_by_key(|(_, metrics)| failed_time_rank(metrics));
+        if let Some(n) = limit {
+            report.by_command.truncate(n);
+        }
+    }
     let summary = CommandStatsLine::new(report.summary);
     let rows: Vec<_> = report
         .by_command
@@ -1465,16 +1495,7 @@ fn print_command_stats(
                 );
                 if at_least_ms.is_some() && outcomes {
                     // Stable sort preserves the collector's tie breaks, including masked IDs.
-                    groups.sort_by_key(|group| {
-                        std::cmp::Reverse(
-                            group
-                                .metrics
-                                .threshold
-                                .as_ref()
-                                .and_then(|t| t.outcomes.as_ref())
-                                .and_then(|o| o.failed_elapsed_ms),
-                        )
-                    });
+                    groups.sort_by_key(|group| failed_time_rank(&group.metrics));
                 }
                 row.by_session = Some(
                     groups
@@ -1500,6 +1521,10 @@ fn print_command_stats(
         if model_requested {
             output["scope"]["model"] = "filtered".into();
         }
+        if rank_failed_time {
+            output["order"] = FAILED_TIME_ORDER.into();
+            output["command_count"] = command_count.into();
+        }
         if failure_streaks {
             output["streak_definition"] = STREAK_DEFINITION.into();
             output["order"] = STREAK_ORDER.into();
@@ -1516,6 +1541,12 @@ fn print_command_stats(
         );
         if failure_streaks {
             println!("{STREAK_DEFINITION}. {STREAK_ORDER}.");
+        }
+        if rank_failed_time {
+            println!(
+                "{FAILED_TIME_ORDER}. Showing {} of {command_count} commands.",
+                rows.len()
+            );
         }
         summary.print_metrics("All commands", "");
         for row in rows {
@@ -1554,6 +1585,7 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut offset = None;
     let mut oldest = false;
     let mut stats = false;
+    let mut rank_failed_time = false;
     let mut by_command = false;
     let mut by_model = false;
     let mut by_session = false;
@@ -1612,6 +1644,7 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--oldest" => oldest = true,
             "--stats" => stats = true,
             "--by-command" => by_command = true,
+            "--rank-failed-time" => rank_failed_time = true,
             "--by-model" => by_model = true,
             "--by-session" => by_session = true,
             "--failure-streaks" => failure_streaks = true,
@@ -1682,6 +1715,16 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
         !failure_streaks || (stats && by_command),
         "--failure-streaks requires --stats --by-command"
     );
+    if rank_failed_time {
+        ensure!(
+            outcomes && at_least_ms.is_some(),
+            "--rank-failed-time requires --stats --by-command --latency --at-least-ms N --outcomes"
+        );
+        ensure!(
+            limit != Some(0),
+            "--limit must be positive for --rank-failed-time"
+        );
+    }
     if by_command {
         ensure!(!ingest, "--by-command cannot be combined with --ingest");
         ensure!(stats, "--by-command requires --stats");
@@ -1769,7 +1812,7 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
         let list_options: Vec<_> = [
             (tool.is_some(), "--tool"),
             (status.is_some(), "--status"),
-            (limit.is_some(), "--limit"),
+            (limit.is_some() && !rank_failed_time, "--limit"),
             (offset.is_some(), "--offset"),
             (oldest, "--oldest"),
         ]
@@ -1803,6 +1846,8 @@ fn run_tool_calls(mut args: impl Iterator<Item = String>) -> Result<()> {
                     by_model,
                     by_session,
                 },
+                rank_failed_time,
+                limit,
             );
         }
         let report = checked_tool_reply(send(Request::ToolCallStats { query })?, model_requested)?
