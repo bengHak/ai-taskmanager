@@ -60,6 +60,8 @@ known results. slow_failed_total sums their failed durations in milliseconds
 (threshold.outcomes.failed_elapsed_ms in JSON). Unknown results count separately.
 With no known slow results, both failure metrics are unavailable (null in JSON).
 Known slow results with no failures give 0ms.
+With --by-session, this combination ranks sessions within each command by
+slow_failed_total descending, unavailable last. Ties keep the usual session order.
 These timings describe observed calls and do not establish the cause of a delay.
 Use all n timed calls after filters and before pagination, including zero. Each percentile
 is the value at rank ceil(p*n/100) in ascending order, starting at rank 1.
@@ -1450,7 +1452,7 @@ fn print_command_stats(
                 );
             }
             if by_session {
-                let groups = report
+                let mut groups = report
                     .by_session
                     .as_mut()
                     .and_then(|map| map.remove(&row.command))
@@ -1461,6 +1463,19 @@ fn print_command_stats(
                         && (!latency || groups.iter().all(|g| g.metrics.latency.is_some())),
                     "incomplete session breakdown, use the collector from the matching AITM package"
                 );
+                if at_least_ms.is_some() && outcomes {
+                    // Stable sort preserves the collector's tie breaks, including masked IDs.
+                    groups.sort_by_key(|group| {
+                        std::cmp::Reverse(
+                            group
+                                .metrics
+                                .threshold
+                                .as_ref()
+                                .and_then(|t| t.outcomes.as_ref())
+                                .and_then(|o| o.failed_elapsed_ms),
+                        )
+                    });
+                }
                 row.by_session = Some(
                     groups
                         .into_iter()

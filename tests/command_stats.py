@@ -346,6 +346,55 @@ def exercise_slow_outcomes(cli, env):
         with closing(sqlite3.connect(database)) as db, db:
             db.execute("DELETE FROM tool_calls WHERE session_id=?", (session,))
 
+    exercise_slow_session_order(report, database, now)
+
+
+def exercise_slow_session_order(report, database, now):
+    """Swap failures while keeping counts, total time and latency identical."""
+    scope = ("--source", "Codex", "--model", "orbit", "--since", "1h")
+    slow = ("--latency", "--at-least-ms", "1000")
+    start = now - 60000
+    for first, second in [("sample-B", "sample-A"), ("sample-A", "sample-B")]:
+        rows = []
+
+        def add(session, ms, failed):
+            rows.append((session, f"rank-{len(rows)}", "failed" if failed else "completed",
+                         start, None if ms is None else start + ms, ms, now, failed))
+
+        for session in (first, second):
+            add(session, 1000, session == second)
+            add(session, 5000, session == first)
+        add("sample-zero", 1000, False)
+        add("sample-missing", None, True)
+        add("sample-missing", 999, True)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executemany("""INSERT INTO tool_calls
+                (source,session_id,call_uid,tool_name,canonical_name,category,target_summary,status,
+                 started_at,ended_at,duration_ms,model,origin,updated_at,command_label,command_failed)
+                VALUES ('Codex',?,?,'exec_command','shell','shell','PRIVATE_ARG',
+                        ?,?,?,?,'orbit','transcript',?,'cargo test',?)""", rows)
+
+        def sessions(*args):
+            command, = report(*scope, "--by-session", *args)["by_command"]
+            return command["by_session"]
+
+        ranked = sessions(*slow, "--outcomes")
+        totals = [(r["session_id"], r["threshold"]["outcomes"]["failed_elapsed_ms"]) for r in ranked]
+        assert totals == [(first, 5000), (second, 1000), ("sample-zero", 0), ("sample-missing", None)], totals
+        assert all(r["failed"] == 1 and r["total_elapsed_ms"] == 6000 for r in ranked[:2])
+        model, = report(*scope, "--by-model", *slow, "--outcomes")["by_command"][0]["by_model"]
+        assert model["threshold"]["outcomes"]["failed_elapsed_ms"] == 6000
+        assert sessions(*slow, "--outcomes", "--session", second) == ranked[1:2]
+        assert not report(*scope, "--by-session", *slow, "--outcomes", "--search", "absent")["by_command"]
+        for mode in (slow, ("--outcomes",)):
+            assert [r["session_id"] for r in sessions(*mode)] == [
+                "sample-missing", "sample-A", "sample-B", "sample-zero"]
+        print(f"Slow failure session order text + JSON, Codex orbit cargo test >=1000ms: {totals}. "
+              "Overlapping failures sum to 6000ms.", flush=True)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executemany("DELETE FROM tool_calls WHERE session_id=? AND call_uid=?",
+                           [row[:2] for row in rows])
+
 
 def exercise_model_breakdown(cli, env):
     """Two histories with identical command totals and different failing models."""
